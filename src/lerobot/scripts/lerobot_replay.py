@@ -65,6 +65,7 @@ from lerobot.robots import (  # noqa: F401
     koch_follower,
     lekiwi,
     make_robot_from_config,
+    nexarm_follower,
     omx_follower,
     openarm_follower,
     rebot_b601_follower,
