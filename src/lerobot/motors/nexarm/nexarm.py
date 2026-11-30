@@ -244,7 +244,8 @@ class NexArmMotorsBus:
         """Enable/disable torque on all 6 servos."""
         frame = build_frame(SYSTEM_ID, CMD_TORQUE, bytes([1 if enable else 0]))
         self._send(frame, expect_reply=False)
-        time.sleep(0.02)
+        # Allow AT32 co-processor time to finish updating all 6 bus servos.
+        time.sleep(0.1)
 
     def enter_lerobot_mode(self) -> None:
         """Enter LeRobot bridge mode on slave ESP32 (CMD 68)."""

@@ -103,6 +103,9 @@ class NexArmFollower(Robot):
 
     def configure(self) -> None:
         self.bus.set_torque(True)
+        # Discard one warmup read so transient post-torque bus readings do not leak into episode frame 0.
+        with contextlib.suppress(TimeoutError):
+            self.bus.read_positions()
 
     def get_observation(self) -> RobotObservation:
         positions = self.bus.read_positions()
