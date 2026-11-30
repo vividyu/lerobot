@@ -1,0 +1,41 @@
+# NexArm policy inference config (rollout with recording)
+# Usage: python -m lerobot.scripts.lerobot_rollout --config_path=examples/nexarm/inference.yaml --policy.path=outputs/train/nexarm_act/checkpoints/last/pretrained_model
+
+robot:
+  type: nexarm_follower
+  port: COM19          # Follower (slave) ESP32 serial port
+                       # Windows: COM19  |  Linux: /dev/ttyUSB1  |  macOS: /dev/tty.usbserial-120
+  baudrate: 1000000
+  # Optional per-step safety clamp in raw ticks (0-4095) to prevent sudden jumps during rollout:
+  # max_relative_target: 200.0
+  cameras:
+    front:
+      type: opencv
+      index_or_path: 1
+      width: 640
+      height: 480
+      fps: 30
+    wrist:
+      type: opencv
+      index_or_path: 2
+      width: 640
+      height: 480
+      fps: 30
+
+strategy:
+  type: sentry
+
+dataset:
+  repo_id: rollout_nexarm_pick
+  single_task: "pick up the object"
+  fps: 30
+  video: true
+  push_to_hub: false
+  streaming_encoding: true
+
+fps: 30
+duration: 30
+device: cuda
+task: "pick up the object"
+display_data: false
+play_sounds: false
