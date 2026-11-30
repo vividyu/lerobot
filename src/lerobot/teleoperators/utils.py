@@ -139,6 +139,10 @@ def make_teleoperator_from_config(
         from .bi_metal_leader import BiMetalLeader
 
         return BiMetalLeader(config)
+    elif config.type == "nexarm_leader":
+        from .nexarm_leader import NexArmLeader
+
+        return NexArmLeader(config)
     else:
         try:
             return cast("Teleoperator", make_device_from_device_class(config))
