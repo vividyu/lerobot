@@ -3,8 +3,8 @@
 
 robot:
   type: nexarm_follower
-  port: COM19          # Follower (slave) ESP32 serial port
-                       # Windows: COM19  |  Linux: /dev/ttyUSB1  |  macOS: /dev/tty.usbserial-120
+  port: COM4           # Follower (slave) ESP32 serial port
+                       # Windows: COM4  |  Linux: /dev/ttyUSB1  |  macOS: /dev/tty.usbserial-120
   baudrate: 1000000
   # Optional per-step safety clamp in raw ticks (0-4095) to prevent sudden jumps during rollout:
   # max_relative_target: 200.0
