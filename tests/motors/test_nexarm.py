@@ -335,6 +335,26 @@ class TestNexArmMotorsBus:
 
             assert positions == expected_positions
 
+    def test_read_positions_skips_unrelated_telemetry_frames(self):
+        """read_positions() should skip non-CMD-96 frames (e.g. CMD 11 status packets)."""
+        expected_positions = [934, 3143, 1031, 2079, 2058, 2715]
+        telemetry_frame = build_frame(SYSTEM_ID, 11, bytes(24))
+        args = b"".join(struct.pack("<h", p) for p in expected_positions)
+        reply_frame = build_frame(SYSTEM_ID, CMD_READ_POS, args)
+        combined = telemetry_frame + reply_frame
+
+        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
+            mock_ser = _make_mock_serial()
+            mock_serial_cls.return_value = mock_ser
+            mock_ser.in_waiting = len(combined)
+            mock_ser.read.return_value = combined
+
+            bus = NexArmMotorsBus(port="/dev/null")
+            bus.connect()
+            positions = bus.read_positions()
+
+            assert positions == expected_positions
+
     def test_read_positions_timeout(self):
         """read_positions() should raise TimeoutError when no reply."""
         with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
