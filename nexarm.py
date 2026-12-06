@@ -597,9 +597,15 @@ def install_nexarm_packages(
     dummy = EnvProbeResult(python_exe=python_exe, env_name=env_name, ok=False)
 
     if install_cuda_torch:
-        torch_cmd = [str(python_exe), "-m", "pip", "install"]
         if force_reinstall_torch:
-            torch_cmd.append("--force-reinstall")
+            # 先单独卸载旧版 torch 系列，再安装目标 CUDA 版本，避免 --force-reinstall 连带覆盖 numpy/pillow 等依赖导致与 lerobot 冲突
+            print(cyan(f"\n正在 `{env_name}` 环境中移除旧版 torch / torchvision / torchaudio ..."))
+            run_foreground_cmd(
+                dummy,
+                [str(python_exe), "-m", "pip", "uninstall", "-y", "torch", "torchvision", "torchaudio"],
+            )
+
+        torch_cmd = [str(python_exe), "-m", "pip", "install"]
         if install_cuda_torch == "cu118":
             torch_cmd.extend(
                 [
