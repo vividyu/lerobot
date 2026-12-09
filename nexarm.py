@@ -50,6 +50,10 @@ TELEOP_YAML = EXAMPLES_DIR / "teleoperate.yaml"
 RECORD_YAML = EXAMPLES_DIR / "record.yaml"
 TRAIN_YAML = EXAMPLES_DIR / "train.yaml"
 INFERENCE_YAML = EXAMPLES_DIR / "inference.yaml"
+SORTING_BINS_JSON = EXAMPLES_DIR / "sorting_bins.json"
+JADE_SORTING_SCRIPT = EXAMPLES_DIR / "jade_sorting.py"
+QUICK_TEST_SCRIPT = EXAMPLES_DIR / "quick_test.py"
+TRAJECTORIES_DIR = EXAMPLES_DIR / "trajectories"
 
 OUTPUTS_DIR = FINSH_ROOT / "outputs"
 CAPTURED_IMAGES_DIR = OUTPUTS_DIR / "captured_images"
@@ -1309,6 +1313,8 @@ def render_dashboard(env_probe: EnvProbeResult) -> None:
         f"轮次={record_cfg.num_episodes}  |  每轮={record_cfg.episode_time_s}s / 复位={record_cfg.reset_time_s}s  |  "
         f"push_to_hub={record_cfg.push_to_hub}"
     )
+    sort_summary = read_sorting_summary()
+    print(f"  后端联动    : {sort_summary}")
     print(
         f"  推理配置    : strategy={infer_cfg.strategy_type}  |  device={infer_cfg.device}  |  "
         f"duration={infer_cfg.duration}s  |  repo_id={infer_cfg.repo_id}"
@@ -1339,58 +1345,177 @@ def render_dashboard(env_probe: EnvProbeResult) -> None:
 # ============================================================================
 
 
+def auto_probe_nexarm_ports(env_probe: EnvProbeResult) -> list[dict[str, Any]]:
+    """免拔线智能探测 NexArm 主/从臂串口（全程只读，绝不发 CMD 68=0 触发从臂重启或切换模式）。
+
+    固件级 100% 无副作用区分原理（对照 NexArm 出厂源码）：
+    1) 先直接发 CMD 96 读位置（不发任何 CMD 68）：
+       - 若直接有 12 字节位置回复，设备一定是【主臂】或【已处于桥接模式的从臂】；
+         再发一次无害的 CMD 68=1 并监听 CMD 68 回包：
+         * 主臂固件 (Nex_Arm.ino) 会立刻回包 (cmd=68, args=0x01) -> 100% 主臂；
+         * 已在桥接模式的从臂 (bridge_usb_callback) 不会回包 CMD 68 -> 100% 从臂！
+       - 若直接发 CMD 96 无回复，设备可能是【刚上电、未进桥接模式的从臂】或非 NexArm 设备：
+         发 CMD 68=1 进入桥接模式，等待 0.15s 后再发 CMD 96，若有位置回复 -> 100% 从臂！
+    2) 全程严禁发送 CMD 68=0（从臂未进桥接时 CMD 68=0 会触发 ESP.restart() 重启并导致下次失联）。
+    """
+    probe_code = r"""
+import json, time
+from serial.tools import list_ports
+from lerobot.motors.nexarm.nexarm import (
+    CMD_LEROBOT_MODE,
+    SYSTEM_ID,
+    NexArmMotorsBus,
+    build_frame,
+    map_leader_to_follower,
+)
+
+rows = []
+for p in list_ports.comports():
+    dev = p.device
+    desc = p.description or ""
+    hwid = p.hwid or ""
+    if "bluetooth" in desc.lower() or "bthenum" in hwid.lower():
+        continue
+    row = {"port": dev, "description": desc, "role": "unknown", "positions": None, "mapped": None, "detail": ""}
+    bus = NexArmMotorsBus(port=dev)
+    try:
+        bus.connect()
+        # Step 1: 直接尝试 CMD 96 读位置（零模式切换、零重启风险）
+        direct_pos = None
+        try:
+            direct_pos = bus.read_positions(retries=2)
+        except Exception:
+            direct_pos = None
+
+        if direct_pos is not None:
+            # Step 2a: 已响应 CMD 96 -> 用无害的 CMD 68=1 回包区分主臂 vs 已桥接从臂
+            reply68 = bus._send(
+                build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
+                expect_reply=True,
+                reply_timeout=0.18,
+                expected_cmd=CMD_LEROBOT_MODE,
+            )
+            if reply68 is not None:
+                row["role"] = "leader"
+                row["positions"] = direct_pos
+                row["mapped"] = map_leader_to_follower(direct_pos)
+                row["detail"] = "直连 CMD 96 正常 + CMD 68=1 回包确认主臂"
+            else:
+                row["role"] = "follower"
+                row["positions"] = direct_pos
+                row["detail"] = "从臂已在 LeRobot 桥接模式，CMD 96 读数正常"
+        else:
+            # Step 2b: 未直接响应 CMD 96 -> 尝试发 CMD 68=1 进入从臂桥接模式后再读 CMD 96
+            bus.enter_lerobot_mode()
+            time.sleep(0.08)
+            try:
+                pos = bus.read_positions(retries=3)
+                row["role"] = "follower"
+                row["positions"] = pos
+                row["detail"] = "已进入从臂桥接模式，CMD 96 读数正常"
+            except Exception as exc:
+                row["detail"] = f"无 NexArm 应答 ({exc})"
+    except Exception as exc:
+        row["role"] = "error"
+        row["detail"] = str(exc)
+    finally:
+        bus.disconnect()
+    rows.append(row)
+
+print(json.dumps(rows, ensure_ascii=False))
+"""
+    try:
+        completed = subprocess.run(
+            [str(env_probe.python_exe), "-c", probe_code],
+            env=build_conda_subproc_env(env_probe),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        if completed.returncode == 0 and completed.stdout.strip():
+            return json.loads(completed.stdout.strip().splitlines()[-1])
+    except Exception as exc:
+        print(red(f"自动协议探测异常：{exc}"))
+    return []
+
+
 def action_find_ports(env_probe: EnvProbeResult) -> None:
-    """功能 [1]：检测主从臂串口号（对应教程 2.3.3 节）。"""
+    """功能 [1]：检测主从臂串口号（默认免拔线智能协议探测，保留拔插回退）。"""
     clear_screen()
     print(cyan("═" * 78))
-    print(bold("  [1] 检测主/从臂串口号（lerobot_find_port）"))
+    print(bold("  [1] 检测主/从臂串口号（免拔线智能探测）"))
     print(cyan("═" * 78))
-    print(dim("说明：先插入目标机械臂，启动后按提示拔出其 USB 线并回车即可识别对应 COM 口。"))
-    print(dim("      建议先测从臂（Follower/操作臂），再测主臂（Leader/示教臂），切勿写反。\n"))
+    print(dim("说明：默认通过 NexArm 通信协议自动区分主臂 (Leader) 与从臂 (Follower)，无需拔插 USB 线，"))
+    print(dim("      全程只读不驱动运动、不掉力矩，识别后一键同步写入全部 YAML。\n"))
 
-    ports = list_serial_ports_quick(env_probe)
-    if ports:
-        print(bold("当前系统已识别串口："))
-        for dev, desc in ports:
-            print(f"  - {cyan(pad_col(dev, 8))} {desc}")
-    else:
-        print(yellow("当前未检测到可用串口设备，请确认 USB 数据线已连接且已安装 CH340/CH341 驱动。"))
-
-    print("\n" + bold("选择检测方式："))
-    print("  [1] 调用 lerobot_find_port 检测【从臂 (Follower)】串口")
-    print("  [2] 调用 lerobot_find_port 检测【主臂 (Leader)】串口")
-    print("  [3] 依次连续检测【从臂】和【主臂】并写入全部 YAML")
-    print("  [4] 直接手动输入主/从臂串口并写入全部 YAML")
+    print(bold("选择检测方式："))
+    print(f"  [1] {green('免拔线智能自动识别主/从臂')}（推荐：1 秒识别并同步 YAML）")
+    print("  [2] 直接手动输入主/从臂串口并写入全部 YAML")
+    print("  [3] 兼容旧方式：调用官方 lerobot_find_port（需按提示拔插 USB）")
     print("  [0] 返回主菜单")
 
     sub = prompt_input("\n请选择", "1")
     if sub == "0":
         return
 
-    cmd = [str(env_probe.python_exe), "-m", "lerobot.scripts.lerobot_find_port"]
     new_follower: str | None = None
     new_leader: str | None = None
 
-    if sub in ("1", "3"):
-        print(cyan("\n>>> 步骤：检测【从臂 (Follower/操作臂)】串口（请确保从臂已插入电脑）"))
-        run_foreground_cmd(env_probe, cmd, title="lerobot_find_port - 检测从臂 (Follower)")
-        val = prompt_input("请输入刚才测得的【从臂 Follower】串口（如 COM19，留空跳过）", "")
-        if val:
-            new_follower = val
+    if sub == "1":
+        print(cyan("\n正在免拔线探测所有 USB 串口（只读协议握手）..."))
+        results = auto_probe_nexarm_ports(env_probe)
+        if not results:
+            print(yellow("未检测到可用 USB 串口，请确认两台机械臂已插好数据线且 CH340 驱动正常。"))
+        else:
+            print()
+            for r in results:
+                port = str(r.get("port", "-"))
+                role = str(r.get("role", "unknown"))
+                pos = r.get("positions")
+                detail = str(r.get("detail", ""))
+                if role == "follower":
+                    new_follower = port
+                    print(f"  {green('● 从臂 (Follower)')} : {cyan(pad_col(port, 8))} pos={pos}  {dim(detail)}")
+                elif role == "leader":
+                    new_leader = port
+                    print(f"  {green('● 主臂 (Leader)  ')} : {cyan(pad_col(port, 8))} pos={pos}  {dim(detail)}")
+                elif role == "error":
+                    print(f"  {red('✖ 串口异常       ')} : {pad_col(port, 8)} {detail}")
+                else:
+                    print(f"  {dim('○ 非 NexArm 设备 ')} : {pad_col(port, 8)} {r.get('description', '')} {dim(detail)}")
 
-    if sub in ("2", "3"):
-        print(cyan("\n>>> 步骤：检测【主臂 (Leader/示教臂)】串口（请确保主臂已插入电脑）"))
-        run_foreground_cmd(env_probe, cmd, title="lerobot_find_port - 检测主臂 (Leader)")
-        val = prompt_input("请输入刚才测得的【主臂 Leader】串口（如 COM18，留空跳过）", "")
-        if val:
-            new_leader = val
-
-    if sub == "4":
+            if not new_follower:
+                print(yellow("\n  [提示] 未探测到从臂 (Follower)，请检查从臂 USB 连接。"))
+            if not new_leader:
+                print(yellow("  [提示] 未探测到主臂 (Leader)，请检查主臂 USB 连接。"))
+    elif sub == "2":
         cur = read_nexarm_yaml(TELEOP_YAML)
         new_follower = prompt_input("请输入【从臂 Follower】串口", cur.follower_port)
         new_leader = prompt_input("请输入【主臂 Leader】串口", cur.leader_port)
+    elif sub == "3":
+        cmd = [str(env_probe.python_exe), "-m", "lerobot.scripts.lerobot_find_port"]
+        print(cyan("\n>>> 步骤 1/2：检测【从臂 (Follower/操作臂)】串口"))
+        run_foreground_cmd(env_probe, cmd, title="lerobot_find_port - 检测从臂 (Follower)")
+        val = prompt_input("请输入刚才测得的【从臂 Follower】串口（留空跳过）", "")
+        if val:
+            new_follower = val
+        print(cyan("\n>>> 步骤 2/2：检测【主臂 (Leader/示教臂)】串口"))
+        run_foreground_cmd(env_probe, cmd, title="lerobot_find_port - 检测主臂 (Leader)")
+        val = prompt_input("请输入刚才测得的【主臂 Leader】串口（留空跳过）", "")
+        if val:
+            new_leader = val
+    else:
+        print(yellow("无效选项。"))
+        pause_return()
+        return
 
     if new_follower or new_leader:
+        cur = read_nexarm_yaml(TELEOP_YAML)
+        print(f"\n拟写入配置：从臂={cyan(new_follower or cur.follower_port)}  |  主臂={cyan(new_leader or cur.leader_port)}")
         if prompt_yes_no("是否立即同步写入 teleoperate.yaml / record.yaml / inference.yaml？", default=True):
             updated = sync_hardware_to_all_yamls(follower_port=new_follower, leader_port=new_leader)
             print(green("已更新配置文件：") + (", ".join(updated) if updated else "配置未变化"))
@@ -1646,19 +1771,43 @@ def action_train(env_probe: EnvProbeResult) -> None:
         repo_id = prompt_input("请输入 dataset.repo_id", default_repo if default_repo != "-" else "local/nexarm_pick")
 
     policy_type = prompt_input("策略模型类型 (policy.type)", "act")
+    finetune_policy_path: str | None = None
+    existing_policies = discover_trained_policies()
+    if existing_policies and prompt_yes_no("是否基于已有模型热启动微调（如比赛现场 10 分钟快速适配）？", default=False):
+        print("\n本地已有预训练模型：")
+        for idx, pol in enumerate(existing_policies[:6], start=1):
+            ts = datetime.fromtimestamp(pol.mtime).strftime("%Y-%m-%d %H:%M")
+            print(f"  [{idx}] {green(pol.label)}  {dim(f'({ts})')}")
+        ppick = prompt_input("输入模型编号或路径", "1")
+        if ppick.isdigit() and 1 <= int(ppick) <= len(existing_policies[:6]):
+            finetune_policy_path = existing_policies[int(ppick) - 1].label
+        else:
+            finetune_policy_path = ppick
+
     task_slug = repo_id.split("/")[-1]
-    default_out = f"outputs/train/{task_slug}_{policy_type}"
+    suffix = f"{policy_type}_ft" if finetune_policy_path else policy_type
+    default_out = f"outputs/train/{task_slug}_{suffix}"
     if (FINSH_ROOT / default_out).exists():
-        default_out = f"outputs/train/{task_slug}_{policy_type}_{datetime.now().strftime('%m%d_%H%M')}"
+        default_out = f"outputs/train/{task_slug}_{suffix}_{datetime.now().strftime('%m%d_%H%M')}"
     output_dir = prompt_input("训练输出目录 (output_dir)", default_out)
     use_amp = prompt_yes_no("是否开启自动混合精度 AMP（4060/5060/5070 强烈建议开启，省显存且提速）？", default=rec_amp)
+    use_img_aug = prompt_yes_no(
+        "是否开启图像增强 image_transforms（强烈推荐：自动光照/色温抖动，提升跨场地泛化）？",
+        default=True,
+    )
     batch_size = prompt_input("批量大小 (batch_size：8GB显存建议 8~16，12GB建议 16~24)", str(rec_bs if use_amp else max(8, rec_bs // 2)))
     num_workers = prompt_input("数据加载线程数 (num_workers：Windows 建议 2，内存紧张或卡顿可填 0)", str(rec_workers))
-    steps = prompt_input("训练总步数 (steps，推荐 100000)", "100000")
-    save_freq = prompt_input("检查点保存间隔 (save_freq)", "25000")
+    default_steps = "8000" if finetune_policy_path else "50000"
+    default_save = "4000" if finetune_policy_path else "10000"
+    steps = prompt_input(f"训练总步数 (steps，微调建议 5000~10000，全新训练建议 50000~100000)", default_steps)
+    save_freq = prompt_input("检查点保存间隔 (save_freq)", default_save)
 
     extra_args: list[str] = []
-    if prompt_yes_no("是否微调高级超参（kl_weight / optimizer_lr）？", default=False):
+    if finetune_policy_path:
+        ft_lr = prompt_input("微调学习率 (policy.optimizer_lr，建议 2e-5)", "2e-5")
+        if ft_lr:
+            extra_args.append(f"--policy.optimizer_lr={ft_lr}")
+    elif prompt_yes_no("是否微调高级超参（kl_weight / optimizer_lr）？", default=False):
         kl = prompt_input("policy.kl_weight（默认 10.0，动作保守可降为 5.0/1.0）", "10.0")
         lr = prompt_input("policy.optimizer_lr（默认 1e-5，收敛慢可试 5e-5/1e-4）", "1e-5")
         if kl:
@@ -1667,13 +1816,15 @@ def action_train(env_probe: EnvProbeResult) -> None:
             extra_args.append(f"--policy.optimizer_lr={lr}")
 
     # 注：按 README_NEXARM.md 提示，训练直接使用命令行参数，不混用 --config_path=train.yaml 以免 JSON 覆盖报错
+    policy_arg = f"--policy.path={finetune_policy_path}" if finetune_policy_path else f"--policy.type={policy_type}"
     cmd = [
         str(env_probe.python_exe),
         "-m",
         "lerobot.scripts.lerobot_train",
         f"--dataset.repo_id={repo_id}",
-        f"--policy.type={policy_type}",
+        policy_arg,
         f"--policy.use_amp={'true' if use_amp else 'false'}",
+        f"--dataset.image_transforms.enable={'true' if use_img_aug else 'false'}",
         f"--output_dir={output_dir}",
         f"--batch_size={batch_size}",
         f"--num_workers={num_workers}",
@@ -1744,6 +1895,8 @@ def action_rollout(env_probe: EnvProbeResult) -> None:
     device = prompt_input("推理计算设备 (cuda / cpu)", suggested_dev)
     strategy = prompt_input("推理策略模式 (sentry=边推边录 / base=仅推理 / highlight / dagger)", cur.strategy_type or "sentry")
     duration = prompt_input("单次推理时长 (秒)", cur.duration or "30")
+    max_rel = prompt_input("单步安全限幅 max_relative_target (推荐 200.0 防猛甩，填 0 不限幅)", "200.0")
+    n_act = prompt_input("可选覆写 n_action_steps（回车保持模型默认；填 20~30 可加快视觉重规划）", "")
     display_on = prompt_yes_no("是否开启 Rerun 实时画面 (display_data)？", default=(cur.display_data.lower() == "true"))
 
     cmd = [
@@ -1757,6 +1910,14 @@ def action_rollout(env_probe: EnvProbeResult) -> None:
         f"--duration={duration}",
         f"--display_data={'true' if display_on else 'false'}",
     ]
+    try:
+        max_rel_val = float(max_rel)
+        if max_rel_val > 0:
+            cmd.append(f"--robot.max_relative_target={max_rel_val}")
+    except ValueError:
+        pass
+    if n_act.isdigit() and int(n_act) > 0:
+        cmd.append(f"--policy.n_action_steps={int(n_act)}")
 
     if not prompt_yes_no("\n确认工作区无障碍物，开始真机策略推理？", default=True):
         return
@@ -1765,12 +1926,190 @@ def action_rollout(env_probe: EnvProbeResult) -> None:
     pause_return()
 
 
+def _load_sorting_json() -> dict[str, Any]:
+    if not SORTING_BINS_JSON.is_file():
+        return {}
+    try:
+        data = json.loads(SORTING_BINS_JSON.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_sorting_json(data: dict[str, Any]) -> None:
+    SORTING_BINS_JSON.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SORTING_BINS_JSON.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(SORTING_BINS_JSON)
+
+
+def read_sorting_summary() -> str:
+    data = _load_sorting_json()
+    if not data:
+        return dim("未配置 examples/nexarm/sorting_bins.json")
+    url = str(data.get("backend_url") or "http://127.0.0.1:8000")
+    bins = data.get("bins") or {}
+    total_bins = len(bins)
+    calibrated = sum(1 for v in bins.values() if isinstance(v, dict) and v.get("drop_pose"))
+    cam = data.get("classify_camera", "wrist")
+    mode = data.get("classify_mode", "after")
+    cal_txt = green(f"{calibrated}/{total_bins}") if calibrated > 0 else yellow(f"0/{total_bins}（待示教）")
+    return f"{cyan(url)}  |  已标定料筐 {cal_txt}  |  判类={cam}/{mode}"
+
+
+def action_jade_sorting(env_probe: EnvProbeResult) -> None:
+    """功能 [7]：gem-ai 后端 /api/predict_image 视觉判类 + ACT 抓取 + 分框投放联动菜单。"""
+    py = str(env_probe.python_exe)
+    script = str(JADE_SORTING_SCRIPT)
+
+    while True:
+        clear_screen()
+        cfg = _load_sorting_json()
+        url = str(cfg.get("backend_url") or "http://127.0.0.1:8000")
+        cam = str(cfg.get("classify_camera") or "wrist")
+        mode = str(cfg.get("classify_mode") or "after")
+        thr = float(cfg.get("confidence_threshold", 0.5))
+        roi = cfg.get("classify_roi")
+        pick_s = cfg.get("pick_seconds", 8.0)
+        bins = cfg.get("bins") or {}
+        poses = cfg.get("poses") or {}
+        calibrated_bins = [f"{v.get('number', '?')}:{v.get('label', k)}" for k, v in bins.items() if isinstance(v, dict) and v.get("drop_pose")]
+
+        print(cyan("═" * 78))
+        print(bold("  [7] 玉石后端联动分拣（gem-ai /api/predict_image + ACT 抓取 + 分框投放）"))
+        print(cyan("═" * 78))
+        print(f"  gem-ai 后端  : {cyan(url)}  |  置信度阈值: {thr:.0%}  |  上报大屏: {cfg.get('report_sorting', True)}")
+        print(f"  判类策略     : 相机={cam}  |  时机={mode}（after=抓起后拍特写 / before=抓取前拍）  |  ROI={roi or '全图'}")
+        print(
+            f"  基础点位     : home={'✓' if poses.get('home') else '未标'}  |  "
+            f"lightbox={'✓' if poses.get('lightbox') else '未标'}  |  "
+            f"inspect={'✓' if poses.get('inspect') else '未标'}  |  "
+            f"transfer={'✓' if poses.get('transfer') else '未标'}"
+        )
+        print(f"  已标定料筐   : {green(', '.join(calibrated_bins)) if calibrated_bins else yellow('尚未标定（请先执行 [3] 示教点位）')}")
+        print(dim("─" * 78))
+        print("  [1] 检测 gem-ai 后端连接与分类模型状态  (GET /health + /api/sorting/bins)")
+        print("  [2] 单帧拍照测试 /api/predict_image     (验证玉石识别类别与目标料筐)")
+        print("  [3] 示教/标定待命位、中转位与 6 料筐点位 (写入 examples/nexarm/sorting_bins.json)")
+        print("  [4] 安全空载测试单个料筐投放动作        (验证平滑轨迹不碰撞)")
+        print("  [5] 启动完整闭环联动分拣                (ACT 抓取 -> 后端判类 -> 平滑分框 -> 上报统计)")
+        print("  [6] 修改联动参数                        (后端地址 / 置信度阈值 / 相机 / ROI / 抓取时长)")
+        print("  [0] 返回主菜单")
+
+        sub = prompt_input("\n请选择", "0")
+        if sub == "0":
+            return
+
+        if not JADE_SORTING_SCRIPT.is_file():
+            print(red(f"未找到联动脚本: {JADE_SORTING_SCRIPT}"))
+            pause_return("按回车返回...")
+            continue
+
+        if sub == "1":
+            run_foreground_cmd(env_probe, [py, script, "check-backend"], title="检测 gem-ai 后端联动状态")
+            pause_return("按回车返回联动菜单...")
+        elif sub == "2":
+            cam_in = prompt_input("拍照摄像头 (wrist / front 或索引号)", cam)
+            roi_default = ",".join(map(str, roi)) if isinstance(roi, list) and len(roi) == 4 else ""
+            roi_in = prompt_input("可选裁剪区域 x,y,w,h（回车使用全图）", roi_default)
+            cmd = [py, script, "classify-once", f"--camera={cam_in}"]
+            if roi_in.strip():
+                cmd.append(f"--roi={roi_in.strip()}")
+            run_foreground_cmd(env_probe, cmd, title="单帧拍照测试 /api/predict_image")
+            pause_return("按回车返回联动菜单...")
+        elif sub == "3":
+            use_leader = prompt_yes_no("是否通过拖动主臂示教（选 Y 不释放从臂力矩；选 N 手扶释放从臂力矩）？", default=False)
+            cmd = [py, script, "teach-poses"]
+            if use_leader:
+                cmd.append("--use-leader")
+            run_foreground_cmd(env_probe, cmd, title="示教料筐与安全点位")
+            pause_return("按回车返回联动菜单...")
+        elif sub == "4":
+            print("\n可用料筐 ID：" + ", ".join(f"{k}({v.get('label', k)})" for k, v in bins.items()))
+            bid = prompt_input("请输入要测试的料筐 ID", "Jade")
+            run_foreground_cmd(env_probe, [py, script, "test-bin", f"--bin={bid}"], title=f"空载测试料筐 {bid}")
+            pause_return("按回车返回联动菜单...")
+        elif sub == "5":
+            policies = discover_trained_policies()
+            if policies:
+                print("\n本地已发现 ACT 模型检查点：")
+                for idx, pol in enumerate(policies, start=1):
+                    ts = datetime.fromtimestamp(pol.mtime).strftime("%Y-%m-%d %H:%M")
+                    print(f"  [{idx}] {green(pol.label)}  {dim(f'({ts})')}")
+                pick = prompt_input("输入编号选择模型，或直接输入 pretrained_model 路径", "1")
+                policy_path = policies[int(pick) - 1].label if (pick.isdigit() and 1 <= int(pick) <= len(policies)) else pick
+            else:
+                policy_path = prompt_input("请输入 ACT pretrained_model 目录路径", "outputs/train/nexarm_jade_act/checkpoints/last/pretrained_model")
+            mode_in = prompt_input("判类时机 (after=抓起后拍特写 / before=抓取前拍)", mode)
+            cam_in = prompt_input("判类摄像头 (wrist / front)", cam)
+            pick_in = prompt_input("ACT 通用抓取阶段时长 (秒)", str(pick_s))
+            n_act = prompt_input("可选覆写 n_action_steps（回车默认，填 20~30 加快重规划）", "")
+            report_on = prompt_yes_no("分拣入筐后是否同步上报 gem-ai 大屏 (/api/sorting)？", default=bool(cfg.get("report_sorting", True)))
+            dry_run = prompt_yes_no("是否开启 dry-run（仅测抓取+判类，暂不执行分框投放）？", default=False)
+            cmd = [
+                py,
+                script,
+                "run",
+                f"--policy-path={policy_path}",
+                f"--classify-mode={mode_in}",
+                f"--classify-camera={cam_in}",
+                f"--pick-seconds={pick_in}",
+                "--report-sorting" if report_on else "--no-report-sorting",
+            ]
+            if n_act.isdigit() and int(n_act) > 0:
+                cmd.append(f"--n-action-steps={int(n_act)}")
+            if dry_run:
+                cmd.append("--dry-run")
+            run_foreground_cmd(env_probe, cmd, title="玉石后端联动闭环分拣")
+            pause_return("按回车返回联动菜单...")
+        elif sub == "6":
+            new_url = prompt_input("gem-ai 后端地址", url).rstrip("/")
+            new_thr = prompt_input("置信度阈值 (0~1，低于此值转入待人工判读)", str(thr))
+            new_cam = prompt_input("默认判类摄像头 (wrist / front)", cam)
+            new_mode = prompt_input("默认判类时机 (after / before)", mode)
+            roi_default = ",".join(map(str, roi)) if isinstance(roi, list) and len(roi) == 4 else ""
+            new_roi = prompt_input("默认判类 ROI (x,y,w,h，留空或填 none 表示全图)", roi_default)
+            new_pick = prompt_input("ACT 抓取阶段时长 (秒)", str(pick_s))
+            new_max_rel = prompt_input("单步安全限幅 max_relative_target (推荐 200.0)", str(cfg.get("max_relative_target", 200.0)))
+            new_rep = prompt_yes_no("默认上报 /api/sorting 统计？", default=bool(cfg.get("report_sorting", True)))
+
+            cfg["backend_url"] = new_url
+            try:
+                cfg["confidence_threshold"] = max(0.0, min(1.0, float(new_thr)))
+            except ValueError:
+                pass
+            cfg["classify_camera"] = new_cam
+            cfg["classify_mode"] = new_mode if new_mode in ("before", "after") else "after"
+            if not new_roi.strip() or new_roi.strip().lower() in ("none", "null", "off"):
+                cfg["classify_roi"] = None
+            else:
+                parts = [p.strip() for p in new_roi.split(",")]
+                if len(parts) == 4 and all(p.lstrip("-").isdigit() for p in parts):
+                    cfg["classify_roi"] = [int(p) for p in parts]
+            try:
+                cfg["pick_seconds"] = max(1.0, float(new_pick))
+            except ValueError:
+                pass
+            try:
+                val = float(new_max_rel)
+                cfg["max_relative_target"] = val if val > 0 else None
+            except ValueError:
+                pass
+            cfg["report_sorting"] = new_rep
+            _save_sorting_json(cfg)
+            print(green(f"\n已保存联动配置到 {SORTING_BINS_JSON}"))
+            pause_return("按回车返回联动菜单...")
+        else:
+            print(yellow("无效选项，请重新输入。"))
+            time.sleep(0.8)
+
+
 def action_config_wizard() -> None:
-    """功能 [7]：快捷配置向导，统一同步串口/摄像头/帧率到所有 YAML。"""
+    """功能 [8]：快捷配置向导，统一同步串口/摄像头/帧率到所有 YAML。"""
     clear_screen()
     cur = read_nexarm_yaml(TELEOP_YAML)
     print(cyan("═" * 78))
-    print(bold("  [7] 快捷配置向导（同步更新 teleoperate / record / inference.yaml）"))
+    print(bold("  [8] 快捷配置向导（同步更新 teleoperate / record / inference.yaml）"))
     print(cyan("═" * 78))
     print(dim("  直接按回车保留方括号中的当前值。\n"))
 
@@ -1799,11 +2138,11 @@ def action_config_wizard() -> None:
 
 
 def action_toolbox(env_probe: EnvProbeResult) -> EnvProbeResult:
-    """功能 [8]：验证安装、数据集可视化、均值坍缩自检、补装依赖与打开目录。"""
+    """功能 [9]：验证安装、数据集可视化、均值坍缩自检、补装依赖与打开目录。"""
     while True:
         clear_screen()
         print(cyan("═" * 78))
-        print(bold("  [8] 实用工具箱与环境维护"))
+        print(bold("  [9] 实用工具箱与环境维护"))
         print(cyan("═" * 78))
         print("  [1] 验证安装（python -c \"import lerobot.rollout; print('OK')\"）")
         print("  [2] 可视化查看本地数据集（lerobot_dataset_viz）")
@@ -1911,6 +2250,272 @@ def action_toolbox(env_probe: EnvProbeResult) -> EnvProbeResult:
             time.sleep(0.8)
 
 
+def _list_saved_trajectories() -> list[dict[str, Any]]:
+    if not TRAJECTORIES_DIR.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(TRAJECTORIES_DIR.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("frames"), list) and data["frames"]:
+                fps = max(1.0, float(data.get("fps", 60)))
+                out.append(
+                    {
+                        "name": str(data.get("name", p.stem)),
+                        "frames": len(data["frames"]),
+                        "fps": fps,
+                        "duration_s": round(len(data["frames"]) / fps, 1),
+                        "mode": str(data.get("mode", "teleop")),
+                    }
+                )
+        except Exception:
+            continue
+    return out
+
+
+def action_quick_test(env_probe: EnvProbeResult) -> None:
+    """功能 [T]：快速测试、完整轨迹录制回放与移动机械臂菜单。"""
+    py = str(env_probe.python_exe)
+    script = str(QUICK_TEST_SCRIPT)
+
+    while True:
+        clear_screen()
+        cur = read_nexarm_yaml(TELEOP_YAML)
+        cfg = _load_sorting_json()
+        poses = cfg.get("poses") or {}
+        trajs = _list_saved_trajectories()
+        traj_map = {t["name"]: t for t in trajs}
+
+        lb_traj = traj_map.get("lightbox")
+        lb_pose = poses.get("lightbox")
+        home_pose = poses.get("home")
+        tf_pose = poses.get("transfer")
+
+        lb_traj_txt = (
+            green(f"✓ 已录制 ({lb_traj['frames']}帧 / {lb_traj['duration_s']}s)")
+            if lb_traj
+            else yellow("未录制（推荐用 [3] 现场录制）")
+        )
+
+        j_limits = cfg.get("joint_limits")
+        id2_max = j_limits[1][1] if (isinstance(j_limits, list) and len(j_limits) >= 2 and len(j_limits[1]) == 2) else 3120
+
+        print(cyan("═" * 78))
+        print(bold("  [T] 快速测试、完整轨迹录制回放与移动机械臂"))
+        print(cyan("═" * 78))
+        print(f"  当前配置串口 : 从臂={cyan(cur.follower_port)}  |  主臂={cyan(cur.leader_port)}  |  软限位保护: {green(f'ID2≤{id2_max}')}")
+        print(yellow("  防抢控提示   : 电脑回放/控制从臂时，从臂需在默认 WiFi AP 模式（关闭 ESP-NOW），否则通电主臂会无线抢控！"))
+        print(f"  灯箱完整轨迹 : {lb_traj_txt}  |  全部已存轨迹: {cyan(str(len(trajs)))} 条")
+        print(
+            f"  常用单点状态 : lightbox={green('✓') if lb_pose else yellow('未标')}  |  "
+            f"home={green('✓') if home_pose else yellow('未标')}  |  "
+            f"transfer={green('✓') if tf_pose else dim('未标')}"
+        )
+        print(dim("─" * 78))
+        print("  [1] 小幅度测试主臂          (临时上力矩 -> 腕/底座/夹爪微动复位 -> 自动卸力矩)")
+        print("  [2] 小幅度测试从臂          (夹爪/腕/底座微动复位，全程保持力矩防下坠)")
+        print("  [3] 移动从臂到灯箱          (优先按 30Hz 完整轨迹进/退灯箱，防碰撞且精准到位)")
+        print("  [4] 录制/回放完整轨迹       (主从联动或手扶录制任意轨迹，支持正向/反向原路退回)")
+        print("  [5] 移动从臂回待命位        (自动限速平滑移至 poses.home 安全高位)")
+        print("  [6] 快速标定常用单点        (lightbox / home / transfer 写入 sorting_bins.json)")
+        print("  [7] 单独控制从臂夹爪开合    (张开 / 合拢 / 自定义位置，便于放取玉石)")
+        print("  [8] 实时读取主/从臂关节位置 (纯只读不动臂，核对主臂映射值与从臂偏差)")
+        print("  [0] 返回主菜单")
+
+        sub = prompt_input("\n请选择", "0")
+        if sub == "0":
+            return
+
+        if not QUICK_TEST_SCRIPT.is_file():
+            print(red(f"未找到快速测试脚本: {QUICK_TEST_SCRIPT}"))
+            pause_return("按回车返回...")
+            continue
+
+        if sub == "1":
+            l_port = prompt_input("主臂 (Leader) 串口", cur.leader_port)
+            amp = prompt_input("微动幅度 ticks（建议 100~180，越低越保守）", "140")
+            cmd = [py, script, "test-leader", f"--port={l_port}", f"--amplitude={amp if amp.isdigit() else '140'}"]
+            run_foreground_cmd(env_probe, cmd, title=f"小幅度测试主臂 ({l_port})")
+            pause_return("按回车返回 [T] 测试菜单...")
+        elif sub == "2":
+            f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
+            amp = prompt_input("微动幅度 ticks（建议 120~220，越低越保守）", "180")
+            cmd = [py, script, "test-follower", f"--port={f_port}", f"--amplitude={amp if amp.isdigit() else '180'}"]
+            run_foreground_cmd(env_probe, cmd, title=f"小幅度测试从臂 ({f_port})")
+            pause_return("按回车返回 [T] 测试菜单...")
+        elif sub == "3":
+            f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
+            if lb_traj:
+                print(f"\n  已发现灯箱完整轨迹 `lightbox`（{lb_traj['frames']} 帧 / {lb_traj['duration_s']}s）：")
+                print("    [a] 正向回放完整轨迹 -> 进入灯箱（推荐）")
+                print("    [b] 反向回放完整轨迹 -> 沿原路安全退出灯箱")
+                print("    [c] 重新录制灯箱完整轨迹（主从联动 / 手扶从臂）")
+                print("    [d] 使用单点坐标自动限速平滑移动（poses.lightbox）")
+                act = prompt_input("请选择操作 (a / b / c / d)", "a").lower()
+            else:
+                print(yellow("\n  [提示] 尚未录制灯箱完整轨迹 `lightbox`（单点直连跨度大时易偏离或碰箱壁，推荐录制完整轨迹）。"))
+                print("    [c] 立即录制灯箱完整轨迹（推荐：拖动主臂实时带动从臂进灯箱，自动记全程 30Hz 轨迹）")
+                print("    [d] 改用单点坐标自动限速平滑移动（poses.lightbox）")
+                act = prompt_input("请选择操作 (c / d)", "c").lower()
+
+            if act in ("a", "b"):
+                speed = prompt_input("回放倍速（0.5=半速更稳 / 1.0=原速）", "1.0")
+                grip = prompt_input("夹爪模式 (recorded=按录制动作 / keep=保持当前 / open=到位张开)", "recorded").lower()
+                if grip not in ("recorded", "keep", "open"):
+                    grip = "recorded"
+                cmd = [py, script, "play-traj", "--name=lightbox", f"--port={f_port}", f"--speed={speed}", f"--gripper={grip}"]
+                if act == "b":
+                    cmd.append("--reverse")
+                title = "反向原路退出灯箱" if act == "b" else "沿完整轨迹进入灯箱"
+                run_foreground_cmd(env_probe, cmd, title=title)
+                pause_return("按回车返回 [T] 测试菜单...")
+            elif act == "c":
+                print("\n  录制模式：")
+                print("    [1] teleop   - 主从实时联动（主臂带动从臂边看边进灯箱，最精准防撞，推荐！）")
+                print("    [2] follower - 手扶从臂自由拖动（释放从臂力矩手扶走到灯箱，结束自动锁止）")
+                print("    [3] leader   - 仅录主臂映射（从臂不动）")
+                m_pick = prompt_input("选择录制模式 (1 / 2 / 3)", "1")
+                mode = {"1": "teleop", "2": "follower", "3": "leader"}.get(m_pick, "teleop")
+                cmd = [py, script, "record-traj", "--name=lightbox", f"--mode={mode}", f"--port={f_port}"]
+                if mode in ("teleop", "leader"):
+                    l_port = prompt_input("主臂 (Leader) 串口", cur.leader_port)
+                    cmd.append(f"--leader-port={l_port}")
+                rc = run_foreground_cmd(env_probe, cmd, title="录制灯箱完整轨迹 (lightbox)")
+                if rc == 0 and prompt_yes_no("\n轨迹录制完成（从臂当前已在灯箱内）！是否先用 0.8x 倍速【反向原路】安全退回起点？", default=False):
+                    run_foreground_cmd(
+                        env_probe,
+                        [py, script, "play-traj", "--name=lightbox", "--reverse", f"--port={f_port}", "--speed=0.8"],
+                        title="反向原路安全退出灯箱",
+                    )
+                pause_return("按回车返回 [T] 测试菜单...")
+            elif act == "d":
+                if not lb_pose:
+                    print(yellow("\n尚未标定单点 poses.lightbox，请先使用 [6] 标定单点或 [c] 录制完整轨迹。"))
+                    pause_return("按回车返回 [T] 测试菜单...")
+                    continue
+                grip_mode = prompt_input("移动时夹爪模式 (keep=保持当前 / open=张开 / target=用标定值)", "keep").lower()
+                if grip_mode not in ("keep", "open", "target"):
+                    grip_mode = "keep"
+                dur = prompt_input("平滑移动耗时秒数（填 0 表示按关节跨度自动安全限速，推荐 0）", "0")
+                cmd = [py, script, "move-pose", "--pose=lightbox", f"--port={f_port}", f"--gripper={grip_mode}", f"--duration={dur}"]
+                if tf_pose and prompt_yes_no("是否先途经中转高点 (transfer) 再进入灯箱？", default=True):
+                    cmd.append("--via-transfer")
+                run_foreground_cmd(env_probe, cmd, title="单点平滑移动从臂到灯箱")
+                pause_return("按回车返回 [T] 测试菜单...")
+        elif sub == "4":
+            print("\n  完整轨迹管理（保存于 examples/nexarm/trajectories/）：")
+            if trajs:
+                for idx, t in enumerate(trajs, start=1):
+                    print(f"    [{idx}] {green(t['name']):<16}  {t['frames']}帧 / {t['duration_s']}s ({t['mode']})")
+            else:
+                print(dim("    （暂无已录制轨迹）"))
+            print(dim("  ────────────────────────────────────────"))
+            print("    [r] 录制新轨迹（或覆盖已有轨迹）")
+            print("    [p] 正向回放已有轨迹")
+            print("    [b] 反向回放已有轨迹（沿原路退回起点）")
+            print("    [0] 返回")
+            op = prompt_input("请选择操作 (r / p / b / 0)", "r").lower()
+            if op == "0":
+                continue
+            f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
+            if op == "r":
+                t_name = prompt_input("请输入轨迹名称（如 lightbox / to_bin1 / pick_path）", "lightbox")
+                print("    [1] teleop (主从实时联动，推荐)  [2] follower (手扶从臂)  [3] leader (仅主臂)")
+                m_pick = prompt_input("选择录制模式 (1 / 2 / 3)", "1")
+                mode = {"1": "teleop", "2": "follower", "3": "leader"}.get(m_pick, "teleop")
+                cmd = [py, script, "record-traj", f"--name={t_name}", f"--mode={mode}", f"--port={f_port}"]
+                if mode in ("teleop", "leader"):
+                    l_port = prompt_input("主臂 (Leader) 串口", cur.leader_port)
+                    cmd.append(f"--leader-port={l_port}")
+                run_foreground_cmd(env_probe, cmd, title=f"录制完整轨迹 ({t_name})")
+                pause_return("按回车返回 [T] 测试菜单...")
+            elif op in ("p", "b"):
+                if not trajs:
+                    print(yellow("暂无可回放的轨迹，请先录制。"))
+                    pause_return("按回车返回 [T] 测试菜单...")
+                    continue
+                pick = prompt_input("输入编号或轨迹名称", "1")
+                t_name = trajs[int(pick) - 1]["name"] if (pick.isdigit() and 1 <= int(pick) <= len(trajs)) else pick
+                speed = prompt_input("回放倍速（0.5~1.5，默认 1.0）", "1.0")
+                grip = prompt_input("夹爪模式 (recorded / keep / open)", "recorded").lower()
+                if grip not in ("recorded", "keep", "open"):
+                    grip = "recorded"
+                cmd = [py, script, "play-traj", f"--name={t_name}", f"--port={f_port}", f"--speed={speed}", f"--gripper={grip}"]
+                if op == "b":
+                    cmd.append("--reverse")
+                run_foreground_cmd(env_probe, cmd, title=f"{'反向' if op == 'b' else '正向'}回放轨迹 ({t_name})")
+                pause_return("按回车返回 [T] 测试菜单...")
+        elif sub == "5":
+            f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
+            if not home_pose:
+                print(yellow("\n[提示] 尚未标定待命位 (poses.home)。"))
+                if not prompt_yes_no("是否现在现场标定待命位 (home)？", default=True):
+                    continue
+                use_leader = prompt_yes_no("是否通过拖动主臂示教待命位（选 Y 不掉从臂力矩）？", default=True)
+                teach_cmd = [py, script, "teach-quick-pose", "--pose=home", f"--port={f_port}"]
+                if use_leader:
+                    l_port = prompt_input("主臂 (Leader) 串口", cur.leader_port)
+                    teach_cmd.extend(["--use-leader", f"--leader-port={l_port}"])
+                run_foreground_cmd(env_probe, teach_cmd, title="现场标定待命位 (home)")
+                if not (_load_sorting_json().get("poses") or {}).get("home"):
+                    pause_return("按回车返回 [T] 测试菜单...")
+                    continue
+                if not prompt_yes_no("\n待命位已标定完成，是否立即回待命位？", default=True):
+                    continue
+            grip_mode = prompt_input("复位时夹爪模式 (keep=保持当前 / open=张开 / target=用标定值)", "keep").lower()
+            if grip_mode not in ("keep", "open", "target"):
+                grip_mode = "keep"
+            cmd = [py, script, "move-pose", "--pose=home", f"--port={f_port}", f"--gripper={grip_mode}"]
+            if tf_pose and prompt_yes_no("是否先途经中转高点 (transfer) 再回待命位？", default=False):
+                cmd.append("--via-transfer")
+            run_foreground_cmd(env_probe, cmd, title="移动从臂回待命位 (home)")
+            pause_return("按回车返回 [T] 测试菜单...")
+        elif sub == "6":
+            print("\n可选标定目标：lightbox (灯箱位) / home (待命位) / transfer (中转高点) / all (依次标定全部 3 个)")
+            pose_choice = prompt_input("要标定的点位名称", "all").lower()
+            if pose_choice not in ("lightbox", "home", "transfer", "inspect", "all"):
+                pose_choice = "all"
+            use_leader = prompt_yes_no(
+                "是否通过拖动主臂示教（选 Y 从臂不掉力矩更安全；选 N 手扶释放从臂力矩）？",
+                default=True,
+            )
+            f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
+            cmd = [py, script, "teach-quick-pose", f"--pose={pose_choice}", f"--port={f_port}"]
+            if use_leader:
+                l_port = prompt_input("主臂 (Leader) 串口", cur.leader_port)
+                cmd.extend(["--use-leader", f"--leader-port={l_port}"])
+            run_foreground_cmd(env_probe, cmd, title=f"快速标定单点 ({pose_choice})")
+            pause_return("按回车返回 [T] 测试菜单...")
+        elif sub == "7":
+            f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
+            print("\n  [o] 张开夹爪 (open)   [c] 合拢夹爪 (close)   [数值] 指定 1195~2833 之间位置")
+            act = prompt_input("请选择夹爪动作 (o / c / 数值)", "o").strip().lower()
+            if act in ("o", "open"):
+                cmd = [py, script, "gripper", "--action=open", f"--port={f_port}"]
+            elif act in ("c", "close"):
+                cmd = [py, script, "gripper", "--action=close", f"--port={f_port}"]
+            elif act.isdigit():
+                cmd = [py, script, "gripper", "--action=set", f"--value={act}", f"--port={f_port}"]
+            else:
+                print(yellow("无效输入，已取消。"))
+                time.sleep(0.8)
+                continue
+            run_foreground_cmd(env_probe, cmd, title="从臂夹爪控制")
+            pause_return("按回车返回 [T] 测试菜单...")
+        elif sub == "8":
+            f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
+            l_port = prompt_input("主臂 (Leader) 串口", cur.leader_port)
+            run_foreground_cmd(
+                env_probe,
+                [py, script, "read-joints", f"--port={f_port}", f"--leader-port={l_port}"],
+                title="只读查看主/从臂 6 轴关节位置",
+            )
+            pause_return("按回车返回 [T] 测试菜单...")
+        else:
+            print(yellow("无效选项，请重新输入。"))
+            time.sleep(0.8)
+
+
 # ============================================================================
 # 主交互菜单与 CLI 入口
 # ============================================================================
@@ -1920,15 +2525,17 @@ def run_interactive_menu(env_probe: EnvProbeResult) -> None:
     while True:
         render_dashboard(env_probe)
         print(bold("【功能菜单】"))
-        print("  [1] 检测主/从臂串口号       (lerobot_find_port + 同步 YAML)")
+        print("  [1] 检测主/从臂串口号       (免拔线智能识别 + 一键同步 YAML)")
         print("  [2] 扫描摄像头 ID           (lerobot_find_cameras opencv + 同步 YAML)")
         print("  [3] 主从遥操作控制          (配置文件 / 无视觉 / 单视觉 / 双视觉)")
         print("  [4] 采集示范数据集          (lerobot_record -> examples/nexarm/record.yaml)")
-        print("  [5] 训练策略模型 (ACT)      (lerobot_train -> outputs/train/...)")
-        print("  [6] 真机模型推理测试        (lerobot_rollout -> examples/nexarm/inference.yaml)")
-        print("  [7] 快捷配置向导            (统一修改串口 / 摄像头 / 帧率到全部 YAML)")
-        print("  [8] 实用工具箱与环境维护    (验证安装 / 数据集可视化 / 补装训练或 CUDA 依赖)")
-        print("  [9] 刷新状态面板            (重新探测环境、数据集与模型)")
+        print("  [5] 训练策略模型 (ACT)      (支持图像增强 image_transforms / 微调 / 断点续训)")
+        print("  [6] 真机模型推理测试        (lerobot_rollout + max_relative_target 安全限幅)")
+        print("  [7] 玉石后端联动分拣        (gem-ai /api/predict_image + ACT 抓取 + 分框投放)")
+        print("  [8] 快捷配置向导            (统一修改串口 / 摄像头 / 帧率到全部 YAML)")
+        print("  [9] 实用工具箱与环境维护    (验证安装 / 数据集可视化 / 补装训练或 CUDA 依赖)")
+        print("  [T] 快速测试与移动机械臂    (小幅测试主/从臂 / 移至灯箱 / 复位 / 夹爪 / 读关节)")
+        print("  [R] 刷新状态面板            (重新探测环境、数据集与模型)")
         print("  [0] 退出控制台")
 
         try:
@@ -1951,16 +2558,20 @@ def run_interactive_menu(env_probe: EnvProbeResult) -> None:
         elif choice == "6":
             action_rollout(env_probe)
         elif choice == "7":
-            action_config_wizard()
+            action_jade_sorting(env_probe)
         elif choice == "8":
-            env_probe = action_toolbox(env_probe)
+            action_config_wizard()
         elif choice == "9":
+            env_probe = action_toolbox(env_probe)
+        elif choice.lower() == "t":
+            action_quick_test(env_probe)
+        elif choice.lower() == "r":
             env_probe = probe_python_env(env_probe.python_exe, env_probe.env_name)
         elif choice == "0":
             print(green("\n已安全退出 NexArm 控制台。"))
             break
         else:
-            print(yellow("无效选项，请输入 0-9 之间的数字。"))
+            print(yellow("无效选项，请输入 0-9、T 或 R。"))
             time.sleep(0.8)
 
 
@@ -1972,8 +2583,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("port", "cameras", "teleop", "record", "train", "rollout"),
-        help="可选快捷直达命令：port / cameras / teleop / record / train / rollout（不传则进入交互菜单）",
+        choices=("port", "cameras", "teleop", "record", "train", "rollout", "sort", "test"),
+        help="可选快捷直达命令：port / cameras / teleop / record / train / rollout / sort / test（不传则进入交互菜单）",
     )
     parser.add_argument(
         "-e",
@@ -1992,6 +2603,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="仅检查 Conda 环境、依赖、YAML 配置与本地模型/数据集状态后退出",
     )
     parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="使用经典终端数字菜单（默认启动图形桌面界面 GUI）",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="强制启动图形桌面界面 GUI（默认行为）",
+    )
+    parser.add_argument(
         "extra_args",
         nargs=argparse.REMAINDER,
         help="透传给快捷子命令的附加参数（可在 `--` 后附加任意 lerobot 参数）",
@@ -2005,7 +2626,12 @@ def dispatch_direct_command(env_probe: EnvProbeResult, command: str, extra_args:
     py = str(env_probe.python_exe)
 
     if command == "port":
-        return run_foreground_cmd(env_probe, [py, "-m", "lerobot.scripts.lerobot_find_port", *passthrough], title="检测串口")
+        if passthrough:
+            return run_foreground_cmd(env_probe, [py, "-m", "lerobot.scripts.lerobot_find_port", *passthrough], title="检测串口")
+        results = auto_probe_nexarm_ports(env_probe)
+        for r in results:
+            print(f"{r.get('port')}: role={r.get('role')} pos={r.get('positions')} ({r.get('detail')})")
+        return 0 if any(r.get("role") in ("leader", "follower") for r in results) else 1
     if command == "cameras":
         cam_args = passthrough if passthrough else ["opencv"]
         return run_foreground_cmd(env_probe, [py, "-m", "lerobot.scripts.lerobot_find_cameras", *cam_args], title="扫描摄像头")
@@ -2036,6 +2662,24 @@ def dispatch_direct_command(env_probe: EnvProbeResult, command: str, extra_args:
                 print(red("未找到本地训练好的模型检查点，请通过 `-- --policy.path=...` 指定模型路径。"))
                 return 1
         return run_foreground_cmd(env_probe, [*cmd, *passthrough], title="真机策略推理")
+    if command == "sort":
+        if passthrough:
+            return run_foreground_cmd(
+                env_probe,
+                [py, str(JADE_SORTING_SCRIPT), *passthrough],
+                title="玉石后端联动分拣",
+            )
+        action_jade_sorting(env_probe)
+        return 0
+    if command == "test":
+        if passthrough:
+            return run_foreground_cmd(
+                env_probe,
+                [py, str(QUICK_TEST_SCRIPT), *passthrough],
+                title="机械臂快速测试与移动",
+            )
+        action_quick_test(env_probe)
+        return 0
     return 1
 
 
@@ -2079,10 +2723,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"默认采集数据集 : {record_cfg.repo_id} ({record_cfg.num_episodes} 轮 × {record_cfg.episode_time_s}s)")
         print(f"已发现数据集   : {len(datasets)} 个")
         print(f"已发现模型     : {len(policies)} 个")
+        print(f"后端联动配置   : {read_sorting_summary()}")
         return 0 if env_probe.ok else 1
 
     if args.command:
         return dispatch_direct_command(env_probe, args.command, args.extra_args)
+
+    if not args.tui:
+        try:
+            import nexarm_gui
+
+            return nexarm_gui.launch_gui(env_probe)
+        except Exception as exc:
+            print(yellow(f"[提示] 无法启动图形界面 ({exc})，自动回退到终端菜单模式..."))
 
     run_interactive_menu(env_probe)
     return 0
