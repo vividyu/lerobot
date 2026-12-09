@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+"""NexArm Industrial Studio FastAPI 硬件网关与 WebSocket 实时服务。
+
+提供：
+- WebSocket `/ws/telemetry` : 30~50Hz 实时推送 6 轴位置、URDF 弧度、末端 TCP(mm) 与状态机；
+- WebSocket `/ws/logs`      : 实时结构化工控日志流；
+- REST `/api/*`             : 连接/断开、串口识别、急停 E-Stop、单轴点动、夹爪、预抬臂微动、
+                              60Hz 录制 / 100Hz 回放、ESP-NOW ↔ PC 双向切换、URDF 零位校准、
+                              YAML 与软限位同步、以及 LeRobot/gem-ai 外部任务管理；
+- MJPEG `/api/cameras/{name}/stream` : 按需开启 USB 摄像头实时画面流，无人观看自动释放设备；
+- 静态资源 `/assets/urdf`   : 托管官方 `nexarm.urdf` 与 11 个 `.STL` 模型；
+- 前端 SPA `/`              : 托管 Vue 3 生产构建产物 `studio/frontend/dist`。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import cv2
+import uvicorn
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+STUDIO_ROOT = Path(__file__).resolve().parents[1]
+FINSH_ROOT = STUDIO_ROOT.parent
+if str(FINSH_ROOT) not in sys.path:
+    sys.path.insert(0, str(FINSH_ROOT))
+if str(STUDIO_ROOT) not in sys.path:
+    sys.path.insert(0, str(STUDIO_ROOT))
+
+import nexarm as launcher_core  # noqa: E402
+from backend.bus_manager import (  # noqa: E402
+    URDF_DIR,
+    NexArmBusManager,
+    qt,
+    ticks_to_urdf_joints,
+)
+
+FRONTEND_DIST = STUDIO_ROOT / "frontend" / "dist"
+
+
+# ============================================================================
+# Pydantic 请求模型
+# ============================================================================
+
+
+class ConnectRequest(BaseModel):
+    follower_port: str | None = None
+    leader_port: str | None = None
+    connect_leader: bool = False
+
+
+class JogRequest(BaseModel):
+    ticks: list[float] = Field(..., min_length=6, max_length=6)
+    duration_s: float = 0.0
+
+
+class GripperRequest(BaseModel):
+    action: str = Field(..., pattern="^(open|close|set)$")
+    value: int | None = None
+
+
+class MovePoseRequest(BaseModel):
+    pose: str
+    gripper_mode: str = Field("keep", pattern="^(keep|open|target)$")
+    via_transfer: bool = False
+
+
+class SavePoseRequest(BaseModel):
+    pose: str = "home"
+
+
+class TorqueRequest(BaseModel):
+    enable: bool
+
+
+class TestArmRequest(BaseModel):
+    target: str = Field("follower", pattern="^(follower|leader)$")
+    amplitude: int = 180
+    lift: int = 260
+
+
+class PlayTrajectoryRequest(BaseModel):
+    name: str = "lightbox"
+    reverse: bool = False
+    speed: float = 1.0
+    gripper_mode: str = Field("recorded", pattern="^(recorded|keep|open)$")
+    play_hz: int = 100
+    force_bridge: bool = False
+
+
+class StartRecordRequest(BaseModel):
+    name: str = "lightbox"
+    mode: str = Field("teleop", pattern="^(teleop|follower|leader)$")
+    fps: int = 60
+
+
+class SyncModeRequest(BaseModel):
+    mode: str = Field(..., pattern="^(off|espnow)$")
+
+
+class CalibrationPayload(BaseModel):
+    zero_ticks: list[int] = Field(..., min_length=6, max_length=6)
+    sign: list[int] = Field(..., min_length=6, max_length=6)
+    offset_deg: list[float] = Field(..., min_length=6, max_length=6)
+    gripper_open_ticks: int = 1195
+    gripper_closed_ticks: int = 2833
+    jaw_max_travel_m: float = 0.032
+
+
+class HardwareConfigPayload(BaseModel):
+    follower_port: str
+    leader_port: str
+    front_cam: str = "0"
+    wrist_cam: str = "1"
+    fps: int = 30
+    id2_max_limit: int = 3120
+    open_gripper: int = 1550
+
+
+class ExternalJobRequest(BaseModel):
+    kind: str = Field(..., pattern="^(teleop|record|train|rollout|jade_sorting|check_backend|classify_once|test_leader)$")
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+# ============================================================================
+# 日志广播器与外部作业管理器
+# ============================================================================
+
+
+class LogHub:
+    def __init__(self, maxlen: int = 400) -> None:
+        self._history: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    def emit(self, message: str, level: str = "info") -> dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            entry = {
+                "id": self._seq,
+                "ts": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+                "level": level,
+                "message": message.rstrip("\r\n"),
+            }
+            self._history.append(entry)
+            return entry
+
+    def since(self, last_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            return [e for e in self._history if e["id"] > last_id]
+
+    def recent(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._history)[-limit:]
+
+
+class ExternalJobManager:
+    """Manages long-running LeRobot / gem-ai CLI tasks while coordinating COM port ownership."""
+
+    def __init__(self, bus_manager: NexArmBusManager, log_hub: LogHub) -> None:
+        self.bus = bus_manager
+        self.logs = log_hub
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._active_kind: str = ""
+        self._needs_serial: bool = False
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None
+            return {
+                "running": running,
+                "kind": self._active_kind if running else "",
+                "pid": self._proc.pid if (running and self._proc is not None) else None,
+            }
+
+    def start(self, kind: str, cmd: list[str], *, needs_serial: bool = True, new_console: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                raise RuntimeError(f"已有外部任务正在运行：{self._active_kind}，请先停止。")
+
+        if needs_serial:
+            self.bus.acquire_for_external_job(f"外部任务: {kind}")
+
+        self.logs.emit(f"▶ 启动任务 [{kind}]: {' '.join(cmd)}", "cmd")
+
+        if new_console and os.name == "nt":
+            proc = subprocess.Popen(cmd, cwd=str(FINSH_ROOT), creationflags=subprocess.CREATE_NEW_CONSOLE)
+            with self._lock:
+                self._proc = proc
+                self._active_kind = kind
+                self._needs_serial = needs_serial
+
+            def _watch_console() -> None:
+                rc = proc.wait()
+                self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] 独立终端任务 {kind}", "ok" if rc == 0 else "warn")
+                with self._lock:
+                    self._proc = None
+                    self._active_kind = ""
+                if needs_serial:
+                    self.bus.release_from_external_job(auto_reconnect=True)
+
+            threading.Thread(target=_watch_console, daemon=True).start()
+            return self.status()
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(FINSH_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        with self._lock:
+            self._proc = proc
+            self._active_kind = kind
+            self._needs_serial = needs_serial
+
+        def _pump() -> None:
+            rc = -1
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    lvl = "info"
+                    if "⚠️" in line or "[警告]" in line or "[软限位" in line:
+                        lvl = "warn"
+                    elif "Error" in line or "Traceback" in line or "[错误]" in line or "[失败]" in line:
+                        lvl = "err"
+                    elif "✓" in line or "完成" in line:
+                        lvl = "ok"
+                    self.logs.emit(line, lvl)
+                rc = proc.wait()
+            except Exception as exc:
+                self.logs.emit(f"[任务异常] {kind}: {exc}", "err")
+            finally:
+                self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] {kind}", "ok" if rc == 0 else "warn")
+                with self._lock:
+                    self._proc = None
+                    self._active_kind = ""
+                if needs_serial:
+                    self.bus.release_from_external_job(auto_reconnect=True)
+
+        threading.Thread(target=_pump, daemon=True).start()
+        return self.status()
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return self.status()
+        self.logs.emit(f"⏹ 正在停止外部任务 {self._active_kind}...", "warn")
+        try:
+            if os.name == "nt":
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            else:
+                proc.send_signal(signal.SIGINT)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return self.status()
+
+
+# ============================================================================
+# FastAPI 应用工厂（便于离线单元测试注入 Mock Bus）
+# ============================================================================
+
+
+def create_app(
+    bus_manager: NexArmBusManager | None = None,
+    *,
+    auto_connect_on_startup: bool = True,
+    exit_on_window_close: bool = False,
+) -> FastAPI:
+    log_hub = LogHub()
+    bus = bus_manager or NexArmBusManager(log_callback=log_hub.emit)
+    if bus._log_cb is None:
+        bus._log_cb = log_hub.emit
+    jobs = ExternalJobManager(bus, log_hub)
+    shutdown_flag = threading.Event()
+    ws_state_lock = threading.Lock()
+    ws_clients = {"telemetry": 0, "had_client": False}
+    close_timer: dict[str, threading.Timer | None] = {"t": None}
+
+    def _trigger_graceful_exit() -> None:
+        shutdown_flag.set()
+        srv = getattr(app.state, "uvicorn_server", None)
+        if srv is not None:
+            srv.should_exit = True
+
+    def _on_telemetry_ws_open() -> None:
+        with ws_state_lock:
+            ws_clients["telemetry"] += 1
+            ws_clients["had_client"] = True
+            t = close_timer["t"]
+            if t is not None:
+                t.cancel()
+                close_timer["t"] = None
+
+    def _on_telemetry_ws_close() -> None:
+        with ws_state_lock:
+            ws_clients["telemetry"] = max(0, ws_clients["telemetry"] - 1)
+            should_schedule = (
+                bool(getattr(app.state, "exit_on_window_close", False))
+                and ws_clients["had_client"]
+                and ws_clients["telemetry"] == 0
+                and not shutdown_flag.is_set()
+            )
+            if should_schedule:
+                t = close_timer["t"]
+                if t is not None:
+                    t.cancel()
+
+                def _check_and_exit() -> None:
+                    with ws_state_lock:
+                        if ws_clients["telemetry"] == 0 and not shutdown_flag.is_set():
+                            _trigger_graceful_exit()
+
+                # 留 2.0s 缓冲以兼容 F5 刷新页面；真正关闭窗口后自动优雅退出释放串口
+                nt = threading.Timer(2.0, _check_and_exit)
+                nt.daemon = True
+                close_timer["t"] = nt
+                nt.start()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
+        if auto_connect_on_startup:
+            # 后台非阻塞自动连接从臂，进入 40Hz 实时数字孪生监控
+            threading.Thread(target=lambda: bus.connect(), name="nexarm-autoconnect", daemon=True).start()
+        try:
+            yield
+        finally:
+            shutdown_flag.set()
+            with ws_state_lock:
+                t = close_timer["t"]
+                if t is not None:
+                    t.cancel()
+                    close_timer["t"] = None
+            jobs.stop()
+            bus.shutdown()
+
+    app = FastAPI(title="NexArm Industrial Studio", version="1.0.0", lifespan=lifespan)
+    app.state.shutdown_flag = shutdown_flag
+    app.state.uvicorn_server = None
+    app.state.exit_on_window_close = exit_on_window_close
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # 挂载官方 URDF + 11 个 STL 模型静态资源（独立前缀 /urdf，避免与 Vite /assets 冲突）
+    if URDF_DIR.is_dir():
+        app.mount("/urdf", StaticFiles(directory=str(URDF_DIR)), name="urdf-assets")
+
+    # ---- 健康与总览状态 ----
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        tele = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
+        sort_cfg = qt.load_sorting_config(bus.config_path)
+        datasets = [{"repo_id": d.repo_id, "root": str(d.root)} for d in launcher_core.discover_local_datasets()]
+        policies = [{"label": p.label, "path": str(p.path)} for p in launcher_core.discover_trained_policies()]
+        return {
+            "status": "ok",
+            "python": sys.executable,
+            "telemetry": bus.get_snapshot(),
+            "job": jobs.status(),
+            "yaml": {
+                "follower_port": tele.follower_port,
+                "leader_port": tele.leader_port,
+                "front_cam": tele.front_cam or "0",
+                "wrist_cam": tele.wrist_cam or "1",
+                "fps": int(tele.fps) if str(tele.fps).isdigit() else 30,
+            },
+            "sorting_config": sort_cfg,
+            "datasets": datasets,
+            "policies": policies,
+            "calibration": bus.get_calibration(),
+        }
+
+    @app.get("/api/telemetry")
+    def api_telemetry() -> dict[str, Any]:
+        return bus.get_snapshot()
+
+    # ---- 串口连接与智能识别 ----
+
+    @app.post("/api/connect")
+    def api_connect(req: ConnectRequest) -> dict[str, Any]:
+        try:
+            return bus.connect(req.follower_port, req.leader_port, connect_leader=req.connect_leader)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/disconnect")
+    def api_disconnect() -> dict[str, Any]:
+        return bus.disconnect()
+
+    @app.post("/api/ports/probe")
+    def api_probe_ports() -> dict[str, Any]:
+        bus.acquire_for_external_job("免拔线智能识别串口")
+        try:
+            probe = launcher_core.EnvProbeResult(python_exe=Path(sys.executable), env_name="nexarm", ok=True)
+            rows = launcher_core.auto_probe_nexarm_ports(probe)
+            for r in rows:
+                role = r.get("role")
+                log_hub.emit(f"串口探测 {r.get('port')}: {role} ({r.get('detail')})", "ok" if role in ("leader", "follower") else "info")
+            return {"ports": rows}
+        finally:
+            bus.release_from_external_job(auto_reconnect=True)
+
+    @app.post("/api/config/hardware")
+    def api_save_hardware_config(req: HardwareConfigPayload) -> dict[str, Any]:
+        updated = launcher_core.sync_hardware_to_all_yamls(
+            follower_port=req.follower_port,
+            leader_port=req.leader_port,
+            front_cam=req.front_cam,
+            wrist_cam=req.wrist_cam,
+            fps=req.fps,
+        )
+        cfg = qt.load_sorting_config(bus.config_path)
+        limits = [list(p) for p in qt.get_joint_limits(cfg)]
+        limits[1][1] = max(1500, min(4095, int(req.id2_max_limit)))
+        cfg["joint_limits"] = limits
+        cfg["open_gripper"] = max(qt.GRIPPER_MIN, min(qt.GRIPPER_MAX, int(req.open_gripper)))
+        qt.save_sorting_config(cfg, bus.config_path)
+        bus.reload_config_limits()
+        log_hub.emit(f"✓ 已保存硬件配置并同步 YAML ({', '.join(updated) or '已一致'})，软限位 ID2≤{limits[1][1]}。", "ok")
+        return {"updated_yamls": updated, "joint_limits": limits, "open_gripper": cfg["open_gripper"]}
+
+    # ---- 安全急停 / 同步模式 / 运动控制 ----
+
+    @app.post("/api/motion/estop")
+    def api_estop() -> dict[str, Any]:
+        jobs.stop()
+        return bus.estop()
+
+    @app.post("/api/motion/reset-estop")
+    def api_reset_estop() -> dict[str, Any]:
+        return bus.reset_estop()
+
+    @app.post("/api/sync-mode")
+    def api_sync_mode(req: SyncModeRequest) -> dict[str, Any]:
+        try:
+            return bus.switch_sync_mode(req.mode)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/motion/torque")
+    def api_torque(req: TorqueRequest) -> dict[str, Any]:
+        try:
+            return bus.set_torque(req.enable)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/motion/jog")
+    def api_jog(req: JogRequest) -> dict[str, Any]:
+        try:
+            return bus.jog_to(req.ticks, duration_s=req.duration_s)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/motion/gripper")
+    def api_gripper(req: GripperRequest) -> dict[str, Any]:
+        try:
+            return bus.set_gripper(req.action, req.value)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/motion/move-pose")
+    def api_move_pose(req: MovePoseRequest) -> dict[str, Any]:
+        try:
+            return bus.move_named_pose(req.pose, gripper_mode=req.gripper_mode, via_transfer=req.via_transfer)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/motion/save-pose")
+    def api_save_pose(req: SavePoseRequest) -> dict[str, Any]:
+        return bus.save_current_pose(req.pose)
+
+    @app.post("/api/motion/test-arm")
+    def api_test_arm(req: TestArmRequest) -> dict[str, Any]:
+        if req.target == "leader":
+            # 主臂微动测试独立在 COM6 运行，无需释放从臂 COM4
+            l_port = bus.get_snapshot()["leader_port"]
+            cmd = [
+                sys.executable,
+                str(launcher_core.QUICK_TEST_SCRIPT),
+                "test-leader",
+                f"--port={l_port}",
+                f"--amplitude={req.amplitude}",
+                f"--lift={req.lift}",
+                "-y",
+            ]
+            try:
+                return jobs.start("test_leader", cmd, needs_serial=False)
+            except Exception as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        try:
+            return bus.test_follower_gentle(amplitude=req.amplitude, lift_ticks=req.lift)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # ---- 轨迹列表 / 详情（含 3D 预览点云）/ 录制 / 回放 ----
+
+    @app.get("/api/trajectories")
+    def api_list_trajectories() -> dict[str, Any]:
+        items = qt.list_trajectories(bus.traj_dir)
+        return {
+            "trajectories": [
+                {
+                    "name": t["name"],
+                    "mode": t["mode"],
+                    "fps": t["fps"],
+                    "frame_count": t["frame_count"],
+                    "duration_s": t["duration_s"],
+                    "created_at": t["created_at"],
+                    "start_pose": t["start_pose"],
+                    "end_pose": t["end_pose"],
+                }
+                for t in items
+            ]
+        }
+
+    @app.get("/api/trajectories/{name}")
+    def api_get_trajectory(name: str) -> dict[str, Any]:
+        try:
+            traj = qt.load_trajectory(name, bus.traj_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        cal = bus.get_calibration()
+        # 抽样最多 180 帧返回给前端做 3D 虚影动画与路径线绘制
+        frames = traj["frames"]
+        stride = max(1, len(frames) // 180)
+        sampled = frames[::stride]
+        if sampled[-1] != frames[-1]:
+            sampled.append(frames[-1])
+        urdf_frames = [ticks_to_urdf_joints(f, cal) for f in sampled]
+        return {
+            "name": traj["name"],
+            "fps": traj["fps"],
+            "frame_count": len(frames),
+            "duration_s": traj["duration_s"],
+            "sampled_ticks": sampled,
+            "sampled_urdf": urdf_frames,
+        }
+
+    @app.post("/api/trajectories/record/start")
+    def api_record_start(req: StartRecordRequest) -> dict[str, Any]:
+        try:
+            return bus.start_record_trajectory(req.name, mode=req.mode, fps=req.fps)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/trajectories/record/stop")
+    def api_record_stop() -> dict[str, Any]:
+        return bus.stop_record_trajectory()
+
+    @app.post("/api/trajectories/play")
+    def api_play_traj(req: PlayTrajectoryRequest) -> dict[str, Any]:
+        try:
+            return bus.play_trajectory(
+                req.name,
+                reverse=req.reverse,
+                speed=req.speed,
+                gripper_mode=req.gripper_mode,
+                play_hz=req.play_hz,
+                force_bridge=req.force_bridge,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # ---- URDF 数字孪生零位校准 ----
+
+    @app.get("/api/urdf/calibration")
+    def api_get_cal() -> dict[str, Any]:
+        return bus.get_calibration()
+
+    @app.post("/api/urdf/calibration")
+    def api_set_cal(req: CalibrationPayload) -> dict[str, Any]:
+        return bus.update_calibration(req.model_dump())
+
+    # ---- 外部作业管理（遥操作 / 采集 / 训练 / 推理 / 玉石联动） ----
+
+    @app.get("/api/jobs/status")
+    def api_job_status() -> dict[str, Any]:
+        return jobs.status()
+
+    @app.post("/api/jobs/start")
+    def api_job_start(req: ExternalJobRequest) -> dict[str, Any]:
+        py = sys.executable
+        p = req.params
+        kind = req.kind
+        try:
+            if kind == "teleop":
+                cmd = [py, "-m", "lerobot.scripts.lerobot_teleoperate", "--config_path=examples/nexarm/teleoperate.yaml"]
+                if "display_data" in p:
+                    cmd.append(f"--display_data={'true' if p['display_data'] else 'false'}")
+                return jobs.start(kind, cmd, needs_serial=True)
+            if kind == "record":
+                cmd = [
+                    py,
+                    "-m",
+                    "lerobot.scripts.lerobot_record",
+                    "--config_path=examples/nexarm/record.yaml",
+                    f"--dataset.repo_id={p.get('repo_id', 'local/nexarm_pick')}",
+                    f"--dataset.num_episodes={p.get('num_episodes', 50)}",
+                    f"--dataset.episode_time_s={p.get('episode_time_s', 10)}",
+                    f"--dataset.reset_time_s={p.get('reset_time_s', 5)}",
+                    f"--dataset.single_task={p.get('task', 'pick up the jade stone')}",
+                    "--dataset.push_to_hub=false",
+                ]
+                if p.get("resume"):
+                    cmd.append("--resume=true")
+                return jobs.start(kind, cmd, needs_serial=True, new_console=True)
+            if kind == "train":
+                cmd = [
+                    py,
+                    "-m",
+                    "lerobot.scripts.lerobot_train",
+                    f"--dataset.repo_id={p.get('repo_id', 'local/nexarm_pick')}",
+                    f"--policy.type={p.get('policy', 'act')}",
+                    f"--policy.use_amp={'true' if p.get('use_amp', True) else 'false'}",
+                    f"--dataset.image_transforms.enable={'true' if p.get('image_transforms', True) else 'false'}",
+                    f"--output_dir={p.get('output_dir', 'outputs/train/nexarm_act')}",
+                    f"--batch_size={p.get('batch_size', 16)}",
+                    f"--steps={p.get('steps', 100000)}",
+                    "--policy.push_to_hub=false",
+                    "--trackio.enable=false",
+                ]
+                return jobs.start(kind, cmd, needs_serial=False)
+            if kind == "rollout":
+                cmd = [
+                    py,
+                    "-m",
+                    "lerobot.scripts.lerobot_rollout",
+                    "--config_path=examples/nexarm/inference.yaml",
+                    f"--policy.path={p.get('policy_path', 'outputs/train/nexarm_act/checkpoints/last/pretrained_model')}",
+                    f"--strategy.type={p.get('strategy', 'sentry')}",
+                    f"--device={p.get('device', 'cuda')}",
+                    f"--duration={p.get('duration', 30)}",
+                    f"--robot.max_relative_target={p.get('max_relative_target', 200.0)}",
+                ]
+                return jobs.start(kind, cmd, needs_serial=True)
+            if kind == "check_backend":
+                url = str(p.get("backend_url") or "http://127.0.0.1:8000")
+                return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "check-backend"], needs_serial=False)
+            if kind == "classify_once":
+                url = str(p.get("backend_url") or "http://127.0.0.1:8000")
+                cam = str(p.get("camera") or "wrist")
+                return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "classify-once", f"--camera={cam}"], needs_serial=False)
+            if kind == "jade_sorting":
+                url = str(p.get("backend_url") or "http://127.0.0.1:8000")
+                pol = str(p.get("policy_path") or "outputs/train/nexarm_act/checkpoints/last/pretrained_model")
+                cmd = [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "run", f"--policy-path={pol}"]
+                if p.get("dry_run"):
+                    cmd.append("--dry-run")
+                return jobs.start(kind, cmd, needs_serial=True, new_console=True)
+            raise ValueError(f"Unsupported job kind: {kind}")
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/stop")
+    def api_job_stop() -> dict[str, Any]:
+        return jobs.stop()
+
+    # ---- 按需 MJPEG 实时摄像头画面流 ----
+
+    @app.get("/api/cameras/{cam_name}/stream")
+    def api_camera_stream(cam_name: str):
+        tele = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
+        idx_str = tele.wrist_cam if cam_name == "wrist" else tele.front_cam
+        if not idx_str or not str(idx_str).isdigit():
+            raise HTTPException(status_code=404, detail=f"未配置摄像头 `{cam_name}`")
+        cam_idx = int(idx_str)
+
+        def _gen():
+            cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(cam_idx)
+            if not cap.isOpened():
+                cap.release()
+                return
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            try:
+                while not shutdown_flag.is_set():
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        time.sleep(0.05)
+                        continue
+                    ok_enc, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+                    if ok_enc:
+                        yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + bytes(buf) + b"\r\n"
+                    time.sleep(0.04)  # ~25 FPS 流畅且低 CPU
+            finally:
+                cap.release()
+
+        return StreamingResponse(_gen(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+    @app.post("/api/shutdown")
+    def api_shutdown() -> dict[str, Any]:
+        """供启动器在 Ctrl+C 时触发优雅停机，避免 Uvicorn 打印 CancelledError 堆栈。"""
+        shutdown_flag.set()
+        srv = getattr(app.state, "uvicorn_server", None)
+        if srv is not None:
+            def _stop_srv() -> None:
+                time.sleep(0.05)
+                srv.should_exit = True
+
+            threading.Thread(target=_stop_srv, daemon=True).start()
+        return {"status": "shutting_down"}
+
+    # ---- WebSocket 实时遥测 (30~50Hz) 与日志流 ----
+
+    @app.websocket("/ws/telemetry")
+    async def ws_telemetry(ws: WebSocket) -> None:
+        await ws.accept()
+        _on_telemetry_ws_open()
+        try:
+            while not shutdown_flag.is_set():
+                payload = bus.get_snapshot()
+                payload["job"] = jobs.status()
+                await ws.send_json(payload)
+                await asyncio.sleep(0.025)  # 40 Hz 稳定推送
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            return
+        except Exception:
+            return
+        finally:
+            _on_telemetry_ws_close()
+
+    @app.websocket("/ws/logs")
+    async def ws_logs(ws: WebSocket) -> None:
+        await ws.accept()
+        recent = log_hub.recent(60)
+        last_id = recent[-1]["id"] if recent else 0
+        try:
+            for item in recent:
+                if shutdown_flag.is_set():
+                    return
+                await ws.send_json(item)
+            while not shutdown_flag.is_set():
+                fresh = log_hub.since(last_id)
+                for item in fresh:
+                    await ws.send_json(item)
+                    last_id = item["id"]
+                await asyncio.sleep(0.12)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            return
+        except Exception:
+            return
+
+    # ---- 托管前端生产构建产物 (SPA) ----
+
+    if FRONTEND_DIST.is_dir():
+        assets_dir = FRONTEND_DIST / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="spa-assets")
+
+        @app.get("/", include_in_schema=False)
+        def serve_index():
+            return FileResponse(FRONTEND_DIST / "index.html")
+    else:
+
+        @app.get("/", include_in_schema=False)
+        def serve_placeholder():
+            return JSONResponse(
+                {
+                    "status": "backend_ready",
+                    "message": "NexArm Studio 后端已运行，请先执行 `npm run build` 构建 studio/frontend/dist 或启动 Vite 开发服务。",
+                }
+            )
+
+    return app
+
+
+app = create_app(auto_connect_on_startup=True)
+
+
+def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="NexArm Industrial Studio 硬件网关服务")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--exit-on-window-close",
+        action="store_true",
+        help="当所有前端桌面窗口关闭后自动优雅退出并释放串口",
+    )
+    args = parser.parse_args()
+    app.state.exit_on_window_close = bool(args.exit_on_window_close)
+    config = uvicorn.Config(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level="warning",
+        timeout_graceful_shutdown=1,
+    )
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    try:
+        server.run()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,6 @@
+# Keep NexArm Studio URDF/CAD assets and prebuilt SPA dist tracked despite root .gitignore
+!assets/urdf/nexarm.urdf
+!assets/urdf/meshes/
+!assets/urdf/meshes/*.STL
+!frontend/dist/
+!frontend/dist/**
