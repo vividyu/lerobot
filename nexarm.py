@@ -2603,14 +2603,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="仅检查 Conda 环境、依赖、YAML 配置与本地模型/数据集状态后退出",
     )
     parser.add_argument(
-        "--tui",
+        "--studio",
         action="store_true",
-        help="使用经典终端数字菜单（默认启动图形桌面界面 GUI）",
+        help="启动生产级 Web 3D 数字孪生工控台 NexArm Industrial Studio（默认行为）",
     )
     parser.add_argument(
+        "--tk",
         "--gui",
+        dest="tk",
         action="store_true",
-        help="强制启动图形桌面界面 GUI（默认行为）",
+        help="使用经典 Tkinter 轻量桌面界面 (nexarm_gui.py)",
+    )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="使用经典终端数字菜单（无图形界面）",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="NexArm Industrial Studio 后端服务监听端口（默认 8765）",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="启动 Studio 后端服务但不自动弹出桌面浏览器窗口",
     )
     parser.add_argument(
         "extra_args",
@@ -2683,6 +2701,149 @@ def dispatch_direct_command(env_probe: EnvProbeResult, command: str, extra_args:
     return 1
 
 
+def _find_chromium_app_exe() -> str | None:
+    """查找本机 Edge / Chrome 可执行文件，用于以无边框独立窗口 (`--app=`) 打开 Studio。"""
+    candidates = [
+        shutil.which("msedge"),
+        shutil.which("chrome"),
+        shutil.which("chromium"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    for path in candidates:
+        if path and Path(path).is_file():
+            return str(path)
+    return None
+
+
+def _maximize_window_by_title_async(title_keyword: str, timeout_s: float = 8.0) -> None:
+    """Windows 下兜底最大化指定标题窗口（解决 Edge 已有进程时忽略 --start-maximized 的情况）。"""
+    if os.name != "nt":
+        return
+
+    def _worker() -> None:
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            SW_MAXIMIZE = 3
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                found_hwnd = 0
+
+                def _cb(hwnd, _lparam):
+                    nonlocal found_hwnd
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    if title_keyword in buf.value:
+                        found_hwnd = hwnd
+                        return False
+                    return True
+
+                user32.EnumWindows(WNDENUMPROC(_cb), 0)
+                if found_hwnd:
+                    user32.ShowWindow(found_hwnd, SW_MAXIMIZE)
+                    return
+                time.sleep(0.2)
+        except Exception:
+            pass
+
+    import threading
+
+    threading.Thread(target=_worker, name="nexarm-maximize-win", daemon=True).start()
+
+
+def launch_studio(env_probe: EnvProbeResult, *, port: int = 8765, open_browser: bool = True) -> int:
+    """启动 NexArm Industrial Studio (FastAPI + Vue 3 / Three.js 3D 数字孪生工控台)。"""
+    import urllib.request
+    import webbrowser
+
+    server_script = FINSH_ROOT / "studio" / "backend" / "server.py"
+    if not server_script.is_file():
+        raise FileNotFoundError(f"未找到 Studio 后端入口: {server_script}")
+
+    url = f"http://127.0.0.1:{port}"
+    health_url = f"{url}/api/health"
+    shutdown_url = f"{url}/api/shutdown"
+    cmd = [str(env_probe.python_exe), str(server_script), "--host", "127.0.0.1", "--port", str(port)]
+    if open_browser:
+        cmd.append("--exit-on-window-close")
+    print(cyan(f"正在启动 NexArm Industrial Studio 硬件网关 -> {url}"))
+    popen_kwargs: dict[str, Any] = {"cwd": str(FINSH_ROOT)}
+    if os.name == "nt":
+        # 独立进程组，避免 Ctrl+C 直接打断 Uvicorn 产生 CancelledError 堆栈，由启动器统一优雅关停
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    ready = False
+    deadline = time.monotonic() + 18.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            print(red(f"Studio 后端进程提前退出 (code={proc.returncode})。"))
+            return proc.returncode or 1
+        try:
+            with urllib.request.urlopen(health_url, timeout=0.6) as resp:
+                if resp.status == 200:
+                    ready = True
+                    break
+        except Exception:
+            time.sleep(0.25)
+
+    if not ready:
+        print(yellow(f"[警告] 等待 {health_url} 响应超时，请检查端口 {port} 是否被占用或后端依赖是否完整。"))
+    else:
+        print(green(f"✓ NexArm Industrial Studio 已就绪: {url}"))
+        if open_browser:
+            app_exe = _find_chromium_app_exe()
+            try:
+                if app_exe:
+                    subprocess.Popen([app_exe, f"--app={url}", "--start-maximized"])
+                    _maximize_window_by_title_async("NexArm Industrial Studio")
+                else:
+                    webbrowser.open(url)
+            except Exception as exc:
+                print(yellow(f"[提示] 自动打开浏览器窗口失败 ({exc})，请手动访问: {url}"))
+
+    if open_browser:
+        print(dim("关闭 Studio 窗口（或按 Ctrl+C）将自动安全关闭硬件网关并释放串口。"))
+    else:
+        print(dim("按 Ctrl+C 可安全关闭 NexArm Industrial Studio 硬件网关并释放串口。"))
+    try:
+        while True:
+            try:
+                rc = proc.wait(timeout=0.25)
+                print(green("已安全退出 NexArm Industrial Studio 并释放串口。"))
+                return rc
+            except subprocess.TimeoutExpired:
+                continue
+    except KeyboardInterrupt:
+        print(yellow("\n正在安全关闭 NexArm Industrial Studio..."))
+        try:
+            req = urllib.request.Request(shutdown_url, method="POST")
+            with urllib.request.urlopen(req, timeout=1.5):
+                pass
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3.5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        print(green("已安全退出 NexArm Industrial Studio。"))
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     conda_exe = find_conda_exe()
@@ -2729,13 +2890,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.command:
         return dispatch_direct_command(env_probe, args.command, args.extra_args)
 
-    if not args.tui:
+    if args.tk:
         try:
             import nexarm_gui
 
             return nexarm_gui.launch_gui(env_probe)
         except Exception as exc:
-            print(yellow(f"[提示] 无法启动图形界面 ({exc})，自动回退到终端菜单模式..."))
+            print(yellow(f"[提示] 无法启动 Tkinter 界面 ({exc})，自动回退到终端菜单模式..."))
+        run_interactive_menu(env_probe)
+        return 0
+
+    if not args.tui:
+        try:
+            return launch_studio(env_probe, port=args.port, open_browser=not args.no_browser)
+        except Exception as exc:
+            print(yellow(f"[提示] 无法启动 NexArm Industrial Studio ({exc})，尝试回退到经典 Tkinter GUI..."))
+            try:
+                import nexarm_gui
+
+                return nexarm_gui.launch_gui(env_probe)
+            except Exception as tk_exc:
+                print(yellow(f"[提示] 无法启动 Tkinter 界面 ({tk_exc})，自动回退到终端菜单模式..."))
 
     run_interactive_menu(env_probe)
     return 0

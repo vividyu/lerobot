@@ -1,0 +1,237 @@
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import type {
+  HealthPayload,
+  JobStatus,
+  LogEntry,
+  PortProbeItem,
+  TelemetrySnapshot,
+  TrajectoryDetail,
+  TrajectorySummary,
+  UrdfCalibration,
+} from '../types/studio'
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    ...init,
+  })
+  const text = await res.text()
+  let data: unknown = {}
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      data = { detail: text }
+    }
+  }
+  if (!res.ok) {
+    const detail =
+      typeof data === 'object' && data !== null && 'detail' in data
+        ? String((data as { detail: unknown }).detail)
+        : `HTTP ${res.status}`
+    throw new Error(detail)
+  }
+  return data as T
+}
+
+export const studioApi = {
+  health: () => requestJson<HealthPayload>('/api/health'),
+  connect: (payload: { follower_port?: string; leader_port?: string; connect_leader?: boolean }) =>
+    requestJson<TelemetrySnapshot>('/api/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  disconnect: () => requestJson<TelemetrySnapshot>('/api/disconnect', { method: 'POST' }),
+  probePorts: () => requestJson<{ ports: PortProbeItem[] }>('/api/ports/probe', { method: 'POST' }),
+  saveHardwareConfig: (payload: {
+    follower_port: string
+    leader_port: string
+    front_cam: string
+    wrist_cam: string
+    fps: number
+    id2_max_limit: number
+    open_gripper: number
+  }) =>
+    requestJson<{ updated_yamls: string[]; joint_limits: [number, number][]; open_gripper: number }>(
+      '/api/config/hardware',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+
+  estop: () => requestJson<TelemetrySnapshot>('/api/motion/estop', { method: 'POST' }),
+  resetEstop: () => requestJson<TelemetrySnapshot>('/api/motion/reset-estop', { method: 'POST' }),
+  switchSyncMode: (mode: 'off' | 'espnow') =>
+    requestJson<TelemetrySnapshot>('/api/sync-mode', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    }),
+  setTorque: (enable: boolean) =>
+    requestJson<TelemetrySnapshot>('/api/motion/torque', {
+      method: 'POST',
+      body: JSON.stringify({ enable }),
+    }),
+  jogTo: (ticks: number[], duration_s = 0.0) =>
+    requestJson<TelemetrySnapshot>('/api/motion/jog', {
+      method: 'POST',
+      body: JSON.stringify({ ticks, duration_s }),
+    }),
+  setGripper: (action: 'open' | 'close' | 'set', value?: number) =>
+    requestJson<TelemetrySnapshot>('/api/motion/gripper', {
+      method: 'POST',
+      body: JSON.stringify({ action, value }),
+    }),
+  movePose: (pose: string, gripper_mode: 'keep' | 'open' | 'target' = 'keep', via_transfer = false) =>
+    requestJson<TelemetrySnapshot>('/api/motion/move-pose', {
+      method: 'POST',
+      body: JSON.stringify({ pose, gripper_mode, via_transfer }),
+    }),
+  savePose: (pose = 'home') =>
+    requestJson<Record<string, unknown>>('/api/motion/save-pose', {
+      method: 'POST',
+      body: JSON.stringify({ pose }),
+    }),
+  testArm: (target: 'follower' | 'leader', amplitude = 180, lift = 260) =>
+    requestJson<Record<string, unknown>>('/api/motion/test-arm', {
+      method: 'POST',
+      body: JSON.stringify({ target, amplitude, lift }),
+    }),
+
+  listTrajectories: () => requestJson<{ trajectories: TrajectorySummary[] }>('/api/trajectories'),
+  getTrajectory: (name: string) => requestJson<TrajectoryDetail>(`/api/trajectories/${encodeURIComponent(name)}`),
+  startRecord: (name: string, mode: 'teleop' | 'follower' | 'leader' = 'teleop', fps = 60) =>
+    requestJson<TelemetrySnapshot>('/api/trajectories/record/start', {
+      method: 'POST',
+      body: JSON.stringify({ name, mode, fps }),
+    }),
+  stopRecord: () =>
+    requestJson<{ saved: boolean; name?: string; frames?: number; fps?: number }>(
+      '/api/trajectories/record/stop',
+      { method: 'POST' },
+    ),
+  playTrajectory: (payload: {
+    name: string
+    reverse?: boolean
+    speed?: number
+    gripper_mode?: 'recorded' | 'keep' | 'open'
+    play_hz?: number
+    force_bridge?: boolean
+  }) =>
+    requestJson<TelemetrySnapshot>('/api/trajectories/play', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getCalibration: () => requestJson<UrdfCalibration>('/api/urdf/calibration'),
+  saveCalibration: (cal: UrdfCalibration) =>
+    requestJson<UrdfCalibration>('/api/urdf/calibration', {
+      method: 'POST',
+      body: JSON.stringify(cal),
+    }),
+
+  startJob: (kind: string, params: Record<string, unknown> = {}) =>
+    requestJson<JobStatus>('/api/jobs/start', {
+      method: 'POST',
+      body: JSON.stringify({ kind, params }),
+    }),
+  stopJob: () => requestJson<JobStatus>('/api/jobs/stop', { method: 'POST' }),
+}
+
+function wsUrl(path: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${window.location.host}${path}`
+}
+
+export function useTelemetrySocket(onSnapshot: (snap: TelemetrySnapshot) => void) {
+  const wsConnected = ref(false)
+  let ws: WebSocket | null = null
+  let timer: number | null = null
+  let disposed = false
+
+  function connect() {
+    if (disposed) return
+    try {
+      ws = new WebSocket(wsUrl('/ws/telemetry'))
+      ws.onopen = () => {
+        wsConnected.value = true
+      }
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data) as TelemetrySnapshot
+          onSnapshot(data)
+        } catch {
+          // ignore malformed frame
+        }
+      }
+      ws.onclose = () => {
+        wsConnected.value = false
+        if (!disposed) {
+          timer = window.setTimeout(connect, 1000)
+        }
+      }
+      ws.onerror = () => {
+        ws?.close()
+      }
+    } catch {
+      wsConnected.value = false
+      if (!disposed) {
+        timer = window.setTimeout(connect, 1500)
+      }
+    }
+  }
+
+  onMounted(connect)
+  onBeforeUnmount(() => {
+    disposed = true
+    if (timer !== null) window.clearTimeout(timer)
+    ws?.close()
+  })
+
+  return { wsConnected }
+}
+
+export function useLogSocket(onEntry: (entry: LogEntry) => void) {
+  const logConnected = ref(false)
+  let ws: WebSocket | null = null
+  let timer: number | null = null
+  let disposed = false
+
+  function connect() {
+    if (disposed) return
+    try {
+      ws = new WebSocket(wsUrl('/ws/logs'))
+      ws.onopen = () => {
+        logConnected.value = true
+      }
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data) as LogEntry
+          onEntry(data)
+        } catch {
+          // ignore
+        }
+      }
+      ws.onclose = () => {
+        logConnected.value = false
+        if (!disposed) {
+          timer = window.setTimeout(connect, 1500)
+        }
+      }
+      ws.onerror = () => {
+        ws?.close()
+      }
+    } catch {
+      logConnected.value = false
+      if (!disposed) {
+        timer = window.setTimeout(connect, 2000)
+      }
+    }
+  }
+
+  onMounted(connect)
+  onBeforeUnmount(() => {
+    disposed = true
+    if (timer !== null) window.clearTimeout(timer)
+    ws?.close()
+  })
+
+  return { logConnected }
+}

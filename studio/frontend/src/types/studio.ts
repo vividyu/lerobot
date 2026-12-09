@@ -1,0 +1,247 @@
+export type RobotState =
+  | 'DISCONNECTED'
+  | 'IDLE_MONITOR'
+  | 'JOG_CONTROL'
+  | 'TELEOP_RECORD'
+  | 'TRAJ_PLAYBACK'
+  | 'EXTERNAL_TASK'
+  | 'ESTOP'
+
+export type LimitStatus = 'ok' | 'warn' | 'limit'
+
+export interface TcpPose {
+  x_mm: number
+  y_mm: number
+  z_mm: number
+  roll_deg: number
+  pitch_deg: number
+  yaw_deg: number
+}
+
+export interface JobStatus {
+  running: boolean
+  kind: string
+  pid: number | null
+}
+
+export interface TelemetrySnapshot {
+  ts: number
+  state: RobotState
+  sync_mode: 'pc' | 'espnow'
+  estop: boolean
+  torque_enabled: boolean
+  follower_connected: boolean
+  leader_connected: boolean
+  follower_port: string
+  leader_port: string
+  poll_hz: number
+  latency_ms: number
+  follower_ticks: number[]
+  leader_ticks: number[] | null
+  leader_mapped: number[] | null
+  urdf_joints: Record<string, number>
+  tcp: TcpPose
+  limit_status: LimitStatus[]
+  joint_limits: [number, number][]
+  motion_label: string
+  motion_progress: number
+  record_frames: number
+  record_fps: number
+  error: string
+  job?: JobStatus
+}
+
+export interface UrdfCalibration {
+  zero_ticks: number[]
+  sign: number[]
+  offset_deg: number[]
+  gripper_open_ticks: number
+  gripper_closed_ticks: number
+  jaw_max_travel_m: number
+}
+
+export interface HardwareYamlConfig {
+  follower_port: string
+  leader_port: string
+  front_cam: string
+  wrist_cam: string
+  fps: number
+}
+
+export interface HealthPayload {
+  status: string
+  python: string
+  telemetry: TelemetrySnapshot
+  job: JobStatus
+  yaml: HardwareYamlConfig
+  sorting_config: {
+    joint_limits?: [number, number][]
+    open_gripper?: number
+    home_pose?: number[]
+    transfer_pose?: number[]
+    [key: string]: unknown
+  }
+  datasets: { repo_id: string; root: string }[]
+  policies: { label: string; path: string }[]
+  calibration: UrdfCalibration
+}
+
+export interface TrajectorySummary {
+  name: string
+  mode: string
+  fps: number
+  frame_count: number
+  duration_s: number
+  created_at: string
+  start_pose: number[]
+  end_pose: number[]
+}
+
+export interface TrajectoryDetail {
+  name: string
+  fps: number
+  frame_count: number
+  duration_s: number
+  sampled_ticks: number[][]
+  sampled_urdf: Record<string, number>[]
+}
+
+export interface LogEntry {
+  id: number
+  ts: string
+  level: 'info' | 'ok' | 'warn' | 'err' | 'cmd'
+  message: string
+}
+
+export interface PortProbeItem {
+  port: string
+  role: string
+  detail: string
+  hwid?: string
+  description?: string
+}
+
+export const JOINT_META = [
+  { id: 1, key: 'joint1', label: '底座旋转', short: 'J1 底座', color: '#38bdf8' },
+  { id: 2, key: 'joint2', label: '肩部俯仰', short: 'J2 肩部', color: '#818cf8' },
+  { id: 3, key: 'joint3', label: '肘部俯仰', short: 'J3 肘部', color: '#34d399' },
+  { id: 4, key: 'joint4', label: '腕部俯仰', short: 'J4 腕俯', color: '#fbbf24' },
+  { id: 5, key: 'joint5', label: '腕部旋转', short: 'J5 腕旋', color: '#f472b6' },
+  { id: 6, key: 'gripper', label: '夹爪开合', short: 'J6 夹爪', color: '#22d3ee' },
+] as const
+
+export const DEFAULT_CALIBRATION: UrdfCalibration = {
+  zero_ticks: [1024, 2048, 1024, 2048, 2048, 2833],
+  sign: [1, -1, -1, 1, 1, 1],
+  offset_deg: [0, 0, 10.3, 79, 0, 0],
+  gripper_open_ticks: 1195,
+  gripper_closed_ticks: 2833,
+  jaw_max_travel_m: 0.025,
+}
+
+export function cloneCalibration(c: UrdfCalibration): UrdfCalibration {
+  return {
+    zero_ticks: [...(c.zero_ticks ?? DEFAULT_CALIBRATION.zero_ticks)],
+    sign: [...(c.sign ?? DEFAULT_CALIBRATION.sign)],
+    offset_deg: [...(c.offset_deg ?? DEFAULT_CALIBRATION.offset_deg)],
+    gripper_open_ticks: Number(c.gripper_open_ticks ?? DEFAULT_CALIBRATION.gripper_open_ticks),
+    gripper_closed_ticks: Number(c.gripper_closed_ticks ?? DEFAULT_CALIBRATION.gripper_closed_ticks),
+    jaw_max_travel_m: Number(c.jaw_max_travel_m ?? DEFAULT_CALIBRATION.jaw_max_travel_m),
+  }
+}
+
+const TICKS_TO_RAD = (2.0 * Math.PI) / 4096.0
+
+/** Mirrors backend ticks_to_urdf_joints for instant 60 FPS ghost preview. */
+export function ticksToUrdfJoints(ticks: number[], cal: UrdfCalibration): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (let i = 0; i < 5; i++) {
+    const rad =
+      cal.sign[i] * (ticks[i] - cal.zero_ticks[i]) * TICKS_TO_RAD +
+      (cal.offset_deg[i] * Math.PI) / 180.0
+    out[`joint${i + 1}`] = rad
+  }
+  const gOpen = cal.gripper_open_ticks ?? 1195
+  const gClosed = cal.gripper_closed_ticks ?? 2833
+  const span = Math.abs(gClosed - gOpen) > 1 ? gClosed - gOpen : 1638
+  const closedFrac = Math.max(0, Math.min(1, (ticks[5] - gOpen) / span))
+  const travel = cal.jaw_max_travel_m ?? 0.032
+  const shift = closedFrac * travel
+  out.left_jaw_joint = -shift
+  out.right_jaw_joint = shift
+  out.gripper_open_pct = Math.round((1 - closedFrac) * 1000) / 10
+  return out
+}
+
+// Exact URDF chain from studio/assets/urdf/nexarm.urdf (Z-up meters)
+const URDF_CHAIN: Array<{
+  name: string
+  xyz: [number, number, number]
+  axis: [number, number, number]
+}> = [
+  { name: 'joint1', xyz: [0.00042383, 0.0, 0.071003], axis: [0, 0, -1] },
+  { name: 'joint2', xyz: [-0.00041844, 0.03728, 0.039446], axis: [0, 1, 0] },
+  { name: 'joint3', xyz: [0.0348, -0.01893, 0.22535], axis: [0, 1, 0] },
+  { name: 'joint4', xyz: [0.027316, 0.0, -0.14239], axis: [0, 1, 0] },
+  { name: 'joint5', xyz: [0.049832, -0.018351, -0.00031098], axis: [0.99998, 0, -0.0060546] },
+]
+const GRIPPER_TIP_OFFSET: [number, number, number] = [0.085, 0.0, -0.013]
+
+function mul4(a: number[], b: number[]): number[] {
+  const out = new Array<number>(16).fill(0)
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      let s = 0
+      for (let k = 0; k < 4; k++) s += a[r * 4 + k] * b[k * 4 + c]
+      out[r * 4 + c] = s
+    }
+  }
+  return out
+}
+
+function trans4(x: number, y: number, z: number): number[] {
+  return [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z, 0, 0, 0, 1]
+}
+
+function rotAxis4(axis: [number, number, number], angle: number): number[] {
+  const len = Math.hypot(axis[0], axis[1], axis[2])
+  if (len < 1e-12 || Math.abs(angle) < 1e-12) {
+    return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+  }
+  const x = axis[0] / len
+  const y = axis[1] / len
+  const z = axis[2] / len
+  const c = Math.cos(angle)
+  const s = Math.sin(angle)
+  const C = 1 - c
+  return [
+    x * x * C + c,
+    x * y * C - z * s,
+    x * z * C + y * s,
+    0,
+    y * x * C + z * s,
+    y * y * C + c,
+    y * z * C - x * s,
+    0,
+    z * x * C - y * s,
+    z * y * C + x * s,
+    z * z * C + c,
+    0,
+    0,
+    0,
+    0,
+    1,
+  ]
+}
+
+/** Computes TCP position in Three.js Y-up meters (matching robot root rotation.x = -PI/2). */
+export function computeTcpThreeMeters(urdfJoints: Record<string, number>): [number, number, number] {
+  let T = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+  for (const link of URDF_CHAIN) {
+    T = mul4(T, trans4(link.xyz[0], link.xyz[1], link.xyz[2]))
+    T = mul4(T, rotAxis4(link.axis, urdfJoints[link.name] ?? 0))
+  }
+  T = mul4(T, trans4(GRIPPER_TIP_OFFSET[0], GRIPPER_TIP_OFFSET[1], GRIPPER_TIP_OFFSET[2]))
+  // ROS Z-up (x, y, z) -> Three.js Y-up via rotation.x = -PI/2: (x, z, -y)
+  return [T[3], T[11], -T[7]]
+}

@@ -1,0 +1,1125 @@
+#!/usr/bin/env python3
+"""NexArm Industrial Studio 单宿主硬件总线管理器与运动学引擎。
+
+核心职责：
+1. 独占管理从臂 (COM4) 与可选主臂 (COM6) 串口连接，彻底消除多子进程抢占串口冲突；
+2. 维护工业级状态机（DISCONNECTED / IDLE_MONITOR / JOG_CONTROL / TELEOP_RECORD /
+   TRAJ_PLAYBACK / EXTERNAL_TASK / ESTOP），支持毫秒级急停（急停保持从臂力矩不掉臂）；
+3. 常驻 40Hz 后台遥测循环，实时计算 URDF 关节弧度、对称双指行程与末端 TCP(x,y,z,rpy)；
+4. 复用 examples/nexarm/quick_test.py 的全部安全算法（软限位、防毛刺、先抬臂小幅测试、
+   60Hz 双串口并行录制、100Hz 平滑重采样回放与 ESP-NOW ↔ PC 无跳变切换）。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from lerobot.motors.nexarm.nexarm import (
+    CMD_LEROBOT_MODE,
+    JOINT_COUNT,
+    JOINT_NAMES,
+    SYSTEM_ID,
+    NexArmMotorsBus,
+    build_frame,
+    map_leader_to_follower,
+)
+
+STUDIO_ROOT = Path(__file__).resolve().parents[1]
+FINSH_ROOT = STUDIO_ROOT.parent
+EXAMPLES_DIR = FINSH_ROOT / "examples" / "nexarm"
+QUICK_TEST_PATH = EXAMPLES_DIR / "quick_test.py"
+URDF_DIR = STUDIO_ROOT / "assets" / "urdf"
+URDF_CALIBRATION_PATH = URDF_DIR / "urdf_calibration.json"
+
+
+def _load_quick_test_module():
+    spec = importlib.util.spec_from_file_location("nexarm_quick_test_shared", QUICK_TEST_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+qt = _load_quick_test_module()
+
+TICKS_TO_RAD = (2.0 * math.pi) / 4096.0
+
+
+# ============================================================================
+# URDF 校准与正运动学（严格对应 studio/assets/urdf/nexarm.urdf）
+# ============================================================================
+
+
+def default_urdf_calibration() -> dict[str, Any]:
+    return {
+        "zero_ticks": [1024, 2048, 1024, 2048, 2048, 2833],
+        "sign": [1, -1, -1, 1, 1, 1],
+        # SolidWorks URDF 零位几何补偿（按 STL 铝管法向精确测得）：
+        # - J3 (+10.3°): link2 铝管壁法向 0.55° vs link3 铝管壁法向 10.86°，差值 10.31°，补偿后大臂/小臂严格平行；
+        # - J4 (+79.0°): link3 (10.86°) 与 link4/gripper (89.62°) 夹角 78.76°，补偿后腕部与小臂严格平齐。
+        "offset_deg": [0.0, 0.0, 10.3, 79.0, 0.0, 0.0],
+        "gripper_open_ticks": 1195,
+        "gripper_closed_ticks": 2833,
+        "jaw_max_travel_m": 0.025,
+    }
+
+
+def load_urdf_calibration(path: Path = URDF_CALIBRATION_PATH) -> dict[str, Any]:
+    cfg = default_urdf_calibration()
+    if not path.is_file():
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k in ("zero_ticks", "sign", "offset_deg"):
+                if isinstance(raw.get(k), list) and len(raw[k]) == JOINT_COUNT:
+                    cfg[k] = raw[k]
+            for k in ("gripper_open_ticks", "gripper_closed_ticks", "jaw_max_travel_m"):
+                if k in raw:
+                    cfg[k] = raw[k]
+    except Exception:
+        pass
+    return cfg
+
+
+def save_urdf_calibration(cfg: dict[str, Any], path: Path = URDF_CALIBRATION_PATH) -> dict[str, Any]:
+    clean = default_urdf_calibration()
+    if isinstance(cfg.get("zero_ticks"), list) and len(cfg["zero_ticks"]) == JOINT_COUNT:
+        clean["zero_ticks"] = [int(round(float(v))) for v in cfg["zero_ticks"]]
+    if isinstance(cfg.get("sign"), list) and len(cfg["sign"]) == JOINT_COUNT:
+        clean["sign"] = [1 if float(v) >= 0 else -1 for v in cfg["sign"]]
+    if isinstance(cfg.get("offset_deg"), list) and len(cfg["offset_deg"]) == JOINT_COUNT:
+        clean["offset_deg"] = [round(float(v), 2) for v in cfg["offset_deg"]]
+    for k in ("gripper_open_ticks", "gripper_closed_ticks"):
+        if k in cfg:
+            clean[k] = max(0, min(4095, int(round(float(cfg[k])))))
+    if "jaw_max_travel_m" in cfg:
+        clean["jaw_max_travel_m"] = max(0.005, min(0.06, float(cfg["jaw_max_travel_m"])))
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return clean
+
+
+def ticks_to_urdf_joints(ticks: list[int | float], cal: dict[str, Any]) -> dict[str, float]:
+    """Convert 6 follower servo ticks into URDF revolute radians + symmetric prismatic jaw meters."""
+    zeros = cal["zero_ticks"]
+    signs = cal["sign"]
+    offsets = cal["offset_deg"]
+
+    out: dict[str, float] = {}
+    for idx in range(5):
+        rad = float(signs[idx]) * (float(ticks[idx]) - float(zeros[idx])) * TICKS_TO_RAD + math.radians(float(offsets[idx]))
+        out[f"joint{idx + 1}"] = round(rad, 5)
+
+    g_open = float(cal.get("gripper_open_ticks", 1195))
+    g_closed = float(cal.get("gripper_closed_ticks", 2833))
+    span = g_closed - g_open if abs(g_closed - g_open) > 1.0 else 1638.0
+    # 0.0 = fully open (jaws at URDF default outer position), 1.0 = fully closed (jaws moved inward)
+    closed_frac = max(0.0, min(1.0, (float(ticks[5]) - g_open) / span))
+    travel = float(cal.get("jaw_max_travel_m", 0.032))
+    shift = closed_frac * travel
+    # URDF: left_jaw at y=+0.03856 (axis +Y), right_jaw at y=-0.03856 (axis +Y)
+    out["left_jaw_joint"] = round(-shift, 5)
+    out["right_jaw_joint"] = round(shift, 5)
+    out["gripper_open_pct"] = round((1.0 - closed_frac) * 100.0, 1)
+    return out
+
+
+def _rot_axis_matrix(axis: tuple[float, float, float], angle: float) -> np.ndarray:
+    ax = np.array(axis, dtype=np.float64)
+    norm = float(np.linalg.norm(ax))
+    if norm < 1e-12 or abs(angle) < 1e-12:
+        return np.eye(4, dtype=np.float64)
+    x, y, z = ax / norm
+    c = math.cos(angle)
+    s = math.sin(angle)
+    C = 1.0 - c
+    m = np.eye(4, dtype=np.float64)
+    m[0, 0] = x * x * C + c
+    m[0, 1] = x * y * C - z * s
+    m[0, 2] = x * z * C + y * s
+    m[1, 0] = y * x * C + z * s
+    m[1, 1] = y * y * C + c
+    m[1, 2] = y * z * C - x * s
+    m[2, 0] = z * x * C - y * s
+    m[2, 1] = z * y * C + x * s
+    m[2, 2] = z * z * C + c
+    return m
+
+
+def _trans_matrix(xyz: tuple[float, float, float]) -> np.ndarray:
+    m = np.eye(4, dtype=np.float64)
+    m[0, 3], m[1, 3], m[2, 3] = xyz
+    return m
+
+
+# Exact kinematic chain from studio/assets/urdf/nexarm.urdf (meters, Z-up)
+_URDF_CHAIN: tuple[tuple[str, tuple[float, float, float], tuple[float, float, float]], ...] = (
+    ("joint1", (0.00042383, 0.0, 0.071003), (0.0, 0.0, -1.0)),
+    ("joint2", (-0.00041844, 0.03728, 0.039446), (0.0, 1.0, 0.0)),
+    ("joint3", (0.0348, -0.01893, 0.22535), (0.0, 1.0, 0.0)),
+    ("joint4", (0.027316, 0.0, -0.14239), (0.0, 1.0, 0.0)),
+    ("joint5", (0.049832, -0.018351, -0.00031098), (0.99998, 0.0, -0.0060546)),
+)
+_GRIPPER_TIP_OFFSET = (0.085, 0.0, -0.013)
+
+
+def compute_tcp_pose(urdf_joints: dict[str, float]) -> dict[str, float]:
+    """Compute exact 3D TCP position (mm) & orientation (deg, Z-up ROS base frame)."""
+    T = np.eye(4, dtype=np.float64)
+    for jname, xyz, axis in _URDF_CHAIN:
+        T = T @ _trans_matrix(xyz) @ _rot_axis_matrix(axis, float(urdf_joints.get(jname, 0.0)))
+    T = T @ _trans_matrix(_GRIPPER_TIP_OFFSET)
+
+    R = T[:3, :3]
+    sy = math.hypot(float(R[0, 0]), float(R[1, 0]))
+    if sy > 1e-6:
+        roll = math.atan2(float(R[2, 1]), float(R[2, 2]))
+        pitch = math.atan2(float(-R[2, 0]), sy)
+        yaw = math.atan2(float(R[1, 0]), float(R[0, 0]))
+    else:
+        roll = math.atan2(float(-R[1, 2]), float(R[1, 1]))
+        pitch = math.atan2(float(-R[2, 0]), sy)
+        yaw = 0.0
+
+    return {
+        "x_mm": round(float(T[0, 3]) * 1000.0, 1),
+        "y_mm": round(float(T[1, 3]) * 1000.0, 1),
+        "z_mm": round(float(T[2, 3]) * 1000.0, 1),
+        "roll_deg": round(math.degrees(roll), 1),
+        "pitch_deg": round(math.degrees(pitch), 1),
+        "yaw_deg": round(math.degrees(yaw), 1),
+    }
+
+
+def compute_limit_status(ticks: list[int], joint_limits: list[tuple[int, int]]) -> list[str]:
+    """Return per-joint status: 'ok' | 'warn' (within 50 ticks of limit) | 'limit' (at/beyond limit)."""
+    out: list[str] = []
+    for idx, (val, (lo, hi)) in enumerate(zip(ticks, joint_limits, strict=False)):
+        if val <= lo or val >= hi:
+            out.append("limit")
+        elif (val - lo) <= 50 or (hi - val) <= 50:
+            out.append("warn")
+        else:
+            out.append("ok")
+    return out
+
+
+# ============================================================================
+# 单宿主总线管理器（状态机 + 40Hz 遥测 + 运动执行引擎）
+# ============================================================================
+
+
+@dataclass
+class TelemetrySnapshot:
+    ts: float = 0.0
+    state: str = "DISCONNECTED"
+    sync_mode: str = "pc"
+    estop: bool = False
+    torque_enabled: bool = True
+    follower_connected: bool = False
+    leader_connected: bool = False
+    follower_port: str = "COM4"
+    leader_port: str = "COM6"
+    poll_hz: float = 0.0
+    latency_ms: float = 0.0
+    follower_ticks: list[int] = field(default_factory=lambda: [1024, 3120, 1024, 2048, 2048, 2600])
+    leader_ticks: list[int] | None = None
+    leader_mapped: list[int] | None = None
+    urdf_joints: dict[str, float] = field(default_factory=dict)
+    tcp: dict[str, float] = field(default_factory=lambda: {"x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 0.0})
+    limit_status: list[str] = field(default_factory=lambda: ["ok"] * JOINT_COUNT)
+    joint_limits: list[list[int]] = field(default_factory=lambda: [list(p) for p in qt.DEFAULT_FOLLOWER_JOINT_LIMITS])
+    motion_label: str = ""
+    motion_progress: float = 0.0
+    record_frames: int = 0
+    record_fps: float = 0.0
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ts": round(self.ts, 3),
+            "state": self.state,
+            "sync_mode": self.sync_mode,
+            "estop": self.estop,
+            "torque_enabled": self.torque_enabled,
+            "follower_connected": self.follower_connected,
+            "leader_connected": self.leader_connected,
+            "follower_port": self.follower_port,
+            "leader_port": self.leader_port,
+            "poll_hz": round(self.poll_hz, 1),
+            "latency_ms": round(self.latency_ms, 1),
+            "follower_ticks": list(self.follower_ticks),
+            "leader_ticks": list(self.leader_ticks) if self.leader_ticks is not None else None,
+            "leader_mapped": list(self.leader_mapped) if self.leader_mapped is not None else None,
+            "urdf_joints": dict(self.urdf_joints),
+            "tcp": dict(self.tcp),
+            "limit_status": list(self.limit_status),
+            "joint_limits": [list(p) for p in self.joint_limits],
+            "motion_label": self.motion_label,
+            "motion_progress": round(self.motion_progress, 3),
+            "record_frames": self.record_frames,
+            "record_fps": round(self.record_fps, 1),
+            "error": self.error,
+        }
+
+
+class NexArmBusManager:
+    """Thread-safe single-owner manager for NexArm Follower & Leader serial buses."""
+
+    def __init__(
+        self,
+        *,
+        config_path: Path = qt.DEFAULT_SORTING_CONFIG,
+        traj_dir: Path = qt.DEFAULT_TRAJ_DIR,
+        cal_path: Path = URDF_CALIBRATION_PATH,
+        bus_factory: Callable[..., Any] = NexArmMotorsBus,
+        log_callback: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.config_path = config_path
+        self.traj_dir = traj_dir
+        self.cal_path = cal_path
+        self._bus_factory = bus_factory
+        self._log_cb = log_callback
+
+        self._lock = threading.RLock()
+        self._serial_lock = threading.Lock()
+        self._stop_motion_event = threading.Event()
+        self._stop_record_event = threading.Event()
+        self._shutdown_event = threading.Event()
+
+        self._follower_bus: Any | None = None
+        self._leader_bus: Any | None = None
+        self._motion_thread: threading.Thread | None = None
+        self._poll_thread: threading.Thread | None = None
+        self._last_record_result: dict[str, Any] = {"saved": False}
+
+        ports = qt.resolve_ports_from_yaml()
+        cfg = qt.load_sorting_config(self.config_path)
+        self._calibration = load_urdf_calibration(self.cal_path)
+
+        self._baudrate: int = int(ports["baudrate"])
+        self._snapshot = TelemetrySnapshot(
+            ts=time.time(),
+            state="DISCONNECTED",
+            sync_mode=str(cfg.get("sync_mode") or "pc"),
+            follower_port=str(ports["follower_port"]),
+            leader_port=str(ports["leader_port"]),
+            joint_limits=[list(p) for p in qt.get_joint_limits(cfg)],
+        )
+        self._refresh_kinematics_unlocked(self._snapshot.follower_ticks)
+
+    # ------------------------------------------------------------------------
+    # 日志与配置
+    # ------------------------------------------------------------------------
+
+    def _emit_log(self, msg: str, level: str = "info") -> None:
+        if self._log_cb is not None:
+            try:
+                self._log_cb(msg, level)
+            except Exception:
+                pass
+
+    def get_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot.to_dict()
+
+    def get_calibration(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._calibration)
+
+    def update_calibration(self, cal: dict[str, Any]) -> dict[str, Any]:
+        saved = save_urdf_calibration(cal, self.cal_path)
+        with self._lock:
+            self._calibration = saved
+            self._refresh_kinematics_unlocked(self._snapshot.follower_ticks)
+        self._emit_log("已保存 URDF 数字孪生零位校准参数。", "ok")
+        return saved
+
+    def reload_config_limits(self) -> list[tuple[int, int]]:
+        cfg = qt.load_sorting_config(self.config_path)
+        limits = qt.get_joint_limits(cfg)
+        with self._lock:
+            self._snapshot.joint_limits = [list(p) for p in limits]
+            self._snapshot.sync_mode = str(cfg.get("sync_mode") or self._snapshot.sync_mode)
+        return limits
+
+    def _refresh_kinematics_unlocked(self, ticks: list[int]) -> None:
+        self._snapshot.follower_ticks = [int(v) for v in ticks]
+        urdf = ticks_to_urdf_joints(ticks, self._calibration)
+        self._snapshot.urdf_joints = urdf
+        self._snapshot.tcp = compute_tcp_pose(urdf)
+        limits = [(int(p[0]), int(p[1])) for p in self._snapshot.joint_limits]
+        self._snapshot.limit_status = compute_limit_status(ticks, limits)
+
+    # ------------------------------------------------------------------------
+    # 生命周期：启动/连接/断开/外部任务礼让
+    # ------------------------------------------------------------------------
+
+    def start_background_poll(self) -> None:
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            return
+        self._shutdown_event.clear()
+        self._poll_thread = threading.Thread(target=self._poll_loop, name="nexarm-telemetry", daemon=True)
+        self._poll_thread.start()
+
+    def shutdown(self) -> None:
+        self._shutdown_event.set()
+        self._stop_motion_event.set()
+        self._stop_record_event.set()
+        if self._motion_thread is not None and self._motion_thread.is_alive():
+            self._motion_thread.join(timeout=2.0)
+        self.disconnect()
+
+    def connect(
+        self,
+        follower_port: str | None = None,
+        leader_port: str | None = None,
+        *,
+        connect_leader: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._snapshot.state in ("JOG_CONTROL", "TELEOP_RECORD", "TRAJ_PLAYBACK"):
+                raise RuntimeError(f"当前正在执行 {self._snapshot.state}，无法重连串口。")
+            f_port = (follower_port or self._snapshot.follower_port).strip()
+            l_port = (leader_port or self._snapshot.leader_port).strip()
+            self._snapshot.follower_port = f_port
+            self._snapshot.leader_port = l_port
+
+        self.disconnect()
+        self.reload_config_limits()
+
+        f_ok = False
+        l_ok = False
+        err_msg = ""
+
+        # 连接从臂（先直读 CMD 96，未桥接再发 CMD 68=1，绝不发 CMD 68=0）
+        with self._serial_lock:
+            f_bus = self._bus_factory(port=f_port, baudrate=self._baudrate)
+            try:
+                f_bus.connect()
+                pos = None
+                try:
+                    pos = f_bus.read_positions(retries=2)
+                except Exception:
+                    f_bus.enter_lerobot_mode()
+                    time.sleep(0.08)
+                    pos = f_bus.read_positions(retries=3)
+                if pos is not None and qt.is_pose_sane(pos):
+                    self._follower_bus = f_bus
+                    f_ok = True
+                    with self._lock:
+                        self._refresh_kinematics_unlocked(pos)
+                        self._snapshot.follower_connected = True
+                        self._snapshot.state = "IDLE_MONITOR"
+                        self._snapshot.estop = False
+                        self._snapshot.error = ""
+                    self._emit_log(f"✓ 已连接从臂 ({f_port})，初始姿态 {pos}，实时数字孪生已激活。", "ok")
+                else:
+                    f_bus.disconnect()
+                    err_msg = f"从臂 {f_port} 返回异常关节数据: {pos}"
+            except Exception as exc:
+                try:
+                    f_bus.disconnect()
+                except Exception:
+                    pass
+                err_msg = f"无法连接从臂 {f_port}: {exc}"
+
+            if connect_leader and l_port:
+                l_bus = self._bus_factory(port=l_port, baudrate=self._baudrate)
+                try:
+                    l_bus.connect()
+                    l_pos = l_bus.read_positions(retries=2)
+                    self._leader_bus = l_bus
+                    l_ok = True
+                    with self._lock:
+                        self._snapshot.leader_connected = True
+                        self._snapshot.leader_ticks = [int(v) for v in l_pos]
+                        self._snapshot.leader_mapped = map_leader_to_follower(l_pos)
+                    self._emit_log(f"✓ 已连接主臂 ({l_port})。", "ok")
+                except Exception as exc:
+                    try:
+                        l_bus.disconnect()
+                    except Exception:
+                        pass
+                    self._emit_log(f"主臂 ({l_port}) 未连接: {exc}", "warn")
+
+        if not f_ok:
+            with self._lock:
+                self._snapshot.follower_connected = False
+                self._snapshot.state = "DISCONNECTED"
+                self._snapshot.error = err_msg
+            self._emit_log(err_msg, "err")
+
+        self.start_background_poll()
+        return self.get_snapshot()
+
+    def disconnect(self) -> dict[str, Any]:
+        self._stop_motion_event.set()
+        self._stop_record_event.set()
+        if self._motion_thread is not None and self._motion_thread.is_alive() and threading.current_thread() is not self._motion_thread:
+            self._motion_thread.join(timeout=2.0)
+
+        with self._serial_lock:
+            if self._follower_bus is not None:
+                try:
+                    self._follower_bus.disconnect()
+                except Exception:
+                    pass
+                self._follower_bus = None
+            if self._leader_bus is not None:
+                try:
+                    self._leader_bus.disconnect()
+                except Exception:
+                    pass
+                self._leader_bus = None
+
+        with self._lock:
+            self._snapshot.follower_connected = False
+            self._snapshot.leader_connected = False
+            self._snapshot.leader_ticks = None
+            self._snapshot.leader_mapped = None
+            if self._snapshot.state != "EXTERNAL_TASK":
+                self._snapshot.state = "DISCONNECTED"
+            self._snapshot.motion_label = ""
+            self._snapshot.motion_progress = 0.0
+        return self.get_snapshot()
+
+    def acquire_for_external_job(self, label: str) -> None:
+        """Pause telemetry and release COM ports so external LeRobot CLI jobs can own them cleanly."""
+        with self._lock:
+            self._snapshot.state = "EXTERNAL_TASK"
+            self._snapshot.motion_label = label
+        self.disconnect()
+        self._emit_log(f"已释放串口句柄，交由外部任务运行：{label}", "info")
+
+    def release_from_external_job(self, *, auto_reconnect: bool = True) -> None:
+        with self._lock:
+            self._snapshot.state = "DISCONNECTED"
+            self._snapshot.motion_label = ""
+        if auto_reconnect:
+            self.connect()
+
+    # ------------------------------------------------------------------------
+    # 常驻 40Hz 遥测循环（IDLE_MONITOR 态）
+    # ------------------------------------------------------------------------
+
+    def _poll_loop(self) -> None:
+        dt = 1.0 / 40.0
+        ema_hz = 0.0
+        last_ok_t = time.perf_counter()
+
+        while not self._shutdown_event.is_set():
+            with self._lock:
+                st = self._snapshot.state
+            if st != "IDLE_MONITOR" or self._follower_bus is None:
+                time.sleep(0.05)
+                continue
+
+            t0 = time.perf_counter()
+            f_pos = None
+            l_pos = None
+            try:
+                with self._serial_lock:
+                    if self._follower_bus is not None and self._snapshot.state == "IDLE_MONITOR":
+                        f_pos = self._follower_bus.read_positions(retries=1)
+                    if self._leader_bus is not None and self._snapshot.state == "IDLE_MONITOR":
+                        try:
+                            l_pos = self._leader_bus.read_positions(retries=1)
+                        except Exception:
+                            l_pos = None
+            except Exception as exc:
+                with self._lock:
+                    self._snapshot.error = str(exc)
+                time.sleep(0.12)
+                continue
+
+            now = time.perf_counter()
+            latency_ms = (now - t0) * 1000.0
+            if f_pos is not None and qt.is_pose_sane(f_pos):
+                step_dt = max(1e-3, now - last_ok_t)
+                inst_hz = min(100.0, 1.0 / step_dt)
+                ema_hz = inst_hz if ema_hz == 0.0 else (0.85 * ema_hz + 0.15 * inst_hz)
+                last_ok_t = now
+                with self._lock:
+                    self._snapshot.ts = time.time()
+                    self._snapshot.poll_hz = ema_hz
+                    self._snapshot.latency_ms = latency_ms
+                    self._snapshot.error = ""
+                    self._refresh_kinematics_unlocked(f_pos)
+                    if l_pos is not None and qt.is_pose_sane(l_pos):
+                        self._snapshot.leader_ticks = [int(v) for v in l_pos]
+                        self._snapshot.leader_mapped = map_leader_to_follower(l_pos)
+
+            rem = dt - (time.perf_counter() - t0)
+            if rem > 0:
+                time.sleep(rem)
+
+    # ------------------------------------------------------------------------
+    # 急停 (E-Stop) & 力矩控制
+    # ------------------------------------------------------------------------
+
+    def estop(self) -> dict[str, Any]:
+        """Highest-priority emergency stop: abort active motion immediately while holding torque."""
+        self._stop_motion_event.set()
+        self._stop_record_event.set()
+        with self._lock:
+            self._snapshot.estop = True
+            if self._snapshot.follower_connected:
+                self._snapshot.state = "ESTOP"
+            self._snapshot.motion_label = "已急停锁止（力矩保持）"
+        self._emit_log("🛑 [E-STOP] 已触发急停！所有运动已立即中止，从臂保持力矩原地悬停。", "err")
+        return self.get_snapshot()
+
+    def reset_estop(self) -> dict[str, Any]:
+        self._stop_motion_event.clear()
+        with self._lock:
+            self._snapshot.estop = False
+            if self._snapshot.follower_connected:
+                self._snapshot.state = "IDLE_MONITOR"
+            else:
+                self._snapshot.state = "DISCONNECTED"
+            self._snapshot.motion_label = ""
+            self._snapshot.motion_progress = 0.0
+        self._emit_log("✓ 急停状态已复位，恢复实时监控。", "ok")
+        return self.get_snapshot()
+
+    def set_torque(self, enable: bool) -> dict[str, Any]:
+        self._ensure_ready_for_motion(allow_estop=True)
+        with self._serial_lock:
+            assert self._follower_bus is not None
+            self._follower_bus.set_torque(enable)
+        with self._lock:
+            self._snapshot.torque_enabled = bool(enable)
+        self._emit_log(f"✓ 已{'开启（锁止）' if enable else '释放（卸力）'}从臂 6 轴力矩。", "ok" if enable else "warn")
+        return self.get_snapshot()
+
+    # ------------------------------------------------------------------------
+    # 异步安全运动原语（JOG / 夹爪 / 单点 / 预抬臂小幅测试 / 轨迹录制与 100Hz 回放）
+    # ------------------------------------------------------------------------
+
+    def _ensure_ready_for_motion(self, *, allow_estop: bool = False) -> None:
+        with self._lock:
+            if not allow_estop and self._snapshot.estop:
+                raise RuntimeError("当前处于急停 (E-STOP) 状态，请先点击「复位急停」。")
+            if self._follower_bus is None or not self._snapshot.follower_connected:
+                raise RuntimeError("从臂未连接，请先连接从臂串口。")
+            if self._snapshot.state not in ("IDLE_MONITOR", "ESTOP" if allow_estop else "IDLE_MONITOR"):
+                raise RuntimeError(f"机械臂正忙（当前状态：{self._snapshot.state}），请等待完成或点击急停。")
+
+    def _launch_motion(self, state: str, label: str, worker: Callable[[], None]) -> None:
+        self._ensure_ready_for_motion()
+        self._stop_motion_event.clear()
+        with self._lock:
+            self._snapshot.state = state
+            self._snapshot.motion_label = label
+            self._snapshot.motion_progress = 0.0
+            self._snapshot.error = ""
+
+        def _wrapped() -> None:
+            try:
+                worker()
+            except Exception as exc:
+                with self._lock:
+                    self._snapshot.error = str(exc)
+                self._emit_log(f"[运动异常] {label}: {exc}", "err")
+            finally:
+                with self._lock:
+                    if not self._snapshot.estop and self._snapshot.follower_connected and self._snapshot.state == state:
+                        self._snapshot.state = "IDLE_MONITOR"
+                    if not self._snapshot.estop:
+                        self._snapshot.motion_label = ""
+                        self._snapshot.motion_progress = 0.0
+
+        self._motion_thread = threading.Thread(target=_wrapped, name=f"nexarm-{state.lower()}", daemon=True)
+        self._motion_thread.start()
+
+    def _stream_waypoints(
+        self,
+        bus: Any,
+        start: list[int],
+        target: list[int],
+        duration_s: float,
+        *,
+        is_follower: bool = True,
+        joint_limits: list[tuple[int, int]] | None = None,
+        hz: int = qt.DEFAULT_SMOOTH_HZ,
+        progress_range: tuple[float, float] = (0.0, 1.0),
+    ) -> list[int]:
+        steps = max(1, int(round(max(0.05, duration_s) * hz)))
+        waypoints = qt.interpolate_poses(start, target, steps, is_follower=is_follower, joint_limits=joint_limits)
+        dt = max(0.05, duration_s) / steps
+        last = list(start)
+        p0, p1 = progress_range
+        next_t = time.perf_counter()
+
+        for idx, wp in enumerate(waypoints, start=1):
+            if self._stop_motion_event.is_set() or self._shutdown_event.is_set():
+                return last
+            with self._serial_lock:
+                bus.write_positions(wp)
+            last = wp
+            if is_follower:
+                with self._lock:
+                    self._snapshot.ts = time.time()
+                    self._snapshot.motion_progress = p0 + (p1 - p0) * (idx / len(waypoints))
+                    self._refresh_kinematics_unlocked(wp)
+            next_t += dt
+            rem = next_t - time.perf_counter()
+            if rem > 0:
+                time.sleep(rem)
+        return last
+
+    def jog_to(self, target_ticks: list[int | float], *, duration_s: float = 0.0) -> dict[str, Any]:
+        limits = self.reload_config_limits()
+        raw = qt.clamp_follower_pose(target_ticks)
+        goal = qt.clamp_follower_pose(raw, joint_limits=limits)
+        clamp_notes = qt.describe_limit_clamps(raw, goal)
+        if clamp_notes:
+            self._emit_log(f"[软限位保护] 已自动限幅: {', '.join(clamp_notes)}", "warn")
+
+        def _work() -> None:
+            with self._serial_lock:
+                assert self._follower_bus is not None
+                self._follower_bus.set_torque(True)
+                cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
+            dur = qt.compute_safe_duration(cur, goal, requested_s=duration_s, min_s=0.35, max_s=4.5)
+            self._emit_log(f"平滑移动至目标关节 {goal} (耗时 {dur:.2f}s)...", "info")
+            end = self._stream_waypoints(self._follower_bus, cur, goal, dur, joint_limits=limits)
+            if not self._stop_motion_event.is_set():
+                with self._serial_lock:
+                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, end, settle_timeout_s=0.45)
+                with self._lock:
+                    self._refresh_kinematics_unlocked(settled)
+                self._emit_log(f"✓ 移动到位: {settled}（最大偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
+
+        self._launch_motion("JOG_CONTROL", "平滑点动目标位", _work)
+        return self.get_snapshot()
+
+    def set_gripper(self, action: str, value: int | None = None) -> dict[str, Any]:
+        cfg = qt.load_sorting_config(self.config_path)
+        if action == "open":
+            target_g = int(cfg.get("open_gripper", qt.DEFAULT_OPEN_GRIPPER))
+        elif action == "close":
+            target_g = qt.DEFAULT_CLOSE_GRIPPER
+        else:
+            target_g = int(value if value is not None else qt.DEFAULT_OPEN_GRIPPER)
+        target_g = max(qt.GRIPPER_MIN, min(qt.GRIPPER_MAX, target_g))
+
+        with self._lock:
+            cur = list(self._snapshot.follower_ticks)
+        cur[5] = target_g
+        return self.jog_to(cur, duration_s=0.55)
+
+    def move_named_pose(self, pose_name: str, *, gripper_mode: str = "keep", via_transfer: bool = False) -> dict[str, Any]:
+        cfg = qt.load_sorting_config(self.config_path)
+        poses = cfg.get("poses") or {}
+        target = poses.get(pose_name)
+        if target is None:
+            raise ValueError(f"点位 `{pose_name}` 尚未标定，请先记录或标定该点位。")
+        limits = qt.get_joint_limits(cfg)
+        transfer = poses.get("transfer") if (via_transfer and pose_name != "transfer") else None
+        open_grip = int(cfg.get("open_gripper", qt.DEFAULT_OPEN_GRIPPER))
+
+        def _work() -> None:
+            with self._serial_lock:
+                assert self._follower_bus is not None
+                self._follower_bus.set_torque(True)
+                cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
+            if transfer:
+                t_pose = qt.clamp_follower_pose(transfer, joint_limits=limits)
+                t_pose[5] = cur[5]
+                t_dur = qt.compute_safe_duration(cur, t_pose)
+                cur = self._stream_waypoints(self._follower_bus, cur, t_pose, t_dur, joint_limits=limits, progress_range=(0.0, 0.45))
+                if self._stop_motion_event.is_set():
+                    return
+            goal = qt.clamp_follower_pose(target, joint_limits=limits)
+            if gripper_mode == "keep":
+                goal[5] = cur[5]
+            elif gripper_mode == "open":
+                goal[5] = max(qt.GRIPPER_MIN, min(qt.GRIPPER_MAX, open_grip))
+            dur = qt.compute_safe_duration(cur, goal)
+            self._emit_log(f"平滑移至命名点位 `{pose_name}` -> {goal} ({dur:.2f}s)...", "info")
+            end = self._stream_waypoints(self._follower_bus, cur, goal, dur, joint_limits=limits, progress_range=(0.45 if transfer else 0.0, 1.0))
+            if not self._stop_motion_event.is_set():
+                with self._serial_lock:
+                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, end, settle_timeout_s=0.6)
+                with self._lock:
+                    self._refresh_kinematics_unlocked(settled)
+                self._emit_log(f"✓ 已到达 `{pose_name}`: {settled}（最大偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
+
+        self._launch_motion("JOG_CONTROL", f"平滑移至 {pose_name}", _work)
+        return self.get_snapshot()
+
+    def save_current_pose(self, pose_name: str) -> dict[str, Any]:
+        cfg = qt.load_sorting_config(self.config_path)
+        limits = qt.get_joint_limits(cfg)
+        with self._lock:
+            pose = qt.clamp_follower_pose(self._snapshot.follower_ticks, joint_limits=limits)
+        cfg.setdefault("poses", {})[pose_name] = pose
+        qt.save_sorting_config(cfg, self.config_path)
+        self._emit_log(f"✓ 已将当前姿态保存为 `{pose_name}`: {pose}", "ok")
+        return {"pose": pose_name, "ticks": pose}
+
+    def test_follower_gentle(self, *, amplitude: int = 180, lift_ticks: int = 260) -> dict[str, Any]:
+        amp = max(40, min(400, int(amplitude)))
+        lift = max(80, min(420, int(lift_ticks)))
+
+        def _work() -> None:
+            with self._serial_lock:
+                assert self._follower_bus is not None
+                self._follower_bus.set_torque(True)
+                start = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
+            lifted = qt.build_lifted_test_pose(start, is_follower=True, lift_ticks=lift)
+            cur = list(start)
+            self._emit_log(f"小幅测试从臂：[1/4] 先微抬臂离桌 {start[1]} -> {lifted[1]}...", "info")
+            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.9, progress_range=(0.0, 0.2))
+            if self._stop_motion_event.is_set():
+                return
+
+            g_target = list(lifted)
+            g_target[5] = max(1500, lifted[5] - 450) if lifted[5] > 2050 else min(2550, lifted[5] + 450)
+            self._emit_log("小幅测试从臂：[2/4] 悬空夹爪微开合...", "info")
+            cur = self._stream_waypoints(self._follower_bus, cur, g_target, 0.6, progress_range=(0.2, 0.3))
+            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.6, progress_range=(0.3, 0.4))
+            if self._stop_motion_event.is_set():
+                return
+
+            w_p, w_m = list(lifted), list(lifted)
+            w_p[4], w_m[4] = lifted[4] + amp, lifted[4] - amp
+            self._emit_log(f"小幅测试从臂：[3/4] 悬空转腕 ±{amp}...", "info")
+            cur = self._stream_waypoints(self._follower_bus, cur, w_p, 0.65, progress_range=(0.4, 0.5))
+            cur = self._stream_waypoints(self._follower_bus, cur, w_m, 1.0, progress_range=(0.5, 0.62))
+            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.65, progress_range=(0.62, 0.7))
+            if self._stop_motion_event.is_set():
+                return
+
+            p_p, p_m = list(lifted), list(lifted)
+            p_p[0], p_m[0] = lifted[0] + amp, lifted[0] - amp
+            self._emit_log(f"小幅测试从臂：[4/4] 底座微摆 ±{amp} 并缓落原位...", "info")
+            cur = self._stream_waypoints(self._follower_bus, cur, p_p, 0.7, progress_range=(0.7, 0.78))
+            cur = self._stream_waypoints(self._follower_bus, cur, p_m, 1.1, progress_range=(0.78, 0.88))
+            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.7, progress_range=(0.88, 0.93))
+            cur = self._stream_waypoints(self._follower_bus, cur, start, 0.95, progress_range=(0.93, 1.0))
+            if not self._stop_motion_event.is_set():
+                with self._serial_lock:
+                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, start, settle_timeout_s=0.45)
+                with self._lock:
+                    self._refresh_kinematics_unlocked(settled)
+                self._emit_log(f"✓ 从臂小幅测试完成（最大回位偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
+
+        self._launch_motion("JOG_CONTROL", "小幅度测试从臂", _work)
+        return self.get_snapshot()
+
+    def play_trajectory(
+        self,
+        name: str,
+        *,
+        reverse: bool = False,
+        speed: float = 1.0,
+        gripper_mode: str = "recorded",
+        play_hz: int = qt.DEFAULT_PLAY_HZ,
+        force_bridge: bool = False,
+    ) -> dict[str, Any]:
+        traj = qt.load_trajectory(name, self.traj_dir)
+        cfg = qt.load_sorting_config(self.config_path)
+        limits = qt.get_joint_limits(cfg)
+        open_grip = int(cfg.get("open_gripper", qt.DEFAULT_OPEN_GRIPPER))
+
+        clamped = [qt.clamp_follower_pose(f, joint_limits=limits) for f in traj["frames"]]
+        if any(a != b for a, b in zip(traj["frames"], clamped, strict=False)):
+            clamped = qt.trim_idle_ends(clamped, threshold=4, keep_margin=2)
+
+        seq = list(reversed(clamped)) if reverse else list(clamped)
+        src_fps = float(traj.get("fps", qt.DEFAULT_RECORD_FPS))
+        spd = max(0.2, min(2.0, float(speed)))
+        hz = max(30, min(120, int(play_hz)))
+
+        def _work() -> None:
+            with self._serial_lock:
+                assert self._follower_bus is not None
+                self._follower_bus.set_torque(True)
+                cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
+            keep_grip = cur[5]
+
+            def _apply_g(f: list[int]) -> list[int]:
+                out = list(f)
+                if gripper_mode == "keep":
+                    out[5] = keep_grip
+                return qt.clamp_follower_pose(out, joint_limits=limits)
+
+            entry_goal = _apply_g(seq[0])
+            exit_goal = _apply_g(seq[-1])
+            dist_start = max(abs(a - b) for a, b in zip(cur, entry_goal, strict=False))
+            dist_end = max(abs(a - b) for a, b in zip(cur, exit_goal, strict=False))
+            if not force_bridge and dist_end <= 180 and dist_start >= 450:
+                raise RuntimeError(
+                    f"防撞拦截：从臂已在终点附近（距终点 {dist_end} ticks，距起点 {dist_start} ticks），请改用{'正向' if reverse else '反向'}回放！"
+                )
+
+            if dist_start > 15:
+                bdur = qt.compute_safe_duration(cur, entry_goal, min_s=0.8, max_s=4.5)
+                self._emit_log(f"[1/2] 平滑衔接轨迹起点（跨度 {dist_start} ticks，{bdur:.1f}s）...", "info")
+                cur = self._stream_waypoints(self._follower_bus, cur, entry_goal, bdur, joint_limits=limits, progress_range=(0.0, 0.12))
+                if self._stop_motion_event.is_set():
+                    return
+
+            play_frames = qt.resample_trajectory(seq, src_fps=src_fps, speed=spd, play_hz=hz, joint_limits=limits)
+            self._emit_log(f"[2/2] 以 {hz}Hz 丝滑回放轨迹 `{name}`（{'反向' if reverse else '正向'}，共 {len(play_frames)} 步）...", "info")
+            dt = 1.0 / hz
+            next_t = time.perf_counter()
+            last_sent = list(cur)
+            total = len(play_frames)
+            for idx, frame in enumerate(play_frames, start=1):
+                if self._stop_motion_event.is_set() or self._shutdown_event.is_set():
+                    self._emit_log("回放已中止，从臂保持力矩原地悬停。", "warn")
+                    return
+                wp = _apply_g(frame)
+                with self._serial_lock:
+                    self._follower_bus.write_positions(wp)
+                last_sent = wp
+                with self._lock:
+                    self._snapshot.ts = time.time()
+                    self._snapshot.motion_progress = 0.12 + 0.88 * (idx / total)
+                    self._refresh_kinematics_unlocked(wp)
+                next_t += dt
+                rem = next_t - time.perf_counter()
+                if rem > 0:
+                    time.sleep(rem)
+                elif rem < -dt * 3:
+                    next_t = time.perf_counter()
+
+            if gripper_mode == "open" and not self._stop_motion_event.is_set():
+                og = list(last_sent)
+                og[5] = max(qt.GRIPPER_MIN, min(qt.GRIPPER_MAX, open_grip))
+                last_sent = self._stream_waypoints(self._follower_bus, last_sent, og, 0.55, joint_limits=limits, progress_range=(0.95, 1.0))
+
+            if not self._stop_motion_event.is_set():
+                with self._serial_lock:
+                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, last_sent, settle_timeout_s=0.6)
+                with self._lock:
+                    self._refresh_kinematics_unlocked(settled)
+                self._emit_log(f"✓ 轨迹 `{name}` 回放完成！实测终点 {settled}（最大偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
+
+        self._launch_motion("TRAJ_PLAYBACK", f"{'反向' if reverse else '正向'}回放 {name}", _work)
+        return self.get_snapshot()
+
+    def start_record_trajectory(self, name: str, *, mode: str = "teleop", fps: int = 60) -> dict[str, Any]:
+        clean_name = qt.sanitize_traj_name(name)
+        target_fps = max(10, min(100, int(fps)))
+        limits = self.reload_config_limits()
+        self._stop_record_event.clear()
+        self._last_record_result = {"saved": False, "name": clean_name, "frames": 0, "fps": float(target_fps)}
+
+        def _work() -> None:
+            l_bus = None
+            own_leader = False
+            frames: list[list[int]] = []
+            io_pool = ThreadPoolExecutor(max_workers=1) if mode == "teleop" else None
+            try:
+                if mode in ("teleop", "leader"):
+                    if self._leader_bus is not None:
+                        l_bus = self._leader_bus
+                    else:
+                        l_bus = self._bus_factory(port=self._snapshot.leader_port, baudrate=self._baudrate)
+                        l_bus.connect()
+                        own_leader = True
+                    l_bus.set_torque(False)
+
+                if mode == "teleop":
+                    assert self._follower_bus is not None and l_bus is not None
+                    with self._serial_lock:
+                        self._follower_bus.set_torque(True)
+                        f_cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
+                        l_raw = qt.read_verified_pose(l_bus, warmup_discard=False)
+                    l_start = qt.clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=limits)
+                    adur = qt.compute_safe_duration(f_cur, l_start, min_s=0.7, max_s=3.0)
+                    self._emit_log(f"录制 `{clean_name}`：先平滑对齐起点 ({adur:.1f}s)...", "info")
+                    cur_cmd = self._stream_waypoints(self._follower_bus, f_cur, l_start, adur, joint_limits=limits)
+                elif mode == "follower":
+                    assert self._follower_bus is not None
+                    with self._serial_lock:
+                        self._follower_bus.set_torque(False)
+                        cur_cmd = qt.clamp_follower_pose(qt.read_verified_pose(self._follower_bus, warmup_discard=False), joint_limits=limits)
+                    with self._lock:
+                        self._snapshot.torque_enabled = False
+                else:
+                    assert l_bus is not None
+                    cur_cmd = qt.clamp_follower_pose(map_leader_to_follower(qt.read_verified_pose(l_bus, warmup_discard=False)), joint_limits=limits)
+
+                self._emit_log(f"● 开始以 {target_fps}Hz 录制轨迹 `{clean_name}`（点击「停止录制并保存」结束）", "ok")
+                dt = 1.0 / target_fps
+                t_start = time.perf_counter()
+                next_t = t_start
+
+                while not self._stop_record_event.is_set() and not self._stop_motion_event.is_set() and not self._shutdown_event.is_set():
+                    elapsed = time.perf_counter() - t_start
+                    if elapsed >= 90.0:
+                        break
+                    if mode == "teleop":
+                        assert self._follower_bus is not None and l_bus is not None and io_pool is not None
+                        fut_f = io_pool.submit(self._follower_bus.read_positions, 1)
+                        try:
+                            l_raw = l_bus.read_positions(retries=1)
+                        except (TimeoutError, OSError, ConnectionError):
+                            l_raw = None
+                        try:
+                            f_act = fut_f.result(timeout=0.1)
+                        except (TimeoutError, OSError, ConnectionError):
+                            f_act = None
+                        if l_raw is not None and qt.is_pose_sane(l_raw):
+                            mapped = qt.clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=limits)
+                            cur_cmd = qt.clamp_step_pose(cur_cmd, mapped, joint_limits=limits)
+                            self._follower_bus.write_positions(cur_cmd)
+                            rec = qt.clamp_follower_pose(f_act, joint_limits=limits) if (f_act is not None and qt.is_pose_sane(f_act)) else list(cur_cmd)
+                            frames.append(rec)
+                            with self._lock:
+                                self._snapshot.ts = time.time()
+                                self._snapshot.record_frames = len(frames)
+                                self._snapshot.record_fps = len(frames) / max(0.05, elapsed)
+                                self._refresh_kinematics_unlocked(rec)
+                    elif mode == "follower":
+                        assert self._follower_bus is not None
+                        try:
+                            pos = self._follower_bus.read_positions(retries=1)
+                        except (TimeoutError, OSError, ConnectionError):
+                            pos = None
+                        if pos is not None and qt.is_pose_sane(pos):
+                            cur_cmd = qt.clamp_follower_pose(pos, joint_limits=limits)
+                            frames.append(list(cur_cmd))
+                            with self._lock:
+                                self._snapshot.ts = time.time()
+                                self._snapshot.record_frames = len(frames)
+                                self._snapshot.record_fps = len(frames) / max(0.05, elapsed)
+                                self._refresh_kinematics_unlocked(cur_cmd)
+                    else:
+                        assert l_bus is not None
+                        try:
+                            l_raw = l_bus.read_positions(retries=1)
+                        except (TimeoutError, OSError, ConnectionError):
+                            l_raw = None
+                        if l_raw is not None and qt.is_pose_sane(l_raw):
+                            cur_cmd = qt.clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=limits)
+                            frames.append(list(cur_cmd))
+                            with self._lock:
+                                self._snapshot.ts = time.time()
+                                self._snapshot.record_frames = len(frames)
+                                self._snapshot.record_fps = len(frames) / max(0.05, elapsed)
+                                self._refresh_kinematics_unlocked(cur_cmd)
+
+                    next_t += dt
+                    rem = next_t - time.perf_counter()
+                    if rem > 0:
+                        time.sleep(rem)
+                    elif rem < -dt * 2:
+                        next_t = time.perf_counter()
+
+                total_t = max(0.05, time.perf_counter() - t_start)
+                if len(frames) >= 2:
+                    m_fps = len(frames) / total_t
+                    saved_fps = round(m_fps, 1) if (total_t >= 0.4 and 5.0 <= m_fps <= target_fps * 1.15) else float(target_fps)
+                    trimmed = qt.trim_idle_ends(frames)
+                    out = qt.save_trajectory(clean_name, trimmed, fps=saved_fps, mode=mode, traj_dir=self.traj_dir)
+                    cfg = qt.load_sorting_config(self.config_path)
+                    if clean_name in cfg.get("poses", {}):
+                        cfg["poses"][clean_name] = list(trimmed[-1])
+                        qt.save_sorting_config(cfg, self.config_path)
+                    self._last_record_result = {
+                        "saved": True,
+                        "name": clean_name,
+                        "frames": len(trimmed),
+                        "fps": saved_fps,
+                    }
+                    self._emit_log(f"✓ 轨迹 `{clean_name}` 已保存（{len(trimmed)} 帧 @ 实测 {saved_fps:.1f}Hz -> {out.name}）", "ok")
+                else:
+                    self._last_record_result = {"saved": False, "name": clean_name, "frames": len(frames), "fps": float(target_fps)}
+                    self._emit_log("录制帧数不足 2 帧，未保存轨迹。", "warn")
+            finally:
+                if io_pool is not None:
+                    io_pool.shutdown(wait=False)
+                if mode == "follower" and self._follower_bus is not None:
+                    with self._serial_lock:
+                        try:
+                            self._follower_bus.set_torque(True)
+                        except Exception:
+                            pass
+                    with self._lock:
+                        self._snapshot.torque_enabled = True
+                if own_leader and l_bus is not None:
+                    try:
+                        l_bus.disconnect()
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._snapshot.record_frames = 0
+                    self._snapshot.record_fps = 0.0
+
+        self._launch_motion("TELEOP_RECORD", f"录制轨迹 {clean_name} ({mode}@{target_fps}Hz)", _work)
+        return self.get_snapshot()
+
+    def stop_record_trajectory(self) -> dict[str, Any]:
+        self._stop_record_event.set()
+        self._emit_log("已发出停止录制信号，正在裁剪并保存轨迹...", "info")
+        th = self._motion_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=3.0)
+        return dict(self._last_record_result)
+
+    def switch_sync_mode(self, mode: str) -> dict[str, Any]:
+        """Switch between PC mode ('off') and wireless ESP-NOW sync ('espnow') cleanly."""
+        if mode not in ("off", "espnow"):
+            raise ValueError("mode must be 'off' or 'espnow'")
+        f_port = self._snapshot.follower_port
+        l_port = self._snapshot.leader_port
+        self.acquire_for_external_job(f"切换模式 -> {'ESP-NOW 无线同步' if mode == 'espnow' else 'PC 控制模式'}")
+
+        def _work() -> None:
+            try:
+                args = qt.build_parser().parse_args(
+                    [
+                        "--config",
+                        str(self.config_path),
+                        "sync-mode",
+                        "--mode",
+                        mode,
+                        "--port",
+                        f_port,
+                        "--leader-port",
+                        l_port,
+                    ]
+                )
+                rc = qt.cmd_sync_mode(args)
+                if rc == 0:
+                    new_mode = "espnow" if mode == "espnow" else "pc"
+                    with self._lock:
+                        self._snapshot.sync_mode = new_mode
+                    self._emit_log(
+                        f"✓ 已切换为 {'📡 ESP-NOW 无线主从同步模式' if new_mode == 'espnow' else '💻 PC 独立控制模式（无线同步已关）'}。",
+                        "ok",
+                    )
+                else:
+                    self._emit_log(f"切换模式返回退出码 {rc}。", "warn")
+            except Exception as exc:
+                self._emit_log(f"切换模式异常: {exc}", "err")
+            finally:
+                # 若切回 PC 模式则自动重连恢复 40Hz 监控；若切为 ESP-NOW 模式保持非桥接常规态，不抢回桥接
+                if mode == "off":
+                    self.release_from_external_job(auto_reconnect=True)
+                else:
+                    self.release_from_external_job(auto_reconnect=False)
+
+        threading.Thread(target=_work, name="nexarm-sync-switch", daemon=True).start()
+        return self.get_snapshot()
