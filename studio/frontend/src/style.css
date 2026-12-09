@@ -1,0 +1,71 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #app {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background-color: #0b111b;
+    color: #e2e8f0;
+    font-family: 'Inter', 'Segoe UI', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+    user-select: none;
+  }
+}
+
+/* Industrial sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0e1624;
+}
+::-webkit-scrollbar-thumb {
+  background: #273750;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3b5276;
+}
+
+/* Custom precision industrial range input */
+input[type='range'].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: #1e2c42;
+  outline: none;
+}
+input[type='range'].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #38bdf8;
+  border: 2px solid #0b111b;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.6);
+  cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+input[type='range'].studio-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.16);
+  background: #7dd3fc;
+}
+
+.panel-card {
+  @apply bg-studio-panel/95 border border-studio-border rounded-lg;
+}
+
+.hud-pill {
+  @apply bg-[#0b111b]/85 backdrop-blur-md border border-slate-700/70 rounded-md shadow-lg;
+}
+
+.btn-industrial {
+  @apply inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-all duration-150 disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98];
+}
