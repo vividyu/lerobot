@@ -1,0 +1,121 @@
+{
+  "backend_url": "http://127.0.0.1:8000",
+  "open_gripper": 1550,
+  "joint_limits": [
+    [
+      0,
+      4095
+    ],
+    [
+      500,
+      3120
+    ],
+    [
+      800,
+      3500
+    ],
+    [
+      500,
+      3600
+    ],
+    [
+      0,
+      4095
+    ],
+    [
+      1195,
+      2833
+    ]
+  ],
+  "poses": {
+    "home": [
+      1018,
+      3120,
+      1002,
+      1991,
+      2071,
+      2727
+    ],
+    "lightbox": [
+      1086,
+      1674,
+      1865,
+      1962,
+      2022,
+      2727
+    ],
+    "inspect": null,
+    "transfer": null
+  },
+  "bins": {
+    "DongLingYu": {
+      "number": "01",
+      "label": "东陵玉",
+      "keywords": [
+        "东陵玉",
+        "donglingyu",
+        "aventurine"
+      ],
+      "drop_pose": null
+    },
+    "HetianYu": {
+      "number": "02",
+      "label": "和田玉",
+      "keywords": [
+        "和田玉",
+        "hetianyu",
+        "nephrite",
+        "white jade"
+      ],
+      "drop_pose": null
+    },
+    "Jade": {
+      "number": "03",
+      "label": "翡翠",
+      "keywords": [
+        "翡翠",
+        "jade",
+        "jadeite"
+      ],
+      "drop_pose": null
+    },
+    "Carnelian": {
+      "number": "04",
+      "label": "红玉髓",
+      "keywords": [
+        "红玉髓",
+        "carnelian",
+        "red agate"
+      ],
+      "drop_pose": null
+    },
+    "JinSiYu": {
+      "number": "05",
+      "label": "金丝玉",
+      "keywords": [
+        "金丝玉",
+        "jinsiyu",
+        "golden silk"
+      ],
+      "drop_pose": null
+    },
+    "review": {
+      "number": "06",
+      "label": "待人工判读",
+      "keywords": [
+        "review",
+        "待人工判读",
+        "unknown"
+      ],
+      "drop_pose": null
+    }
+  },
+  "confidence_threshold": 0.5,
+  "classify_camera": "wrist",
+  "classify_mode": "after",
+  "classify_roi": null,
+  "pick_seconds": 8.0,
+  "max_relative_target": 200.0,
+  "report_sorting": true,
+  "sync_mode": "pc"
+}
