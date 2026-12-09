@@ -1,0 +1,1803 @@
+#!/usr/bin/env python3
+"""NexArm 快速测试、点位移动与完整轨迹录制/回放工具（对应 `nexarm.py` [T] 快捷菜单）。
+
+提供零额外视觉依赖、启动即用的安全真机测试与轨迹控制子命令：
+    test-leader       小幅度测试主臂（临时上力矩 -> 腕/底座/夹爪微动复位 -> 自动卸力矩）
+    test-follower     小幅度测试从臂（夹爪/腕/底座微动复位，全程保持力矩防下坠）
+    move-pose         平滑移动从臂到指定单点（自动限速 + 到位稳态校验）
+    record-traj       录制 30Hz 完整运动轨迹（支持主从联动实时录制 / 手扶从臂拖动录制）
+    play-traj         按录制轨迹平滑回放（支持正向进入 / 反向原路退回 / 调速 / 夹爪保持）
+    list-traj         列出本地已保存的完整轨迹
+    teach-quick-pose  快速标定单个或常用点位并写入 examples/nexarm/sorting_bins.json
+    gripper           单独平滑控制从臂夹爪开合 / 指定位置
+    read-joints       纯只读查看主/从臂当前 6 轴关节位置与映射对照（不动臂）
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+import serial
+
+from lerobot.motors.nexarm.nexarm import (
+    CMD_LEROBOT_MODE,
+    JOINT_COUNT,
+    JOINT_NAMES,
+    POSITION_MAX,
+    POSITION_MIN,
+    SYSTEM_ID,
+    NexArmMotorsBus,
+    build_frame,
+    map_leader_to_follower,
+)
+
+CMD_ESPNOW_SYNC_CTRL = 33
+CMD_SET_MOVE_ACC = 56
+CMD_SYNC_TEACH_ENTER = 128
+CMD_SYNC_TEACH_EXIT = 129
+
+if os.name == "nt":
+    import msvcrt
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_SORTING_CONFIG = SCRIPT_DIR / "sorting_bins.json"
+DEFAULT_TRAJ_DIR = SCRIPT_DIR / "trajectories"
+DEFAULT_TELEOP_YAML = SCRIPT_DIR / "teleoperate.yaml"
+DEFAULT_INFERENCE_YAML = SCRIPT_DIR / "inference.yaml"
+
+GRIPPER_MIN = 1195
+GRIPPER_MAX = 2833
+DEFAULT_OPEN_GRIPPER = 1550
+DEFAULT_CLOSE_GRIPPER = 2600
+
+# 从臂 6 轴软限位（防止主臂无物理下限导致的超限映射值把从臂强压进桌面/硬限位卡死）
+# 实测从臂 ID2 休息硬限位约 3141，默认上限设 3120 保留 ~20 ticks 安全缓冲
+DEFAULT_FOLLOWER_JOINT_LIMITS: tuple[tuple[int, int], ...] = (
+    (0, 4095),
+    (500, 3120),
+    (800, 3500),
+    (500, 3600),
+    (0, 4095),
+    (GRIPPER_MIN, GRIPPER_MAX),
+)
+
+# 单点插值默认安全角速度上限（ticks/s），避免重负载大臂跨度过大时丢步或跟不上
+SAFE_TICKS_PER_SEC = 350.0
+DEFAULT_RECORD_FPS = 60
+DEFAULT_PLAY_HZ = 100
+DEFAULT_SMOOTH_HZ = 60
+TELEOP_MAX_STEP_TICKS = 220
+
+POSE_LABELS: dict[str, str] = {
+    "lightbox": "灯箱位 (lightbox)",
+    "home": "待命位 (home)",
+    "inspect": "识别悬停位 (inspect)",
+    "transfer": "安全中转位 (transfer)",
+}
+
+
+# ============================================================================
+# 配置、轨迹读写与安全运动纯函数
+# ============================================================================
+
+
+def load_sorting_config(path: Path = DEFAULT_SORTING_CONFIG) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "backend_url": "http://127.0.0.1:8000",
+        "open_gripper": DEFAULT_OPEN_GRIPPER,
+        "joint_limits": [list(pair) for pair in DEFAULT_FOLLOWER_JOINT_LIMITS],
+        "poses": {"home": None, "lightbox": None, "inspect": None, "transfer": None},
+        "bins": {},
+    }
+    if not path.is_file():
+        return base
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        merged = {**base, **raw}
+        poses = {**base["poses"]}
+        if isinstance(raw.get("poses"), dict):
+            poses.update(raw["poses"])
+        merged["poses"] = poses
+        if not (isinstance(raw.get("joint_limits"), list) and len(raw["joint_limits"]) == JOINT_COUNT):
+            merged["joint_limits"] = [list(pair) for pair in DEFAULT_FOLLOWER_JOINT_LIMITS]
+        return merged
+    return base
+
+
+def get_joint_limits(cfg: dict[str, Any] | None = None) -> list[tuple[int, int]]:
+    raw = (cfg or {}).get("joint_limits")
+    if isinstance(raw, list) and len(raw) == JOINT_COUNT:
+        limits: list[tuple[int, int]] = []
+        for idx, pair in enumerate(raw):
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                lo = max(POSITION_MIN, min(POSITION_MAX, int(pair[0])))
+                hi = max(lo, min(POSITION_MAX, int(pair[1])))
+                limits.append((lo, hi))
+            else:
+                limits.append(DEFAULT_FOLLOWER_JOINT_LIMITS[idx])
+        return limits
+    return list(DEFAULT_FOLLOWER_JOINT_LIMITS)
+
+
+def describe_limit_clamps(raw_pose: list[int], clamped_pose: list[int]) -> list[str]:
+    notes: list[str] = []
+    for idx, (r, c) in enumerate(zip(raw_pose, clamped_pose, strict=False)):
+        if r != c:
+            notes.append(f"ID{idx + 1} {JOINT_NAMES[idx]}: {r} -> {c}")
+    return notes
+
+
+def save_sorting_config(cfg: dict[str, Any], path: Path = DEFAULT_SORTING_CONFIG) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def sanitize_traj_name(name: str) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", (name or "").strip()).strip("_")
+    if not cleaned:
+        raise ValueError("轨迹名称不能为空")
+    return cleaned
+
+
+def trajectory_path(name: str, traj_dir: Path = DEFAULT_TRAJ_DIR) -> Path:
+    return traj_dir / f"{sanitize_traj_name(name)}.json"
+
+
+def save_trajectory(
+    name: str,
+    frames: list[list[int]],
+    *,
+    fps: float = DEFAULT_RECORD_FPS,
+    mode: str = "teleop",
+    traj_dir: Path = DEFAULT_TRAJ_DIR,
+) -> Path:
+    if not frames:
+        raise ValueError("轨迹帧列表为空，无法保存")
+    clean_frames = [clamp_follower_pose(f) for f in frames]
+    fps_val = round(max(1.0, float(fps)), 2)
+    path = trajectory_path(name, traj_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "name": sanitize_traj_name(name),
+        "mode": mode,
+        "fps": fps_val,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "frame_count": len(clean_frames),
+        "duration_s": round(len(clean_frames) / fps_val, 2),
+        "start_pose": clean_frames[0],
+        "end_pose": clean_frames[-1],
+        "frames": clean_frames,
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def resample_trajectory(
+    frames: list[list[int]],
+    *,
+    src_fps: float,
+    speed: float = 1.0,
+    play_hz: int = DEFAULT_PLAY_HZ,
+    joint_limits: list[tuple[int, int]] | None = None,
+) -> list[list[int]]:
+    """Upsample/resample recorded trajectory to `play_hz` Hz via linear interpolation for silky playback."""
+    if len(frames) <= 1:
+        return [clamp_follower_pose(f, joint_limits=joint_limits) for f in frames]
+    eff_fps = max(1.0, float(src_fps)) * max(0.1, float(speed))
+    target_hz = max(10, int(play_hz))
+    duration_s = (len(frames) - 1) / eff_fps
+    out_steps = max(len(frames) - 1, int(round(duration_s * target_hz)))
+    if out_steps <= 0:
+        return [clamp_follower_pose(frames[-1], joint_limits=joint_limits)]
+
+    resampled: list[list[int]] = []
+    n_last = len(frames) - 1
+    for k in range(out_steps + 1):
+        u = (k / out_steps) * n_last
+        i0 = int(u)
+        i1 = min(n_last, i0 + 1)
+        frac = u - i0
+        interp = [
+            float(frames[i0][j]) + (float(frames[i1][j]) - float(frames[i0][j])) * frac
+            for j in range(JOINT_COUNT)
+        ]
+        resampled.append(clamp_follower_pose(interp, joint_limits=joint_limits))
+    return resampled
+
+
+def load_trajectory(name: str, traj_dir: Path = DEFAULT_TRAJ_DIR) -> dict[str, Any]:
+    path = trajectory_path(name, traj_dir)
+    if not path.is_file():
+        raise FileNotFoundError(f"未找到轨迹文件: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("frames"), list) or not raw["frames"]:
+        raise ValueError(f"轨迹文件格式无效或无帧数据: {path}")
+    raw["frames"] = [clamp_follower_pose(f) for f in raw["frames"]]
+    raw.setdefault("fps", DEFAULT_RECORD_FPS)
+    raw.setdefault("name", sanitize_traj_name(name))
+    raw.setdefault("frame_count", len(raw["frames"]))
+    raw.setdefault("duration_s", round(len(raw["frames"]) / max(1.0, float(raw["fps"])), 2))
+    raw.setdefault("start_pose", raw["frames"][0])
+    raw.setdefault("end_pose", raw["frames"][-1])
+    return raw
+
+
+def list_trajectories(traj_dir: Path = DEFAULT_TRAJ_DIR) -> list[dict[str, Any]]:
+    if not traj_dir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for p in sorted(traj_dir.glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("frames"), list) and data["frames"]:
+                fps_v = max(1.0, float(data.get("fps", DEFAULT_RECORD_FPS)))
+                items.append(
+                    {
+                        "name": data.get("name", p.stem),
+                        "path": p,
+                        "mode": data.get("mode", "unknown"),
+                        "fps": fps_v,
+                        "frame_count": len(data["frames"]),
+                        "duration_s": round(len(data["frames"]) / fps_v, 2),
+                        "created_at": data.get("created_at", ""),
+                        "start_pose": data["frames"][0],
+                        "end_pose": data["frames"][-1],
+                    }
+                )
+        except Exception:
+            continue
+    return items
+
+
+def trim_idle_ends(frames: list[list[int]], threshold: int = 4, keep_margin: int = 3) -> list[list[int]]:
+    """Trim long motionless pauses at the very beginning/end while keeping motion intact."""
+    if len(frames) <= keep_margin * 2 + 2:
+        return [list(f) for f in frames]
+
+    def _max_diff(a: list[int], b: list[int]) -> int:
+        return max(abs(x - y) for x, y in zip(a, b, strict=False))
+
+    start_idx = 0
+    for i in range(1, len(frames)):
+        if _max_diff(frames[i], frames[0]) > threshold:
+            start_idx = max(0, i - keep_margin)
+            break
+    else:
+        return [list(frames[0]), list(frames[-1])]
+
+    end_idx = len(frames) - 1
+    for i in range(len(frames) - 2, start_idx, -1):
+        if _max_diff(frames[i], frames[-1]) > threshold:
+            end_idx = min(len(frames) - 1, i + keep_margin)
+            break
+
+    return [list(f) for f in frames[start_idx : end_idx + 1]]
+
+
+def resolve_ports_from_yaml(
+    teleop_yaml: Path = DEFAULT_TELEOP_YAML,
+    inference_yaml: Path = DEFAULT_INFERENCE_YAML,
+) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "follower_port": "COM4",
+        "leader_port": "COM6",
+        "baudrate": 1_000_000,
+    }
+    for path in (inference_yaml, teleop_yaml):
+        if not path.is_file():
+            continue
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        robot = data.get("robot") or {}
+        teleop = data.get("teleop") or {}
+        if robot.get("port"):
+            info["follower_port"] = str(robot["port"])
+        if robot.get("baudrate"):
+            info["baudrate"] = int(robot["baudrate"])
+        if teleop.get("port"):
+            info["leader_port"] = str(teleop["port"])
+    return info
+
+
+def clamp_raw_pose(pose: list[int | float]) -> list[int]:
+    """Clamp 6 joint values to raw [0, 4095] (safe for Leader arm)."""
+    if len(pose) != JOINT_COUNT:
+        raise ValueError(f"Expected {JOINT_COUNT} joint values, got {len(pose)}")
+    return [max(POSITION_MIN, min(POSITION_MAX, int(round(v)))) for v in pose]
+
+
+def clamp_follower_pose(
+    pose: list[int | float],
+    joint_limits: list[tuple[int, int]] | None = None,
+) -> list[int]:
+    """Clamp 6 follower joint values with gripper [1195, 2833] and optional soft joint limits."""
+    out = clamp_raw_pose(pose)
+    if joint_limits is not None and len(joint_limits) == JOINT_COUNT:
+        for idx, (lo, hi) in enumerate(joint_limits):
+            out[idx] = max(lo, min(hi, out[idx]))
+    out[5] = max(GRIPPER_MIN, min(GRIPPER_MAX, out[5]))
+    return out
+
+
+def clamp_step_pose(
+    prev: list[int],
+    target: list[int],
+    max_step: int = TELEOP_MAX_STEP_TICKS,
+    joint_limits: list[tuple[int, int]] | None = None,
+) -> list[int]:
+    """Limit per-frame jump relative to previous pose to reject serial glitches."""
+    out: list[int] = []
+    for a, b in zip(prev, target, strict=False):
+        delta = b - a
+        if delta > max_step:
+            out.append(a + max_step)
+        elif delta < -max_step:
+            out.append(a - max_step)
+        else:
+            out.append(b)
+    return clamp_follower_pose(out, joint_limits=joint_limits)
+
+
+def is_pose_sane(pose: list[int]) -> bool:
+    """Reject transient post-torque glitch frames containing extreme 0/4095 spikes."""
+    if len(pose) != JOINT_COUNT:
+        return False
+    return not any(v >= 4090 or v <= 5 for v in pose)
+
+
+def compute_safe_duration(
+    start: list[int | float],
+    target: list[int | float],
+    *,
+    requested_s: float | None = None,
+    max_ticks_per_sec: float = SAFE_TICKS_PER_SEC,
+    min_s: float = 0.8,
+    max_s: float = 5.0,
+) -> float:
+    """Compute a safe interpolation duration proportional to the largest joint delta."""
+    max_delta = max(abs(float(a) - float(b)) for a, b in zip(start, target, strict=False))
+    auto_s = max(min_s, min(max_s, max_delta / max(50.0, max_ticks_per_sec)))
+    if requested_s is not None and requested_s > 0:
+        return max(0.3, float(requested_s))
+    return round(auto_s, 2)
+
+
+def read_verified_pose(
+    bus: NexArmMotorsBus,
+    *,
+    warmup_discard: bool = True,
+    retries: int = 3,
+    retry_delay_s: float = 0.08,
+) -> list[int]:
+    """Read current 6-axis pose after discarding 1 warmup frame and checking for extreme spikes."""
+    if warmup_discard:
+        _ = bus.read_positions()
+        time.sleep(0.05)
+
+    last_pos: list[int] = []
+    for attempt in range(max(1, retries)):
+        pos = [int(v) for v in bus.read_positions()]
+        last_pos = pos
+        if is_pose_sane(pos):
+            return pos
+        if attempt + 1 < retries:
+            time.sleep(retry_delay_s)
+
+    raise RuntimeError(
+        f"关节回读异常（检测到极值毛刺 {last_pos}），为防止机械臂猛甩已中止本次运动，请检查供电与串口连接。"
+    )
+
+
+def wait_and_read_settled_pose(
+    bus: NexArmMotorsBus,
+    goal: list[int],
+    *,
+    settle_timeout_s: float = 0.7,
+    tolerance_ticks: int = 35,
+) -> tuple[list[int], list[int]]:
+    """Re-assert goal briefly and wait for heavy joints (e.g. HX-65HM) to settle."""
+    bus.write_positions(goal)
+    deadline = time.perf_counter() + max(0.1, settle_timeout_s)
+    last_pos = read_verified_pose(bus, warmup_discard=False)
+    while time.perf_counter() < deadline:
+        diffs = [last_pos[i] - goal[i] for i in range(JOINT_COUNT)]
+        if max(abs(d) for d in diffs) <= tolerance_ticks:
+            return last_pos, diffs
+        time.sleep(0.08)
+        last_pos = read_verified_pose(bus, warmup_discard=False)
+    diffs = [last_pos[i] - goal[i] for i in range(JOINT_COUNT)]
+    return last_pos, diffs
+
+
+def interpolate_poses(
+    start: list[int | float],
+    target: list[int | float],
+    steps: int,
+    *,
+    is_follower: bool = True,
+    joint_limits: list[tuple[int, int]] | None = None,
+) -> list[list[int]]:
+    """Generate smooth cosine ease-in-out trajectory waypoints."""
+    count = max(1, int(steps))
+    waypoints: list[list[int]] = []
+    for i in range(1, count + 1):
+        alpha = 0.5 - 0.5 * math.cos(math.pi * i / count)
+        raw = [float(start[j]) + (float(target[j]) - float(start[j])) * alpha for j in range(JOINT_COUNT)]
+        if is_follower:
+            waypoints.append(clamp_follower_pose(raw, joint_limits=joint_limits))
+        else:
+            waypoints.append(clamp_raw_pose(raw))
+    return waypoints
+
+
+def move_smooth(
+    bus: NexArmMotorsBus,
+    start: list[int | float],
+    target: list[int | float],
+    duration_s: float = 1.0,
+    hz: int = DEFAULT_SMOOTH_HZ,
+    *,
+    is_follower: bool = True,
+    joint_limits: list[tuple[int, int]] | None = None,
+) -> list[int]:
+    """Stream cosine-interpolated waypoints to the motor bus at `hz` Hz."""
+    steps = max(1, int(round(max(0.05, duration_s) * hz)))
+    waypoints = interpolate_poses(start, target, steps, is_follower=is_follower, joint_limits=joint_limits)
+    dt = max(0.05, duration_s) / steps
+    for wp in waypoints:
+        t0 = time.perf_counter()
+        bus.write_positions(wp)
+        rem = dt - (time.perf_counter() - t0)
+        if rem > 0:
+            time.sleep(rem)
+    return waypoints[-1]
+
+
+def _confirm_motion(message: str, skip: bool) -> bool:
+    if skip:
+        return True
+    ans = input(f"\n{message} [y/N]: ").strip().lower()
+    if ans not in ("y", "yes"):
+        print("已取消动作。")
+        return False
+    return True
+
+
+def _drain_console_keys() -> None:
+    if os.name == "nt" and sys.stdin.isatty():
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+
+
+def _check_stop_key_pressed() -> bool:
+    if os.name == "nt" and sys.stdin.isatty() and msvcrt.kbhit():
+        ch = msvcrt.getwch()
+        if ch in ("\r", "\n", " ", "q", "Q", "\x1b"):
+            return True
+    return False
+
+
+def build_lifted_test_pose(
+    start: list[int],
+    *,
+    is_follower: bool,
+    lift_ticks: int = 260,
+    elbow_ticks: int = 120,
+) -> list[int]:
+    """Compute a gently lifted pose clear of the desk/base before rotating wrist or panning."""
+    lifted = list(start)
+    lift = max(60, min(420, int(lift_ticks)))
+    elbow = max(0, min(260, int(elbow_ticks)))
+    if is_follower:
+        # 从臂 ID2 数值减小 = 抬臂（休息位 ~3140，抬起向 ~1700 方向）
+        actual_lift = lift if start[1] > 2400 else min(100, lift)
+        lifted[1] = max(600, start[1] - actual_lift)
+        if start[2] < 1600:
+            lifted[2] = min(3200, start[2] + elbow)
+        return clamp_follower_pose(lifted)
+    # 主臂 ID2 未镜像，数值增大 = 抬臂（趴桌位 ~740~920，抬起向 ~2400 方向）
+    actual_lift = lift if start[1] < 1700 else min(100, lift)
+    lifted[1] = min(3400, start[1] + actual_lift)
+    if start[2] < 1600:
+        lifted[2] = min(3200, start[2] + elbow)
+    return clamp_raw_pose(lifted)
+
+
+# ============================================================================
+# 子命令 1：小幅度测试主臂（先微抬臂离桌 -> 腕/底座/夹爪微动 -> 缓落原位 -> 卸力矩）
+# ============================================================================
+
+
+def cmd_test_leader(args: argparse.Namespace) -> int:
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["leader_port"]
+    amp = max(40, min(320, int(args.amplitude)))
+    lift_ticks = max(80, min(400, int(getattr(args, "lift", 260))))
+    grip_delta = min(80, max(35, amp // 2))
+
+    print("═" * 70)
+    print(f"  [T-1] 小幅度测试主臂 (Leader / 示教臂)  |  串口: {port}")
+    print("═" * 70)
+    print(f"  动作计划 : 先微抬臂离桌 (+{lift_ticks}) -> 手腕旋转 ±{amp} -> 底座微摆 ±{amp} -> 夹爪微动 ±{grip_delta} -> 缓落原位")
+    print("  安全机制 : 先抬臂脱离折叠死角防卡转；结束后无论正常或中断【自动释放主臂力矩】。")
+
+    if not _confirm_motion("请放开主臂双手并确认周围无障碍，是否开始小幅测试主臂？", args.yes):
+        return 0
+
+    bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+    bus.connect()
+    torque_enabled = False
+    try:
+        pre_pos = read_verified_pose(bus, warmup_discard=False)
+        print(f"\n  上力矩前位置 : {pre_pos}")
+
+        bus.set_torque(True)
+        torque_enabled = True
+        start = read_verified_pose(bus, warmup_discard=True)
+        print(f"  上力矩后位置 : {start}")
+
+        drift = max(abs(a - b) for a, b in zip(pre_pos, start, strict=False))
+        if drift > 300:
+            raise RuntimeError(f"上力矩前后位置漂移过大 ({drift} ticks)，已安全中止并释放力矩。")
+
+        cur = list(start)
+        lifted = build_lifted_test_pose(start, is_follower=False, lift_ticks=lift_ticks)
+
+        print(f"\n  [1/4] 微微抬臂离桌 (ID2: {start[1]} -> {lifted[1]}, ID3: {start[2]} -> {lifted[2]})...")
+        cur = move_smooth(bus, cur, lifted, duration_s=0.9, is_follower=False)
+
+        print(f"  [2/4] 悬空手腕旋转 wrist_roll (±{amp} ticks)...")
+        w_plus = list(lifted)
+        w_plus[4] = lifted[4] + amp
+        w_minus = list(lifted)
+        w_minus[4] = lifted[4] - amp
+        cur = move_smooth(bus, cur, w_plus, duration_s=0.65, is_follower=False)
+        cur = move_smooth(bus, cur, w_minus, duration_s=1.0, is_follower=False)
+        cur = move_smooth(bus, cur, lifted, duration_s=0.65, is_follower=False)
+
+        print(f"  [3/4] 悬空底座微摆 shoulder_pan (±{amp} ticks)...")
+        p_plus = list(lifted)
+        p_plus[0] = lifted[0] + amp
+        p_minus = list(lifted)
+        p_minus[0] = lifted[0] - amp
+        cur = move_smooth(bus, cur, p_plus, duration_s=0.7, is_follower=False)
+        cur = move_smooth(bus, cur, p_minus, duration_s=1.1, is_follower=False)
+        cur = move_smooth(bus, cur, lifted, duration_s=0.7, is_follower=False)
+
+        g_target = list(lifted)
+        g_step = -grip_delta if lifted[5] > 1850 else grip_delta
+        g_target[5] = lifted[5] + g_step
+        print(f"  [4/4] 夹爪拨片微动 gripper ({g_step:+d} ticks) 并缓落原位...")
+        cur = move_smooth(bus, cur, g_target, duration_s=0.55, is_follower=False)
+        cur = move_smooth(bus, cur, lifted, duration_s=0.55, is_follower=False)
+        cur = move_smooth(bus, cur, start, duration_s=0.95, is_follower=False)
+
+        time.sleep(0.1)
+        end_pos = read_verified_pose(bus, warmup_discard=False)
+        max_err = max(abs(a - b) for a, b in zip(start, end_pos, strict=False))
+        print(f"\n  ✓ 主臂测试完成！回归位置: {end_pos}（最大回位偏差 {max_err} ticks）")
+        return 0
+    finally:
+        if torque_enabled:
+            released = False
+            for _ in range(3):
+                try:
+                    bus.set_torque(False)
+                    released = True
+                    break
+                except Exception:
+                    time.sleep(0.08)
+            if released:
+                print("  ✓ 已释放主臂力矩（恢复自由拖动示教状态）。")
+            else:
+                print("  [警告] 释放主臂力矩通信异常，请检查主臂串口连接或重新上电！")
+        bus.disconnect()
+
+
+# ============================================================================
+# 子命令 2：小幅度测试从臂（先微抬臂离桌 -> 夹爪/腕/底座微动 -> 缓落原位，保持力矩）
+# ============================================================================
+
+
+def cmd_test_follower(args: argparse.Namespace) -> int:
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+    amp = max(40, min(400, int(args.amplitude)))
+    lift_ticks = max(80, min(420, int(getattr(args, "lift", 260))))
+
+    print("═" * 70)
+    print(f"  [T-2] 小幅度测试从臂 (Follower / 操作臂)  |  串口: {port}")
+    print("═" * 70)
+    print(f"  动作计划 : 先微抬臂离桌 (-{lift_ticks}) -> 夹爪微开合 -> 手腕旋转 ±{amp} -> 底座微摆 ±{amp} -> 缓落原位")
+    print("  安全机制 : 先抬臂脱离折叠死角防腕部卡死；测试结束后【保持从臂力矩】防止下坠。")
+
+    if not _confirm_motion("请确认从臂 12V 电源已接通且工作区无障碍，是否开始小幅测试从臂？", args.yes):
+        return 0
+
+    bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+    bus.connect()
+    try:
+        bus.enter_lerobot_mode()
+        bus.set_torque(True)
+        start = read_verified_pose(bus, warmup_discard=True)
+        print(f"\n  当前初始位置 : {start}")
+        cur = list(start)
+        lifted = build_lifted_test_pose(start, is_follower=True, lift_ticks=lift_ticks)
+
+        print(f"\n  [1/4] 微微抬臂离桌 (ID2: {start[1]} -> {lifted[1]}, ID3: {start[2]} -> {lifted[2]})...")
+        cur = move_smooth(bus, cur, lifted, duration_s=0.95, is_follower=True)
+
+        g_target = list(lifted)
+        if lifted[5] > 2050:
+            g_target[5] = max(1500, lifted[5] - 450)
+            g_label = f"微张开 -> {g_target[5]}"
+        else:
+            g_target[5] = min(2550, lifted[5] + 450)
+            g_label = f"微合拢 -> {g_target[5]}"
+        print(f"  [2/4] 悬空夹爪动作 gripper ({g_label} -> 回归 {lifted[5]})...")
+        cur = move_smooth(bus, cur, g_target, duration_s=0.65, is_follower=True)
+        time.sleep(0.15)
+        cur = move_smooth(bus, cur, lifted, duration_s=0.65, is_follower=True)
+
+        print(f"  [3/4] 悬空手腕旋转 wrist_roll (±{amp} ticks)...")
+        w_plus = list(lifted)
+        w_plus[4] = lifted[4] + amp
+        w_minus = list(lifted)
+        w_minus[4] = lifted[4] - amp
+        cur = move_smooth(bus, cur, w_plus, duration_s=0.7, is_follower=True)
+        cur = move_smooth(bus, cur, w_minus, duration_s=1.1, is_follower=True)
+        cur = move_smooth(bus, cur, lifted, duration_s=0.7, is_follower=True)
+
+        print(f"  [4/4] 悬空底座微摆 shoulder_pan (±{amp} ticks) 并缓落原位...")
+        p_plus = list(lifted)
+        p_plus[0] = lifted[0] + amp
+        p_minus = list(lifted)
+        p_minus[0] = lifted[0] - amp
+        cur = move_smooth(bus, cur, p_plus, duration_s=0.75, is_follower=True)
+        cur = move_smooth(bus, cur, p_minus, duration_s=1.2, is_follower=True)
+        cur = move_smooth(bus, cur, lifted, duration_s=0.75, is_follower=True)
+        cur = move_smooth(bus, cur, start, duration_s=1.0, is_follower=True)
+
+        end_pos, diffs = wait_and_read_settled_pose(bus, start, settle_timeout_s=0.5)
+        max_err = max(abs(d) for d in diffs)
+        print(f"\n  ✓ 从臂测试完成！最终位置: {end_pos}（最大回位偏差 {max_err} ticks，力矩已保持）")
+        return 0
+    finally:
+        # 不发 exit_lerobot_mode (CMD 68=0)，避免触发从臂固件重启或向 AT32 透传未知命令
+        bus.disconnect()
+
+
+# ============================================================================
+# 子命令 3：移动从臂到命名单点（自动限速 + 到位稳态校验）
+# ============================================================================
+
+
+def cmd_move_pose(args: argparse.Namespace) -> int:
+    cfg = load_sorting_config(args.config)
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+    pose_name = args.pose
+    poses = cfg.get("poses") or {}
+    target_pose = poses.get(pose_name)
+    used_name = pose_name
+
+    if target_pose is None and pose_name == "lightbox" and args.fallback_inspect and poses.get("inspect"):
+        target_pose = poses.get("inspect")
+        used_name = "inspect"
+
+    if target_pose is None:
+        label = POSE_LABELS.get(pose_name, pose_name)
+        print(f"[未标定] 点位 `{label}` 尚未标定（文件：{args.config}）。")
+        print(f"提示：推荐使用完整轨迹录制：`python examples/nexarm/quick_test.py record-traj --name {pose_name}`")
+        return 2
+
+    joint_limits = get_joint_limits(cfg)
+    raw_target = clamp_follower_pose(target_pose)
+    target_clamped = clamp_follower_pose(target_pose, joint_limits=joint_limits)
+    clamp_notes = describe_limit_clamps(raw_target, target_clamped)
+    transfer_pose = poses.get("transfer") if (args.via_transfer and pose_name != "transfer") else None
+    open_grip = int(cfg.get("open_gripper", DEFAULT_OPEN_GRIPPER))
+
+    label = POSE_LABELS.get(used_name, used_name)
+    print("═" * 70)
+    print(f"  单点平滑移动从臂 -> {label}  |  串口: {port}")
+    print("═" * 70)
+    if transfer_pose:
+        print(f"  途经中转位 : {clamp_follower_pose(transfer_pose, joint_limits=joint_limits)}")
+    print(f"  目标坐标   : {target_clamped}")
+    if clamp_notes:
+        print(f"  [软限位保护] 已自动限幅防止强压机械限位: {', '.join(clamp_notes)}")
+    grip_desc = {"keep": "保持当前夹爪开合", "open": f"到达时张开至 {open_grip}", "target": f"使用标定夹爪位 {target_clamped[5]}"}[args.gripper]
+    dur_desc = f"{args.duration:.1f}s" if args.duration and args.duration > 0 else f"自动限速（≤{int(SAFE_TICKS_PER_SEC)} ticks/s）"
+    print(f"  夹爪策略   : {grip_desc}  |  平滑耗时: {dur_desc}")
+
+    if not _confirm_motion(f"确认路径无障碍，平滑移动从臂至 {label}？", args.yes):
+        return 0
+
+    bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+    bus.connect()
+    try:
+        bus.enter_lerobot_mode()
+        bus.set_torque(True)
+        cur = read_verified_pose(bus, warmup_discard=True)
+        print(f"\n  当前起点 : {cur}")
+
+        if transfer_pose:
+            t_pose = clamp_follower_pose(transfer_pose, joint_limits=joint_limits)
+            t_pose[5] = cur[5]
+            t_dur = compute_safe_duration(cur, t_pose, requested_s=args.duration)
+            print(f"  [1/2] 平滑途经中转位 transfer -> {t_pose} (耗时 {t_dur:.2f}s)...")
+            cur = move_smooth(bus, cur, t_pose, duration_s=t_dur, is_follower=True, joint_limits=joint_limits)
+
+        goal = list(target_clamped)
+        if args.gripper == "keep":
+            goal[5] = cur[5]
+        elif args.gripper == "open":
+            goal[5] = max(GRIPPER_MIN, min(GRIPPER_MAX, open_grip))
+
+        dur = compute_safe_duration(cur, goal, requested_s=args.duration)
+        step_prefix = "[2/2]" if transfer_pose else "[1/1]"
+        print(f"  {step_prefix} 平滑移动至 {label} -> {goal} (耗时 {dur:.2f}s)...")
+        cur = move_smooth(bus, cur, goal, duration_s=dur, is_follower=True, joint_limits=joint_limits)
+
+        end_pos, diffs = wait_and_read_settled_pose(bus, goal, settle_timeout_s=0.7)
+        max_err = max(abs(d) for d in diffs)
+        print(f"\n  目标位置 : {goal}")
+        print(f"  实测位置 : {end_pos}")
+        print(f"  各轴偏差 : {diffs}（最大偏差 {max_err} ticks，力矩已保持）")
+        if max_err > 120:
+            print(
+                "  [提示] 偏差较大！常见原因：\n"
+                "    1) 从臂开启了 ESP-NOW 无线同步且主臂仍通电（主臂 50Hz 无线广播在抢控），请按从臂 BOOT 键重启退出 ESP-NOW 或拔掉主臂；\n"
+                "    2) 若为单点直连绕障受阻，请改用 `record-traj` 录制完整轨迹。"
+            )
+        return 0
+    finally:
+        # 不发 exit_lerobot_mode (CMD 68=0)，避免触发从臂固件重启或向 AT32 透传未知命令
+        bus.disconnect()
+
+
+# ============================================================================
+# 子命令 4：录制完整 30Hz 轨迹（主从实时联动 / 手扶从臂 / 仅主臂）
+# ============================================================================
+
+
+def cmd_record_traj(args: argparse.Namespace) -> int:
+    cfg = load_sorting_config(args.config)
+    joint_limits = get_joint_limits(cfg)
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    follower_port = args.port or ports["follower_port"]
+    leader_port = args.leader_port or ports["leader_port"]
+    name = sanitize_traj_name(args.name)
+    fps = max(10, min(100, int(args.fps)))
+    mode = args.mode
+    max_seconds = max(1.0, float(args.max_seconds))
+
+    print("═" * 74)
+    print(f"  录制完整运动轨迹 -> {trajectory_path(name, args.traj_dir)}")
+    print("═" * 74)
+    mode_desc = {
+        "teleop": f"主从实时联动（主臂 {leader_port} 与从臂 {follower_port} 双串口并行读写，软限位保护 + 记录从臂实测轨迹，推荐！）",
+        "follower": f"手扶从臂示教（临时释放从臂 {follower_port} 力矩，可稳定跑 60~100Hz，结束自动恢复力矩锁止）",
+        "leader": f"仅录主臂映射（从臂不动，记录经从臂软限位裁剪后的高帧率轨迹）",
+    }[mode]
+    print(f"  轨迹名称 : {name}  |  目标帧率: {fps} Hz  |  最长录制: {max_seconds:.0f}s")
+    print(f"  录制模式 : {mode_desc}")
+    print(f"  软限位   : ID2 shoulder_lift={joint_limits[1]}  |  ID6 gripper={joint_limits[5]}（防止主臂超限强压从臂）")
+
+    if mode == "follower":
+        print("  ⚠️  安全提醒：释放从臂力矩前请务必先用双手托住从臂，防止下坠！")
+        if not _confirm_motion("请先托住从臂，确认释放从臂力矩进入轨迹录制？", args.yes):
+            return 0
+    elif mode == "teleop":
+        if not _confirm_motion("请确认从臂 12V 电源已接通且工作区无障碍，开始对齐并准备录制？", args.yes):
+            return 0
+
+    follower_bus: NexArmMotorsBus | None = None
+    leader_bus: NexArmMotorsBus | None = None
+    frames: list[list[int]] = []
+
+    try:
+        if mode in ("teleop", "leader"):
+            leader_bus = NexArmMotorsBus(port=leader_port, baudrate=ports["baudrate"])
+            leader_bus.connect()
+            leader_bus.set_torque(False)
+
+        if mode in ("teleop", "follower"):
+            follower_bus = NexArmMotorsBus(port=follower_port, baudrate=ports["baudrate"])
+            follower_bus.connect()
+            follower_bus.enter_lerobot_mode()
+
+        if mode == "teleop":
+            assert follower_bus is not None and leader_bus is not None
+            follower_bus.set_torque(True)
+            f_cur = read_verified_pose(follower_bus, warmup_discard=True)
+            l_raw = read_verified_pose(leader_bus, warmup_discard=False)
+            l_mapped_raw = clamp_follower_pose(map_leader_to_follower(l_raw))
+            l_start = clamp_follower_pose(l_mapped_raw, joint_limits=joint_limits)
+            clamp_notes = describe_limit_clamps(l_mapped_raw, l_start)
+            if clamp_notes:
+                print(f"\n  [软限位保护] 主臂初始姿态超限已自动裁剪: {', '.join(clamp_notes)}")
+            align_dur = compute_safe_duration(f_cur, l_start, min_s=0.8, max_s=3.0)
+            print(f"  [对齐起点] 正在将从臂平滑对齐到安全起点（耗时 {align_dur:.1f}s）...")
+            cur_cmd = move_smooth(
+                follower_bus, f_cur, l_start, duration_s=align_dur, is_follower=True, joint_limits=joint_limits
+            )
+            print(f"  ✓ 已对齐起点: {cur_cmd}")
+        elif mode == "follower":
+            assert follower_bus is not None
+            follower_bus.set_torque(False)
+            cur_cmd = clamp_follower_pose(read_verified_pose(follower_bus, warmup_discard=False), joint_limits=joint_limits)
+        else:
+            assert leader_bus is not None
+            cur_cmd = clamp_follower_pose(
+                map_leader_to_follower(read_verified_pose(leader_bus, warmup_discard=False)),
+                joint_limits=joint_limits,
+            )
+
+        if not args.yes:
+            input("\n▶ 准备好后按 [回车] 开始录制；移动到位后按 [回车 / 空格 / q / Ctrl+C] 停止录制...")
+        _drain_console_keys()
+
+        print(f"● 正在录制轨迹 `{name}` (目标 {fps} Hz)... 按 [回车 / 空格 / q] 或 Ctrl+C 停止")
+        dt = 1.0 / fps
+        t_start = time.perf_counter()
+        last_print = t_start
+        next_tick = t_start
+        io_pool = ThreadPoolExecutor(max_workers=1) if mode == "teleop" else None
+
+        try:
+            while True:
+                t0 = time.perf_counter()
+                elapsed = t0 - t_start
+                if elapsed >= max_seconds:
+                    print(f"\n  已达到最长录制时间 {max_seconds:.0f}s，自动停止。")
+                    break
+                if _check_stop_key_pressed():
+                    print("\n  检测到按键，停止录制。")
+                    break
+                if args.stop_file and Path(args.stop_file).exists():
+                    print("\n  收到界面停止信号，正在保存轨迹...")
+                    break
+
+                if mode == "teleop":
+                    assert leader_bus is not None and follower_bus is not None and io_pool is not None
+                    # COM4 (从臂 ~4.7ms) 与 COM6 (主臂 ~13.9ms) 双串口并行读，轻松跑满 60Hz
+                    fut_f = io_pool.submit(follower_bus.read_positions, 1)
+                    try:
+                        l_raw = leader_bus.read_positions(retries=1)
+                    except (TimeoutError, OSError, ConnectionError):
+                        l_raw = None
+                    try:
+                        f_actual = fut_f.result(timeout=0.1)
+                    except (TimeoutError, OSError, ConnectionError):
+                        f_actual = None
+
+                    if l_raw is not None and is_pose_sane(l_raw):
+                        mapped = clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=joint_limits)
+                        cur_cmd = clamp_step_pose(
+                            cur_cmd, mapped, max_step=TELEOP_MAX_STEP_TICKS, joint_limits=joint_limits
+                        )
+                        follower_bus.write_positions(cur_cmd)
+                        rec_pose = (
+                            clamp_follower_pose(f_actual, joint_limits=joint_limits)
+                            if (f_actual is not None and is_pose_sane(f_actual))
+                            else list(cur_cmd)
+                        )
+                        frames.append(rec_pose)
+                elif mode == "follower":
+                    assert follower_bus is not None
+                    try:
+                        pos = follower_bus.read_positions(retries=1)
+                    except (TimeoutError, OSError, ConnectionError):
+                        pos = None
+                    if pos is not None and is_pose_sane(pos):
+                        cur_cmd = clamp_follower_pose(pos, joint_limits=joint_limits)
+                        frames.append(list(cur_cmd))
+                else:
+                    assert leader_bus is not None
+                    try:
+                        l_raw = leader_bus.read_positions(retries=1)
+                    except (TimeoutError, OSError, ConnectionError):
+                        l_raw = None
+                    if l_raw is not None and is_pose_sane(l_raw):
+                        cur_cmd = clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=joint_limits)
+                        frames.append(list(cur_cmd))
+
+                if t0 - last_print >= 0.25:
+                    live_fps = len(frames) / max(0.05, elapsed)
+                    print(
+                        f"\r  已录制: {len(frames):4d} 帧 ({elapsed:5.1f}s | 实测 {live_fps:4.1f}Hz) | 当前: {cur_cmd}   ",
+                        end="",
+                        flush=True,
+                    )
+                    last_print = t0
+
+                next_tick += dt
+                rem = next_tick - time.perf_counter()
+                if rem > 0:
+                    time.sleep(rem)
+                elif rem < -dt * 2:
+                    next_tick = time.perf_counter()
+        except KeyboardInterrupt:
+            print("\n  捕获 Ctrl+C，停止录制。")
+        finally:
+            if io_pool is not None:
+                io_pool.shutdown(wait=False)
+
+        total_elapsed = max(0.01, time.perf_counter() - t_start)
+        if len(frames) < 2:
+            print("\n[提示] 录制帧数过少（< 2 帧），未保存轨迹。")
+            return 1
+
+        # 按实测平均帧率保存（若录制时长 >= 0.4s 且未超过目标 1.15 倍），确保回放速度 1:1 还原真实手感
+        measured_fps = len(frames) / total_elapsed
+        saved_fps = round(measured_fps, 1) if (total_elapsed >= 0.4 and 5.0 <= measured_fps <= fps * 1.15) else float(fps)
+
+        saved_frames = frames if args.no_trim else trim_idle_ends(frames)
+        out_path = save_trajectory(name, saved_frames, fps=saved_fps, mode=mode, traj_dir=args.traj_dir)
+
+        # 同步终点到 sorting_bins.json 对应点位（如 lightbox / home）
+        cfg = load_sorting_config(args.config)
+        if name in cfg.get("poses", {}):
+            cfg["poses"][name] = list(saved_frames[-1])
+            if name == "lightbox" and cfg["poses"].get("home") is None:
+                cfg["poses"]["home"] = list(saved_frames[0])
+            save_sorting_config(cfg, args.config)
+
+        print(f"\n  ✓ 轨迹已保存: {out_path}")
+        print(
+            f"    原始帧数: {len(frames)} -> 裁剪头尾静止后: {len(saved_frames)} 帧"
+            f" ({len(saved_frames) / saved_fps:.2f}s @ 实测 {saved_fps:.1f}Hz)"
+        )
+        print(f"    起点姿态: {saved_frames[0]}")
+        print(f"    终点姿态: {saved_frames[-1]}")
+        return 0
+    finally:
+        if follower_bus is not None:
+            if mode == "follower":
+                try:
+                    follower_bus.set_torque(True)
+                    print("  ✓ 已恢复从臂力矩锁止。")
+                except Exception:
+                    pass
+            follower_bus.disconnect()
+        if leader_bus is not None:
+            leader_bus.disconnect()
+
+
+# ============================================================================
+# 子命令 5：平滑回放完整轨迹（支持正向进入 / 反向原路退回 / 调速 / 夹爪模式）
+# ============================================================================
+
+
+def cmd_play_traj(args: argparse.Namespace) -> int:
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+    cfg = load_sorting_config(args.config)
+    joint_limits = get_joint_limits(cfg)
+    open_grip = int(cfg.get("open_gripper", DEFAULT_OPEN_GRIPPER))
+
+    try:
+        traj = load_trajectory(args.name, args.traj_dir)
+    except FileNotFoundError:
+        print(f"[未录制] 尚未找到轨迹 `{args.name}`（目录：{args.traj_dir}）。")
+        print(f"提示：请先运行 `python examples/nexarm/quick_test.py record-traj --name {args.name}` 录制完整轨迹。")
+        return 2
+
+    raw_frames: list[list[int]] = traj["frames"]
+    clamped_frames = [clamp_follower_pose(f, joint_limits=joint_limits) for f in raw_frames]
+    clamped_count = sum(1 for a, b in zip(raw_frames, clamped_frames, strict=False) if a != b)
+    if clamped_count > 0:
+        # 裁剪因软限位限幅后在头尾产生的死区静止帧（如旧轨迹起点 ID2=3357 裁剪为 3120）
+        clamped_frames = trim_idle_ends(clamped_frames, threshold=4, keep_margin=2)
+
+    is_reverse = bool(args.reverse)
+    seq = list(reversed(clamped_frames)) if is_reverse else list(clamped_frames)
+    fps = float(traj.get("fps", DEFAULT_RECORD_FPS))
+    speed = max(0.2, min(2.0, float(args.speed)))
+    play_hz = max(30, min(120, int(getattr(args, "play_hz", DEFAULT_PLAY_HZ))))
+    est_s = max(0.0, (len(seq) - 1) / (fps * speed))
+    direction = "反向（原路退回起点）" if is_reverse else "正向（沿录制路线到位）"
+    grip_desc = {
+        "recorded": "忠实复现录制时的夹爪动作",
+        "keep": "全程保持当前夹爪开合（夹着玉石防掉落）",
+        "open": f"到达终点后张开夹爪至 {open_grip}",
+    }[args.gripper]
+
+    print("═" * 74)
+    print(f"  回放完整轨迹 `{traj['name']}` -> {direction}  |  串口: {port}")
+    print("═" * 74)
+    print(f"  轨迹帧数 : {len(seq)} 帧 @ {fps:g} Hz -> {play_hz} Hz 平滑插值输出  |  倍速: {speed:.2f}x（约 {est_s:.1f}s）")
+    print(f"  回放起点 : {seq[0]}")
+    print(f"  回放终点 : {seq[-1]}")
+    print(f"  夹爪模式 : {grip_desc}")
+    if clamped_count > 0:
+        print(f"  [软限位保护] 已自动裁剪 {clamped_count} 帧超限指令（ID2 上限 {joint_limits[1][1]}），防止向下强压卡死。")
+
+    if not _confirm_motion(f"确认工作区无障碍，开始{direction}回放轨迹 `{traj['name']}`？", args.yes):
+        return 0
+
+    bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+    bus.connect()
+    try:
+        bus.enter_lerobot_mode()
+        bus.set_torque(True)
+        cur = read_verified_pose(bus, warmup_discard=True)
+        keep_grip_val = cur[5]
+
+        def _apply_gripper(frame: list[int]) -> list[int]:
+            out = list(frame)
+            if args.gripper == "keep":
+                out[5] = keep_grip_val
+            return clamp_follower_pose(out, joint_limits=joint_limits)
+
+        entry_goal = _apply_gripper(seq[0])
+        exit_goal = _apply_gripper(seq[-1])
+        dist_to_start = max(abs(a - b) for a, b in zip(cur, entry_goal, strict=False))
+        dist_to_end = max(abs(a - b) for a, b in zip(cur, exit_goal, strict=False))
+
+        # 防误操作保护：若从臂已经在终点附近（例如刚录完轨迹还在灯箱里），切勿直线强拉回起点
+        if not args.force_bridge and dist_to_end <= 180 and dist_to_start >= 450:
+            print(
+                f"\n  ⚠️  [防撞保护] 检测到从臂当前已在本次回放的【终点】附近"
+                f"（距终点仅 {dist_to_end} ticks，距起点 {dist_to_start} ticks）！"
+            )
+            print("     直接按当前方向回放会先直线强行拉回起点，容易碰撞或卡住。")
+            if args.yes:
+                print("     已中止本次回放（如需沿原路返回请加 `--reverse`，或确认无障碍后加 `--force-bridge`）。")
+                return 3
+            flip = input("  是否自动切换为【反向原路回放】？[Y/n]: ").strip().lower()
+            if flip in ("", "y", "yes"):
+                seq = list(reversed(seq))
+                entry_goal = _apply_gripper(seq[0])
+                dist_to_start = max(abs(a - b) for a, b in zip(cur, entry_goal, strict=False))
+                print("  ✓ 已切换为反向原路回放。")
+            else:
+                print("  已取消回放。")
+                return 0
+
+        if dist_to_start > 15:
+            bridge_dur = compute_safe_duration(cur, entry_goal, min_s=0.8, max_s=4.5)
+            print(f"\n  [1/2] 从当前位置平滑衔接至轨迹起点（最大跨度 {dist_to_start} ticks，耗时 {bridge_dur:.1f}s）...")
+            cur = move_smooth(
+                bus, cur, entry_goal, duration_s=bridge_dur, is_follower=True, joint_limits=joint_limits
+            )
+        else:
+            print("\n  [1/2] 当前已在轨迹起点附近，直接开始回放。")
+
+        play_frames = resample_trajectory(
+            seq, src_fps=fps, speed=speed, play_hz=play_hz, joint_limits=joint_limits
+        )
+        print(f"  [2/2] 正在以 {play_hz} Hz 丝滑插值回放（共 {len(play_frames)} 步，按 Ctrl+C 可随时原地悬停）...")
+        dt = 1.0 / play_hz
+        last_sent = list(cur)
+        total = len(play_frames)
+        checked_hijack = False
+        start_actual = list(cur)
+        next_tick = time.perf_counter()
+        try:
+            for idx, frame in enumerate(play_frames, start=1):
+                wp = _apply_gripper(frame)
+                bus.write_positions(wp)
+                last_sent = wp
+
+                # 运动中途抽检 1 次：若指令跨度已 > 180 ticks 但从臂几乎没动，立刻提示 ESP-NOW 无线抢控
+                if not checked_hijack:
+                    cmd_travel = max(abs(wp[j] - start_actual[j]) for j in range(JOINT_COUNT))
+                    if cmd_travel >= 180:
+                        checked_hijack = True
+                        try:
+                            mid_pos = bus.read_positions()
+                            if is_pose_sane(mid_pos):
+                                actual_travel = max(abs(mid_pos[j] - start_actual[j]) for j in range(JOINT_COUNT))
+                                if actual_travel < 35:
+                                    print(
+                                        "\n  ⚠️  [检测到从臂未响应 / 疑似 ESP-NOW 无线抢控！]\n"
+                                        f"     已下发位移 {cmd_travel} ticks，但从臂实测仅移动 {actual_travel} ticks。\n"
+                                        "     原因：从臂处于 ESP-NOW 无线同步模式且主臂仍通电，主臂正以 50Hz 无线广播覆盖 PC 指令！\n"
+                                        "     👉 解决：点界面「一键关闭无线同步」或按从臂主板 BOOT/Key0 键重启，或关闭主臂电源。"
+                                    )
+                        except Exception:
+                            pass
+
+                if idx == total or idx % max(1, total // 20) == 0:
+                    pct = idx * 100 // total
+                    bar_w = 24
+                    filled = bar_w * idx // total
+                    bar = "█" * filled + "░" * (bar_w - filled)
+                    print(f"\r    [{bar}] {pct:3d}% ({idx}/{total})", end="", flush=True)
+                next_tick += dt
+                rem = next_tick - time.perf_counter()
+                if rem > 0:
+                    time.sleep(rem)
+                elif rem < -dt * 3:
+                    next_tick = time.perf_counter()
+            print()
+        except KeyboardInterrupt:
+            print(f"\n  [已中止] 捕获 Ctrl+C，机械臂已在当前位置 {last_sent} 安全悬停（力矩保持）。")
+            return 0
+
+        if args.gripper == "open":
+            open_goal = list(last_sent)
+            open_goal[5] = max(GRIPPER_MIN, min(GRIPPER_MAX, open_grip))
+            last_sent = move_smooth(bus, last_sent, open_goal, duration_s=0.6, is_follower=True)
+
+        end_pos, diffs = wait_and_read_settled_pose(bus, last_sent, settle_timeout_s=0.7)
+        max_err = max(abs(d) for d in diffs)
+        print(f"\n  ✓ 轨迹回放完成！目标终点: {last_sent}")
+        print(f"    实测终点: {end_pos}  |  各轴偏差: {diffs}（最大 {max_err} ticks，力矩已保持）")
+        return 0
+    finally:
+        # 不发 exit_lerobot_mode (CMD 68=0)，避免触发从臂固件重启或向 AT32 透传未知命令
+        bus.disconnect()
+
+
+def cmd_list_traj(args: argparse.Namespace) -> int:
+    items = list_trajectories(args.traj_dir)
+    print("═" * 74)
+    print(f"  已录制完整轨迹列表 ({args.traj_dir})")
+    print("═" * 74)
+    if not items:
+        print("  （暂无已录制的轨迹。可用 `record-traj --name lightbox` 录制灯箱轨迹）")
+        return 0
+    for idx, item in enumerate(items, start=1):
+        print(
+            f"  [{idx}] {item['name']:<14} | {item['frame_count']:4d} 帧 ({item['duration_s']:4.1f}s @ {item['fps']}Hz)"
+            f" | 模式={item['mode']:<8} | {item['created_at']}"
+        )
+        print(f"      起点: {item['start_pose']}  ->  终点: {item['end_pose']}")
+    return 0
+
+
+# ============================================================================
+# 子命令 6：快速标定常用单点（灯箱位 / 待命位 / 中转位）
+# ============================================================================
+
+
+def cmd_teach_quick_pose(args: argparse.Namespace) -> int:
+    cfg = load_sorting_config(args.config)
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    follower_port = args.port or ports["follower_port"]
+    leader_port = args.leader_port or ports["leader_port"]
+    use_leader = bool(args.use_leader)
+
+    pose_keys = ["lightbox", "home", "transfer"] if args.pose == "all" else [args.pose]
+
+    print("═" * 70)
+    print("  快速标定常用单点 -> examples/nexarm/sorting_bins.json")
+    print("═" * 70)
+    if use_leader:
+        print(f"  示教方式 : 拖动主臂 ({leader_port}) 自动映射为从臂坐标（安全，从臂无需掉力矩）")
+    else:
+        print(f"  示教方式 : 临时释放从臂 ({follower_port}) 力矩，手扶摆到目标位后按回车记录")
+        print("  ⚠️  安全提醒：释放从臂力矩前请务必先用手托住从臂，防止突然下坠！")
+        if not _confirm_motion("请先用手托住从臂，确认释放从臂力矩开始标定？", args.yes):
+            return 0
+
+    bus = NexArmMotorsBus(port=leader_port if use_leader else follower_port, baudrate=ports["baudrate"])
+    bus.connect()
+    try:
+        if not use_leader:
+            bus.enter_lerobot_mode()
+        bus.set_torque(False)
+
+        saved_any = False
+        for key in pose_keys:
+            label = POSE_LABELS.get(key, key)
+            existing = cfg["poses"].get(key)
+            hint = f"当前已存: {existing}" if existing else "尚未标定"
+            action = input(f"\n▶ 请摆好 {label}\n  ({hint}) [回车记录 / s跳过 / q退出]: ").strip().lower()
+            if action == "q":
+                break
+            if action == "s":
+                continue
+            raw = read_verified_pose(bus, warmup_discard=False)
+            mapped = map_leader_to_follower(raw) if use_leader else raw
+            joint_limits = get_joint_limits(cfg)
+            pose = clamp_follower_pose(mapped, joint_limits=joint_limits)
+            clamp_notes = describe_limit_clamps(clamp_follower_pose(mapped), pose)
+            cfg["poses"][key] = pose
+            saved_any = True
+            if use_leader:
+                print(f"  ✓ 主臂原始: {raw}")
+            if clamp_notes:
+                print(f"  [软限位保护] 已自动裁剪超限轴: {', '.join(clamp_notes)}")
+            print(f"  ✓ 已记录 {key}: {pose}")
+
+        if saved_any:
+            save_sorting_config(cfg, args.config)
+            print(f"\n  ✓ 已写入配置文件: {args.config}")
+        else:
+            print("\n  未修改任何点位。")
+        return 0
+    finally:
+        if not use_leader:
+            try:
+                bus.set_torque(True)
+                print("  ✓ 已恢复从臂力矩锁止。")
+            except Exception:
+                pass
+        bus.disconnect()
+
+
+# ============================================================================
+# 子命令 7：单独控制从臂夹爪开合
+# ============================================================================
+
+
+def cmd_gripper(args: argparse.Namespace) -> int:
+    cfg = load_sorting_config(args.config)
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+
+    if args.action == "open":
+        target_g = int(cfg.get("open_gripper", DEFAULT_OPEN_GRIPPER))
+        desc = f"张开 ({target_g})"
+    elif args.action == "close":
+        target_g = DEFAULT_CLOSE_GRIPPER
+        desc = f"合拢 ({target_g})"
+    else:
+        if args.value is None:
+            raise SystemExit("[错误] --action=set 时必须指定 --value (1195~2833)")
+        target_g = max(GRIPPER_MIN, min(GRIPPER_MAX, int(args.value)))
+        desc = f"定位至 {target_g}"
+
+    target_g = max(GRIPPER_MIN, min(GRIPPER_MAX, target_g))
+    print(f"正在控制从臂 ({port}) 夹爪平滑{desc}（其余 5 轴保持锁定）...")
+
+    bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+    bus.connect()
+    try:
+        bus.enter_lerobot_mode()
+        bus.set_torque(True)
+        cur = read_verified_pose(bus, warmup_discard=True)
+        goal = list(cur)
+        goal[5] = target_g
+        move_smooth(bus, cur, goal, duration_s=max(0.3, float(args.duration)), is_follower=True)
+        end_pos, _ = wait_and_read_settled_pose(bus, goal, settle_timeout_s=0.4)
+        print(f"  ✓ 夹爪动作完成！当前夹爪值: {end_pos[5]}  (全轴: {end_pos})")
+        return 0
+    finally:
+        # 不发 exit_lerobot_mode (CMD 68=0)，避免触发从臂固件重启或向 AT32 透传未知命令
+        bus.disconnect()
+
+
+# ============================================================================
+# 子命令 8：纯只读查看主/从臂当前关节位置（不动臂）
+# ============================================================================
+
+
+def _read_arm_snapshot(port: str, baudrate: int, *, enter_bridge: bool) -> tuple[list[int] | None, str]:
+    bus = NexArmMotorsBus(port=port, baudrate=baudrate)
+    try:
+        bus.connect()
+        try:
+            pos = [int(v) for v in bus.read_positions(retries=2)]
+            return pos, "在线"
+        except Exception:
+            if not enter_bridge:
+                raise
+        bus.enter_lerobot_mode()
+        pos = [int(v) for v in bus.read_positions(retries=3)]
+        return pos, "在线"
+    except Exception as exc:
+        return None, f"离线 ({exc})"
+    finally:
+        try:
+            bus.disconnect()
+        except Exception:
+            pass
+
+
+def _pulse_esp32_rts_reset(port: str, baudrate: int) -> None:
+    """Toggle RTS (EN) with DTR=False to reset ESP32 over USB-UART without entering download mode."""
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = baudrate
+    ser.timeout = 0.1
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    try:
+        ser.dtr = False
+        ser.rts = True
+        time.sleep(0.12)
+        ser.rts = False
+        time.sleep(0.05)
+    finally:
+        ser.close()
+
+
+def _update_saved_sync_mode(cfg_path: Path, mode: str) -> None:
+    try:
+        cfg = load_sorting_config(cfg_path)
+        cfg["sync_mode"] = mode
+        save_sorting_config(cfg, cfg_path)
+    except Exception:
+        pass
+
+
+def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
+    """通过 USB 串口平稳切换从臂进入 ESP-NOW 无线主从同步模式（预对齐 + 取消固件复位大摆动）。"""
+    cfg = load_sorting_config(args.config)
+    joint_limits = get_joint_limits(cfg)
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+    leader_port = getattr(args, "leader_port", None) or ports["leader_port"]
+    baud = ports["baudrate"]
+    wait_s = max(1.0, float(getattr(args, "wait_seconds", 9.0)))
+
+    print("═" * 74)
+    print(f"  平稳切换从臂 -> ESP-NOW 无线主从同步模式  |  从臂串口: {port}")
+    print("═" * 74)
+
+    # 1. 检测桥接状态；若仍在桥接模式且主臂在线，先在桥接模式下 60Hz 平滑预对齐主臂姿态（避免切入瞬间猛甩）
+    in_bridge = False
+    bus = NexArmMotorsBus(port=port, baudrate=baud)
+    bus.connect()
+    try:
+        f_cur: list[int] | None = None
+        try:
+            f_cur = [int(v) for v in bus.read_positions(retries=1)]
+            in_bridge = True
+        except Exception:
+            in_bridge = False
+
+        if in_bridge and f_cur is not None and is_pose_sane(f_cur) and not getattr(args, "no_prealign", False):
+            l_raw, _ = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
+            if l_raw is not None and is_pose_sane(l_raw):
+                l_target = clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=joint_limits)
+                diff = max(abs(a - b) for a, b in zip(f_cur, l_target, strict=False))
+                if diff > 35:
+                    dur = compute_safe_duration(f_cur, l_target, min_s=0.9, max_s=4.0)
+                    print(f"  [0/3] 先平滑预对齐主臂当前姿态（最大跨度 {diff} ticks，耗时 {dur:.1f}s，防切换瞬间猛甩）...")
+                    bus.set_torque(True)
+                    move_smooth(bus, f_cur, l_target, duration_s=dur, is_follower=True, joint_limits=joint_limits)
+                    time.sleep(0.15)
+    finally:
+        bus.disconnect()
+
+    if in_bridge:
+        print("  [1/3] 从臂当前处于 LeRobot 桥接模式 -> 通过 USB RTS 脉冲复位退出桥接...")
+        _pulse_esp32_rts_reset(port, baud)
+        initial_wait = min(3.5, wait_s)
+        print(f"  [2/3] 等待从臂重启进入常规固件（约 5~6s，最长等待 {wait_s:.1f}s）...")
+        time.sleep(initial_wait)
+    else:
+        print("  [1/3] 从臂当前未在桥接模式，准备直接切换 ESP-NOW 无线同步...")
+
+    # 2. 轮询发送 CMD 128 启动 ESP-NOW -> 降加速度 -> CMD 129 退出录教态 -> 30ms 内立刻发 CMD 33=1 抢断固件复位摆动
+    print("  [3/3] 激活 ESP-NOW 并抢断复位动作（CMD 128 -> 降加速度 -> 129 -> 立即 33=1）...")
+    bus2 = NexArmMotorsBus(port=port, baudrate=baud)
+    bus2.connect()
+    try:
+        if in_bridge:
+            still_bridged = False
+            try:
+                _ = bus2.read_positions(retries=1)
+                still_bridged = True
+            except Exception:
+                still_bridged = False
+            if still_bridged:
+                print("  ⚠️  检测到从臂未发生硬件复位（仍在桥接模式），请轻按一下从臂主板 BOOT/Key0 键重启后再试。")
+                return 2
+
+        deadline = time.perf_counter() + max(2.5, wait_s)
+        entered = False
+        while True:
+            reply128 = bus2._send(
+                build_frame(SYSTEM_ID, CMD_SYNC_TEACH_ENTER),
+                expect_reply=True,
+                reply_timeout=0.35,
+                expected_cmd=CMD_SYNC_TEACH_ENTER,
+            )
+            if reply128 is not None:
+                entered = True
+                break
+            if time.perf_counter() >= deadline:
+                break
+            time.sleep(0.45)
+
+        if not entered:
+            print("  [超时] 未收到从臂 CMD 128 应答，请确认从臂已启动完成或轻按一次从臂 BOOT/Key0 键切换。")
+            return 1
+
+        # 等待主循环完成 espnow_ctrl.begin(global_channel)
+        time.sleep(0.30)
+
+        # 临时将运动加速度降至最低，防止 CMD 129 内部的 arm.move(200,0,200,1000) 在 30ms 窗口内起跳
+        bus2._send(build_frame(SYSTEM_ID, CMD_SET_MOVE_ACC, bytes([5])), expect_reply=False)
+        time.sleep(0.02)
+
+        # 退出 SyncTeach 录教态（回复发出后 1ms 内固件即执行 exit_sync_teach_mode() 清空 sync_teach_mode）
+        bus2._send(
+            build_frame(SYSTEM_ID, CMD_SYNC_TEACH_EXIT),
+            expect_reply=True,
+            reply_timeout=0.3,
+            expected_cmd=CMD_SYNC_TEACH_EXIT,
+        )
+        # 仅等待 35ms（而不是 350ms！），在 arm.move 几乎未动时立刻发 CMD 33=1 接管并恢复正常加速度
+        time.sleep(0.035)
+        bus2._send(build_frame(SYSTEM_ID, CMD_ESPNOW_SYNC_CTRL, bytes([1])), expect_reply=False)
+        time.sleep(0.12)
+
+        _update_saved_sync_mode(args.config, "espnow")
+        print("  ✓ 从臂已平稳切换为【ESP-NOW 无线主从同步模式】（已抑制复位大摆动，蜂鸣器嘀嘀两声确认）！")
+        return 0
+    finally:
+        bus2.disconnect()
+
+
+def cmd_disable_sync(args: argparse.Namespace) -> int:
+    """关闭从臂 ESP-NOW 无线主从同步（回到默认 WiFi AP 模式 + 保持力矩 + 重新进入 LeRobot 桥接）。"""
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+    baud = ports["baudrate"]
+    method = args.method
+
+    print("═" * 74)
+    print(f"  关闭从臂 ESP-NOW 无线主从同步  |  从臂串口: {port}  |  模式: {method}")
+    print("═" * 74)
+
+    if method == "cmd33":
+        print("  ⚠️  注意：固件 CMD 33=0 会顺带关闭从臂力矩，仅建议从臂平放桌面时使用！")
+        bus = NexArmMotorsBus(port=port, baudrate=baud)
+        bus.connect()
+        try:
+            bus._send(build_frame(SYSTEM_ID, CMD_ESPNOW_SYNC_CTRL, bytes([0])), expect_reply=False)
+            time.sleep(0.1)
+            bus.enter_lerobot_mode()
+            bus.set_torque(True)
+            pos = read_verified_pose(bus, warmup_discard=True)
+            print(f"  ✓ 已下发 CMD 33=0 并恢复桥接与力矩，当前位置: {pos}")
+            return 0
+        finally:
+            bus.disconnect()
+
+    # 检查当前是否已处于 LeRobot 桥接模式
+    in_bridge = False
+    bus = NexArmMotorsBus(port=port, baudrate=baud)
+    bus.connect()
+    try:
+        try:
+            _ = bus.read_positions(retries=1)
+            in_bridge = True
+        except Exception:
+            in_bridge = False
+
+        if method == "cmd68" or (method == "auto" and not in_bridge):
+            print("  [1/3] 从臂当前未在桥接模式 -> 下发 CMD 68=0 触发软重启（不掉力矩，自动恢复 WiFi AP 关闭 ESP-NOW）...")
+            bus._send(build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([0])), expect_reply=False)
+    finally:
+        bus.disconnect()
+
+    if method == "rts" or (method == "auto" and in_bridge):
+        print("  [1/3] 从臂当前已在桥接模式 -> 通过 USB 串口 RTS 脉冲触发 ESP32 硬件复位（不掉力矩，关闭 ESP-NOW）...")
+        _pulse_esp32_rts_reset(port, baud)
+
+    wait_s = max(1.0, float(args.wait_seconds))
+    initial_wait = min(3.5, wait_s)
+    print(f"  [2/3] 等待从臂重启并初始化 WiFi AP + BLE（最长等待 {wait_s:.1f}s，就绪即自动继续）...")
+    time.sleep(initial_wait)
+
+    print("  [3/3] 校验重启结果并重新进入纯净 LeRobot 桥接模式...")
+    bus2 = NexArmMotorsBus(port=port, baudrate=baud)
+    bus2.connect()
+    try:
+        still_bridged = False
+        try:
+            _ = bus2.read_positions(retries=1)
+            still_bridged = True
+        except Exception:
+            still_bridged = False
+
+        if still_bridged and (method == "rts" or (method == "auto" and in_bridge)):
+            print("  ⚠️  检测到从臂未发生硬件复位（该串口芯片可能未连接 RTS->EN 复位脚）。")
+            print("  👉 请轻按一下从臂主板上的 BOOT/Key0 键触发重启（约 5 秒后即自动关闭 ESP-NOW 回到 WiFi AP 模式）。")
+            return 2
+
+        deadline = time.perf_counter() + max(2.0, wait_s - initial_wait + 4.0)
+        pos: list[int] | None = None
+        attempt = 0
+        while True:
+            attempt += 1
+            bus2.enter_lerobot_mode()
+            time.sleep(0.08)
+            try:
+                cand = bus2.read_positions(retries=1)
+                if is_pose_sane(cand):
+                    pos = cand
+                    break
+            except Exception:
+                pass
+            if time.perf_counter() >= deadline:
+                break
+            time.sleep(0.5)
+
+        if pos is None:
+            print("  [超时] 从臂重启后仍未响应 CMD 96，请稍等 2 秒再点「读取 6 轴状态」确认。")
+            return 1
+
+        _update_saved_sync_mode(args.config, "pc")
+        print(f"  ✓ 从臂已确认重启并关闭 ESP-NOW 无线主从同步（第 {attempt} 次轮询就绪）！")
+        print(f"    当前位置: {pos}（力矩已保持，已处于纯净 LeRobot 桥接模式）")
+        return 0
+    finally:
+        bus2.disconnect()
+
+
+def cmd_sync_mode(args: argparse.Namespace) -> int:
+    if args.mode == "espnow":
+        return cmd_enable_espnow_sync(args)
+    return cmd_disable_sync(args)
+
+
+def cmd_torque(args: argparse.Namespace) -> int:
+    """手动开启或释放从臂力矩（释放前需确认已落位或手扶托住）。"""
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+    enable = args.state == "on"
+
+    if not enable and not args.yes:
+        print("⚠️  安全提醒：释放从臂力矩前，请确认从臂已落回底座或双手已托住，防止下坠！")
+        if not _confirm_motion("确认释放从臂 6 轴力矩？", False):
+            return 0
+
+    bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+    bus.connect()
+    try:
+        try:
+            _ = bus.read_positions(retries=1)
+        except Exception:
+            bus.enter_lerobot_mode()
+        bus.set_torque(enable)
+        print(f"  ✓ 已{'开启（锁止）' if enable else '释放（卸力）'}从臂 ({port}) 力矩。")
+        return 0
+    finally:
+        bus.disconnect()
+
+
+def cmd_save_current_pose(args: argparse.Namespace) -> int:
+    """读取从臂当前实测 6 轴位置并保存为指定命名点位（如 home / lightbox / transfer）。"""
+    cfg = load_sorting_config(args.config)
+    joint_limits = get_joint_limits(cfg)
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    port = args.port or ports["follower_port"]
+    pose_name = args.pose
+
+    bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+    bus.connect()
+    try:
+        try:
+            raw = read_verified_pose(bus, warmup_discard=False)
+        except Exception:
+            bus.enter_lerobot_mode()
+            raw = read_verified_pose(bus, warmup_discard=True)
+        pose = clamp_follower_pose(raw, joint_limits=joint_limits)
+        cfg.setdefault("poses", {})[pose_name] = pose
+        save_sorting_config(cfg, args.config)
+        print(f"  ✓ 已将从臂当前姿态保存为 `{pose_name}`: {pose}（写入 {args.config}）")
+        return 0
+    finally:
+        bus.disconnect()
+
+
+def cmd_read_joints(args: argparse.Namespace) -> int:
+    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
+    follower_port = args.port or ports["follower_port"]
+    leader_port = args.leader_port or ports["leader_port"]
+    baud = ports["baudrate"]
+
+    leader_raw: list[int] | None = None
+    leader_mapped: list[int] | None = None
+    follower_pos: list[int] | None = None
+    leader_status = "跳过"
+    follower_status = "跳过"
+
+    if args.target in ("both", "leader"):
+        leader_raw, leader_status = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
+        if leader_raw is not None:
+            leader_mapped = map_leader_to_follower(leader_raw)
+    if args.target in ("both", "follower"):
+        follower_pos, follower_status = _read_arm_snapshot(follower_port, baud, enter_bridge=True)
+
+    if getattr(args, "json_out", False):
+        payload = {
+            "leader_port": leader_port,
+            "follower_port": follower_port,
+            "leader_status": leader_status,
+            "follower_status": follower_status,
+            "leader_raw": leader_raw,
+            "leader_mapped": leader_mapped,
+            "follower_pos": follower_pos,
+            "joint_names": list(JOINT_NAMES),
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0 if (leader_raw is not None or follower_pos is not None) else 1
+
+    print("═" * 74)
+    print("  NexArm 实时关节状态只读检测（不触发任何运动）")
+    print("═" * 74)
+    print(f"  主臂 (Leader)   {leader_port:<6} : {leader_status}")
+    print(f"  从臂 (Follower) {follower_port:<6} : {follower_status}")
+    print("─" * 74)
+    print(f"  {'ID':<3} {'关节名称':<15} {'主臂原始':>10} {'主臂映射值':>12} {'从臂当前值':>12} {'映射偏差':>10}")
+    print("─" * 74)
+    for idx, name in enumerate(JOINT_NAMES):
+        l_raw = str(leader_raw[idx]) if leader_raw is not None else "-"
+        l_map = str(leader_mapped[idx]) if leader_mapped is not None else "-"
+        f_val = str(follower_pos[idx]) if follower_pos is not None else "-"
+        if leader_mapped is not None and follower_pos is not None:
+            diff = f"{leader_mapped[idx] - follower_pos[idx]:+d}"
+        else:
+            diff = "-"
+        print(f"  {idx + 1:<3} {name:<15} {l_raw:>10} {l_map:>12} {f_val:>12} {diff:>10}")
+    print("─" * 74)
+    if leader_mapped is not None and follower_pos is not None:
+        max_diff = max(abs(a - b) for a, b in zip(leader_mapped, follower_pos, strict=False))
+        hint = "对齐良好，可直接开启遥操作" if max_diff <= 250 else "偏差较大，遥操作前建议先将主臂摆到接近从臂的姿态"
+        print(f"  最大映射偏差: {max_diff} ticks  ->  {hint}")
+    return 0 if (leader_raw is not None or follower_pos is not None) else 1
+
+
+# ============================================================================
+# CLI 参数解析
+# ============================================================================
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="NexArm 快速测试、点位移动与轨迹录制/回放工具 ([T] 菜单后端)")
+    parser.add_argument("--config", type=Path, default=DEFAULT_SORTING_CONFIG, help="sorting_bins.json 路径")
+    parser.add_argument("--traj-dir", type=Path, default=DEFAULT_TRAJ_DIR, help="完整轨迹保存目录")
+    parser.add_argument("--teleop-config", type=Path, default=DEFAULT_TELEOP_YAML, help="teleoperate.yaml 路径")
+    parser.add_argument("--inference-config", type=Path, default=DEFAULT_INFERENCE_YAML, help="inference.yaml 路径")
+
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_leader = sub.add_parser("test-leader", help="小幅度测试主臂（先微抬臂离桌再转腕，结束后自动卸力矩）")
+    p_leader.add_argument("--port", default=None, help="主臂串口（默认读取 teleoperate.yaml）")
+    p_leader.add_argument("--amplitude", type=int, default=140, help="微动幅度 ticks（默认 140，安全范围 40~320）")
+    p_leader.add_argument("--lift", type=int, default=260, help="先微抬大臂高度 ticks（默认 260，防止折叠位转腕卡住）")
+    p_leader.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
+
+    p_follower = sub.add_parser("test-follower", help="小幅度测试从臂（先微抬臂离桌再夹爪/转腕/微摆，全程保持力矩）")
+    p_follower.add_argument("--port", default=None, help="从臂串口（默认读取 teleoperate.yaml）")
+    p_follower.add_argument("--amplitude", type=int, default=180, help="微动幅度 ticks（默认 180，安全范围 40~400）")
+    p_follower.add_argument("--lift", type=int, default=260, help="先微抬大臂高度 ticks（默认 260，防止折叠位转腕卡住）")
+    p_follower.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
+
+    p_move = sub.add_parser("move-pose", help="单点平滑移动从臂到指定命名点位（自动限速 + 稳态校验）")
+    p_move.add_argument("--pose", required=True, help="点位名称：lightbox / home / inspect / transfer")
+    p_move.add_argument("--port", default=None, help="从臂串口")
+    p_move.add_argument("--duration", type=float, default=0.0, help="平滑移动耗时秒数（0 表示按关节跨度自动安全限速）")
+    p_move.add_argument(
+        "--gripper",
+        choices=("keep", "open", "target"),
+        default="keep",
+        help="移动时夹爪策略：keep=保持当前 / open=张开 / target=使用点位标定值",
+    )
+    p_move.add_argument("--via-transfer", action="store_true", help="若已标定 transfer，先途经中转高点防碰撞")
+    p_move.add_argument("--fallback-inspect", action="store_true", help="若 lightbox 未标定，回退使用 inspect")
+    p_move.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
+
+    p_rec = sub.add_parser("record-traj", help="录制高帧率完整运动轨迹（默认 60Hz 双串口并行，手扶可达 100Hz）")
+    p_rec.add_argument("--name", default="lightbox", help="轨迹名称（如 lightbox / home_to_bin1）")
+    p_rec.add_argument("--mode", choices=("teleop", "follower", "leader"), default="teleop", help="录制模式")
+    p_rec.add_argument("--fps", type=int, default=DEFAULT_RECORD_FPS, help="目标采样帧率（10~100Hz，默认 60Hz）")
+    p_rec.add_argument("--max-seconds", type=float, default=60.0, help="最长录制秒数（默认 60s）")
+    p_rec.add_argument("--no-trim", action="store_true", help="禁用头尾静止帧裁剪")
+    p_rec.add_argument("--stop-file", type=Path, default=None, help="停止信号文件路径（供 GUI 按钮优雅结束录制）")
+    p_rec.add_argument("--port", default=None, help="从臂串口")
+    p_rec.add_argument("--leader-port", default=None, help="主臂串口")
+    p_rec.add_argument("-y", "--yes", action="store_true", help="跳过确认提示（便于自动化测试）")
+
+    p_play = sub.add_parser("play-traj", help="沿录制好的完整轨迹 100Hz 平滑插值回放（支持正向/反向原路退回）")
+    p_play.add_argument("--name", default="lightbox", help="轨迹名称")
+    p_play.add_argument("--reverse", action="store_true", help="反向回放（沿原路安全退回起点）")
+    p_play.add_argument("--speed", type=float, default=1.0, help="回放倍速（0.2~2.0，默认 1.0，保守测试建议 0.8）")
+    p_play.add_argument("--play-hz", type=int, default=DEFAULT_PLAY_HZ, help="回放平滑插值频率（30~120Hz，默认 100Hz）")
+    p_play.add_argument(
+        "--gripper",
+        choices=("recorded", "keep", "open"),
+        default="recorded",
+        help="夹爪策略：recorded=按录制动作 / keep=全程保持当前 / open=到位后张开",
+    )
+    p_play.add_argument("--force-bridge", action="store_true", help="即使当前已在终点附近，也强制直线衔接回起点")
+    p_play.add_argument("--port", default=None, help="从臂串口")
+    p_play.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
+
+    sub.add_parser("list-traj", help="列出所有已录制的完整轨迹")
+
+    p_teach = sub.add_parser("teach-quick-pose", help="快速标定单个或常用单点并保存")
+    p_teach.add_argument("--pose", default="lightbox", help="点位名称：lightbox / home / transfer / inspect / all")
+    p_teach.add_argument("--port", default=None, help="从臂串口")
+    p_teach.add_argument("--leader-port", default=None, help="主臂串口（--use-leader 时使用）")
+    p_teach.add_argument("--use-leader", action="store_true", help="通过拖动主臂示教映射，不释放从臂力矩")
+    p_teach.add_argument("-y", "--yes", action="store_true", help="跳过释放力矩前的确认")
+
+    p_grip = sub.add_parser("gripper", help="单独平滑控制从臂夹爪开合")
+    p_grip.add_argument("--action", choices=("open", "close", "set"), required=True, help="夹爪动作")
+    p_grip.add_argument("--value", type=int, default=None, help="--action=set 时的目标值 (1195~2833)")
+    p_grip.add_argument("--duration", type=float, default=0.7, help="夹爪动作时长（秒）")
+    p_grip.add_argument("--port", default=None, help="从臂串口")
+
+    p_read = sub.add_parser("read-joints", help="纯只读查看主/从臂当前 6 轴位置与映射对照")
+    p_read.add_argument("--target", choices=("both", "leader", "follower"), default="both", help="读取对象")
+    p_read.add_argument("--port", default=None, help="从臂串口")
+    p_read.add_argument("--leader-port", default=None, help="主臂串口")
+    p_read.add_argument("--json", dest="json_out", action="store_true", help="以 JSON 格式输出（供 GUI 读取）")
+
+    p_sync = sub.add_parser("disable-sync", help="通过命令行重启从臂关闭 ESP-NOW 无线主从同步（不掉力矩）")
+    p_sync.add_argument("--port", default=None, help="从臂串口")
+    p_sync.add_argument("--method", choices=("auto", "cmd68", "rts", "cmd33"), default="auto", help="关闭方式（默认 auto）")
+    p_sync.add_argument("--wait-seconds", type=float, default=9.0, help="等待从臂重启就绪最长秒数（默认 9.0s，就绪即提前返回）")
+
+    p_smode = sub.add_parser("sync-mode", help="在 PC 控制模式 (off) 与 ESP-NOW 无线主从同步模式 (espnow) 之间双向切换")
+    p_smode.add_argument("--mode", choices=("off", "espnow"), required=True, help="off=关闭无线同步进PC模式 / espnow=切回ESP-NOW主从同步")
+    p_smode.add_argument("--port", default=None, help="从臂串口")
+    p_smode.add_argument("--leader-port", default=None, help="主臂串口（切回 espnow 前用于平滑预对齐）")
+    p_smode.add_argument("--no-prealign", action="store_true", help="切回 espnow 前跳过主臂预对齐")
+    p_smode.add_argument("--method", choices=("auto", "cmd68", "rts", "cmd33"), default="auto", help="关闭同步方式（mode=off 时生效）")
+    p_smode.add_argument("--wait-seconds", type=float, default=9.0, help="等待从臂重启就绪最长秒数（默认 9.0s）")
+
+    p_trq = sub.add_parser("torque", help="手动开启或释放从臂力矩")
+    p_trq.add_argument("--state", choices=("on", "off"), required=True, help="on=锁止力矩 / off=释放力矩")
+    p_trq.add_argument("--port", default=None, help="从臂串口")
+    p_trq.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
+
+    p_save = sub.add_parser("save-current-pose", help="将从臂当前实测姿态保存为指定命名点位（如 home）")
+    p_save.add_argument("--pose", default="home", help="点位名称：home / lightbox / inspect / transfer")
+    p_save.add_argument("--port", default=None, help="从臂串口")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.subcommand == "test-leader":
+        return cmd_test_leader(args)
+    if args.subcommand == "test-follower":
+        return cmd_test_follower(args)
+    if args.subcommand == "move-pose":
+        return cmd_move_pose(args)
+    if args.subcommand == "record-traj":
+        return cmd_record_traj(args)
+    if args.subcommand == "play-traj":
+        return cmd_play_traj(args)
+    if args.subcommand == "list-traj":
+        return cmd_list_traj(args)
+    if args.subcommand == "teach-quick-pose":
+        return cmd_teach_quick_pose(args)
+    if args.subcommand == "gripper":
+        return cmd_gripper(args)
+    if args.subcommand == "read-joints":
+        return cmd_read_joints(args)
+    if args.subcommand == "disable-sync":
+        return cmd_disable_sync(args)
+    if args.subcommand == "sync-mode":
+        return cmd_sync_mode(args)
+    if args.subcommand == "torque":
+        return cmd_torque(args)
+    if args.subcommand == "save-current-pose":
+        return cmd_save_current_pose(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
