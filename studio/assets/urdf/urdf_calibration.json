@@ -1,0 +1,8 @@
+{
+  "zero_ticks": [1024, 2048, 1024, 2048, 2048, 2833],
+  "sign": [1, -1, -1, 1, 1, 1],
+  "offset_deg": [0.0, 0.0, 10.3, 79.0, 0.0, 0.0],
+  "gripper_open_ticks": 1195,
+  "gripper_closed_ticks": 2833,
+  "jaw_max_travel_m": 0.025
+}

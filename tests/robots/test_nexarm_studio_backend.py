@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Offline unit & API tests for NexArm Industrial Studio backend."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+FINSH_ROOT = Path(__file__).resolve().parents[2]
+STUDIO_ROOT = FINSH_ROOT / "studio"
+if str(FINSH_ROOT) not in sys.path:
+    sys.path.insert(0, str(FINSH_ROOT))
+if str(STUDIO_ROOT) not in sys.path:
+    sys.path.insert(0, str(STUDIO_ROOT))
+
+from backend.bus_manager import (  # noqa: E402
+    NexArmBusManager,
+    compute_limit_status,
+    compute_tcp_pose,
+    default_urdf_calibration,
+    load_urdf_calibration,
+    save_urdf_calibration,
+    ticks_to_urdf_joints,
+)
+from backend.server import create_app  # noqa: E402
+
+
+class _FakeBus:
+    """In-memory mock for NexArmMotorsBus — zero serial I/O."""
+
+    def __init__(self, port: str, is_leader: bool = False) -> None:
+        self.port = port
+        self.is_leader = is_leader
+        self.connected = False
+        self.torque = True
+        self.positions = [1024, 2400, 1200, 2048, 2048, 2000]
+        self.written_goals: list[list[float]] = []
+
+    def connect(self, enter_lerobot_mode: bool = True) -> None:
+        self.connected = True
+
+    def enter_lerobot_mode(self) -> None:
+        pass
+
+    def disconnect(self, disable_torque: bool = False, exit_lerobot_mode: bool = False) -> None:
+        if disable_torque:
+            self.torque = False
+        self.connected = False
+
+    def read_positions(self, retries: int = 3) -> list[float]:
+        if not self.connected:
+            raise RuntimeError("Bus not connected")
+        return [float(v) for v in self.positions]
+
+    def write_positions(self, positions: list[float]) -> None:
+        if not self.connected:
+            raise RuntimeError("Bus not connected")
+        self.written_goals.append([float(v) for v in positions])
+        self.positions = [int(round(v)) for v in positions]
+
+    def set_torque(self, enable: bool) -> None:
+        self.torque = bool(enable)
+
+    def send_raw_frame(self, frame: bytes) -> None:
+        pass
+
+
+def _make_manager(tmp_path: Path) -> tuple[NexArmBusManager, dict[str, _FakeBus]]:
+    buses: dict[str, _FakeBus] = {}
+
+    def _factory(port: str, **kwargs: Any) -> _FakeBus:
+        bus = _FakeBus(port, is_leader=bool(kwargs.get("is_leader", False)))
+        buses[port] = bus
+        return bus
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "joint_limits": [
+                    [0, 4095],
+                    [0, 3120],
+                    [0, 4095],
+                    [0, 4095],
+                    [0, 4095],
+                    [1195, 2833],
+                ],
+                "open_gripper": 1550,
+                "home_pose": [1024, 2900, 1024, 2048, 2048, 2600],
+            }
+        ),
+        encoding="utf-8",
+    )
+    traj_dir = tmp_path / "trajectories"
+    traj_dir.mkdir(parents=True, exist_ok=True)
+    cal_path = tmp_path / "urdf_calibration.json"
+
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=traj_dir,
+        cal_path=cal_path,
+        bus_factory=_factory,
+    )
+    return mgr, buses
+
+
+# ============================================================================
+# 1. Kinematics, Calibration & Limit Helpers
+# ============================================================================
+
+
+def test_ticks_to_urdf_joints_zero_and_gripper_symmetry():
+    cal = default_urdf_calibration()
+    # At exact zero_ticks + fully open gripper, each joint equals its calibrated offset_deg
+    ticks = [*cal["zero_ticks"][:5], cal["gripper_open_ticks"]]
+    joints = ticks_to_urdf_joints(ticks, cal)
+    for i in range(1, 6):
+        assert joints[f"joint{i}"] == pytest.approx(math.radians(cal["offset_deg"][i - 1]), abs=1e-4)
+    assert joints["left_jaw_joint"] == pytest.approx(0.0, abs=1e-5)
+    assert joints["right_jaw_joint"] == pytest.approx(0.0, abs=1e-5)
+    assert joints["gripper_open_pct"] == pytest.approx(100.0, abs=0.1)
+
+    # At fully closed gripper, jaws move symmetrically inward
+    ticks_closed = [*cal["zero_ticks"][:5], cal["gripper_closed_ticks"]]
+    joints_closed = ticks_to_urdf_joints(ticks_closed, cal)
+    assert joints_closed["left_jaw_joint"] == pytest.approx(-cal["jaw_max_travel_m"], abs=1e-5)
+    assert joints_closed["right_jaw_joint"] == pytest.approx(cal["jaw_max_travel_m"], abs=1e-5)
+    assert joints_closed["gripper_open_pct"] == pytest.approx(0.0, abs=0.1)
+
+
+def test_compute_tcp_pose_finite_and_changes_with_joint1():
+    zero_joints = {"joint1": 0.0, "joint2": 0.0, "joint3": 0.0, "joint4": 0.0, "joint5": 0.0}
+    tcp0 = compute_tcp_pose(zero_joints)
+    assert tcp0["x_mm"] > 100.0
+    assert tcp0["z_mm"] > 100.0
+    assert abs(tcp0["y_mm"]) < 5.0
+
+    # Rotating joint1 by +90 deg (around -Z in URDF) swings TCP from +X toward -Y
+    rot_joints = {**zero_joints, "joint1": math.pi / 2.0}
+    tcp_rot = compute_tcp_pose(rot_joints)
+    assert tcp_rot["y_mm"] < -100.0
+    assert tcp_rot["z_mm"] == pytest.approx(tcp0["z_mm"], abs=1.0)
+
+
+def test_compute_limit_status_boundaries():
+    limits = [(0, 4095), (0, 3120), (0, 4095), (0, 4095), (0, 4095), (1195, 2833)]
+    statuses = compute_limit_status([2000, 3120, 4070, 2048, 2048, 2000], limits)
+    assert statuses[0] == "ok"
+    assert statuses[1] == "limit"
+    assert statuses[2] == "warn"
+    assert statuses[5] == "ok"
+
+
+def test_urdf_calibration_persistence_and_clamping(tmp_path: Path):
+    cal_file = tmp_path / "cal.json"
+    saved = save_urdf_calibration(
+        {
+            "zero_ticks": [1000, 2000, 1000, 2000, 2000, 2800],
+            "sign": [2, -5, -1, 1, 1, 1],
+            "offset_deg": [1.5, -2.25, 0, 0, 0, 0],
+            "gripper_open_ticks": 1200,
+            "gripper_closed_ticks": 2800,
+            "jaw_max_travel_m": 0.03,
+        },
+        cal_file,
+    )
+    assert saved["sign"] == [1, -1, -1, 1, 1, 1]
+    reloaded = load_urdf_calibration(cal_file)
+    assert reloaded == saved
+
+
+# ============================================================================
+# 2. NexArmBusManager State Machine, Soft Limits & E-Stop
+# ============================================================================
+
+
+def test_bus_manager_connect_jog_soft_limit_and_estop(tmp_path: Path):
+    mgr, buses = _make_manager(tmp_path)
+    try:
+        snap = mgr.connect("COM4")
+        assert snap["follower_connected"] is True
+        assert snap["state"] == "IDLE_MONITOR"
+        assert "joint1" in snap["urdf_joints"]
+
+        # Jog exceeding ID2 soft limit (3120) must be clamped automatically
+        mgr.jog_to([1100, 3500, 1250, 2048, 2048, 1800], duration_s=0.05)
+        if mgr._motion_thread is not None:
+            mgr._motion_thread.join(timeout=3.0)
+        assert buses["COM4"].positions[1] == 3120
+        assert buses["COM4"].positions[0] == 1100
+
+        # Trigger E-Stop -> holds torque ON and blocks motion
+        estop_snap = mgr.estop()
+        assert estop_snap["estop"] is True
+        assert estop_snap["state"] == "ESTOP"
+        assert buses["COM4"].torque is True
+
+        with pytest.raises(RuntimeError):
+            mgr.jog_to([1200, 2500, 1200, 2048, 2048, 1800], duration_s=0.05)
+
+        # Reset E-Stop -> control restored
+        reset_snap = mgr.reset_estop()
+        assert reset_snap["estop"] is False
+        assert reset_snap["state"] == "IDLE_MONITOR"
+        mgr.jog_to([1200, 2500, 1200, 2048, 2048, 1800], duration_s=0.05)
+        if mgr._motion_thread is not None:
+            mgr._motion_thread.join(timeout=3.0)
+        assert buses["COM4"].positions[0] == 1200
+    finally:
+        mgr.shutdown()
+
+
+def test_bus_manager_external_job_handoff_and_recording(tmp_path: Path):
+    mgr, buses = _make_manager(tmp_path)
+    try:
+        mgr.connect("COM4")
+        assert buses["COM4"].connected is True
+
+        # Hand off serial port to external LeRobot job
+        mgr.acquire_for_external_job("unit-test-job")
+        assert buses["COM4"].connected is False
+        assert mgr.get_snapshot()["state"] == "EXTERNAL_TASK"
+
+        # Release & auto-reconnect
+        mgr.release_from_external_job(auto_reconnect=True)
+        assert mgr.get_snapshot()["follower_connected"] is True
+        assert mgr.get_snapshot()["state"] == "IDLE_MONITOR"
+
+        # Record short follower trajectory and verify saved file
+        mgr.start_record_trajectory("demo_box", mode="follower", fps=50)
+        time.sleep(0.18)
+        res = mgr.stop_record_trajectory()
+        assert res["saved"] is True
+        assert res["frames"] >= 2
+        assert (tmp_path / "trajectories" / "demo_box.json").is_file()
+    finally:
+        mgr.shutdown()
+
+
+# ============================================================================
+# 3. FastAPI REST + URDF Assets + WebSocket Telemetry
+# ============================================================================
+
+
+def test_fastapi_endpoints_urdf_assets_and_ws_telemetry(tmp_path: Path):
+    mgr, _buses = _make_manager(tmp_path)
+    # Seed a sample trajectory for 3D preview endpoint test
+    (tmp_path / "trajectories" / "lightbox.json").write_text(
+        json.dumps(
+            {
+                "name": "lightbox",
+                "mode": "teleop",
+                "fps": 60,
+                "frame_count": 3,
+                "duration_s": 1.0,
+                "created_at": "2026-12-09 15:00:00",
+                "frames": [
+                    [1024, 2900, 1024, 2048, 2048, 1550],
+                    [1100, 2600, 1150, 2000, 2048, 1550],
+                    [1200, 2400, 1250, 1950, 2048, 2500],
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    mgr.connect("COM4")
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False)
+
+    with TestClient(app) as client:
+        # 1. Health check
+        r_health = client.get("/api/health")
+        assert r_health.status_code == 200
+        body = r_health.json()
+        assert body["status"] == "ok"
+        assert body["telemetry"]["follower_connected"] is True
+
+        # 2. Official URDF file served statically under /urdf without package:// paths
+        r_urdf = client.get("/urdf/nexarm.urdf")
+        assert r_urdf.status_code == 200
+        assert "<robot" in r_urdf.text
+        assert "meshes/base_link.STL" in r_urdf.text
+        assert "package://" not in r_urdf.text
+
+        # 3. Trajectory list & 3D preview sampled_urdf
+        r_list = client.get("/api/trajectories")
+        assert r_list.status_code == 200
+        assert r_list.json()["trajectories"][0]["name"] == "lightbox"
+
+        r_detail = client.get("/api/trajectories/lightbox")
+        assert r_detail.status_code == 200
+        detail = r_detail.json()
+        assert len(detail["sampled_urdf"]) == 3
+        assert "joint1" in detail["sampled_urdf"][0]
+        assert "left_jaw_joint" in detail["sampled_urdf"][0]
+
+        # 4. Jog + Gripper + E-Stop + Reset via REST
+        r_jog = client.post("/api/motion/jog", json={"ticks": [1050, 3300, 1100, 2048, 2048, 1600], "duration_s": 0.05})
+        assert r_jog.status_code == 200
+        if mgr._motion_thread is not None:
+            mgr._motion_thread.join(timeout=3.0)
+        assert client.get("/api/telemetry").json()["follower_ticks"][1] == 3120
+
+        r_estop = client.post("/api/motion/estop")
+        assert r_estop.status_code == 200
+        assert r_estop.json()["estop"] is True
+
+        r_blocked = client.post("/api/motion/gripper", json={"action": "open"})
+        assert r_blocked.status_code == 409
+
+        r_reset = client.post("/api/motion/reset-estop")
+        assert r_reset.status_code == 200
+        assert r_reset.json()["estop"] is False
+
+        # 5. Calibration update
+        cal = default_urdf_calibration()
+        cal["offset_deg"][0] = 5.0
+        r_cal = client.post("/api/urdf/calibration", json=cal)
+        assert r_cal.status_code == 200
+        assert r_cal.json()["offset_deg"][0] == 5.0
+
+        # 6. WebSocket 40Hz telemetry stream
+        with client.websocket_connect("/ws/telemetry") as ws:
+            msg: dict[str, Any] = ws.receive_json()
+            assert msg["state"] == "IDLE_MONITOR"
+            assert len(msg["follower_ticks"]) == 6
+            assert "x_mm" in msg["tcp"]
+            assert "joint1" in msg["urdf_joints"]
