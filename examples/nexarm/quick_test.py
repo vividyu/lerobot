@@ -492,6 +492,9 @@ def _check_stop_key_pressed() -> bool:
     return False
 
 
+LEADER_HORIZONTAL_LIFT_ID2 = 1180  # 主臂大臂抬至水平略上安全位 (对应从臂 4096-1180=2916，约高于水平 13°)
+
+
 def build_lifted_test_pose(
     start: list[int],
     *,
@@ -501,7 +504,7 @@ def build_lifted_test_pose(
 ) -> list[int]:
     """Compute a gently lifted pose clear of the desk/base before rotating wrist or panning."""
     lifted = list(start)
-    lift = max(60, min(420, int(lift_ticks)))
+    lift = max(60, min(520, int(lift_ticks)))
     elbow = max(0, min(260, int(elbow_ticks)))
     if is_follower:
         # 从臂 ID2 数值减小 = 抬臂（休息位 ~3140，抬起向 ~1700 方向）
@@ -510,11 +513,16 @@ def build_lifted_test_pose(
         if start[2] < 1600:
             lifted[2] = min(3200, start[2] + elbow)
         return clamp_follower_pose(lifted)
-    # 主臂 ID2 未镜像，数值增大 = 抬臂（趴桌位 ~740~920，抬起向 ~2400 方向）
-    actual_lift = lift if start[1] < 1700 else min(100, lift)
-    lifted[1] = min(3400, start[1] + actual_lift)
+    # 主臂 ID2 未镜像，数值增大 = 抬臂（趴桌位 ~740~920 低于水平约 25°）：
+    # 先把大臂抬到水平以上安全高度 (>=1180，约对应从臂 2916)，再悬空测试手腕与底座
+    if start[1] < LEADER_HORIZONTAL_LIFT_ID2:
+        lifted[1] = max(start[1] + lift, LEADER_HORIZONTAL_LIFT_ID2)
+    elif start[1] < 1800:
+        lifted[1] = min(3400, start[1] + min(180, lift))
+    else:
+        lifted[1] = min(3400, start[1] + min(80, lift))
     if start[2] < 1600:
-        lifted[2] = min(3200, start[2] + elbow)
+        lifted[2] = min(3200, start[2] + max(elbow, 160))
     return clamp_raw_pose(lifted)
 
 
@@ -544,6 +552,19 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
     torque_enabled = False
     try:
         pre_pos = read_verified_pose(bus, warmup_discard=False)
+        # 安全防误连校验：确认目标串口确实是主臂（主臂回包 CMD 68=1），严禁误对从臂执行测试后卸力！
+        if hasattr(bus, "_send"):
+            reply68 = bus._send(
+                build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
+                expect_reply=True,
+                reply_timeout=0.22,
+                expected_cmd=CMD_LEROBOT_MODE,
+            )
+            if reply68 is None and pre_pos[1] > 2200:
+                raise RuntimeError(
+                    f"安全拦截：串口 {port} 无主臂 CMD 68=1 回包且 ID2={pre_pos[1]} 符合从臂特征，"
+                    "疑似主/从串口填反！已中止主臂测试以防从臂卸力坠落。"
+                )
         print(f"\n  上力矩前位置 : {pre_pos}")
 
         bus.set_torque(True)
@@ -557,9 +578,10 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
 
         cur = list(start)
         lifted = build_lifted_test_pose(start, is_follower=False, lift_ticks=lift_ticks)
+        lift_dur = compute_safe_duration(cur, lifted, min_s=1.0, max_s=2.2)
 
-        print(f"\n  [1/4] 微微抬臂离桌 (ID2: {start[1]} -> {lifted[1]}, ID3: {start[2]} -> {lifted[2]})...")
-        cur = move_smooth(bus, cur, lifted, duration_s=0.9, is_follower=False)
+        print(f"\n  [1/4] 大臂抬升至水平悬空位 (ID2: {start[1]} -> {lifted[1]}, ID3: {start[2]} -> {lifted[2]}, {lift_dur:.1f}s)...")
+        cur = move_smooth(bus, cur, lifted, duration_s=lift_dur, is_follower=False)
 
         print(f"  [2/4] 悬空手腕旋转 wrist_roll (±{amp} ticks)...")
         w_plus = list(lifted)
@@ -585,7 +607,8 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
         print(f"  [4/4] 夹爪拨片微动 gripper ({g_step:+d} ticks) 并缓落原位...")
         cur = move_smooth(bus, cur, g_target, duration_s=0.55, is_follower=False)
         cur = move_smooth(bus, cur, lifted, duration_s=0.55, is_follower=False)
-        cur = move_smooth(bus, cur, start, duration_s=0.95, is_follower=False)
+        return_dur = compute_safe_duration(cur, start, min_s=1.0, max_s=2.2)
+        cur = move_smooth(bus, cur, start, duration_s=return_dur, is_follower=False)
 
         time.sleep(0.1)
         end_pos = read_verified_pose(bus, warmup_discard=False)
