@@ -431,21 +431,53 @@ def create_app(
     @app.post("/api/ports/probe")
     def api_probe_ports() -> dict[str, Any]:
         bus.acquire_for_external_job("免拔线智能识别串口")
+        detected_follower: str | None = None
+        detected_leader: str | None = None
         try:
             probe = launcher_core.EnvProbeResult(python_exe=Path(sys.executable), env_name="nexarm", ok=True)
             rows = launcher_core.auto_probe_nexarm_ports(probe)
             for r in rows:
                 role = r.get("role")
-                log_hub.emit(f"串口探测 {r.get('port')}: {role} ({r.get('detail')})", "ok" if role in ("leader", "follower") else "info")
-            return {"ports": rows}
+                port = str(r.get("port") or "").strip()
+                if role == "follower" and port and detected_follower is None:
+                    detected_follower = port
+                elif role == "leader" and port and detected_leader is None:
+                    detected_leader = port
+                log_hub.emit(
+                    f"串口探测 {port}: {role} ({r.get('detail')})",
+                    "ok" if role in ("leader", "follower") else "info",
+                )
+            if detected_follower or detected_leader:
+                bus.update_ports(follower_port=detected_follower, leader_port=detected_leader)
+                updated = launcher_core.sync_hardware_to_all_yamls(
+                    follower_port=detected_follower,
+                    leader_port=detected_leader,
+                )
+                log_hub.emit(
+                    f"✓ 已自动更新串口配置：从臂={detected_follower or '未变'} / 主臂={detected_leader or '未变'} "
+                    f"(同步 YAML: {', '.join(updated) or '已一致'})",
+                    "ok",
+                )
+            return {
+                "ports": rows,
+                "follower_port": detected_follower,
+                "leader_port": detected_leader,
+            }
         finally:
             bus.release_from_external_job(auto_reconnect=True)
 
     @app.post("/api/config/hardware")
     def api_save_hardware_config(req: HardwareConfigPayload) -> dict[str, Any]:
+        prev = bus.get_snapshot()
+        prev_f = prev["follower_port"]
+        new_f = req.follower_port.strip()
+        new_l = req.leader_port.strip()
+        if new_f and new_l and new_f.upper() == new_l.upper():
+            raise HTTPException(status_code=400, detail=f"从臂串口与主臂串口不能相同 ({new_f})！")
+
         updated = launcher_core.sync_hardware_to_all_yamls(
-            follower_port=req.follower_port,
-            leader_port=req.leader_port,
+            follower_port=new_f,
+            leader_port=new_l,
             front_cam=req.front_cam,
             wrist_cam=req.wrist_cam,
             fps=req.fps,
@@ -457,8 +489,25 @@ def create_app(
         cfg["open_gripper"] = max(qt.GRIPPER_MIN, min(qt.GRIPPER_MAX, int(req.open_gripper)))
         qt.save_sorting_config(cfg, bus.config_path)
         bus.reload_config_limits()
-        log_hub.emit(f"✓ 已保存硬件配置并同步 YAML ({', '.join(updated) or '已一致'})，软限位 ID2≤{limits[1][1]}。", "ok")
-        return {"updated_yamls": updated, "joint_limits": limits, "open_gripper": cfg["open_gripper"]}
+        bus.update_ports(follower_port=new_f, leader_port=new_l)
+
+        # 串口号发生变更或当前离线时，立即切口重连，确保改动立刻生效
+        if (new_f and new_f.upper() != str(prev_f).upper()) or not prev["follower_connected"]:
+            try:
+                bus.connect(new_f, new_l, connect_leader=bool(prev.get("leader_connected")))
+            except Exception as exc:
+                log_hub.emit(f"切换从臂串口到 {new_f} 失败: {exc}", "warn")
+
+        log_hub.emit(
+            f"✓ 已保存硬件配置 (从臂={new_f}, 主臂={new_l}) 并同步 YAML ({', '.join(updated) or '已一致'})，软限位 ID2≤{limits[1][1]}。",
+            "ok",
+        )
+        return {
+            "updated_yamls": updated,
+            "joint_limits": limits,
+            "open_gripper": cfg["open_gripper"],
+            "telemetry": bus.get_snapshot(),
+        }
 
     # ---- 安全急停 / 同步模式 / 运动控制 ----
 
