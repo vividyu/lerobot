@@ -357,6 +357,15 @@ class NexArmBusManager:
             self._snapshot.sync_mode = str(cfg.get("sync_mode") or self._snapshot.sync_mode)
         return limits
 
+    def update_ports(self, follower_port: str | None = None, leader_port: str | None = None) -> tuple[str, str]:
+        """Update configured follower/leader COM ports in manager state."""
+        with self._lock:
+            if follower_port and follower_port.strip():
+                self._snapshot.follower_port = follower_port.strip()
+            if leader_port and leader_port.strip():
+                self._snapshot.leader_port = leader_port.strip()
+            return self._snapshot.follower_port, self._snapshot.leader_port
+
     def _refresh_kinematics_unlocked(self, ticks: list[int]) -> None:
         self._snapshot.follower_ticks = [int(v) for v in ticks]
         urdf = ticks_to_urdf_joints(ticks, self._calibration)
@@ -412,13 +421,38 @@ class NexArmBusManager:
             try:
                 f_bus.connect()
                 pos = None
+                direct_reply = False
                 try:
                     pos = f_bus.read_positions(retries=2)
+                    direct_reply = True
                 except Exception:
                     f_bus.enter_lerobot_mode()
                     time.sleep(0.08)
                     pos = f_bus.read_positions(retries=3)
-                if pos is not None and qt.is_pose_sane(pos):
+
+                # 防呆校验：若直连 CMD 96 有回复，再发一次无害 CMD 68=1，
+                # 只要收到 (68, 0x01) 回包则该串口 100% 是【主臂】，禁止当作从臂连接！
+                is_wrong_leader = False
+                if direct_reply and hasattr(f_bus, "_send"):
+                    try:
+                        r68 = f_bus._send(
+                            build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
+                            expect_reply=True,
+                            reply_timeout=0.18,
+                            expected_cmd=CMD_LEROBOT_MODE,
+                        )
+                        if r68 is not None:
+                            is_wrong_leader = True
+                    except Exception:
+                        pass
+
+                if is_wrong_leader:
+                    f_bus.disconnect()
+                    err_msg = (
+                        f"主从防反保护：{f_port} 实为【主臂 (Leader)】而非从臂！已拒绝误连，"
+                        "请点击「硬件配置 -> 一键免拔线识别」自动纠正主/从串口。"
+                    )
+                elif pos is not None and qt.is_pose_sane(pos):
                     self._follower_bus = f_bus
                     f_ok = True
                     with self._lock:

@@ -332,3 +332,52 @@ def test_fastapi_endpoints_urdf_assets_and_ws_telemetry(tmp_path: Path):
             assert len(msg["follower_ticks"]) == 6
             assert "x_mm" in msg["tcp"]
             assert "joint1" in msg["urdf_joints"]
+
+
+def test_bus_manager_rejects_leader_port_as_follower_and_switches_ports(tmp_path: Path):
+    """Verify role guard blocks connecting a Leader port as Follower, and update_ports switches cleanly."""
+    buses: dict[str, _FakeBus] = {}
+
+    class _RoleAwareBus(_FakeBus):
+        def _send(self, frame: bytes, expect_reply: bool = False, **kwargs: Any):
+            if expect_reply and self.port == "COM4":
+                # Simulate Leader replying to CMD 68=1
+                return (68, b"\x01")
+            return None
+
+    def _factory(port: str, **kwargs: Any) -> _RoleAwareBus:
+        bus = _RoleAwareBus(port)
+        buses[port] = bus
+        return bus
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        bus_factory=_factory,
+    )
+    try:
+        # Attempting to connect COM4 (Leader) as Follower must be rejected
+        bad = mgr.connect("COM4", "COM3")
+        assert bad["follower_connected"] is False
+        assert "主臂" in bad["error"]
+
+        # Switching to COM3 (real Follower) succeeds cleanly
+        good = mgr.connect("COM3", "COM4")
+        assert good["follower_connected"] is True
+        assert good["follower_port"] == "COM3"
+        assert good["leader_port"] == "COM4"
+    finally:
+        mgr.shutdown()
+
+
+def test_leader_lifted_test_pose_reaches_horizontal():
+    from backend.bus_manager import qt
+
+    desk_leader = [903, 744, 1010, 2066, 2028, 1998]
+    lifted = qt.build_lifted_test_pose(desk_leader, is_follower=False, lift_ticks=260)
+    assert lifted[1] >= qt.LEADER_HORIZONTAL_LIFT_ID2
+    assert lifted[2] >= desk_leader[2] + 160
+

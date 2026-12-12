@@ -256,7 +256,8 @@ async function handleProbePorts() {
   await runAction(async () => {
     const res = await studioApi.probePorts()
     sidebarRef.value?.setProbedPorts(res.ports)
-  }, '已完成串口免拔线探测')
+    await refreshInitialState()
+  }, '已完成串口识别并自动同步重连')
 }
 
 async function handleSaveCalibration(cal: UrdfCalibration) {

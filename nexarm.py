@@ -1376,7 +1376,15 @@ for p in list_ports.comports():
     hwid = p.hwid or ""
     if "bluetooth" in desc.lower() or "bthenum" in hwid.lower():
         continue
-    row = {"port": dev, "description": desc, "role": "unknown", "positions": None, "mapped": None, "detail": ""}
+    row = {
+        "port": dev,
+        "description": desc,
+        "role": "unknown",
+        "positions": None,
+        "mapped": None,
+        "avg_ms": None,
+        "detail": "",
+    }
     bus = NexArmMotorsBus(port=dev)
     try:
         bus.connect()
@@ -1388,26 +1396,50 @@ for p in list_ports.comports():
             direct_pos = None
 
         if direct_pos is not None:
-            # Step 2a: 已响应 CMD 96 -> 用无害的 CMD 68=1 回包区分主臂 vs 已桥接从臂
-            reply68 = bus._send(
-                build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
-                expect_reply=True,
-                reply_timeout=0.18,
-                expected_cmd=CMD_LEROBOT_MODE,
-            )
+            # 额外测 3 次读耗时作为硬件指纹（从臂桥接 ~4.5ms vs 主臂轮询 ~13.8ms）
+            dts = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                try:
+                    bus.read_positions(retries=1)
+                    dts.append((time.perf_counter() - t0) * 1000.0)
+                except Exception:
+                    pass
+            avg_ms = round(sum(dts) / len(dts), 1) if dts else None
+            row["avg_ms"] = avg_ms
+
+            # Step 2a: 用无害的 CMD 68=1 回包区分主臂 vs 已桥接从臂（重试 2 次防单次丢包误判）
+            reply68 = None
+            for _ in range(2):
+                reply68 = bus._send(
+                    build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
+                    expect_reply=True,
+                    reply_timeout=0.24,
+                    expected_cmd=CMD_LEROBOT_MODE,
+                )
+                if reply68 is not None:
+                    break
+                time.sleep(0.03)
+
             if reply68 is not None:
                 row["role"] = "leader"
                 row["positions"] = direct_pos
                 row["mapped"] = map_leader_to_follower(direct_pos)
-                row["detail"] = "直连 CMD 96 正常 + CMD 68=1 回包确认主臂"
+                row["detail"] = f"CMD 96 正常 + CMD 68=1 回包确认主臂 ({avg_ms}ms)"
+            elif avg_ms is not None and avg_ms >= 9.5:
+                # 兜底：若 CMD 68=1 偶发未回但读耗时符合主臂特征 (>=9.5ms)，再确认一次并判为主臂
+                row["role"] = "leader"
+                row["positions"] = direct_pos
+                row["mapped"] = map_leader_to_follower(direct_pos)
+                row["detail"] = f"CMD 96 耗时特征确认主臂 ({avg_ms}ms)"
             else:
                 row["role"] = "follower"
                 row["positions"] = direct_pos
-                row["detail"] = "从臂已在 LeRobot 桥接模式，CMD 96 读数正常"
+                row["detail"] = f"从臂已在 LeRobot 桥接模式 ({avg_ms}ms)"
         else:
             # Step 2b: 未直接响应 CMD 96 -> 尝试发 CMD 68=1 进入从臂桥接模式后再读 CMD 96
             bus.enter_lerobot_mode()
-            time.sleep(0.08)
+            time.sleep(0.10)
             try:
                 pos = bus.read_positions(retries=3)
                 row["role"] = "follower"
@@ -1421,6 +1453,17 @@ for p in list_ports.comports():
     finally:
         bus.disconnect()
     rows.append(row)
+
+# 多端口一致性防呆校验：若两个串口均被标为 follower，按读耗时拆分（更慢 >=9.5ms 者为主臂）
+followers = [r for r in rows if r["role"] == "follower" and r.get("avg_ms") is not None]
+leaders = [r for r in rows if r["role"] == "leader"]
+if len(followers) == 2 and not leaders:
+    followers.sort(key=lambda r: float(r["avg_ms"]))
+    slow = followers[1]
+    if float(slow["avg_ms"]) - float(followers[0]["avg_ms"]) >= 4.0:
+        slow["role"] = "leader"
+        slow["mapped"] = map_leader_to_follower(slow["positions"])
+        slow["detail"] = f"双端口耗时对比校正为主臂 ({slow['avg_ms']}ms)"
 
 print(json.dumps(rows, ensure_ascii=False))
 """
