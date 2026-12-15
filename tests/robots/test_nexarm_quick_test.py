@@ -1237,6 +1237,468 @@ class TestFollowerClosedLoopVerification:
         assert all(wp[1] == BASELINE_COM3[1] for wp in bus.writes)
 
 
+class TestMotionToleranceAndContinuousSemantics:
+    """Offline regression suite for ALL 9 cases in NexArm教学臂运动容差与连续控制方案.md."""
+
+    @pytest.mark.parametrize("remaining", [18, 24, 25])
+    def test_case1_case2_final_return_no_cliff_at_18_24_25_when_settled_at_start(self, remaining: int):
+        """Cases 1 & 2: final return with remaining 18/24/25 settling at 1007 MUST PASS with zero cliff."""
+        start = [983, 3140, 1007, 2011, 2116, 2570]
+        baseline = list(start)
+        baseline[2] = 1007 + remaining
+        target = list(start)
+
+        class _SettledBus(_SimFollowerBus):
+            def read_positions(self, retries: int = 3) -> list[int]:
+                return list(start)
+
+        bus = _SettledBus(start)
+        with patch.object(quick_test.time, "sleep"):
+            res = quick_test.verify_motion_stage(
+                stage="7/7 回程 ID3 归零 (0)",
+                port="COM3",
+                start_pose=start,
+                baseline=baseline,
+                target=target,
+                active_axes=[2],
+                hold_axes=[1],
+                min_disp=25,
+                max_err=20,
+                hold_tol=35,
+                is_return_step=True,
+                require_stable_samples=3,
+                check_all_return_tol=40,
+                read_settled_fn=lambda tgt, **kw: quick_test.wait_and_read_settled_pose(
+                    bus, tgt, settle_timeout_s=0.5, reassert_goal=False, **kw
+                ),
+            )
+        assert res["ok"] is True
+        assert res["outcome"] == "passed"
+        assert res["actual"] == start
+
+    def test_case3_case4_point_move_plus15_to_14_passes_and_plus14_to_0_is_unverified(self):
+        """Cases 3 & 4: jog +15->+14 passes with 1-tick residual; jog +14->+0 is 'unverified' (NOT passed)."""
+        start = [983, 3140, 1007, 2011, 2116, 2570]
+
+        # Case 3: +15 -> actual +14
+        t15 = list(start); t15[2] = start[2] + 15
+        a14 = list(start); a14[2] = start[2] + 14
+        r3 = quick_test.evaluate_point_move(label="点动", port="COM3", start=start, target=t15, actual=a14)
+        assert r3["ok"] is True
+        assert r3["outcome"] == "passed"
+        assert r3["responded"] is True
+        assert r3["diffs"][2] == -1
+
+        # Case 4: +14 -> actual +0 (MUST NOT be marked passed!)
+        t14 = list(start); t14[2] = start[2] + 14
+        r4 = quick_test.evaluate_point_move(label="点动", port="COM3", start=start, target=t14, actual=list(start))
+        assert r4["ok"] is False
+        assert r4["outcome"] == "unverified"
+        assert r4["responded"] is False
+
+    def test_case5_id3_160_114_bias_vs_115_passed_vs_90_stopped(self):
+        """Case 5: ID3 +160 from +33: +114 -> completed_with_bias (advances), +115 -> passed, +90 -> stopped."""
+        start = [983, 3140, 1007, 2011, 2116, 2570]
+        base = list(start); base[2] = start[2] + 33
+        tgt = list(start); tgt[2] = start[2] + 160
+
+        def _eval(act_offset: int) -> dict:
+            act_pose = list(start); act_pose[2] = start[2] + act_offset
+
+            class _ConstBus(_SimFollowerBus):
+                def read_positions(self, retries: int = 3) -> list[int]:
+                    return list(act_pose)
+
+            bus = _ConstBus(start)
+            t_clock = {"t": 0.0}
+
+            def _perf() -> float:
+                t_clock["t"] += 0.2
+                return t_clock["t"]
+
+            with (
+                patch.object(quick_test.time, "sleep"),
+                patch.object(quick_test.time, "perf_counter", side_effect=_perf),
+            ):
+                return quick_test.verify_motion_stage(
+                    stage="1/7 ID3 抬升到位 (+160)",
+                    port="COM3",
+                    start_pose=start,
+                    baseline=base,
+                    target=tgt,
+                    active_axes=[2],
+                    hold_axes=[1],
+                    min_disp=65,
+                    max_err=45,
+                    bias_max_err=60,
+                    min_clearance_lift=105,
+                    hold_tol=30,
+                    require_stable_samples=3,
+                    read_settled_fn=lambda t, **kw: quick_test.wait_and_read_settled_pose(
+                        bus, t, settle_timeout_s=0.5, reassert_goal=False, **kw
+                    ),
+                )
+
+        r115 = _eval(115)
+        assert r115["outcome"] == "passed" and r115["can_advance"] is True and r115["precision_ok"] is True
+
+        r114 = _eval(114)
+        assert r114["outcome"] == "completed_with_bias" and r114["can_advance"] is True and r114["responded"] is True
+
+        r90 = _eval(90)
+        assert r90["outcome"] == "stopped" and r90["can_advance"] is False
+
+    def test_case6_hold_axis_distinguishes_stable_bias_94_95_from_active_or_cumulative_slip(self):
+        """Case 6: ID3 hold +160 (anchor +127): stable +95 -> passed, stable +94 -> completed_with_bias, active slip -> stopped."""
+        start = [983, 3140, 1007, 2011, 2116, 2570]
+        base = list(start); base[2] = start[2] + 127
+        tgt = list(start); tgt[1] = start[1] - 150; tgt[2] = start[2] + 160
+        anchors = {2: start[2] + 127}
+
+        def _run_seq(id3_offsets: list[int]) -> dict:
+            seq = []
+            for off in id3_offsets:
+                p = list(tgt); p[2] = start[2] + off
+                seq.append(p)
+            it = iter(seq)
+
+            class _SeqBus(_SimFollowerBus):
+                def read_positions(self, retries: int = 3) -> list[int]:
+                    return next(it, list(seq[-1]))
+
+            bus = _SeqBus(start)
+            t_clock = {"t": 0.0}
+
+            def _perf() -> float:
+                t_clock["t"] += 0.2
+                return t_clock["t"]
+
+            with (
+                patch.object(quick_test.time, "sleep"),
+                patch.object(quick_test.time, "perf_counter", side_effect=_perf),
+            ):
+                return quick_test.verify_motion_stage(
+                    stage="2/7 ID2 分步抬起 (-150)",
+                    port="COM3",
+                    start_pose=start,
+                    baseline=base,
+                    target=tgt,
+                    active_axes=[1],
+                    hold_axes=[2],
+                    hold_anchors=anchors,
+                    min_disp=95,
+                    max_err=35,
+                    hold_tol=65,
+                    hard_hold_tol=85,
+                    max_cum_slip=45,
+                    require_stable_samples=3,
+                    read_settled_fn=lambda t, **kw: quick_test.wait_and_read_settled_pose(
+                        bus, t, settle_timeout_s=0.5, reassert_goal=False, **kw
+                    ),
+                )
+
+        # Stable +95 (abs_err=65 <= 65, cum_slip=32 <= 45) -> passed
+        r95 = _run_seq([95, 95, 95])
+        assert r95["outcome"] == "passed" and r95["can_advance"] is True
+
+        # Stable +94 (abs_err=66 in (65,85], cum_slip=33 <= 45, zero slope) -> completed_with_bias
+        r94 = _run_seq([94, 94, 94])
+        assert r94["outcome"] == "completed_with_bias" and r94["can_advance"] is True
+
+        # Active downward slip across window (+115 -> +103 -> +91) -> MUST STOP!
+        r_slip = _run_seq([115, 103, 91])
+        assert r_slip["outcome"] == "stopped" and r_slip["can_advance"] is False
+        assert "持续下滑" in r_slip["reason"]
+
+    def test_case7_case8_case9_probe_40_rollback_rejected_converging_passes_zero_or_reverse_stopped(self):
+        """Cases 7, 8, 9 + reverse: +26->+2->0 MUST STOP; +7->+19->+31->+31->+31 PASSES; +0 or -35 STOPS."""
+        start = [983, 3140, 1007, 2011, 2116, 2570]
+        tgt = list(start); tgt[2] = start[2] + 40
+
+        def _probe(offsets: list[int], advance_clock: bool = False) -> dict:
+            seq = []
+            for off in offsets:
+                p = list(start); p[2] = start[2] + off
+                seq.append(p)
+            it = iter(seq)
+
+            class _SeqBus(_SimFollowerBus):
+                def read_positions(self, retries: int = 3) -> list[int]:
+                    return next(it, list(seq[-1]))
+
+            bus = _SeqBus(start)
+            t_clock = {"t": 0.0}
+
+            def _perf() -> float:
+                t_clock["t"] += 0.12 if advance_clock else 0.04
+                return t_clock["t"]
+
+            with (
+                patch.object(quick_test.time, "sleep"),
+                patch.object(quick_test.time, "perf_counter", side_effect=_perf),
+            ):
+                return quick_test.verify_motion_stage(
+                    stage="1/7 ID3 试探抬起 (+40)",
+                    port="COM3",
+                    start_pose=start,
+                    baseline=start,
+                    target=tgt,
+                    active_axes=[2],
+                    hold_axes=[1],
+                    min_disp=25,
+                    max_err=15,
+                    hold_tol=30,
+                    require_stable_samples=3,
+                    read_settled_fn=lambda t, **kw: quick_test.wait_and_read_settled_pose(
+                        bus, t, settle_timeout_s=0.5, reassert_goal=False, **kw
+                    ),
+                )
+
+        # Case 7: +26, +2, 0 -> rollback detected, MUST NOT pass on frame 1!
+        r7 = _probe([26, 2, 0, 0, 0], advance_clock=True)
+        assert r7["outcome"] == "stopped" and r7["can_advance"] is False
+        assert "回落" in r7["reason"]
+
+        # Case 8: +7, +19, +31, +31, +31 -> converges cleanly & passes
+        r8 = _probe([7, 19, 31, 31, 31], advance_clock=False)
+        assert r8["outcome"] == "passed" and r8["can_advance"] is True
+        assert r8["actual"][2] == start[2] + 31
+
+        # Case 9: sustained +0 -> stopped
+        r9 = _probe([0, 0, 0, 0, 0], advance_clock=True)
+        assert r9["outcome"] == "stopped" and r9["can_advance"] is False
+
+        # Reverse direction (-35 when target is +40) -> stopped
+        r_rev = _probe([-35, -35, -35, -35], advance_clock=True)
+        assert r_rev["outcome"] == "stopped" and r_rev["can_advance"] is False
+
+    def test_deployed_follower_stage1a_80_exact_thresholds(self):
+        """Pin to deployed build_staged_self_test_plan() Stage 1a (+80): +34 FAIL, +35 PASS, +0/reverse/rollback FAIL."""
+        plan = quick_test.build_staged_self_test_plan(arm_role="follower", profile="two_axis")
+        seg1a = plan[0]
+        assert seg1a["offsets"][2] == 80
+        start = [978, 3141, 1060, 2014, 2122, 2598]
+        target = [start[i] + seg1a["offsets"][i] for i in range(6)]
+
+        def _run_1a(offsets: list[int], clock_step: float = 0.12) -> dict:
+            seq = []
+            for off in offsets:
+                p = list(start)
+                p[2] = start[2] + off
+                seq.append(p)
+            it = iter(seq)
+
+            class _SeqBus(_SimFollowerBus):
+                def read_positions(self, retries: int = 3) -> list[int]:
+                    return next(it, list(seq[-1]))
+
+            bus = _SeqBus(start)
+            t_clock = {"t": 0.0}
+
+            def _perf() -> float:
+                t_clock["t"] += clock_step
+                return t_clock["t"]
+
+            with (
+                patch.object(quick_test.time, "sleep"),
+                patch.object(quick_test.time, "perf_counter", side_effect=_perf),
+            ):
+                return quick_test.verify_motion_stage(
+                    stage=seg1a["stage"],
+                    port="COM3",
+                    start_pose=start,
+                    baseline=start,
+                    target=target,
+                    active_axes=seg1a["active_axes"],
+                    hold_axes=seg1a["hold_axes"],
+                    min_disp=seg1a["min_disp"],
+                    max_err=seg1a["max_err"],
+                    bias_max_err=seg1a.get("bias_max_err"),
+                    min_clearance_lift=seg1a.get("min_clearance_lift"),
+                    hold_tol=seg1a["hold_tol"],
+                    require_stable_samples=seg1a["require_stable_samples"],
+                    read_settled_fn=lambda t, **kw: quick_test.wait_and_read_settled_pose(
+                        bus, t, settle_timeout_s=0.5, reassert_goal=False, **kw
+                    ),
+                )
+
+        # +34 -> err=46 > 45 -> FAIL
+        r34 = _run_1a([34, 34, 34, 34])
+        assert r34["outcome"] == "stopped" and r34["can_advance"] is False
+
+        # +35 -> disp=35 >= 25, err=45 <= 45 -> PASS
+        r35 = _run_1a([35, 35, 35], clock_step=0.05)
+        assert r35["outcome"] == "passed" and r35["can_advance"] is True
+
+        # +0 -> FAIL
+        r0 = _run_1a([0, 0, 0, 0])
+        assert r0["outcome"] == "stopped" and r0["can_advance"] is False
+
+        # Reverse -35 -> FAIL
+        r_rev = _run_1a([-35, -35, -35, -35])
+        assert r_rev["outcome"] == "stopped" and r_rev["can_advance"] is False
+
+        # Rollback +50 -> +5 -> 0 -> FAIL
+        r_rb = _run_1a([50, 5, 0, 0, 0])
+        assert r_rb["outcome"] == "stopped" and r_rb["can_advance"] is False
+        assert "回落" in r_rb["reason"]
+
+    def test_timeout_moving_or_dropping_or_few_samples_blocked_while_stable_bias_passes(self):
+        """Timeout-while-moving [+95,+115,+135], dropping [+130,+125,+119], or <3 samples MUST STOP; stable [+105,+105,+105] advances."""
+        plan = quick_test.build_staged_self_test_plan(arm_role="follower", profile="two_axis")
+        seg1b = plan[1]
+        assert seg1b["offsets"][2] == 160
+        start = [978, 3141, 1060, 2014, 2122, 2598]
+        baseline = list(start)
+        baseline[2] = start[2] + 44
+        target = [start[i] + seg1b["offsets"][i] for i in range(6)]
+
+        def _run_1b(offsets: list[int], *, settle_timeout_s: float = 0.5, clock_step: float = 0.04) -> dict:
+            seq = []
+            for off in offsets:
+                p = list(start)
+                p[2] = start[2] + off
+                seq.append(p)
+            idx_box = {"i": 0}
+
+            class _ExactSeqBus(_SimFollowerBus):
+                def read_positions(self, retries: int = 3) -> list[int]:
+                    i = min(idx_box["i"], len(seq) - 1)
+                    idx_box["i"] += 1
+                    return list(seq[i])
+
+            bus = _ExactSeqBus(start)
+            t_clock = {"t": 0.0}
+
+            def _perf() -> float:
+                t_clock["t"] += clock_step
+                return t_clock["t"]
+
+            with (
+                patch.object(quick_test.time, "sleep"),
+                patch.object(quick_test.time, "perf_counter", side_effect=_perf),
+            ):
+                return quick_test.verify_motion_stage(
+                    stage=seg1b["stage"],
+                    port="COM3",
+                    start_pose=start,
+                    baseline=baseline,
+                    target=target,
+                    active_axes=seg1b["active_axes"],
+                    hold_axes=seg1b["hold_axes"],
+                    min_disp=seg1b["min_disp"],
+                    max_err=seg1b["max_err"],
+                    bias_max_err=seg1b.get("bias_max_err"),
+                    min_clearance_lift=seg1b.get("min_clearance_lift"),
+                    hold_tol=seg1b["hold_tol"],
+                    require_stable_samples=seg1b["require_stable_samples"],
+                    read_settled_fn=lambda t, **kw: quick_test.wait_and_read_settled_pose(
+                        bus, t, settle_timeout_s=settle_timeout_s, reassert_goal=False, **kw
+                    ),
+                )
+
+        # GPT counterexample: 11 frames at +44 then trailing 3 frames [+95, +115, +135] at timeout -> MUST STOP!
+        # With clock_step=0.04 and settle_timeout_s=0.56:
+        # deadline = 0.08 + 0.56 = 0.64; 14th read (+135) hits t=0.64 >= 0.64 -> tail=[95,115,135], median=+115, spread=40
+        r_moving = _run_1b([44] * 11 + [95, 115, 135], settle_timeout_s=0.56, clock_step=0.04)
+        assert r_moving["outcome"] == "stopped"
+        assert r_moving["can_advance"] is False
+        assert r_moving["is_stable"] is False
+        assert r_moving["stop_reason"] == "timeout"
+        assert r_moving["sample_count"] == 14
+        assert r_moving["actual"][2] == start[2] + 115
+        assert r_moving["tail_max_spread"] == 40
+
+        # Timeout while dropping: trailing 3 frames [+130, +125, +119] (spread=11 > 6) -> MUST STOP!
+        r_dropping = _run_1b([130, 125, 119], settle_timeout_s=0.12, clock_step=0.04)
+        assert r_dropping["outcome"] == "stopped"
+        assert r_dropping["can_advance"] is False
+        assert r_dropping["is_stable"] is False
+        assert r_dropping["sample_count"] == 3
+        assert r_dropping["tail_max_spread"] == 11
+
+        # Timeout while stably held with bias: [+105, +105, +105] (spread=0 <= 6, lift=105 >= 105, err=55 <= 60) -> completed_with_bias!
+        r_stable_bias = _run_1b([105, 105, 105, 105], settle_timeout_s=0.12, clock_step=0.04)
+        assert r_stable_bias["outcome"] == "completed_with_bias"
+        assert r_stable_bias["can_advance"] is True
+        assert r_stable_bias["is_stable"] is True
+
+        # Insufficient samples (< 3) before timeout -> MUST STOP even if pose equals +160!
+        r_few = _run_1b([160, 160], settle_timeout_s=0.05, clock_step=0.04)
+        assert r_few["outcome"] == "stopped"
+        assert r_few["can_advance"] is False
+        assert r_few["is_stable"] is False
+        assert r_few["sample_count"] < 3
+
+    def test_stage1b_after_full_80_probe_passes_at_125_and_stops_at_90_plus_7b1_bias(self):
+        """Stage 1a=+80 -> Stage 1b=+125 (+45 inc, lift=125) PASSES; +90 STOPS; Step 7b1 (+40) tolerates stable -35 bias."""
+        plan = quick_test.build_staged_self_test_plan(arm_role="follower", profile="two_axis")
+        seg1b = plan[1]
+        seg7b1 = plan[-2]
+        assert seg1b["offsets"][2] == 160
+        assert seg7b1["offsets"][2] == 40
+        start = [978, 3141, 1060, 2014, 2122, 2598]
+
+        def _run_seg(seg: dict, base_off: int, actual_off: int) -> dict:
+            base = list(start)
+            base[2] = start[2] + base_off
+            tgt = [start[i] + seg["offsets"][i] for i in range(6)]
+            act = list(start)
+            act[2] = start[2] + actual_off
+
+            class _ConstBus(_SimFollowerBus):
+                def read_positions(self, retries: int = 3) -> list[int]:
+                    return list(act)
+
+            bus = _ConstBus(start)
+            t_clock = {"t": 0.0}
+
+            def _perf() -> float:
+                t_clock["t"] += 0.04
+                return t_clock["t"]
+
+            with (
+                patch.object(quick_test.time, "sleep"),
+                patch.object(quick_test.time, "perf_counter", side_effect=_perf),
+            ):
+                return quick_test.verify_motion_stage(
+                    stage=seg["stage"],
+                    port="COM3",
+                    start_pose=start,
+                    baseline=base,
+                    target=tgt,
+                    active_axes=seg["active_axes"],
+                    hold_axes=seg["hold_axes"],
+                    min_disp=seg["min_disp"],
+                    max_err=seg["max_err"],
+                    bias_max_err=seg.get("bias_max_err"),
+                    min_clearance_lift=seg.get("min_clearance_lift"),
+                    hold_tol=seg["hold_tol"],
+                    is_return_step=bool(seg.get("is_return_step", False)),
+                    require_stable_samples=seg["require_stable_samples"],
+                    read_settled_fn=lambda t, **kw: quick_test.wait_and_read_settled_pose(
+                        bus, t, settle_timeout_s=0.25, reassert_goal=False, **kw
+                    ),
+                )
+
+        # Stage 1a moved full +80, Stage 1b settles at +125 (+45 increment, lift=+125 >= 105, err=35 <= 45) -> PASS!
+        r_125 = _run_seg(seg1b, base_off=80, actual_off=125)
+        assert r_125["outcome"] == "passed"
+        assert r_125["can_advance"] is True
+
+        # Stage 1a moved +80, Stage 1b only reaches +90 (+10 increment, lift=90 < 105) -> MUST STOP!
+        r_90 = _run_seg(seg1b, base_off=80, actual_off=90)
+        assert r_90["outcome"] == "stopped"
+        assert r_90["can_advance"] is False
+
+        # Intermediate return 7b1 (ID3 +120 -> target +40) settling stably at +5 (-35 bias) -> completed_with_bias (advances to final 7b2)!
+        r_7b1 = _run_seg(seg7b1, base_off=120, actual_off=5)
+        assert r_7b1["outcome"] == "completed_with_bias"
+        assert r_7b1["can_advance"] is True
+        assert r_7b1["is_stable"] is True
+
+
+
 
 
 

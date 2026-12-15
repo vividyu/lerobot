@@ -651,6 +651,9 @@ def test_studio_jog_zero_displacement_fails_honestly_and_missing_profile_rejecte
         assert len(mrep["feedback_samples"]) >= 1
         assert not any("实测到位" in msg for _, msg in logs_seen)
         assert any("点动移动失败" in msg for lvl, msg in logs_seen if lvl == "err")
+        # Zero-displacement hint must be factual, NOT speculate "250Hz ESP-NOW 覆盖"
+        assert not any("250Hz" in msg for _, msg in logs_seen)
+        assert any("未核实" in msg for _, msg in logs_seen)
 
         # 3. Audit JSONL persisted both rejection (missing profile) and acceptance (jog)
         lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -662,6 +665,103 @@ def test_studio_jog_zero_displacement_fails_honestly_and_missing_profile_rejecte
         assert r_idx.status_code == 200
         if "text/html" in r_idx.headers.get("content-type", ""):
             assert "no-store" in r_idx.headers.get("cache-control", "")
+
+
+def test_studio_jog_plus15_and_plus14_and_playback_synchronized_slowdown(tmp_path: Path):
+    """Studio jog +15->+14 passes, +14->+0 is unverified, and lagging playback slows synchronously."""
+    from unittest.mock import patch
+
+    baseline = [983, 3140, 1007, 2011, 2116, 2570]
+
+    class _ControlledBus(_FakeBus):
+        def __init__(self, port: str):
+            super().__init__(port)
+            self.positions = list(baseline)
+            self.mode = "normal"
+
+        def write_positions(self, positions: list[float]) -> None:
+            super().write_positions(positions)
+            if self.mode == "plus14_for_plus15":
+                self.positions = [int(round(v)) for v in positions]
+                self.positions[2] = min(self.positions[2], baseline[2] + 14)
+            elif self.mode == "freeze_j3":
+                self.positions = [int(round(v)) for v in positions]
+                self.positions[2] = baseline[2]
+            elif self.mode == "lag_j2":
+                # Slow J2 lags 100 ticks behind commanded trajectory, then catches up at end
+                self.positions = [int(round(v)) for v in positions]
+                self.positions[1] = min(baseline[1], self.positions[1] + 95)
+
+    buses: dict[str, _ControlledBus] = {}
+
+    def _factory(port: str, **kwargs: Any) -> _ControlledBus:
+        b = _ControlledBus(port)
+        buses[port] = b
+        return b
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    traj_dir = tmp_path / "trajectories"
+    traj_dir.mkdir(parents=True, exist_ok=True)
+    (traj_dir / "slow_test.json").write_text(
+        json.dumps(
+            {
+                "name": "slow_test",
+                "mode": "teleop",
+                "fps": 30,
+                "frame_count": 3,
+                "duration_s": 0.4,
+                "created_at": "2026-12-15 15:00:00",
+                "frames": [
+                    list(baseline),
+                    [983, 2940, 1120, 2011, 2116, 2570],
+                    [983, 2740, 1240, 2011, 2116, 2570],
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=traj_dir,
+        cal_path=tmp_path / "cal.json",
+        bus_factory=_factory,
+    )
+    try:
+        mgr.connect("COM3")
+        with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
+            # Case 3: jog +15, actual +14 -> passed with 1 tick residual
+            buses["COM3"].mode = "plus14_for_plus15"
+            t15 = list(baseline); t15[2] = baseline[2] + 15
+            mgr.jog_to(t15, duration_s=0.05)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=3.0)
+            rep3 = mgr.get_snapshot()["last_motion_report"]
+            assert rep3 is not None and rep3["ok"] is True and rep3["outcome"] == "passed" and rep3["diffs"][2] == -1
+
+            # Case 4: jog +14, actual +0 -> unverified (NOT passed)
+            buses["COM3"].positions = list(baseline)
+            buses["COM3"].mode = "freeze_j3"
+            t14 = list(baseline); t14[2] = baseline[2] + 14
+            mgr.jog_to(t14, duration_s=0.05)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=3.0)
+            rep4 = mgr.get_snapshot()["last_motion_report"]
+            assert rep4 is not None and rep4["ok"] is False and rep4["outcome"] == "unverified"
+
+            # Playback with slow lagging J2 -> triggers synchronized slowdown events
+            buses["COM3"].positions = list(baseline)
+            buses["COM3"].mode = "lag_j2"
+            mgr.play_trajectory("slow_test", speed=1.0, play_hz=40)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=5.0)
+            rep_play = mgr.get_snapshot()["last_motion_report"]
+            assert rep_play is not None
+            assert len(rep_play.get("slowdown_events", [])) >= 1
+            assert rep_play.get("max_lag_ticks", 0) >= 90
+    finally:
+        mgr.shutdown()
 
 
 
