@@ -410,6 +410,25 @@ def read_verified_pose(
     )
 
 
+STATIONARY_NOISE_TICKS = 3
+MICRO_COMMAND_TICKS = 15
+
+
+def _median_pose(poses: list[list[int]]) -> list[int]:
+    """Compute per-joint integer median across a non-empty list of 6-axis poses."""
+    if len(poses) == 1:
+        return list(poses[0])
+    out: list[int] = []
+    mid = len(poses) // 2
+    for j in range(JOINT_COUNT):
+        vals = sorted(int(p[j]) for p in poses)
+        if len(vals) % 2 == 1:
+            out.append(vals[mid])
+        else:
+            out.append(int(round(0.5 * (vals[mid - 1] + vals[mid]))))
+    return out
+
+
 def wait_and_read_settled_pose(
     bus: NexArmMotorsBus,
     goal: list[int],
@@ -419,20 +438,30 @@ def wait_and_read_settled_pose(
     active_axes: list[int] | None = None,
     hold_axes: list[int] | None = None,
     hold_tolerance_ticks: int | None = None,
+    require_stable_samples: int = 3,
+    stability_band_ticks: int = 6,
+    samples_out: list[tuple[float, list[int]]] | None = None,
+    meta_out: dict[str, Any] | None = None,
     reassert_goal: bool = False,
     should_abort_fn: Any = None,
 ) -> tuple[list[int], list[int]]:
-    """Wait for joints to settle within the stage's exact acceptance tolerance and return (actual_pos, diffs).
+    """Wait for joints to converge and hold stable across `require_stable_samples` fresh reads.
 
-    By default does NOT emit extra `write_positions` calls so settling/cleanup never sends
-    unexpected motion commands after an E-Stop or cancellation.
+    Separates stability from tolerance: populates `meta_out` with explicit `stop_reason`
+    ('settled' | 'timeout' | 'aborted'), `is_stable`, `within_tol`, `sample_count`, and
+    `tail_max_spread` so downstream verification NEVER mistakes a moving/dropping timeout median
+    for a settled pose. By default does NOT emit extra `write_positions` calls.
     """
     if reassert_goal and not (should_abort_fn is not None and should_abort_fn()):
         bus.write_positions(goal)
     deadline = time.perf_counter() + max(0.05, settle_timeout_s)
-    last_pos = read_verified_pose(bus, warmup_discard=False)
+    req_k = max(1, int(require_stable_samples))
+    valid_samples: list[tuple[float, list[int]]] = []
+    consecutive_in_tol = 0
+    check_axes = list(dict.fromkeys((active_axes or []) + (hold_axes or []))) or list(range(JOINT_COUNT))
 
-    def _is_settled(diffs_vec: list[int]) -> bool:
+    def _is_within_tol(pos_vec: list[int]) -> bool:
+        diffs_vec = [pos_vec[i] - goal[i] for i in range(JOINT_COUNT)]
         if active_axes:
             if any(abs(diffs_vec[i]) > tolerance_ticks for i in active_axes):
                 return False
@@ -442,14 +471,58 @@ def wait_and_read_settled_pose(
             return True
         return max(abs(d) for d in diffs_vec) <= tolerance_ticks
 
+    def _tail_spread_info() -> tuple[dict[int, int], int, bool]:
+        if not valid_samples:
+            return {}, 0, False
+        win = [p for _, p in valid_samples[-min(req_k, len(valid_samples)) :]]
+        spreads = {ax: max(p[ax] for p in win) - min(p[ax] for p in win) for ax in check_axes}
+        max_sp = max(spreads.values(), default=0)
+        is_stable = len(valid_samples) >= req_k and max_sp <= stability_band_ticks
+        return spreads, max_sp, is_stable
+
+    def _finalize(stop_reason: str) -> tuple[list[int], list[int]]:
+        tail = [p for _, p in valid_samples[-min(req_k, len(valid_samples)) :]]
+        med = _median_pose(tail)
+        diffs = [med[i] - goal[i] for i in range(JOINT_COUNT)]
+        spreads, max_sp, is_stable = _tail_spread_info()
+        if meta_out is not None:
+            meta_out.clear()
+            meta_out.update(
+                {
+                    "stop_reason": stop_reason,
+                    "sample_count": len(valid_samples),
+                    "require_stable_samples": req_k,
+                    "stability_band_ticks": int(stability_band_ticks),
+                    "tail_spread_by_axis": spreads,
+                    "tail_max_spread": max_sp,
+                    "is_stable": is_stable,
+                    "within_tol": _is_within_tol(med),
+                }
+            )
+        return med, diffs
+
     while True:
-        diffs = [last_pos[i] - goal[i] for i in range(JOINT_COUNT)]
-        if _is_settled(diffs):
-            return last_pos, diffs
-        if (should_abort_fn is not None and should_abort_fn()) or time.perf_counter() >= deadline:
-            return last_pos, diffs
-        time.sleep(0.05)
-        last_pos = read_verified_pose(bus, warmup_discard=False)
+        t_mono = time.monotonic()
+        pos = read_verified_pose(bus, warmup_discard=False)
+        valid_samples.append((t_mono, pos))
+        if samples_out is not None:
+            samples_out.append((t_mono, list(pos)))
+
+        if _is_within_tol(pos):
+            consecutive_in_tol += 1
+        else:
+            consecutive_in_tol = 0
+
+        _sp, _max_sp, stable_now = _tail_spread_info()
+        if consecutive_in_tol >= req_k and stable_now:
+            return _finalize("settled")
+
+        if should_abort_fn is not None and should_abort_fn():
+            return _finalize("aborted")
+        if time.perf_counter() >= deadline:
+            return _finalize("timeout")
+
+        time.sleep(0.04)
 
 
 def read_stable_start_pose(
@@ -509,21 +582,22 @@ def build_staged_self_test_plan(
     grip_delta = -90 if role == "leader" else -360
     grip_max_err = 25 if role == "leader" else 40
     grip_min_disp = 55 if role == "leader" else 210
-    # 带载实测标定：
-    # - 从臂 (COM3) 水平折叠位 ID3 重力静差约 -33~-52 ticks（+40 实测 +33、+160 实测 +127、ID2=-300 时 ID3=-52）；
-    # - 主臂 (COM4) 轻量舵机 ID3 重力静差约 -70 ticks（+40 仅动 +4 无法脱困，+120 实测 +47、+160 实测 +92）。
-    id3_probe = 120 if role == "leader" else 40
+    # 实机带载观测参数（静差随姿态/方向动态变化，不做固定常量补偿，仅用于分轴放行容差）：
+    # - 从臂 (COM3) 折叠位上抬观测偏差约 -30~-52 ticks；首段 +80、次段 +160；
+    # - 主臂 (COM4) 轻量舵机上抬观测偏差约 -68~-73 ticks；首段 +120、次段 +200。
+    id3_probe = 120 if role == "leader" else 80
     id3_top = 200 if role == "leader" else 160
     id3_ret_mid = 100 if role == "leader" else 40
-    id3_probe_dur = 0.9 if role == "leader" else 0.7
-    id3_probe_err = 85 if role == "leader" else 15
-    id3_top_min_disp = 45 if role == "leader" else 65
+    id3_probe_dur = 0.9 if role == "leader" else 0.8
+    id3_probe_err = 85 if role == "leader" else 45
+    id3_top_min_disp = 45 if role == "leader" else 55
     id3_top_err = 85 if role == "leader" else 45
     id2_min_disp = 70 if role == "leader" else 95
     id2_max_err = 85 if role == "leader" else 35
     hold_tol_lift = 95 if role == "leader" else 65
-    id3_ret_mid_min = 25 if role == "leader" else 65
+    id3_ret_mid_min = 25 if role == "leader" else 55
     id3_ret_mid_err = 85 if role == "leader" else 25
+    id3_ret_mid_bias_err = 95 if role == "leader" else 45
     id3_ret_zero_min = 20 if role == "leader" else 25
     id3_ret_zero_err = 25 if role == "leader" else 20
 
@@ -537,6 +611,12 @@ def build_staged_self_test_plan(
         min_disp: int,
         max_err: int,
         hold_tol: int = 35,
+        bias_max_err: int | None = None,
+        min_clearance_lift: int | None = None,
+        hard_hold_tol: int | None = None,
+        max_cum_slip: int = 45,
+        is_return_step: bool = False,
+        require_stable_samples: int = 3,
         check_all_return_tol: int | None = None,
     ) -> dict[str, Any]:
         vec = [0] * JOINT_COUNT
@@ -551,16 +631,70 @@ def build_staged_self_test_plan(
             "min_disp": int(min_disp),
             "max_err": int(max_err),
             "hold_tol": int(hold_tol),
+            "bias_max_err": bias_max_err,
+            "min_clearance_lift": min_clearance_lift,
+            "hard_hold_tol": hard_hold_tol if hard_hold_tol is not None else int(hold_tol) + 20,
+            "max_cum_slip": int(max_cum_slip),
+            "is_return_step": bool(is_return_step),
+            "require_stable_samples": int(require_stable_samples),
             "check_all_return_tol": check_all_return_tol,
         }
 
+    max_slip_lift = 55 if role == "leader" else 45
+    id3_top_clearance = 100 if role == "leader" else 105
+    id3_top_bias_err = 95 if role == "leader" else 60
+
     plan: list[dict[str, Any]] = [
         # 1. 先单动 ID3：试探方向，再抬至安全高度（ID2 保持起值）
-        _seg(f"1/7 ID3 试探抬起 (+{id3_probe})", {2: id3_probe}, id3_probe_dur, [2], [1], min_disp=25, max_err=id3_probe_err, hold_tol=30),
-        _seg(f"1/7 ID3 抬升到位 (+{id3_top})", {2: id3_top}, 1.0, [2], [1], min_disp=id3_top_min_disp, max_err=id3_top_err, hold_tol=30),
-        # 2. ID3 实测确认到位后再分步动 ID2，全程监测 ID3 保持在抬升位
-        _seg(f"2/7 ID2 分步抬起 ({id2_mid:+d})", {2: id3_top, 1: id2_mid}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
-        _seg(f"2/7 ID2 抬升到位 ({id2_top:+d})", {2: id3_top, 1: id2_top}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
+        _seg(
+            f"1/7 ID3 试探抬起 (+{id3_probe})",
+            {2: id3_probe},
+            id3_probe_dur,
+            [2],
+            [1],
+            min_disp=25,
+            max_err=id3_probe_err,
+            hold_tol=30,
+            require_stable_samples=3,
+        ),
+        _seg(
+            f"1/7 ID3 抬升到位 (+{id3_top})",
+            {2: id3_top},
+            1.0,
+            [2],
+            [1],
+            min_disp=id3_top_min_disp,
+            max_err=id3_top_err,
+            bias_max_err=id3_top_bias_err,
+            min_clearance_lift=id3_top_clearance,
+            hold_tol=30,
+            require_stable_samples=3,
+        ),
+        # 2. ID3 实测确认到位后再分步动 ID2，全程监测 ID3 保持在抬升位（区分稳定静差与持续下滑）
+        _seg(
+            f"2/7 ID2 分步抬起 ({id2_mid:+d})",
+            {2: id3_top, 1: id2_mid},
+            1.2,
+            [1],
+            [2],
+            min_disp=id2_min_disp,
+            max_err=id2_max_err,
+            hold_tol=hold_tol_lift,
+            max_cum_slip=max_slip_lift,
+            require_stable_samples=3,
+        ),
+        _seg(
+            f"2/7 ID2 抬升到位 ({id2_top:+d})",
+            {2: id3_top, 1: id2_top},
+            1.2,
+            [1],
+            [2],
+            min_disp=id2_min_disp,
+            max_err=id2_max_err,
+            hold_tol=hold_tol_lift,
+            max_cum_slip=max_slip_lift,
+            require_stable_samples=3,
+        ),
     ]
 
     if prof == "full":
@@ -568,17 +702,17 @@ def build_staged_self_test_plan(
         # 3. ID4 腕俯仰单侧点头 -80 -> 0（补测原流程漏掉的腕俯仰）
         plan.extend(
             [
-                _seg("3/7 ID4 腕俯仰点头 (-80)", {**base_hold, 3: -80}, 0.8, [3], [1, 2], min_disp=50, max_err=25, hold_tol=hold_tol_lift),
-                _seg("3/7 ID4 腕俯仰归零 (0)", dict(base_hold), 0.8, [3], [1, 2], min_disp=50, max_err=25, hold_tol=hold_tol_lift),
+                _seg("3/7 ID4 腕俯仰点头 (-80)", {**base_hold, 3: -80}, 0.8, [3], [1, 2], min_disp=50, max_err=25, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, require_stable_samples=2),
+                _seg("3/7 ID4 腕俯仰归零 (0)", dict(base_hold), 0.8, [3], [1, 2], min_disp=50, max_err=25, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, is_return_step=True, require_stable_samples=2),
             ]
         )
         # 4. ID5 手腕旋转 +200 -> 0 -> -200 -> 0
         plan.extend(
             [
-                _seg("4/7 ID5 手腕正转 (+200)", {**base_hold, 4: 200}, 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
-                _seg("4/7 ID5 手腕归零 (0)", dict(base_hold), 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
-                _seg("4/7 ID5 手腕反转 (-200)", {**base_hold, 4: -200}, 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
-                _seg("4/7 ID5 手腕回中 (0)", dict(base_hold), 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
+                _seg("4/7 ID5 手腕正转 (+200)", {**base_hold, 4: 200}, 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, require_stable_samples=2),
+                _seg("4/7 ID5 手腕归零 (0)", dict(base_hold), 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, is_return_step=True, require_stable_samples=2),
+                _seg("4/7 ID5 手腕反转 (-200)", {**base_hold, 4: -200}, 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, require_stable_samples=2),
+                _seg("4/7 ID5 手腕回中 (0)", dict(base_hold), 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, is_return_step=True, require_stable_samples=2),
             ]
         )
         # 5. ID6 空爪微开后恢复原开度（不额外夹紧）
@@ -593,6 +727,8 @@ def build_staged_self_test_plan(
                     min_disp=grip_min_disp,
                     max_err=grip_max_err,
                     hold_tol=hold_tol_lift,
+                    max_cum_slip=max_slip_lift,
+                    require_stable_samples=2,
                 ),
                 _seg(
                     "5/7 ID6 夹爪恢复 (0)",
@@ -603,6 +739,9 @@ def build_staged_self_test_plan(
                     min_disp=grip_min_disp,
                     max_err=grip_max_err,
                     hold_tol=hold_tol_lift,
+                    max_cum_slip=max_slip_lift,
+                    is_return_step=True,
+                    require_stable_samples=2,
                 ),
             ]
         )
@@ -610,20 +749,20 @@ def build_staged_self_test_plan(
         if include_base:
             plan.extend(
                 [
-                    _seg("6/7 ID1 底座正摆 (+90)", {**base_hold, 0: 90}, 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
-                    _seg("6/7 ID1 底座归零 (0)", dict(base_hold), 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
-                    _seg("6/7 ID1 底座反摆 (-90)", {**base_hold, 0: -90}, 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
-                    _seg("6/7 ID1 底座回中 (0)", dict(base_hold), 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
+                    _seg("6/7 ID1 底座正摆 (+90)", {**base_hold, 0: 90}, 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, require_stable_samples=2),
+                    _seg("6/7 ID1 底座归零 (0)", dict(base_hold), 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, is_return_step=True, require_stable_samples=2),
+                    _seg("6/7 ID1 底座反摆 (-90)", {**base_hold, 0: -90}, 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, require_stable_samples=2),
+                    _seg("6/7 ID1 底座回中 (0)", dict(base_hold), 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, is_return_step=True, require_stable_samples=2),
                 ]
             )
 
-    # 7. 有序回程：先分步收 ID2 并实测验证归零，最后才允许分步收 ID3
+    # 7. 有序回程：先分步收 ID2 并实测验证归零，最后才允许分步收 ID3（回程按实际剩余行程与到位稳态判定）
     plan.extend(
         [
-            _seg(f"7/7 回程 ID2 收至 ({id2_mid:+d})", {2: id3_top, 1: id2_mid}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
-            _seg("7/7 回程 ID2 归零 (0)", {2: id3_top}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
-            _seg(f"7/7 回程 ID3 降至 (+{id3_ret_mid})", {2: id3_ret_mid}, 1.0, [2], [1], min_disp=id3_ret_mid_min, max_err=id3_ret_mid_err, hold_tol=35),
-            _seg("7/7 回程 ID3 归零 (0)", {}, 0.7, [2], [1], min_disp=id3_ret_zero_min, max_err=id3_ret_zero_err, hold_tol=35, check_all_return_tol=40),
+            _seg(f"7/7 回程 ID2 收至 ({id2_mid:+d})", {2: id3_top, 1: id2_mid}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, is_return_step=True, require_stable_samples=2),
+            _seg("7/7 回程 ID2 归零 (0)", {2: id3_top}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift, max_cum_slip=max_slip_lift, is_return_step=True, require_stable_samples=3),
+            _seg(f"7/7 回程 ID3 降至 (+{id3_ret_mid})", {2: id3_ret_mid}, 1.0, [2], [1], min_disp=id3_ret_mid_min, max_err=id3_ret_mid_err, bias_max_err=id3_ret_mid_bias_err, hold_tol=35, is_return_step=True, require_stable_samples=2),
+            _seg("7/7 回程 ID3 归零 (0)", {}, 0.7, [2], [1], min_disp=id3_ret_zero_min, max_err=id3_ret_zero_err, hold_tol=35, is_return_step=True, require_stable_samples=3, check_all_return_tol=40),
         ]
     )
     return plan
@@ -686,17 +825,32 @@ def verify_motion_stage(
     read_settled_fn: Any,
     start_pose: list[int] | None = None,
     hold_axes: list[int] | None = None,
+    hold_anchors: dict[int, int] | None = None,
     min_disp: int | None = None,
     max_err: int | None = None,
+    bias_max_err: int | None = None,
+    min_clearance_lift: int | None = None,
     hold_tol: int = 35,
+    hard_hold_tol: int | None = None,
+    max_cum_slip: int = 45,
+    is_return_step: bool = False,
+    require_stable_samples: int = 3,
     check_all_return_tol: int | None = None,
     is_return_stage: bool = False,
     return_max_err: int = 80,
 ) -> dict[str, Any]:
-    """Read actual feedback after a stage move and verify direction, displacement, arrival, and hold axes."""
+    """Read timestamped settled feedback and classify into 4 unified outcomes:
+
+    - 'passed'              : responded, converged stably, within task precision
+    - 'completed_with_bias' : responded & stable within clearance/safety envelope, steady bias exceeds task precision
+    - 'unverified'          : micro-command (<15 ticks) or already at target — NOT counted as proof of motor mobility
+    - 'stopped'             : no response, wrong direction, rollback, active/cumulative slip, timeout, or unsafe error
+    """
     t0 = time.perf_counter()
     holds = list(hold_axes or [])
     settle_tol = int(max_err) if max_err is not None else (int(return_max_err) if is_return_stage else 15)
+    raw_samples: list[tuple[float, list[int]]] = []
+    settle_meta: dict[str, Any] = {}
     try:
         try:
             actual, _diffs = read_settled_fn(
@@ -705,19 +859,47 @@ def verify_motion_stage(
                 active_axes=list(active_axes),
                 hold_axes=holds,
                 hold_tolerance_ticks=int(hold_tol),
+                require_stable_samples=int(require_stable_samples),
+                samples_out=raw_samples,
+                meta_out=settle_meta,
             )
         except TypeError:
             try:
-                actual, _diffs = read_settled_fn(target, tolerance_ticks=settle_tol)
+                actual, _diffs = read_settled_fn(
+                    target,
+                    tolerance_ticks=settle_tol,
+                    active_axes=list(active_axes),
+                    hold_axes=holds,
+                    hold_tolerance_ticks=int(hold_tol),
+                    require_stable_samples=int(require_stable_samples),
+                    samples_out=raw_samples,
+                )
             except TypeError:
-                actual, _diffs = read_settled_fn(target)
+                try:
+                    actual, _diffs = read_settled_fn(
+                        target,
+                        tolerance_ticks=settle_tol,
+                        active_axes=list(active_axes),
+                        hold_axes=holds,
+                        hold_tolerance_ticks=int(hold_tol),
+                    )
+                except TypeError:
+                    try:
+                        actual, _diffs = read_settled_fn(target, tolerance_ticks=settle_tol)
+                    except TypeError:
+                        actual, _diffs = read_settled_fn(target)
     except Exception as exc:
         return {
             "ok": False,
+            "outcome": "stopped",
+            "responded": False,
+            "can_advance": False,
+            "precision_ok": False,
             "stage": stage,
             "port": port,
             "ts": datetime.now().isoformat(timespec="milliseconds"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "sample_count": len(raw_samples),
             "start_pose": list(start_pose) if start_pose is not None else None,
             "baseline": list(baseline),
             "target": list(target),
@@ -733,10 +915,15 @@ def verify_motion_stage(
     if not is_pose_sane(actual):
         return {
             "ok": False,
+            "outcome": "stopped",
+            "responded": False,
+            "can_advance": False,
+            "precision_ok": False,
             "stage": stage,
             "port": port,
             "ts": datetime.now().isoformat(timespec="milliseconds"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "sample_count": len(raw_samples),
             "start_pose": list(start_pose) if start_pose is not None else None,
             "baseline": list(baseline),
             "target": list(target),
@@ -753,7 +940,32 @@ def verify_motion_stage(
     diffs = [actual_int[i] - int(target[i]) for i in range(JOINT_COUNT)]
     failed_axes: list[int] = []
     reasons: list[str] = []
+    bias_notes: list[str] = []
+    unverified_notes: list[str] = []
     checked_axes: list[int] = []
+    responded_any = False
+    precision_ok = True
+    hard_h_tol = int(hard_hold_tol) if hard_hold_tol is not None else int(hold_tol) + 20
+
+    # 独立稳态校验：即使超时，也必须区分“稳定但带静差”与“仍在运动/回落/样本不足”；
+    # 严禁在末窗仍在变化（如 +95, +115, +135 或 +130, +125, +119）时凭中位数放行！
+    is_stable = bool(settle_meta.get("is_stable", True)) if settle_meta else True
+    stop_reason = str(settle_meta.get("stop_reason", "unknown")) if settle_meta else "unknown"
+    tail_max_spread = int(settle_meta.get("tail_max_spread", 0)) if settle_meta else 0
+    if settle_meta and not is_stable:
+        req_k_used = int(settle_meta.get("require_stable_samples", require_stable_samples))
+        band_used = int(settle_meta.get("stability_band_ticks", 6))
+        scount = int(settle_meta.get("sample_count", len(raw_samples)))
+        for ax in active_axes:
+            if ax not in failed_axes:
+                failed_axes.append(ax)
+        precision_ok = False
+        if scount < req_k_used:
+            reasons.append(f"稳态样本不足 ({scount} < {req_k_used}，停止原因={stop_reason}，禁止放行)")
+        else:
+            reasons.append(
+                f"运动未稳定/仍在变化 (末窗极差={tail_max_spread} > {band_used} ticks，停止原因={stop_reason}，禁止凭中位数放行)"
+            )
 
     if is_return_stage:
         checked_axes = list(active_axes) if active_axes else list(range(JOINT_COUNT))
@@ -761,64 +973,227 @@ def verify_motion_stage(
             err = abs(actual_int[idx] - int(target[idx]))
             if err > return_max_err:
                 failed_axes.append(idx)
+                precision_ok = False
                 reasons.append(
                     f"J{idx + 1} {JOINT_NAMES[idx]} 回位超差 (目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err} > {return_max_err})"
                 )
+        responded_any = len(failed_axes) == 0
     else:
         for idx in active_axes:
             exp_delta = int(target[idx]) - int(baseline[idx])
-            if abs(exp_delta) < 10:
-                continue
-            checked_axes.append(idx)
+            rem = abs(exp_delta)
             act_delta = actual_int[idx] - int(baseline[idx])
             err = abs(actual_int[idx] - int(target[idx]))
-            req_disp = int(min_disp) if min_disp is not None else max(25, int(round(0.60 * abs(exp_delta))))
-            req_err = int(max_err) if max_err is not None else max(20, int(round(0.25 * abs(exp_delta))))
+            req_err = int(max_err) if max_err is not None else max(20, int(round(0.25 * max(rem, 1))))
+            eff_bias_err = int(bias_max_err) if bias_max_err is not None else req_err
+            checked_axes.append(idx)
 
-            if act_delta * exp_delta <= 0 or abs(act_delta) < req_disp:
+            # 1) 回落检查：原始时序样本中先达到有效位移后又大幅回落（例如 +26 -> +2 -> 0）必须拦截
+            if raw_samples and rem >= MICRO_COMMAND_TICKS:
+                sgn = 1 if exp_delta > 0 else -1
+                disps = [(p[idx] - int(baseline[idx])) * sgn for _, p in raw_samples]
+                peak_d = max(disps)
+                end_d = disps[-1]
+                if peak_d >= 20 and (peak_d - end_d) > 12:
+                    failed_axes.append(idx)
+                    precision_ok = False
+                    reasons.append(
+                        f"J{idx + 1} {JOINT_NAMES[idx]} 运动回落未稳住 (峰值 {peak_d:+d} 回落至 {end_d:+d} ticks)"
+                    )
+                    continue
+
+            # 2) 回程段优先按实际剩余行程与到位稳态判定（消除剩 18/24 ticks 仍硬要动 25 的断层）
+            if is_return_step:
+                if rem <= req_err:
+                    if err <= req_err:
+                        if abs(act_delta) > STATIONARY_NOISE_TICKS:
+                            responded_any = True
+                        else:
+                            unverified_notes.append(f"J{idx + 1} 已在目标范围 (剩 {rem} ticks, 偏差 {err})")
+                    else:
+                        failed_axes.append(idx)
+                        precision_ok = False
+                        reasons.append(
+                            f"J{idx + 1} {JOINT_NAMES[idx]} 回程未到位 (目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err} > {req_err})"
+                        )
+                    continue
+                base_min = int(min_disp) if min_disp is not None else max(15, int(round(0.55 * rem)))
+                eff_min = min(base_min, max(8, int(round(0.55 * rem))))
+                if act_delta * exp_delta <= 0 or abs(act_delta) < eff_min:
+                    failed_axes.append(idx)
+                    precision_ok = False
+                    reasons.append(
+                        f"J{idx + 1} {JOINT_NAMES[idx]} 回程无有效同向位移 "
+                        f"(前稳态={baseline[idx]}, 目标={target[idx]} [{exp_delta:+d}], 实测={actual_int[idx]} [{act_delta:+d}], 要求≥{eff_min})"
+                    )
+                elif err <= req_err:
+                    responded_any = True
+                elif err <= eff_bias_err:
+                    responded_any = True
+                    precision_ok = False
+                    bias_notes.append(
+                        f"J{idx + 1} {JOINT_NAMES[idx]} 回程带静差稳定 (目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err})"
+                    )
+                else:
+                    failed_axes.append(idx)
+                    precision_ok = False
+                    reasons.append(
+                        f"J{idx + 1} {JOINT_NAMES[idx]} 回程未到位 (目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err} > {eff_bias_err})"
+                    )
+                continue
+
+            # 3) 常规/试探动作段：先处理微调命令（<15 ticks），绝不把无响应微调伪装成可动证据
+            if rem < MICRO_COMMAND_TICKS:
+                if rem == 0 and err <= req_err:
+                    unverified_notes.append(f"J{idx + 1} 已在目标范围 (Δ=0)")
+                elif act_delta * exp_delta > 0 and abs(act_delta) > STATIONARY_NOISE_TICKS and err <= STATIONARY_NOISE_TICKS:
+                    responded_any = True
+                else:
+                    unverified_notes.append(
+                        f"J{idx + 1} 微调未验证 (目标 {exp_delta:+d}, 实测 {act_delta:+d}，不作为可动证据)"
+                    )
+                continue
+
+            # 最小位移要求按实际剩余行程缩放（例如第1段实测 +80 后第2段目标 +160 仅剩 80，实测 +125 增量 +45 不应误停）
+            base_min = int(min_disp) if min_disp is not None else max(10, int(round(0.55 * rem)))
+            if min_clearance_lift is not None:
+                eff_min = min(base_min, rem, max(25, int(round(0.50 * rem))))
+            else:
+                eff_min = min(base_min, rem)
+            if act_delta * exp_delta <= 0 or abs(act_delta) < eff_min:
                 failed_axes.append(idx)
+                precision_ok = False
                 reasons.append(
                     f"J{idx + 1} {JOINT_NAMES[idx]} 无有效同向位移 "
-                    f"(前稳态={baseline[idx]}, 目标={target[idx]} [{exp_delta:+d}], 实测={actual_int[idx]} [{act_delta:+d}], 要求≥{req_disp})"
+                    f"(前稳态={baseline[idx]}, 目标={target[idx]} [{exp_delta:+d}], 实测={actual_int[idx]} [{act_delta:+d}], 要求≥{eff_min})"
                 )
-            elif err > req_err:
+                continue
+
+            responded_any = True
+
+            # 关键抬升门控净空校验（例如 ID3 +160 必须达到足够实际抬升才能放行 ID2）
+            if min_clearance_lift is not None and start_pose is not None:
+                sgn_s = 1 if int(target[idx]) >= int(start_pose[idx]) else -1
+                actual_lift = (actual_int[idx] - int(start_pose[idx])) * sgn_s
+                if actual_lift < int(min_clearance_lift):
+                    failed_axes.append(idx)
+                    precision_ok = False
+                    reasons.append(
+                        f"J{idx + 1} {JOINT_NAMES[idx]} 抬升净空不足 "
+                        f"(相对起姿实际抬升 {actual_lift:+d} < 放行门限 {min_clearance_lift})"
+                    )
+                    continue
+
+            if err <= req_err:
+                pass
+            elif err <= eff_bias_err:
+                precision_ok = False
+                bias_notes.append(
+                    f"J{idx + 1} {JOINT_NAMES[idx]} 有响应带静差稳定 (目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err}, 任务容差={req_err})"
+                )
+            else:
                 failed_axes.append(idx)
+                precision_ok = False
                 reasons.append(
                     f"J{idx + 1} {JOINT_NAMES[idx]} 未到位 "
-                    f"(目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err} > {req_err})"
+                    f"(目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err} > {eff_bias_err})"
                 )
 
-        # 监测保持轴是否漂移或下滑（例如 ID2 运动期间必须确认 ID3 维持 +160）
+        # 4) 保持轴双误差监测：区分“稳定重力静差”与“持续下滑/累计掉高”
         for h_idx in holds:
             if h_idx not in checked_axes:
                 checked_axes.append(h_idx)
             h_err = abs(actual_int[h_idx] - int(target[h_idx]))
-            if h_err > hold_tol:
+
+            # (a) 稳态窗口内是否正在持续下滑（斜率/首尾落差）
+            active_slip = False
+            slip_drop = 0
+            if len(raw_samples) >= 2 and start_pose is not None and int(target[h_idx]) != int(start_pose[h_idx]):
+                lift_dir = 1 if int(target[h_idx]) > int(start_pose[h_idx]) else -1
+                first_h = raw_samples[0][1][h_idx]
+                last_h = raw_samples[-1][1][h_idx]
+                slip_drop = (first_h - last_h) * lift_dir
+                if slip_drop > 10:
+                    active_slip = True
+
+            # (b) 相对保持锚点（首次到位时的稳定实测值）的累计下滑，绝不逐帧重置掩盖掉高
+            cum_slip = 0
+            anchor_val = (hold_anchors or {}).get(h_idx, int(baseline[h_idx]))
+            if start_pose is not None and int(target[h_idx]) != int(start_pose[h_idx]):
+                lift_dir = 1 if int(target[h_idx]) > int(start_pose[h_idx]) else -1
+                cum_slip = max(0, (int(anchor_val) - actual_int[h_idx]) * lift_dir)
+
+            if active_slip:
                 if h_idx not in failed_axes:
                     failed_axes.append(h_idx)
+                precision_ok = False
                 reasons.append(
-                    f"保持轴 J{h_idx + 1} {JOINT_NAMES[h_idx]} 漂移/下滑 "
-                    f"(保持目标={target[h_idx]}, 实测={actual_int[h_idx]}, 偏差={h_err} > {hold_tol})"
+                    f"保持轴 J{h_idx + 1} {JOINT_NAMES[h_idx]} 持续下滑 (采样窗口内下滑 {slip_drop} ticks)"
+                )
+            elif cum_slip > max_cum_slip:
+                if h_idx not in failed_axes:
+                    failed_axes.append(h_idx)
+                precision_ok = False
+                reasons.append(
+                    f"保持轴 J{h_idx + 1} {JOINT_NAMES[h_idx]} 累计下滑超限 "
+                    f"(锚点={anchor_val}, 实测={actual_int[h_idx]}, 累计下滑={cum_slip} > {max_cum_slip})"
+                )
+            elif h_err > hard_h_tol:
+                if h_idx not in failed_axes:
+                    failed_axes.append(h_idx)
+                precision_ok = False
+                reasons.append(
+                    f"保持轴 J{h_idx + 1} {JOINT_NAMES[h_idx]} 绝对偏差超安全上限 "
+                    f"(保持目标={target[h_idx]}, 实测={actual_int[h_idx]}, 偏差={h_err} > {hard_h_tol})"
+                )
+            elif h_err > hold_tol:
+                precision_ok = False
+                bias_notes.append(
+                    f"保持轴 J{h_idx + 1} {JOINT_NAMES[h_idx]} 存在稳定静差 "
+                    f"(保持目标={target[h_idx]}, 实测={actual_int[h_idx]}, 偏差={h_err}, 累计下滑={cum_slip}≤{max_cum_slip})"
                 )
 
-        # 最终回程段：额外校验 6 轴全部回归起姿 S
+        # 5) 最终回程段：额外校验 6 轴全部回归起姿 S
         if check_all_return_tol is not None and start_pose is not None:
             for idx in range(JOINT_COUNT):
                 r_err = abs(actual_int[idx] - int(start_pose[idx]))
                 if r_err > check_all_return_tol:
                     if idx not in failed_axes:
                         failed_axes.append(idx)
+                    precision_ok = False
                     reasons.append(
                         f"最终回位 J{idx + 1} {JOINT_NAMES[idx]} 超差 "
                         f"(起姿S={start_pose[idx]}, 实测={actual_int[idx]}, 偏差={r_err} > {check_all_return_tol})"
                     )
 
+    if failed_axes:
+        outcome = "stopped"
+        can_advance = False
+    elif unverified_notes and not responded_any and not is_return_step:
+        outcome = "unverified"
+        can_advance = False
+    elif bias_notes:
+        outcome = "completed_with_bias"
+        can_advance = True
+    else:
+        outcome = "passed"
+        can_advance = True
+
+    all_notes = reasons + bias_notes + unverified_notes
     return {
-        "ok": len(failed_axes) == 0,
+        "ok": can_advance,
+        "outcome": outcome,
+        "responded": responded_any,
+        "can_advance": can_advance,
+        "precision_ok": precision_ok and not failed_axes,
         "stage": stage,
         "port": port,
         "ts": datetime.now().isoformat(timespec="milliseconds"),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "sample_count": len(raw_samples),
+        "stop_reason": stop_reason,
+        "is_stable": is_stable,
+        "tail_max_spread": tail_max_spread,
         "start_pose": list(start_pose) if start_pose is not None else None,
         "baseline": list(baseline),
         "target": list(target),
@@ -828,7 +1203,129 @@ def verify_motion_stage(
         "hold_axes": holds,
         "checked_axes": checked_axes,
         "failed_axes": failed_axes,
-        "reason": "; ".join(reasons) if reasons else "OK",
+        "reason": "; ".join(all_notes) if all_notes else "OK",
+    }
+
+
+def evaluate_point_move(
+    *,
+    label: str,
+    port: str,
+    start: list[int],
+    target: list[int],
+    actual: list[int],
+    samples: list[tuple[float, list[int]]] | None = None,
+) -> dict[str, Any]:
+    """Unified 4-state evaluator for jog, named-pose, and trajectory-playback endpoints.
+
+    Fixes small-move edge cases:
+    - +15 -> actual +14: clearly responded & within task tolerance -> 'passed' (1 tick residual recorded)
+    - +14 -> actual +0 : micro-command below verifiable motion with no displacement -> 'unverified' (NOT passed!)
+    - +40 -> actual +0 : verifiable command with zero movement -> 'stopped'
+    """
+    diffs = [int(actual[i]) - int(target[i]) for i in range(JOINT_COUNT)]
+    moved_axes = [i for i in range(JOINT_COUNT) if abs(int(target[i]) - int(start[i])) >= MICRO_COMMAND_TICKS]
+    micro_axes = [i for i in range(JOINT_COUNT) if 0 < abs(int(target[i]) - int(start[i])) < MICRO_COMMAND_TICKS]
+    failed_axes: list[int] = []
+    reasons: list[str] = []
+    bias_notes: list[str] = []
+    unverified_notes: list[str] = []
+    responded = False
+    precision_ok = True
+
+    for idx in moved_axes:
+        exp_delta = int(target[idx]) - int(start[idx])
+        rem = abs(exp_delta)
+        act_delta = int(actual[idx]) - int(start[idx])
+        err = abs(int(actual[idx]) - int(target[idx]))
+        # 最小位移绝不大于实际剩余行程（+15 时要求 ≥9，+40 时要求 ≥25）
+        min_disp = min(rem, 25 if rem >= 40 else max(8, int(round(0.60 * rem))))
+        task_err = max(15, min(35, int(round(0.375 * rem))))
+        bias_err = task_err + 20
+
+        # 回落检查
+        if samples:
+            sgn = 1 if exp_delta > 0 else -1
+            disps = [(p[idx] - int(start[idx])) * sgn for _, p in samples]
+            if max(disps) >= 20 and (max(disps) - disps[-1]) > 12:
+                failed_axes.append(idx)
+                precision_ok = False
+                reasons.append(f"J{idx + 1}({JOINT_NAMES[idx]})运动回落 (峰值 {max(disps):+d} -> {disps[-1]:+d})")
+                continue
+
+        if act_delta * exp_delta <= 0 or abs(act_delta) < min_disp:
+            failed_axes.append(idx)
+            precision_ok = False
+            reasons.append(
+                f"J{idx + 1}({JOINT_NAMES[idx]})无有效同向位移 "
+                f"(起点={start[idx]}, 目标={target[idx]}[{exp_delta:+d}], 实测={actual[idx]}[{act_delta:+d}], 要求≥{min_disp})"
+            )
+        elif err <= task_err:
+            responded = True
+        elif err <= bias_err:
+            responded = True
+            precision_ok = False
+            bias_notes.append(
+                f"J{idx + 1}({JOINT_NAMES[idx]})有响应带静差稳定 (目标={target[idx]}, 实测={actual[idx]}, 残差={err})"
+            )
+        else:
+            failed_axes.append(idx)
+            precision_ok = False
+            reasons.append(
+                f"J{idx + 1}({JOINT_NAMES[idx]})到位超差 (目标={target[idx]}, 实测={actual[idx]}, 偏差={err}>{bias_err})"
+            )
+
+    for idx in micro_axes:
+        exp_delta = int(target[idx]) - int(start[idx])
+        act_delta = int(actual[idx]) - int(start[idx])
+        err = abs(int(actual[idx]) - int(target[idx]))
+        if act_delta * exp_delta > 0 and abs(act_delta) > STATIONARY_NOISE_TICKS and err <= STATIONARY_NOISE_TICKS:
+            responded = True
+        else:
+            precision_ok = False
+            unverified_notes.append(
+                f"J{idx + 1}({JOINT_NAMES[idx]})微调未验证 (目标 {exp_delta:+d}, 实测 {act_delta:+d}，不作为该轴可动证据)"
+            )
+
+    if not moved_axes and not micro_axes:
+        max_err_all = max(abs(d) for d in diffs)
+        if max_err_all > 35:
+            failed_axes = [i for i, d in enumerate(diffs) if abs(d) > 35]
+            precision_ok = False
+            reasons.append(f"静态目标偏差过大 ({max_err_all} > 35 ticks)")
+        else:
+            unverified_notes.append("已在目标范围（无新位移指令，不作为可动证据）")
+
+    if failed_axes:
+        outcome = "stopped"
+        ok = False
+    elif unverified_notes and not moved_axes:
+        outcome = "unverified"
+        ok = not bool(micro_axes)  # 纯零位移静态保持 ok=True(unverified)；微调未动 ok=False(unverified)
+    elif bias_notes:
+        outcome = "completed_with_bias"
+        ok = True
+    else:
+        outcome = "passed"
+        ok = True
+
+    all_notes = reasons + bias_notes + unverified_notes
+    return {
+        "ok": ok,
+        "outcome": outcome,
+        "responded": responded,
+        "precision_ok": precision_ok and not failed_axes and not unverified_notes,
+        "label": label,
+        "port": port,
+        "ts": datetime.now().isoformat(timespec="milliseconds"),
+        "start": list(start),
+        "target": list(target),
+        "actual": list(actual),
+        "diffs": diffs,
+        "moved_axes": moved_axes,
+        "micro_axes": micro_axes,
+        "failed_axes": failed_axes,
+        "reason": "; ".join(all_notes) if all_notes else "OK",
     }
 
 
@@ -934,6 +1431,9 @@ def run_arm_staged_self_test(
     log_fn(f"{arm_cn}分轴自检启动 [{mode_desc}] | 起姿 S={list(start)} | 共 {len(plan)} 段", "info")
 
     cur = list(start)
+    # 保持轴锚点：记录某轴首次到达目标抬升位时的实测值，绝不逐帧重置，用于检测跨段累计下滑
+    hold_anchors: dict[int, int] = {i: int(start[i]) for i in range(JOINT_COUNT)}
+    any_bias = False
     total = len(plan)
     for idx, seg in enumerate(plan):
         stage_name = seg["stage"]
@@ -958,9 +1458,16 @@ def run_arm_staged_self_test(
             target=target,
             active_axes=seg["active_axes"],
             hold_axes=seg["hold_axes"],
+            hold_anchors=hold_anchors,
             min_disp=seg["min_disp"],
             max_err=seg["max_err"],
+            bias_max_err=seg.get("bias_max_err"),
+            min_clearance_lift=seg.get("min_clearance_lift"),
             hold_tol=seg["hold_tol"],
+            hard_hold_tol=seg.get("hard_hold_tol"),
+            max_cum_slip=seg.get("max_cum_slip", 45),
+            is_return_step=seg.get("is_return_step", False),
+            require_stable_samples=seg.get("require_stable_samples", 3),
             check_all_return_tol=seg["check_all_return_tol"],
             read_settled_fn=read_settled_fn,
         )
@@ -972,23 +1479,34 @@ def run_arm_staged_self_test(
             log_fn(f"🛑 {arm_cn}自检在 [{stage_name}] 稳态校验期间被中止。", "warn")
             return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{stage_name}）", failed_stage=stage_name)
 
-        if not res["ok"]:
-            log_fn(f"❌ {arm_cn}分轴自检失败 [{stage_name}]（已立即中止，无盲目回程/重试）: {res['reason']}", "err")
+        if not res["can_advance"]:
+            log_fn(f"❌ {arm_cn}分轴自检失败 [{stage_name}]（{res['outcome']}，已立即中止）: {res['reason']}", "err")
             return _finish(False, reason=res["reason"], failed_stage=stage_name, failed_axes=res["failed_axes"])
+
+        if res["outcome"] == "completed_with_bias":
+            any_bias = True
+            log_fn(f"⚠ [{stage_name}] 带静差稳定通过: {res['reason']}", "warn")
 
         for ax in seg["active_axes"]:
             completed_active_counts[ax] = completed_active_counts.get(ax, 0) + 1
+            if res["actual"] is not None:
+                # 仅在该轴主动运动完成时更新其后续保持锚点；处于保持状态时绝不重置
+                hold_anchors[ax] = int(res["actual"][ax])
         cur = res["actual"] or sent_end
 
     max_err = max(abs(cur[i] - start[i]) for i in range(JOINT_COUNT))
     passed, _failed, untested, _axis_status = _build_axis_summary()
     passed_str = ", ".join(_axis_labels(passed))
     untested_str = "；".join(untested.values()) if untested else "无"
+    overall_outcome = "completed_with_bias" if any_bias else "passed"
+    tag = "带静差通过" if any_bias else "通过"
     log_fn(
-        f"✓ {arm_cn}分轴自检通过！通过轴 ({len(passed)}/6): [{passed_str}] | 未测轴: [{untested_str}] | 最大回位偏差 {max_err} ticks",
+        f"✓ {arm_cn}分轴自检{tag}！通过轴 ({len(passed)}/6): [{passed_str}] | 未测轴: [{untested_str}] | 最大回位偏差 {max_err} ticks",
         "ok",
     )
-    return _finish(True, reason=f"分轴闭环实测通过（通过 {len(passed)}/6 轴，最大回位偏差 {max_err} ticks）")
+    rep = _finish(True, reason=f"分轴闭环实测{tag}（通过 {len(passed)}/6 轴，最大回位偏差 {max_err} ticks）")
+    rep["outcome"] = overall_outcome
+    return rep
 
 
 def run_follower_gentle_test(
@@ -1268,10 +1786,10 @@ def cmd_test_follower(args: argparse.Namespace) -> int:
     print(f"  [T-2] 从臂分轴闭环自检 (Follower / 操作臂)  |  串口: {port}")
     print("═" * 70)
     if str(profile).replace("-", "_") == "two_axis":
-        print("  动作计划 : 两轴排错 — ID3(+40→+160) -> ID2(-150→-300) -> 回程 ID2(-150→0) -> ID3(+40→0)")
+        print("  动作计划 : 两轴排错 — ID3(+80→+160) -> ID2(-150→-300) -> 回程 ID2(-150→0) -> ID3(+40→0)")
     else:
         base_note = " -> ID1(±90)" if include_base else "（默认跳过底座 ID1）"
-        print(f"  动作计划 : 完整自检 — ID3(+40→+160) -> ID2(-150→-300) -> ID4(-80) -> ID5(±200) -> ID6(-360){base_note} -> 有序回程")
+        print(f"  动作计划 : 完整自检 — ID3(+80→+160) -> ID2(-150→-300) -> ID4(-80) -> ID5(±200) -> ID6(-360){base_note} -> 有序回程")
     print("  安全机制 : 先单动 ID3 验证抬起后再动 ID2；全程监测保持轴防下滑；测试结束后【保持从臂力矩】。")
 
     if not _confirm_motion("请确认从臂空爪、12V 电源已接通且工作区净空，是否开始从臂分轴闭环自检？", args.yes):
