@@ -81,33 +81,26 @@ def load_sorting_config(path: Path = DEFAULT_SORTING_CONFIG) -> dict[str, Any]:
         return cfg
     raw = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(raw, dict):
-        for key in (
-            "backend_url",
-            "confidence_threshold",
-            "classify_camera",
-            "classify_mode",
-            "classify_roi",
-            "pick_seconds",
-            "open_gripper",
-            "max_relative_target",
-            "report_sorting",
-        ):
-            if key in raw:
-                cfg[key] = raw[key]
+        # 保留 raw 中的全部扩展字段（如 joint_limits、sync_mode 等），避免示教保存覆盖丢失
+        merged_top = {**cfg, **raw}
+        poses = {**cfg["poses"]}
         if isinstance(raw.get("poses"), dict):
-            cfg["poses"].update(raw["poses"])
+            poses.update(raw["poses"])
+        merged_top["poses"] = poses
+        bins = {k: dict(v) for k, v in cfg["bins"].items()}
         if isinstance(raw.get("bins"), dict):
             for bin_id, meta in raw["bins"].items():
                 if isinstance(meta, dict):
-                    base = cfg["bins"].get(bin_id, {})
-                    merged = {**base, **meta}
-                    cfg["bins"][bin_id] = merged
+                    base = bins.get(bin_id, {})
+                    bins[bin_id] = {**base, **meta}
+        merged_top["bins"] = bins
+        return merged_top
     return cfg
 
 
 def save_sorting_config(cfg: dict[str, Any], path: Path = DEFAULT_SORTING_CONFIG) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
 
@@ -147,9 +140,14 @@ def crop_roi(frame: np.ndarray, roi: tuple[int, int, int, int] | None) -> np.nda
 def clamp_pose(pose: list[int | float]) -> list[int]:
     if len(pose) != JOINT_COUNT:
         raise ValueError(f"Expected {JOINT_COUNT} joint values, got {len(pose)}")
-    out = [max(POSITION_MIN, min(POSITION_MAX, int(round(v)))) for v in pose]
-    out[5] = max(GRIPPER_MIN, min(GRIPPER_MAX, out[5]))
-    return out
+    vals: list[int] = []
+    for idx, v in enumerate(pose):
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite joint value at index {idx}: {v}")
+        vals.append(max(POSITION_MIN, min(POSITION_MAX, int(round(fv)))))
+    vals[5] = max(GRIPPER_MIN, min(GRIPPER_MAX, vals[5]))
+    return vals
 
 
 def interpolate_poses(
@@ -637,8 +635,8 @@ def _run_act_pick_phase(
     fps: int,
 ) -> dict[str, Any]:
     from lerobot.common.control_utils import predict_action
-    from lerobot.datasets.utils import build_dataset_frame, hw_to_dataset_features
     from lerobot.utils.constants import OBS_STR
+    from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
 
     hw_features = hw_to_dataset_features(robot.observation_features, OBS_STR)
     policy.reset()
@@ -699,11 +697,53 @@ def _classify_from_obs_or_camera(
     return bin_id, bin_meta, top1_name, top1_conf, ms, reason
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    import torch
-    from lerobot.cameras.opencv import OpenCVCameraConfig
-    from lerobot.robots.nexarm_follower import NexArmFollower, NexArmFollowerConfig
+def _run_vision_only_loop(
+    args: argparse.Namespace,
+    cfg: dict[str, Any],
+    hw: dict[str, Any],
+    backend_url: str,
+    classify_camera: str,
+    roi: tuple[int, int, int, int] | None,
+) -> int:
+    """纯视觉演练模式：严禁打开机械臂串口、严禁加载策略运动、严禁写入分拣台账。"""
+    cam_target: int | str
+    if classify_camera in hw["cameras"]:
+        cam_target = hw["cameras"][classify_camera]
+    elif str(classify_camera).isdigit():
+        cam_target = int(classify_camera)
+    else:
+        raise ValueError(f"未找到摄像头 `{classify_camera}`，可用摄像头: {list(hw['cameras'].keys())}")
 
+    print(f"[纯视觉演练模式] 不连接机械臂、不加载 ACT 策略、不上报分拣台账（摄像头: {classify_camera} -> {cam_target}）")
+    cycle = 0
+    while True:
+        cycle += 1
+        if not args.once:
+            print(f"\n{'─' * 64}\n[视觉演练] 第 {cycle} 轮准备就绪，请放置待测玉石。")
+            ans = input("按 [回车] 抓拍判类，输入 [q] 退出: ").strip().lower()
+            if ans == "q":
+                break
+        frame_bgr = capture_camera_frame(cam_target)
+        cropped = crop_roi(frame_bgr, roi)
+        OUTPUT_SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(OUTPUT_SNAPSHOT_DIR / "last_classify.jpg"), cropped)
+        jpeg = encode_jpeg_bgr(cropped)
+        res = classify_image_bytes(backend_url, jpeg)
+        cls = res["classification"]
+        top1_name = str(cls["top1_class_name"])
+        top1_conf = float(cls["top1_confidence"])
+        ms = int(res["inspection_ms"])
+        bin_id, bin_meta, reason = resolve_target_bin(top1_name, top1_conf, cfg)
+        print(
+            f"  [视觉演练] 鉴定结果: {top1_name} ({top1_conf:.1%}, {ms}ms) -> "
+            f"目标料筐 [{bin_meta.get('number')}] {bin_meta.get('label')} ({bin_id}, {reason}) | 未移动机械臂，未写入台账。"
+        )
+        if args.once:
+            break
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
     cfg = load_sorting_config(args.config)
     hw = resolve_hardware_from_yaml(args.inference_config)
     backend_url = args.backend_url or cfg["backend_url"]
@@ -722,12 +762,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     health_res = check_backend_health(backend_url)
     print(f"  后端状态: {health_res['health'].get('status')} | 分类模型加载: {health_res['health'].get('models_loaded')}")
 
+    # A1: 纯视觉演练直接分流，绝不构造机械臂、绝不打开串口、绝不加载策略、绝不上报台账
+    if getattr(args, "vision_only", False):
+        return _run_vision_only_loop(args, cfg, hw, backend_url, classify_camera, roi)
+
+    if not args.policy_path:
+        print("[错误] 完整抓取分拣模式必须提供 --policy-path（若只需纯视觉测试，请改用 --vision-only）。")
+        return 1
+
+    import torch
+    from lerobot.cameras.opencv import OpenCVCameraConfig
+    from lerobot.common.control_utils import predict_action  # noqa: F401 - preflight import
+    from lerobot.robots.nexarm_follower import NexArmFollower, NexArmFollowerConfig
+    from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features  # noqa: F401 - preflight import
+
     # 2. Check at least one calibrated bin
     calibrated_bins = [k for k, v in (cfg.get("bins") or {}).items() if v.get("drop_pose")]
     if not calibrated_bins and not args.dry_run:
         print(f"[错误] {args.config} 中尚未标定任何料筐投放位，请先执行 teach-poses 示教点位。")
         return 1
-    print(f"[自检 2/3] 已标定料筐 ({len(calibrated_bins)} 个): {', '.join(calibrated_bins) or '无 (dry-run)'}")
+    print(f"[自检 2/3] 已标定料筐 ({len(calibrated_bins)} 个): {', '.join(calibrated_bins) or '无 (dry-run 抓取演练)'}")
 
     # 3. Load ACT policy
     device_str = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -763,8 +817,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     transfer_pose = poses.get("transfer")
     task = args.task or hw["task"]
 
-    robot.connect(calibrate=False)
     try:
+        robot.connect(calibrate=False)
         cycle = 0
         while True:
             cycle += 1
@@ -818,13 +872,29 @@ def cmd_run(args: argparse.Namespace) -> int:
                 )
                 print(f"       鉴定结果: {top1_name} ({top1_conf:.1%}, {ms}ms) -> [{bin_meta.get('number')}] {bin_meta.get('label')} ({reason})")
 
-            drop_pose = bin_meta.get("drop_pose") or (cfg["bins"].get("review") or {}).get("drop_pose")
-            if args.dry_run:
-                print(f"  [5/5] Dry-run 模式：跳过实际投放（目标料筐={bin_id}）。")
-            elif not drop_pose:
-                print(f"  [警告] 目标料筐 {bin_id} 未标定 drop_pose，保持高位等待人工处理。")
+            # 区分预测目标筐 vs 实际投放筐（回退使用 review 投放位时，实际落筐为 review）
+            direct_drop = bin_meta.get("drop_pose")
+            review_bin = cfg["bins"].get("review") or {}
+            if direct_drop:
+                drop_pose = direct_drop
+                actual_bin_id = bin_id
+                actual_bin_meta = bin_meta
+            elif review_bin.get("drop_pose"):
+                drop_pose = review_bin.get("drop_pose")
+                actual_bin_id = "review"
+                actual_bin_meta = review_bin
             else:
-                print(f"  [5/5] 平滑投放至 [{bin_meta.get('number')}] {bin_meta.get('label')} ({bin_id})...")
+                drop_pose = None
+                actual_bin_id = bin_id
+                actual_bin_meta = bin_meta
+
+            dropped = False
+            if args.dry_run:
+                print(f"  [5/5] Dry-run 抓取演练模式：跳过实际投放与台账上报（目标料筐={bin_id}）。")
+            elif not drop_pose:
+                print(f"  [警告] 目标料筐 {bin_id} 及 review 均未标定 drop_pose，保持高位等待人工处理（未上报入账）。")
+            else:
+                print(f"  [5/5] 平滑投放至 [{actual_bin_meta.get('number')}] {actual_bin_meta.get('label')} ({actual_bin_id})...")
                 if transfer_pose:
                     t_hold = list(transfer_pose)
                     t_hold[5] = cur[5]
@@ -836,6 +906,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 d_open[5] = open_grip
                 cur = move_smooth(robot.bus, cur, d_open, duration_s=0.5)
                 time.sleep(0.35)
+                dropped = True
                 if transfer_pose:
                     t_open = list(transfer_pose)
                     t_open[5] = open_grip
@@ -845,11 +916,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     h_open[5] = open_grip
                     cur = move_smooth(robot.bus, cur, h_open, duration_s=1.0)
 
-            if report_enabled:
+            if report_enabled and dropped:
                 try:
-                    rep = report_sorting_completion(backend_url, bin_id, top1_conf, ms)
-                    total = (rep.get("daily_stats") or {}).get("total_sorted")
-                    print(f"  ✓ 已上报 gem-ai 分拣台账（当日累计分拣: {total} 件）")
+                    rep = report_sorting_completion(backend_url, actual_bin_id, top1_conf, ms)
+                    stats = rep.get("daily_stats") or {}
+                    total = stats.get("total_count", stats.get("total_sorted"))
+                    print(f"  ✓ 已上报 gem-ai 分拣台账（实际料筐: {actual_bin_id}，当日累计分拣: {total} 件）")
                 except Exception as exc:
                     print(f"  [提示] 上报分拣统计失败（不影响真机动作）: {exc}")
 
@@ -888,7 +960,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_test.add_argument("-y", "--yes", action="store_true", help="跳过二次确认")
 
     p_run = sub.add_parser("run", help="运行完整闭环联动分拣")
-    p_run.add_argument("--policy-path", required=True, help="训练好的 ACT pretrained_model 目录")
+    p_run.add_argument("--policy-path", default=None, help="训练好的 ACT pretrained_model 目录（--vision-only 时无需提供）")
     p_run.add_argument("--port", default=None, help="从臂串口")
     p_run.add_argument("--device", default=None, help="推理设备 (cuda / cpu)")
     p_run.add_argument("--task", default=None, help="任务描述")
@@ -899,7 +971,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--n-action-steps", type=int, default=None, help="可选覆写 ACT n_action_steps（如 25 加快重规划）")
     p_run.add_argument("--max-relative-target", type=float, default=None, help="单步最大跳变限幅（<=0 禁用）")
     p_run.add_argument("--report-sorting", action=argparse.BooleanOptionalAction, default=None, help="是否回传 /api/sorting 统计")
-    p_run.add_argument("--dry-run", action="store_true", help="仅测试抓取与判类，不执行分框投放")
+    p_run.add_argument("--vision-only", action="store_true", help="纯视觉演练：仅拍照判类，不连接机械臂、不加载策略、不上报台账")
+    p_run.add_argument("--dry-run", action="store_true", help="抓取演练：执行 ACT 抓取与判类，但跳过分框投放与台账上报")
     p_run.add_argument("--once", action="store_true", help="仅执行一轮后退出")
 
     return parser
