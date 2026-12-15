@@ -54,7 +54,7 @@ const emit = defineEmits<{
   (e: 'save-pose', pose: string): void
   (e: 'set-torque', enable: boolean): void
   (e: 'set-gripper', action: 'open' | 'close'): void
-  (e: 'test-arm', payload: { target: 'follower' | 'leader'; amplitude: number; lift: number }): void
+  (e: 'test-arm', payload: { target: 'follower' | 'leader'; profile: 'two_axis' | 'full'; include_base: boolean }): void
   (e: 'connect', payload: { follower_port: string; leader_port: string; connect_leader: boolean }): void
   (e: 'disconnect'): void
   (e: 'probe-ports'): void
@@ -80,6 +80,8 @@ const playHz = ref(100)
 const recName = ref('lightbox')
 const recMode = ref<'teleop' | 'follower' | 'leader'>('teleop')
 const recFps = ref(60)
+const selfTestProfile = ref<'two_axis' | 'full'>('two_axis')
+const selfTestIncludeBase = ref(false)
 
 // External jobs form state
 const repoId = ref('local/nexarm_pick')
@@ -363,23 +365,75 @@ defineExpose({ setProbedPorts })
           </div>
         </section>
 
-        <!-- Pre-Lift Safe Small-Amplitude Tests -->
+        <!-- Per-Axis Staged Closed-Loop Self-Test (ID3 -> ID2 -> Wrist/Gripper -> Return) -->
         <section class="rounded-md bg-[#0e1624] border border-studio-border/80 p-2.5 space-y-2">
-          <div class="text-xs font-semibold text-slate-300">预抬臂小幅度自检 (防卡腕)</div>
+          <div class="flex items-center justify-between">
+            <div class="text-xs font-semibold text-slate-300">分轴闭环自检 (先 ID3 后 ID2)</div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-1">
+            <button
+              class="btn-industrial py-1 text-[11px] border"
+              :class="
+                selfTestProfile === 'two_axis'
+                  ? 'bg-sky-600/30 text-sky-200 border-sky-500/60'
+                  : 'bg-slate-900/70 text-slate-400 border-slate-700/60 hover:text-slate-200'
+              "
+              @click="selfTestProfile = 'two_axis'"
+            >
+              两轴排错 (ID3→ID2)
+            </button>
+            <button
+              class="btn-industrial py-1 text-[11px] border"
+              :class="
+                selfTestProfile === 'full'
+                  ? 'bg-sky-600/30 text-sky-200 border-sky-500/60'
+                  : 'bg-slate-900/70 text-slate-400 border-slate-700/60 hover:text-slate-200'
+              "
+              @click="selfTestProfile = 'full'"
+            >
+              完整自检 (5轴)
+            </button>
+          </div>
+
+          <label
+            v-if="selfTestProfile === 'full'"
+            class="flex items-center gap-1.5 text-[11px] text-slate-400 select-none cursor-pointer"
+          >
+            <input
+              v-model="selfTestIncludeBase"
+              type="checkbox"
+              class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-0"
+            />
+            <span>含底座 ID1 ±90（需确认灯箱/线缆净空）</span>
+          </label>
+
           <div class="grid grid-cols-2 gap-1.5">
             <button
               class="btn-industrial bg-sky-900/45 hover:bg-sky-800/60 text-sky-200 border border-sky-700/50"
               :disabled="!canCommandMotion"
-              @click="emit('test-arm', { target: 'follower', amplitude: 180, lift: 260 })"
+              @click="
+                emit('test-arm', {
+                  target: 'follower',
+                  profile: selfTestProfile,
+                  include_base: selfTestProfile === 'full' && selfTestIncludeBase,
+                })
+              "
             >
-              <FlaskConical class="w-3.5 h-3.5" /> 测试从臂
+              <FlaskConical class="w-3.5 h-3.5" /> 自检从臂
             </button>
             <button
               class="btn-industrial bg-indigo-900/45 hover:bg-indigo-800/60 text-indigo-200 border border-indigo-700/50"
               :disabled="jobStatus.running"
-              @click="emit('test-arm', { target: 'leader', amplitude: 180, lift: 260 })"
+              @click="
+                emit('test-arm', {
+                  target: 'leader',
+                  profile: selfTestProfile,
+                  include_base: selfTestProfile === 'full' && selfTestIncludeBase,
+                })
+              "
             >
-              <FlaskConical class="w-3.5 h-3.5" /> 测试主臂
+              <FlaskConical class="w-3.5 h-3.5" /> 自检主臂
             </button>
           </div>
         </section>

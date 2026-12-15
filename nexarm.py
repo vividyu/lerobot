@@ -2372,15 +2372,25 @@ def action_quick_test(env_probe: EnvProbeResult) -> None:
 
         if sub == "1":
             l_port = prompt_input("主臂 (Leader) 串口", cur.leader_port)
-            amp = prompt_input("微动幅度 ticks（建议 100~180，越低越保守）", "140")
-            cmd = [py, script, "test-leader", f"--port={l_port}", f"--amplitude={amp if amp.isdigit() else '140'}"]
-            run_foreground_cmd(env_probe, cmd, title=f"小幅度测试主臂 ({l_port})")
+            prof = prompt_input("自检模式 (two-axis=两轴排错 ID3→ID2 / full=完整 5 轴自检)", "two-axis").strip().lower()
+            prof = "two-axis" if prof in ("two-axis", "two_axis", "2") else "full"
+            cmd = [py, script, "test-leader", f"--port={l_port}", f"--profile={prof}"]
+            if prof == "full":
+                inc_b = prompt_input("是否包含底座 ID1 ±90 测试（需先确认灯箱/线缆净空）[y/N]", "n").strip().lower()
+                if inc_b in ("y", "yes"):
+                    cmd.append("--include-base")
+            run_foreground_cmd(env_probe, cmd, title=f"主臂分轴闭环自检 ({l_port}, {prof})")
             pause_return("按回车返回 [T] 测试菜单...")
         elif sub == "2":
             f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)
-            amp = prompt_input("微动幅度 ticks（建议 120~220，越低越保守）", "180")
-            cmd = [py, script, "test-follower", f"--port={f_port}", f"--amplitude={amp if amp.isdigit() else '180'}"]
-            run_foreground_cmd(env_probe, cmd, title=f"小幅度测试从臂 ({f_port})")
+            prof = prompt_input("自检模式 (two-axis=两轴排错 ID3→ID2 / full=完整 5 轴自检)", "two-axis").strip().lower()
+            prof = "two-axis" if prof in ("two-axis", "two_axis", "2") else "full"
+            cmd = [py, script, "test-follower", f"--port={f_port}", f"--profile={prof}"]
+            if prof == "full":
+                inc_b = prompt_input("是否包含底座 ID1 ±90 测试（需先确认灯箱/线缆净空）[y/N]", "n").strip().lower()
+                if inc_b in ("y", "yes"):
+                    cmd.append("--include-base")
+            run_foreground_cmd(env_probe, cmd, title=f"从臂分轴闭环自检 ({f_port}, {prof})")
             pause_return("按回车返回 [T] 测试菜单...")
         elif sub == "3":
             f_port = prompt_input("从臂 (Follower) 串口", cur.follower_port)

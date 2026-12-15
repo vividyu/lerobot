@@ -52,6 +52,7 @@ from backend.bus_manager import (  # noqa: E402
 )
 
 FRONTEND_DIST = STUDIO_ROOT / "frontend" / "dist"
+DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
 
 
 # ============================================================================
@@ -91,6 +92,8 @@ class TorqueRequest(BaseModel):
 
 class TestArmRequest(BaseModel):
     target: str = Field("follower", pattern="^(follower|leader)$")
+    profile: str | None = None
+    include_base: bool = False
     amplitude: int = 180
     lift: int = 260
 
@@ -352,8 +355,32 @@ def create_app(
     *,
     auto_connect_on_startup: bool = True,
     exit_on_window_close: bool = False,
+    audit_log_path: Path | None = DEFAULT_AUDIT_LOG_PATH,
 ) -> FastAPI:
     log_hub = LogHub()
+    audit_lock = threading.Lock()
+
+    def _record_audit(endpoint: str, status: str, payload: dict[str, Any], detail: str = "") -> None:
+        """Persist every button request & rejection for cross-restart forensics."""
+        entry = {
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "endpoint": endpoint,
+            "status": status,
+            "payload": payload,
+            "detail": detail,
+        }
+        if status == "rejected":
+            log_hub.emit(f"[请求拒绝] {endpoint}: {detail} (参数={payload})", "warn")
+        else:
+            log_hub.emit(f"[请求受理] {endpoint}: {detail or '已进入异步队列'} (参数={payload})", "cmd")
+        if audit_log_path is not None:
+            try:
+                with audit_lock:
+                    audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with audit_log_path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
     bus = bus_manager or NexArmBusManager(log_callback=log_hub.emit)
     if bus._log_cb is None:
         bus._log_cb = log_hub.emit
@@ -609,32 +636,49 @@ def create_app(
 
     @app.post("/api/motion/torque")
     def api_torque(req: TorqueRequest) -> dict[str, Any]:
+        payload = {"enable": req.enable}
         try:
-            return bus.set_torque(req.enable)
+            res = bus.set_torque(req.enable)
+            _record_audit("/api/motion/torque", "accepted", payload, "已下发 CMD 98 力矩指令")
+            return res
         except Exception as exc:
+            _record_audit("/api/motion/torque", "rejected", payload, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/motion/jog")
     def api_jog(req: JogRequest) -> dict[str, Any]:
+        payload = {"ticks": [int(round(v)) for v in req.ticks], "duration_s": req.duration_s}
         try:
-            return bus.jog_to(req.ticks, duration_s=req.duration_s)
+            res = bus.jog_to(req.ticks, duration_s=req.duration_s)
+            _record_audit("/api/motion/jog", "accepted", payload, "已受理点动请求（异步执行中）")
+            return res
         except Exception as exc:
+            _record_audit("/api/motion/jog", "rejected", payload, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/motion/gripper")
     def api_gripper(req: GripperRequest) -> dict[str, Any]:
+        payload = {"action": req.action, "value": req.value}
         try:
-            return bus.set_gripper(req.action, req.value)
+            res = bus.set_gripper(req.action, req.value)
+            _record_audit("/api/motion/gripper", "accepted", payload, "已受理夹爪动作请求")
+            return res
         except Exception as exc:
+            _record_audit("/api/motion/gripper", "rejected", payload, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/motion/move-pose")
     def api_move_pose(req: MovePoseRequest) -> dict[str, Any]:
+        payload = {"pose": req.pose, "gripper_mode": req.gripper_mode, "via_transfer": req.via_transfer}
         try:
-            return bus.move_named_pose(req.pose, gripper_mode=req.gripper_mode, via_transfer=req.via_transfer)
+            res = bus.move_named_pose(req.pose, gripper_mode=req.gripper_mode, via_transfer=req.via_transfer)
+            _record_audit("/api/motion/move-pose", "accepted", payload, "已受理点位移动请求")
+            return res
         except ValueError as exc:
+            _record_audit("/api/motion/move-pose", "rejected", payload, str(exc))
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
+            _record_audit("/api/motion/move-pose", "rejected", payload, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/motion/save-pose")
@@ -643,25 +687,55 @@ def create_app(
 
     @app.post("/api/motion/test-arm")
     def api_test_arm(req: TestArmRequest) -> dict[str, Any]:
+        raw_payload = {
+            "target": req.target,
+            "profile": req.profile,
+            "include_base": req.include_base,
+        }
+        # 明确拒绝缺少 profile 的旧版缓存页面请求，禁止静默回退为 full 完整动作
+        if req.profile is None or not str(req.profile).strip():
+            msg = "请求缺少 profile 参数（疑似旧版缓存页面），已拒绝执行！请按 Ctrl+F5 强制刷新工控台页面后再试。"
+            _record_audit("/api/motion/test-arm", "rejected", raw_payload, msg)
+            raise HTTPException(status_code=400, detail=msg)
+        norm = str(req.profile).strip().lower().replace("-", "_")
+        if norm not in ("two_axis", "full"):
+            msg = f"无效的 profile 参数 `{req.profile}`（仅支持 two_axis / full），已拒绝执行。"
+            _record_audit("/api/motion/test-arm", "rejected", raw_payload, msg)
+            raise HTTPException(status_code=400, detail=msg)
+
+        prof = "two-axis" if norm == "two_axis" else "full"
         if req.target == "leader":
-            # 主臂微动测试独立在 COM6 运行，无需释放从臂 COM4
+            # 主臂分轴自检独立在主臂串口运行，无需释放从臂串口
             l_port = bus.get_snapshot()["leader_port"]
             cmd = [
                 sys.executable,
                 str(launcher_core.QUICK_TEST_SCRIPT),
                 "test-leader",
                 f"--port={l_port}",
-                f"--amplitude={req.amplitude}",
-                f"--lift={req.lift}",
+                f"--profile={prof}",
                 "-y",
             ]
+            if req.include_base and prof == "full":
+                cmd.append("--include-base")
             try:
-                return jobs.start("test_leader", cmd, needs_serial=False)
+                res = jobs.start("test_leader", cmd, needs_serial=False)
+                _record_audit("/api/motion/test-arm", "accepted", {**raw_payload, "port": l_port}, f"已受理主臂自检 ({prof})")
+                return res
             except Exception as exc:
+                _record_audit("/api/motion/test-arm", "rejected", {**raw_payload, "port": l_port}, str(exc))
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+        f_port = bus.get_snapshot()["follower_port"]
         try:
-            return bus.test_follower_gentle(amplitude=req.amplitude, lift_ticks=req.lift)
+            res = bus.test_follower_gentle(
+                amplitude=req.amplitude,
+                lift_ticks=req.lift,
+                profile=prof,
+                include_base=req.include_base,
+            )
+            _record_audit("/api/motion/test-arm", "accepted", {**raw_payload, "port": f_port}, f"已受理从臂自检 ({prof})")
+            return res
         except Exception as exc:
+            _record_audit("/api/motion/test-arm", "rejected", {**raw_payload, "port": f_port}, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     # ---- 轨迹列表 / 详情（含 3D 预览点云）/ 录制 / 回放 ----
@@ -944,7 +1018,10 @@ def create_app(
 
         @app.get("/", include_in_schema=False)
         def serve_index():
-            return FileResponse(FRONTEND_DIST / "index.html")
+            return FileResponse(
+                FRONTEND_DIST / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+            )
     else:
 
         @app.get("/", include_in_schema=False)

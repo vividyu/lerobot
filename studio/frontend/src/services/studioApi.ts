@@ -89,10 +89,14 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify({ pose }),
     }),
-  testArm: (target: 'follower' | 'leader', amplitude = 180, lift = 260) =>
+  testArm: (
+    target: 'follower' | 'leader',
+    profile: 'two_axis' | 'full' = 'two_axis',
+    include_base = false,
+  ) =>
     requestJson<Record<string, unknown>>('/api/motion/test-arm', {
       method: 'POST',
-      body: JSON.stringify({ target, amplitude, lift }),
+      body: JSON.stringify({ target, profile, include_base }),
     }),
 
   listTrajectories: () => requestJson<{ trajectories: TrajectorySummary[] }>('/api/trajectories'),

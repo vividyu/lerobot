@@ -415,11 +415,14 @@ def wait_and_read_settled_pose(
     goal: list[int],
     *,
     settle_timeout_s: float = 0.7,
-    tolerance_ticks: int = 35,
+    tolerance_ticks: int = 15,
+    active_axes: list[int] | None = None,
+    hold_axes: list[int] | None = None,
+    hold_tolerance_ticks: int | None = None,
     reassert_goal: bool = False,
     should_abort_fn: Any = None,
 ) -> tuple[list[int], list[int]]:
-    """Wait for heavy joints (e.g. HX-65HM) to settle and return (actual_pos, diffs).
+    """Wait for joints to settle within the stage's exact acceptance tolerance and return (actual_pos, diffs).
 
     By default does NOT emit extra `write_positions` calls so settling/cleanup never sends
     unexpected motion commands after an E-Stop or cancellation.
@@ -428,21 +431,249 @@ def wait_and_read_settled_pose(
         bus.write_positions(goal)
     deadline = time.perf_counter() + max(0.05, settle_timeout_s)
     last_pos = read_verified_pose(bus, warmup_discard=False)
-    while time.perf_counter() < deadline:
-        if should_abort_fn is not None and should_abort_fn():
-            break
+
+    def _is_settled(diffs_vec: list[int]) -> bool:
+        if active_axes:
+            if any(abs(diffs_vec[i]) > tolerance_ticks for i in active_axes):
+                return False
+            if hold_axes and hold_tolerance_ticks is not None:
+                if any(abs(diffs_vec[h]) > hold_tolerance_ticks for h in hold_axes):
+                    return False
+            return True
+        return max(abs(d) for d in diffs_vec) <= tolerance_ticks
+
+    while True:
         diffs = [last_pos[i] - goal[i] for i in range(JOINT_COUNT)]
-        if max(abs(d) for d in diffs) <= tolerance_ticks:
+        if _is_settled(diffs):
+            return last_pos, diffs
+        if (should_abort_fn is not None and should_abort_fn()) or time.perf_counter() >= deadline:
             return last_pos, diffs
         time.sleep(0.05)
         last_pos = read_verified_pose(bus, warmup_discard=False)
-    diffs = [last_pos[i] - goal[i] for i in range(JOINT_COUNT)]
-    return last_pos, diffs
+
+
+def read_stable_start_pose(
+    bus: NexArmMotorsBus,
+    *,
+    samples: int = 3,
+    sample_delay_s: float = 0.04,
+    max_spread: int = 25,
+    warmup_discard: bool = False,
+) -> list[int]:
+    """Read multiple frames and verify pose stability before computing cumulative self-test targets S."""
+    count = max(1, int(samples))
+    readings: list[list[int]] = []
+    for idx in range(count):
+        pos = read_verified_pose(bus, warmup_discard=(warmup_discard and idx == 0))
+        readings.append(pos)
+        if idx + 1 < count:
+            time.sleep(sample_delay_s)
+
+    spreads = [max(r[j] for r in readings) - min(r[j] for r in readings) for j in range(JOINT_COUNT)]
+    if max(spreads) > max_spread:
+        raise RuntimeError(
+            f"起姿读数不稳定（{count} 帧抖动 {spreads} > {max_spread} ticks），已中止自检，请确认机械臂静止且供电正常。"
+        )
+    return [int(round(sum(r[j] for r in readings) / count)) for j in range(JOINT_COUNT)]
 
 
 # ============================================================================
-# 从臂分段实测验证引擎（CLI 与 Studio 共用，杜绝“零位移却报 0 偏差通过”）
+# 主/从臂统一分轴闭环自检引擎（ID3 先抬 -> ID2 抬升 -> 腕/爪/可选底座 -> ID2 先收 -> ID3 后收）
 # ============================================================================
+
+
+def build_staged_self_test_plan(
+    *,
+    arm_role: str = "follower",
+    profile: str = "full",
+    include_base: bool = False,
+) -> list[dict[str, Any]]:
+    """Build cumulative-offset per-axis self-test segments relative to stable start pose S.
+
+    Design follows `docs/optimize/NexArm从臂分轴自检动作设计.md`, adapted symmetrically for both
+    Follower (ID2 lift negative, gripper -360) and Leader (ID2 mirrored positive, gripper -90):
+      1. ID3: +40 (0.7s) -> +160 (1.0s)          [hold ID2=0]
+      2. ID2: ±150 (1.2s) -> ±300 (1.2s)         [hold ID3=+160]
+      3. ID4: -80 (0.8s) -> 0 (0.8s)             [full only; hold ID2/ID3]
+      4. ID5: +200 -> 0 -> -200 -> 0 (1.3s each) [full only; hold ID2/ID3]
+      5. ID6: -360/-90 -> 0 (2.0s each)          [full only; hold ID2/ID3]
+      6. ID1: +90 -> 0 -> -90 -> 0 (1.0s each)   [full + include_base only; hold ID2/ID3]
+      7. Return: ID2 ±150 -> 0 (1.2s each, hold ID3=+160), then ID3 +40 (1.0s) -> 0 (0.7s) [hold ID2=0]
+    Total segments: two_axis=8, full(no base)=16, full(with base)=20.
+    """
+    role = "leader" if str(arm_role).lower() == "leader" else "follower"
+    prof = "two_axis" if str(profile).lower().replace("-", "_") == "two_axis" else "full"
+    id2_sign = 1 if role == "leader" else -1
+    id2_mid = id2_sign * 150
+    id2_top = id2_sign * 300
+    grip_delta = -90 if role == "leader" else -360
+    grip_max_err = 25 if role == "leader" else 40
+    grip_min_disp = 55 if role == "leader" else 210
+    # 带载实测标定：
+    # - 从臂 (COM3) 水平折叠位 ID3 重力静差约 -33~-52 ticks（+40 实测 +33、+160 实测 +127、ID2=-300 时 ID3=-52）；
+    # - 主臂 (COM4) 轻量舵机 ID3 重力静差约 -70 ticks（+40 仅动 +4 无法脱困，+120 实测 +47、+160 实测 +92）。
+    id3_probe = 120 if role == "leader" else 40
+    id3_top = 200 if role == "leader" else 160
+    id3_ret_mid = 100 if role == "leader" else 40
+    id3_probe_dur = 0.9 if role == "leader" else 0.7
+    id3_probe_err = 85 if role == "leader" else 15
+    id3_top_min_disp = 45 if role == "leader" else 65
+    id3_top_err = 85 if role == "leader" else 45
+    id2_min_disp = 70 if role == "leader" else 95
+    id2_max_err = 85 if role == "leader" else 35
+    hold_tol_lift = 95 if role == "leader" else 65
+    id3_ret_mid_min = 25 if role == "leader" else 65
+    id3_ret_mid_err = 85 if role == "leader" else 25
+    id3_ret_zero_min = 20 if role == "leader" else 25
+    id3_ret_zero_err = 25 if role == "leader" else 20
+
+    def _seg(
+        stage: str,
+        offsets: dict[int, int],
+        duration_s: float,
+        active_axes: list[int],
+        hold_axes: list[int],
+        *,
+        min_disp: int,
+        max_err: int,
+        hold_tol: int = 35,
+        check_all_return_tol: int | None = None,
+    ) -> dict[str, Any]:
+        vec = [0] * JOINT_COUNT
+        for ax, val in offsets.items():
+            vec[ax] = int(val)
+        return {
+            "stage": stage,
+            "offsets": vec,
+            "duration_s": float(duration_s),
+            "active_axes": list(active_axes),
+            "hold_axes": list(hold_axes),
+            "min_disp": int(min_disp),
+            "max_err": int(max_err),
+            "hold_tol": int(hold_tol),
+            "check_all_return_tol": check_all_return_tol,
+        }
+
+    plan: list[dict[str, Any]] = [
+        # 1. 先单动 ID3：试探方向，再抬至安全高度（ID2 保持起值）
+        _seg(f"1/7 ID3 试探抬起 (+{id3_probe})", {2: id3_probe}, id3_probe_dur, [2], [1], min_disp=25, max_err=id3_probe_err, hold_tol=30),
+        _seg(f"1/7 ID3 抬升到位 (+{id3_top})", {2: id3_top}, 1.0, [2], [1], min_disp=id3_top_min_disp, max_err=id3_top_err, hold_tol=30),
+        # 2. ID3 实测确认到位后再分步动 ID2，全程监测 ID3 保持在抬升位
+        _seg(f"2/7 ID2 分步抬起 ({id2_mid:+d})", {2: id3_top, 1: id2_mid}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
+        _seg(f"2/7 ID2 抬升到位 ({id2_top:+d})", {2: id3_top, 1: id2_top}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
+    ]
+
+    if prof == "full":
+        base_hold = {2: id3_top, 1: id2_top}
+        # 3. ID4 腕俯仰单侧点头 -80 -> 0（补测原流程漏掉的腕俯仰）
+        plan.extend(
+            [
+                _seg("3/7 ID4 腕俯仰点头 (-80)", {**base_hold, 3: -80}, 0.8, [3], [1, 2], min_disp=50, max_err=25, hold_tol=hold_tol_lift),
+                _seg("3/7 ID4 腕俯仰归零 (0)", dict(base_hold), 0.8, [3], [1, 2], min_disp=50, max_err=25, hold_tol=hold_tol_lift),
+            ]
+        )
+        # 4. ID5 手腕旋转 +200 -> 0 -> -200 -> 0
+        plan.extend(
+            [
+                _seg("4/7 ID5 手腕正转 (+200)", {**base_hold, 4: 200}, 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
+                _seg("4/7 ID5 手腕归零 (0)", dict(base_hold), 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
+                _seg("4/7 ID5 手腕反转 (-200)", {**base_hold, 4: -200}, 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
+                _seg("4/7 ID5 手腕回中 (0)", dict(base_hold), 1.3, [4], [1, 2], min_disp=120, max_err=40, hold_tol=hold_tol_lift),
+            ]
+        )
+        # 5. ID6 空爪微开后恢复原开度（不额外夹紧）
+        plan.extend(
+            [
+                _seg(
+                    f"5/7 ID6 夹爪微开 ({grip_delta:+d})",
+                    {**base_hold, 5: grip_delta},
+                    2.0,
+                    [5],
+                    [1, 2],
+                    min_disp=grip_min_disp,
+                    max_err=grip_max_err,
+                    hold_tol=hold_tol_lift,
+                ),
+                _seg(
+                    "5/7 ID6 夹爪恢复 (0)",
+                    dict(base_hold),
+                    2.0,
+                    [5],
+                    [1, 2],
+                    min_disp=grip_min_disp,
+                    max_err=grip_max_err,
+                    hold_tol=hold_tol_lift,
+                ),
+            ]
+        )
+        # 6. 可选 ID1 底座微摆（默认跳过，确认灯箱与线缆净空后再启用）
+        if include_base:
+            plan.extend(
+                [
+                    _seg("6/7 ID1 底座正摆 (+90)", {**base_hold, 0: 90}, 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
+                    _seg("6/7 ID1 底座归零 (0)", dict(base_hold), 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
+                    _seg("6/7 ID1 底座反摆 (-90)", {**base_hold, 0: -90}, 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
+                    _seg("6/7 ID1 底座回中 (0)", dict(base_hold), 1.0, [0], [1, 2], min_disp=55, max_err=25, hold_tol=hold_tol_lift),
+                ]
+            )
+
+    # 7. 有序回程：先分步收 ID2 并实测验证归零，最后才允许分步收 ID3
+    plan.extend(
+        [
+            _seg(f"7/7 回程 ID2 收至 ({id2_mid:+d})", {2: id3_top, 1: id2_mid}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
+            _seg("7/7 回程 ID2 归零 (0)", {2: id3_top}, 1.2, [1], [2], min_disp=id2_min_disp, max_err=id2_max_err, hold_tol=hold_tol_lift),
+            _seg(f"7/7 回程 ID3 降至 (+{id3_ret_mid})", {2: id3_ret_mid}, 1.0, [2], [1], min_disp=id3_ret_mid_min, max_err=id3_ret_mid_err, hold_tol=35),
+            _seg("7/7 回程 ID3 归零 (0)", {}, 0.7, [2], [1], min_disp=id3_ret_zero_min, max_err=id3_ret_zero_err, hold_tol=35, check_all_return_tol=40),
+        ]
+    )
+    return plan
+
+
+def validate_self_test_plan(
+    start: list[int],
+    plan: list[dict[str, Any]],
+    *,
+    arm_role: str = "follower",
+    joint_limits: list[tuple[int, int]] | None = None,
+) -> tuple[bool, str, list[int]]:
+    """Pre-flight validation of folded start pose and all planned targets without silent clamping."""
+    if not is_pose_sane(start):
+        return False, f"起姿读数异常 {start}，拒绝启动自检。", list(range(JOINT_COUNT))
+
+    role = "leader" if str(arm_role).lower() == "leader" else "follower"
+    if role == "follower":
+        if not (2200 <= start[1] <= 3700) or not (300 <= start[2] <= 2400):
+            return (
+                False,
+                f"从臂起姿 {start} 不在折叠安全区间（要求 J2∈[2200,3700], J3∈[300,2400]），禁止强行套用分轴自检表。",
+                [1, 2],
+            )
+    else:
+        if not (400 <= start[1] <= 1900) or not (300 <= start[2] <= 2400):
+            return (
+                False,
+                f"主臂起姿 {start} 不在折叠安全区间（要求 J2∈[400,1900], J3∈[300,2400]），禁止强行套用分轴自检表。",
+                [1, 2],
+            )
+
+    limits = list(joint_limits) if joint_limits is not None else [(POSITION_MIN, POSITION_MAX)] * JOINT_COUNT
+    for seg in plan:
+        target = [int(start[i]) + int(seg["offsets"][i]) for i in range(JOINT_COUNT)]
+        for i in range(JOINT_COUNT):
+            lo, hi = POSITION_MIN, POSITION_MAX
+            if role == "follower" and i == 5:
+                lo, hi = GRIPPER_MIN, GRIPPER_MAX
+            if i < len(limits):
+                lo = max(lo, int(limits[i][0]))
+                hi = min(hi, int(limits[i][1]))
+            if target[i] < lo or target[i] > hi:
+                return (
+                    False,
+                    f"阶段 [{seg['stage']}] 规划目标 J{i + 1}({JOINT_NAMES[i]})={target[i]} 超出安全限位 [{lo}, {hi}]，"
+                    "禁止截断超限值后继续，请调整起姿或重新评估轨迹。",
+                    [i],
+                )
+    return True, "OK", []
 
 
 def verify_motion_stage(
@@ -453,13 +684,33 @@ def verify_motion_stage(
     target: list[int],
     active_axes: list[int],
     read_settled_fn: Any,
+    start_pose: list[int] | None = None,
+    hold_axes: list[int] | None = None,
+    min_disp: int | None = None,
+    max_err: int | None = None,
+    hold_tol: int = 35,
+    check_all_return_tol: int | None = None,
     is_return_stage: bool = False,
     return_max_err: int = 80,
 ) -> dict[str, Any]:
-    """Read actual feedback after a stage move and verify direction, effective displacement, and settling."""
+    """Read actual feedback after a stage move and verify direction, displacement, arrival, and hold axes."""
     t0 = time.perf_counter()
+    holds = list(hold_axes or [])
+    settle_tol = int(max_err) if max_err is not None else (int(return_max_err) if is_return_stage else 15)
     try:
-        actual, _diffs = read_settled_fn(target)
+        try:
+            actual, _diffs = read_settled_fn(
+                target,
+                tolerance_ticks=settle_tol,
+                active_axes=list(active_axes),
+                hold_axes=holds,
+                hold_tolerance_ticks=int(hold_tol),
+            )
+        except TypeError:
+            try:
+                actual, _diffs = read_settled_fn(target, tolerance_ticks=settle_tol)
+            except TypeError:
+                actual, _diffs = read_settled_fn(target)
     except Exception as exc:
         return {
             "ok": False,
@@ -467,9 +718,13 @@ def verify_motion_stage(
             "port": port,
             "ts": datetime.now().isoformat(timespec="milliseconds"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "start_pose": list(start_pose) if start_pose is not None else None,
             "baseline": list(baseline),
             "target": list(target),
             "actual": None,
+            "diffs": None,
+            "active_axes": list(active_axes),
+            "hold_axes": holds,
             "checked_axes": list(active_axes),
             "failed_axes": list(active_axes),
             "reason": f"阶段 [{stage}] 回读超时或异常: {exc}",
@@ -482,14 +737,20 @@ def verify_motion_stage(
             "port": port,
             "ts": datetime.now().isoformat(timespec="milliseconds"),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "start_pose": list(start_pose) if start_pose is not None else None,
             "baseline": list(baseline),
             "target": list(target),
             "actual": list(actual),
+            "diffs": None,
+            "active_axes": list(active_axes),
+            "hold_axes": holds,
             "checked_axes": list(active_axes),
             "failed_axes": list(active_axes),
             "reason": f"阶段 [{stage}] 回读姿态异常: {actual}",
         }
 
+    actual_int = [int(v) for v in actual]
+    diffs = [actual_int[i] - int(target[i]) for i in range(JOINT_COUNT)]
     failed_axes: list[int] = []
     reasons: list[str] = []
     checked_axes: list[int] = []
@@ -497,35 +758,60 @@ def verify_motion_stage(
     if is_return_stage:
         checked_axes = list(active_axes) if active_axes else list(range(JOINT_COUNT))
         for idx in checked_axes:
-            err = abs(int(actual[idx]) - int(target[idx]))
+            err = abs(actual_int[idx] - int(target[idx]))
             if err > return_max_err:
                 failed_axes.append(idx)
                 reasons.append(
-                    f"J{idx + 1} {JOINT_NAMES[idx]} 回位超差 (目标={target[idx]}, 实测={actual[idx]}, 偏差={err} > {return_max_err})"
+                    f"J{idx + 1} {JOINT_NAMES[idx]} 回位超差 (目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err} > {return_max_err})"
                 )
     else:
         for idx in active_axes:
             exp_delta = int(target[idx]) - int(baseline[idx])
-            if abs(exp_delta) < 15:
+            if abs(exp_delta) < 10:
                 continue
             checked_axes.append(idx)
-            act_delta = int(actual[idx]) - int(baseline[idx])
-            err = abs(int(target[idx]) - int(actual[idx]))
-            min_disp = max(25, int(round(0.35 * abs(exp_delta))))
-            max_tol = max(75, int(round(0.45 * abs(exp_delta))))
+            act_delta = actual_int[idx] - int(baseline[idx])
+            err = abs(actual_int[idx] - int(target[idx]))
+            req_disp = int(min_disp) if min_disp is not None else max(25, int(round(0.60 * abs(exp_delta))))
+            req_err = int(max_err) if max_err is not None else max(20, int(round(0.25 * abs(exp_delta))))
 
-            if act_delta * exp_delta <= 0 or abs(act_delta) < min_disp:
+            if act_delta * exp_delta <= 0 or abs(act_delta) < req_disp:
                 failed_axes.append(idx)
                 reasons.append(
                     f"J{idx + 1} {JOINT_NAMES[idx]} 无有效同向位移 "
-                    f"(起点={baseline[idx]}, 目标={target[idx]} [{exp_delta:+d}], 实测={actual[idx]} [{act_delta:+d}])"
+                    f"(前稳态={baseline[idx]}, 目标={target[idx]} [{exp_delta:+d}], 实测={actual_int[idx]} [{act_delta:+d}], 要求≥{req_disp})"
                 )
-            elif err > max_tol:
+            elif err > req_err:
                 failed_axes.append(idx)
                 reasons.append(
                     f"J{idx + 1} {JOINT_NAMES[idx]} 未到位 "
-                    f"(目标={target[idx]}, 实测={actual[idx]}, 偏差={err} > {max_tol})"
+                    f"(目标={target[idx]}, 实测={actual_int[idx]}, 偏差={err} > {req_err})"
                 )
+
+        # 监测保持轴是否漂移或下滑（例如 ID2 运动期间必须确认 ID3 维持 +160）
+        for h_idx in holds:
+            if h_idx not in checked_axes:
+                checked_axes.append(h_idx)
+            h_err = abs(actual_int[h_idx] - int(target[h_idx]))
+            if h_err > hold_tol:
+                if h_idx not in failed_axes:
+                    failed_axes.append(h_idx)
+                reasons.append(
+                    f"保持轴 J{h_idx + 1} {JOINT_NAMES[h_idx]} 漂移/下滑 "
+                    f"(保持目标={target[h_idx]}, 实测={actual_int[h_idx]}, 偏差={h_err} > {hold_tol})"
+                )
+
+        # 最终回程段：额外校验 6 轴全部回归起姿 S
+        if check_all_return_tol is not None and start_pose is not None:
+            for idx in range(JOINT_COUNT):
+                r_err = abs(actual_int[idx] - int(start_pose[idx]))
+                if r_err > check_all_return_tol:
+                    if idx not in failed_axes:
+                        failed_axes.append(idx)
+                    reasons.append(
+                        f"最终回位 J{idx + 1} {JOINT_NAMES[idx]} 超差 "
+                        f"(起姿S={start_pose[idx]}, 实测={actual_int[idx]}, 偏差={r_err} > {check_all_return_tol})"
+                    )
 
     return {
         "ok": len(failed_axes) == 0,
@@ -533,182 +819,237 @@ def verify_motion_stage(
         "port": port,
         "ts": datetime.now().isoformat(timespec="milliseconds"),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "start_pose": list(start_pose) if start_pose is not None else None,
         "baseline": list(baseline),
         "target": list(target),
-        "actual": [int(v) for v in actual],
+        "actual": actual_int,
+        "diffs": diffs,
+        "active_axes": list(active_axes),
+        "hold_axes": holds,
         "checked_axes": checked_axes,
         "failed_axes": failed_axes,
         "reason": "; ".join(reasons) if reasons else "OK",
     }
 
 
+def run_arm_staged_self_test(
+    *,
+    arm_role: str,
+    port: str,
+    start: list[int],
+    move_fn: Any,
+    read_settled_fn: Any,
+    profile: str = "full",
+    include_base: bool = False,
+    joint_limits: list[tuple[int, int]] | None = None,
+    should_abort_fn: Any = lambda: False,
+    log_fn: Any = print,
+    on_feedback_fn: Any = None,
+) -> dict[str, Any]:
+    """Execute per-axis staged self-test shared by Follower & Leader across CLI and Studio.
+
+    Order: ID3 (+40->+160) -> ID2 (∓150->∓300) -> [ID4 -> ID5 -> ID6 -> optional ID1] ->
+    ordered return (ID2 ∓150->0, then ID3 +40->0).
+    Aborts immediately on pre-flight failure, timeout, wrong direction, under-travel, hold-axis slip,
+    or user/E-Stop cancellation without blind return, auto-retry, or sudden torque-off.
+    """
+    role = "leader" if str(arm_role).lower() == "leader" else "follower"
+    arm_cn = "主臂" if role == "leader" else "从臂"
+    prof = "two_axis" if str(profile).lower().replace("-", "_") == "two_axis" else "full"
+    plan = build_staged_self_test_plan(arm_role=role, profile=prof, include_base=include_base)
+
+    planned_active_counts: dict[int, int] = {}
+    for seg in plan:
+        for ax in seg["active_axes"]:
+            planned_active_counts[ax] = planned_active_counts.get(ax, 0) + 1
+
+    completed_active_counts: dict[int, int] = {}
+    ever_failed_axes: set[int] = set()
+    stages: list[dict[str, Any]] = []
+
+    def _axis_labels(indices: list[int] | set[int]) -> list[str]:
+        return [f"J{i + 1}({JOINT_NAMES[i]})" for i in sorted(set(indices))]
+
+    def _build_axis_summary() -> tuple[list[int], list[int], dict[int, str], dict[str, str]]:
+        passed: list[int] = []
+        failed = sorted(ever_failed_axes)
+        untested: dict[int, str] = {}
+        axis_status: dict[str, str] = {}
+        for i in range(JOINT_COUNT):
+            key = f"J{i + 1}"
+            if i in ever_failed_axes:
+                axis_status[key] = "failed"
+            elif i in planned_active_counts and completed_active_counts.get(i, 0) >= planned_active_counts[i]:
+                passed.append(i)
+                axis_status[key] = "passed"
+            else:
+                axis_status[key] = "untested"
+                if i == 0 and not include_base:
+                    untested[i] = f"J1 {JOINT_NAMES[0]} (默认跳过底座测试，需确认净空后显式启用)"
+                elif prof == "two_axis" and i not in (1, 2):
+                    untested[i] = f"J{i + 1} {JOINT_NAMES[i]} (两轴排错模式未安排)"
+                else:
+                    untested[i] = f"J{i + 1} {JOINT_NAMES[i]} (因前序阶段中止未测完)"
+        return passed, failed, untested, axis_status
+
+    def _finish(
+        ok: bool,
+        *,
+        aborted: bool = False,
+        reason: str = "",
+        failed_stage: str = "",
+        failed_axes: list[int] | None = None,
+    ) -> dict[str, Any]:
+        for ax in failed_axes or []:
+            ever_failed_axes.add(ax)
+        passed, all_failed, untested, axis_status = _build_axis_summary()
+        return {
+            "ok": ok,
+            "aborted": aborted,
+            "arm_role": role,
+            "profile": prof,
+            "include_base": bool(include_base),
+            "port": port,
+            "start_pose": list(start),
+            "axis_status": axis_status,
+            "passed_axes": passed,
+            "passed_axis_labels": _axis_labels(passed),
+            "untested_axes": untested,
+            "failed_stage": failed_stage,
+            "failed_axes": list(failed_axes or all_failed),
+            "failed_axis_labels": _axis_labels(failed_axes or all_failed),
+            "reason": reason,
+            "stages": stages,
+        }
+
+    # 0/7 启动前起姿与全路径限位校验（禁止截断后继续或强行归位）
+    valid, pre_reason, pre_axes = validate_self_test_plan(start, plan, arm_role=role, joint_limits=joint_limits)
+    if not valid:
+        log_fn(f"❌ {arm_cn}自检拒绝启动 [0/7 启动前检查]: {pre_reason}", "err")
+        return _finish(False, reason=pre_reason, failed_stage="0/7 启动前检查", failed_axes=pre_axes)
+
+    mode_desc = "两轴排错 (ID3→ID2→回程)" if prof == "two_axis" else (
+        "完整自检含底座 (6轴)" if include_base else "完整自检不含底座 (5轴，默认跳过 ID1)"
+    )
+    log_fn(f"{arm_cn}分轴自检启动 [{mode_desc}] | 起姿 S={list(start)} | 共 {len(plan)} 段", "info")
+
+    cur = list(start)
+    total = len(plan)
+    for idx, seg in enumerate(plan):
+        stage_name = seg["stage"]
+        target = [int(start[i]) + int(seg["offsets"][i]) for i in range(JOINT_COUNT)]
+        p_range = (idx / total, (idx + 1) / total)
+
+        if should_abort_fn():
+            log_fn(f"🛑 {arm_cn}自检被中止（进入 [{stage_name}] 前），已停发后续指令。", "warn")
+            return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{stage_name}）", failed_stage=stage_name)
+
+        log_fn(f"[{idx + 1}/{total}] {stage_name} -> 目标 {target} ({seg['duration_s']:.1f}s)...", "info")
+        sent_end = move_fn(cur, target, seg["duration_s"], p_range)
+        if should_abort_fn():
+            log_fn(f"🛑 {arm_cn}自检在 [{stage_name}] 中被急停/中止，已停发指令（无盲目回程）。", "warn")
+            return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{stage_name}）", failed_stage=stage_name)
+
+        res = verify_motion_stage(
+            stage=stage_name,
+            port=port,
+            start_pose=start,
+            baseline=cur,
+            target=target,
+            active_axes=seg["active_axes"],
+            hold_axes=seg["hold_axes"],
+            min_disp=seg["min_disp"],
+            max_err=seg["max_err"],
+            hold_tol=seg["hold_tol"],
+            check_all_return_tol=seg["check_all_return_tol"],
+            read_settled_fn=read_settled_fn,
+        )
+        stages.append(res)
+        if res["actual"] is not None and on_feedback_fn is not None:
+            on_feedback_fn(res["actual"])
+
+        if should_abort_fn():
+            log_fn(f"🛑 {arm_cn}自检在 [{stage_name}] 稳态校验期间被中止。", "warn")
+            return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{stage_name}）", failed_stage=stage_name)
+
+        if not res["ok"]:
+            log_fn(f"❌ {arm_cn}分轴自检失败 [{stage_name}]（已立即中止，无盲目回程/重试）: {res['reason']}", "err")
+            return _finish(False, reason=res["reason"], failed_stage=stage_name, failed_axes=res["failed_axes"])
+
+        for ax in seg["active_axes"]:
+            completed_active_counts[ax] = completed_active_counts.get(ax, 0) + 1
+        cur = res["actual"] or sent_end
+
+    max_err = max(abs(cur[i] - start[i]) for i in range(JOINT_COUNT))
+    passed, _failed, untested, _axis_status = _build_axis_summary()
+    passed_str = ", ".join(_axis_labels(passed))
+    untested_str = "；".join(untested.values()) if untested else "无"
+    log_fn(
+        f"✓ {arm_cn}分轴自检通过！通过轴 ({len(passed)}/6): [{passed_str}] | 未测轴: [{untested_str}] | 最大回位偏差 {max_err} ticks",
+        "ok",
+    )
+    return _finish(True, reason=f"分轴闭环实测通过（通过 {len(passed)}/6 轴，最大回位偏差 {max_err} ticks）")
+
+
 def run_follower_gentle_test(
     *,
     port: str,
     start: list[int],
-    amplitude: int,
-    lift_ticks: int,
+    amplitude: int = 180,
+    lift_ticks: int = 260,
+    profile: str = "full",
+    include_base: bool = False,
+    joint_limits: list[tuple[int, int]] | None = None,
     move_fn: Any,
     read_settled_fn: Any,
     should_abort_fn: Any = lambda: False,
     log_fn: Any = print,
     on_feedback_fn: Any = None,
 ) -> dict[str, Any]:
-    """Execute staged follower self-test with per-stage closed-loop verification.
-
-    Shared by both CLI (`cmd_test_follower`) and Studio (`NexArmBusManager.test_follower_gentle`).
-    Immediately aborts subsequent stages if pre-lift or any axis fails to move, and never
-    reports untested axes (e.g. J4 or skipped J3) as passed.
-    """
-    amp = max(40, min(400, int(amplitude)))
-    lift = max(80, min(420, int(lift_ticks)))
-    lifted = build_lifted_test_pose(start, is_follower=True, lift_ticks=lift)
-
-    stages: list[dict[str, Any]] = []
-    passed_axes: set[int] = set()
-    skipped_axes: dict[int, str] = {3: "J4 wrist_flex (本测试未安排动作)"}
-    if lifted[2] == start[2]:
-        skipped_axes[2] = f"J3 elbow_flex (起点 {start[2]} ≥ 1600 跳过预抬)"
-
-    def _axis_labels(indices: list[int] | set[int]) -> list[str]:
-        return [f"J{i + 1}({JOINT_NAMES[i]})" for i in sorted(set(indices))]
-
-    def _finish(ok: bool, *, aborted: bool = False, reason: str = "", failed_stage: str = "", failed_axes: list[int] | None = None) -> dict[str, Any]:
-        return {
-            "ok": ok,
-            "aborted": aborted,
-            "port": port,
-            "start_pose": list(start),
-            "passed_axes": sorted(passed_axes),
-            "passed_axis_labels": _axis_labels(passed_axes),
-            "untested_axes": dict(skipped_axes),
-            "failed_stage": failed_stage,
-            "failed_axes": list(failed_axes or []),
-            "failed_axis_labels": _axis_labels(failed_axes or []),
-            "reason": reason,
-            "stages": stages,
-        }
-
-    def _run_and_verify(
-        stage: str,
-        cur_pose: list[int],
-        target_pose: list[int],
-        duration_s: float,
-        active_axes: list[int],
-        progress_range: tuple[float, float],
-        *,
-        is_return: bool = False,
-        record_passed: bool = True,
-    ) -> tuple[bool, list[int], dict[str, Any] | None]:
-        if should_abort_fn():
-            return False, cur_pose, None
-        sent_end = move_fn(cur_pose, target_pose, duration_s, progress_range)
-        if should_abort_fn():
-            return False, sent_end, None
-        res = verify_motion_stage(
-            stage=stage,
-            port=port,
-            baseline=cur_pose,
-            target=target_pose,
-            active_axes=active_axes,
-            read_settled_fn=read_settled_fn,
-            is_return_stage=is_return,
-        )
-        stages.append(res)
-        if res["actual"] is not None and on_feedback_fn is not None:
-            on_feedback_fn(res["actual"])
-        if not res["ok"]:
-            return False, res["actual"] or sent_end, res
-        if record_passed and not is_return:
-            for ax in res["checked_axes"]:
-                passed_axes.add(ax)
-        return True, res["actual"] or sent_end, res
-
-    cur = list(start)
-
-    # [1/5] 预抬臂离桌：必须实测确认 J2（以及参与预抬的 J3）确实抬起，失败则立即中止，绝不带病转腕/摆底座
-    lift_axes = [1, 2] if lifted[2] != start[2] else [1]
-    log_fn(f"小幅测试从臂：[1/5] 预抬臂离桌 (J2: {start[1]}->{lifted[1]}, J3: {start[2]}->{lifted[2]})...", "info")
-    ok, cur, res = _run_and_verify("1/5 预抬臂离桌", cur, lifted, 0.95, lift_axes, (0.0, 0.2))
-    if should_abort_fn():
-        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 1/5）", failed_stage="1/5 预抬臂离桌")
-    if not ok and res is not None:
-        log_fn(f"❌ 从臂自检失败 [{res['stage']}]（已中止后续转腕/摆底座动作）: {res['reason']}", "err")
-        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
-
-    # [2/5] 悬空夹爪微开合
-    g_target = list(lifted)
-    if lifted[5] > 2050:
-        g_target[5] = max(1500, lifted[5] - 450)
-    else:
-        g_target[5] = min(2550, lifted[5] + 450)
-    log_fn(f"小幅测试从臂：[2/5] 悬空夹爪动作 (J6: {lifted[5]}->{g_target[5]}->{lifted[5]})...", "info")
-    ok, cur, res = _run_and_verify("2/5 夹爪峰值动作", cur, g_target, 0.65, [5], (0.2, 0.3))
-    if should_abort_fn():
-        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 2/5）", failed_stage="2/5 夹爪峰值动作")
-    if not ok and res is not None:
-        log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
-        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
-    ok, cur, res = _run_and_verify("2/5 夹爪回中", cur, lifted, 0.65, [5], (0.3, 0.4))
-    if should_abort_fn():
-        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 2/5 回中）", failed_stage="2/5 夹爪回中")
-    if not ok and res is not None:
-        log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
-        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
-
-    # [3/5] 悬空手腕旋转 wrist_roll (±amp)
-    w_plus = list(lifted)
-    w_plus[4] = min(POSITION_MAX, lifted[4] + amp)
-    w_minus = list(lifted)
-    w_minus[4] = max(POSITION_MIN, lifted[4] - amp)
-    log_fn(f"小幅测试从臂：[3/5] 悬空手腕旋转 J5 (±{amp} ticks)...", "info")
-    for st_name, tgt, dur, pr in (
-        ("3/5 手腕正向旋转", w_plus, 0.7, (0.4, 0.5)),
-        ("3/5 手腕反向旋转", w_minus, 1.0, (0.5, 0.62)),
-        ("3/5 手腕回中", lifted, 0.7, (0.62, 0.7)),
-    ):
-        ok, cur, res = _run_and_verify(st_name, cur, tgt, dur, [4], pr)
-        if should_abort_fn():
-            return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{st_name}）", failed_stage=st_name)
-        if not ok and res is not None:
-            log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
-            return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
-
-    # [4/5] 悬空底座微摆 shoulder_pan (±amp)
-    p_plus = list(lifted)
-    p_plus[0] = min(POSITION_MAX, lifted[0] + amp)
-    p_minus = list(lifted)
-    p_minus[0] = max(POSITION_MIN, lifted[0] - amp)
-    log_fn(f"小幅测试从臂：[4/5] 悬空底座微摆 J1 (±{amp} ticks)...", "info")
-    for st_name, tgt, dur, pr in (
-        ("4/5 底座正向微摆", p_plus, 0.75, (0.7, 0.78)),
-        ("4/5 底座反向微摆", p_minus, 1.1, (0.78, 0.86)),
-        ("4/5 底座回中", lifted, 0.75, (0.86, 0.92)),
-    ):
-        ok, cur, res = _run_and_verify(st_name, cur, tgt, dur, [0], pr)
-        if should_abort_fn():
-            return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{st_name}）", failed_stage=st_name)
-        if not ok and res is not None:
-            log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
-            return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
-
-    # [5/5] 缓落回起点并验证最终回位精度
-    log_fn("小幅测试从臂：[5/5] 缓落回归起点并验证到位误差...", "info")
-    ok, cur, res = _run_and_verify("5/5 回归起点", cur, start, 1.0, list(range(JOINT_COUNT)), (0.92, 1.0), is_return=True, record_passed=False)
-    if should_abort_fn():
-        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 5/5）", failed_stage="5/5 回归起点")
-    if not ok and res is not None:
-        log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
-        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
-
-    max_err = max(abs(cur[i] - start[i]) for i in range(JOINT_COUNT))
-    passed_str = ", ".join(_axis_labels(passed_axes))
-    untested_str = "；".join(skipped_axes.values())
-    log_fn(
-        f"✓ 从臂分段自检通过！实测通过轴: [{passed_str}] | 未测轴: [{untested_str}] | 最大回位偏差 {max_err} ticks",
-        "ok",
+    """Follower staged per-axis self-test wrapper shared by CLI and Studio."""
+    _ = (amplitude, lift_ticks)  # retained for call-site compatibility; uses calibrated per-axis table
+    return run_arm_staged_self_test(
+        arm_role="follower",
+        port=port,
+        start=start,
+        profile=profile,
+        include_base=include_base,
+        joint_limits=joint_limits,
+        move_fn=move_fn,
+        read_settled_fn=read_settled_fn,
+        should_abort_fn=should_abort_fn,
+        log_fn=log_fn,
+        on_feedback_fn=on_feedback_fn,
     )
-    return _finish(True, reason=f"分段实测通过（最大回位偏差 {max_err} ticks）")
+
+
+def run_leader_gentle_test(
+    *,
+    port: str,
+    start: list[int],
+    profile: str = "full",
+    include_base: bool = False,
+    joint_limits: list[tuple[int, int]] | None = None,
+    move_fn: Any,
+    read_settled_fn: Any,
+    should_abort_fn: Any = lambda: False,
+    log_fn: Any = print,
+    on_feedback_fn: Any = None,
+) -> dict[str, Any]:
+    """Leader staged per-axis self-test wrapper (mirrored ID2 +, scaled ID6 -90)."""
+    return run_arm_staged_self_test(
+        arm_role="leader",
+        port=port,
+        start=start,
+        profile=profile,
+        include_base=include_base,
+        joint_limits=joint_limits,
+        move_fn=move_fn,
+        read_settled_fn=read_settled_fn,
+        should_abort_fn=should_abort_fn,
+        log_fn=log_fn,
+        on_feedback_fn=on_feedback_fn,
+    )
 
 
 def interpolate_poses(
@@ -821,22 +1162,27 @@ def build_lifted_test_pose(
 def cmd_test_leader(args: argparse.Namespace) -> int:
     ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
     port = args.port or ports["leader_port"]
-    amp = max(40, min(320, int(args.amplitude)))
-    lift_ticks = max(80, min(400, int(getattr(args, "lift", 260))))
-    grip_delta = min(80, max(35, amp // 2))
+    profile = getattr(args, "profile", "full")
+    include_base = bool(getattr(args, "include_base", False))
 
     print("═" * 70)
-    print(f"  [T-1] 小幅度测试主臂 (Leader / 示教臂)  |  串口: {port}")
+    print(f"  [T-1] 主臂分轴闭环自检 (Leader / 示教臂)  |  串口: {port}")
     print("═" * 70)
-    print(f"  动作计划 : 先微抬臂离桌 (+{lift_ticks}) -> 手腕旋转 ±{amp} -> 底座微摆 ±{amp} -> 夹爪微动 ±{grip_delta} -> 缓落原位")
-    print("  安全机制 : 先抬臂脱离折叠死角防卡转；结束后无论正常或中断【自动释放主臂力矩】。")
+    if str(profile).replace("-", "_") == "two_axis":
+        print("  动作计划 : 两轴排错 — ID3(+120→+200) -> ID2(+150→+300) -> 回程 ID2(+150→0) -> ID3(+100→0)")
+    else:
+        base_note = " -> ID1(±90)" if include_base else "（默认跳过底座 ID1）"
+        print(f"  动作计划 : 完整自检 — ID3(+120→+200) -> ID2(+150→+300) -> ID4(-80) -> ID5(±200) -> ID6(-90){base_note} -> 有序回程")
+    print("  安全机制 : 先单动 ID3 验证抬起后再动 ID2；仅当安全回归起姿或未启动运动时自动卸力，悬空中止保持力矩防坠落。")
 
-    if not _confirm_motion("请放开主臂双手并确认周围无障碍，是否开始小幅测试主臂？", args.yes):
+    if not _confirm_motion("请放开主臂双手并确认周围无障碍，是否开始主臂分轴闭环自检？", args.yes):
         return 0
 
     bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
     bus.connect()
     torque_enabled = False
+    motion_started = False
+    report_ok = False
     try:
         pre_pos = read_verified_pose(bus, warmup_discard=False)
         # 安全防误连校验：确认目标串口确实是主臂（主臂回包 CMD 68=1），严禁误对从臂执行测试后卸力！
@@ -856,87 +1202,79 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
 
         bus.set_torque(True)
         torque_enabled = True
-        start = read_verified_pose(bus, warmup_discard=True)
-        print(f"  上力矩后位置 : {start}")
+        start = read_stable_start_pose(bus, samples=3, warmup_discard=True)
+        print(f"  上力矩后稳态起姿 S : {start}")
 
         drift = max(abs(a - b) for a, b in zip(pre_pos, start, strict=False))
         if drift > 300:
             raise RuntimeError(f"上力矩前后位置漂移过大 ({drift} ticks)，已安全中止并释放力矩。")
 
-        cur = list(start)
-        lifted = build_lifted_test_pose(start, is_follower=False, lift_ticks=lift_ticks)
-        lift_dur = compute_safe_duration(cur, lifted, min_s=1.0, max_s=2.2)
+        def _move(c: list[int], t: list[int], dur: float, _pr: tuple[float, float]) -> list[int]:
+            nonlocal motion_started
+            motion_started = True
+            return move_smooth(bus, c, t, duration_s=dur, is_follower=False)
 
-        print(f"\n  [1/4] 大臂抬升至水平悬空位 (ID2: {start[1]} -> {lifted[1]}, ID3: {start[2]} -> {lifted[2]}, {lift_dur:.1f}s)...")
-        cur = move_smooth(bus, cur, lifted, duration_s=lift_dur, is_follower=False)
-
-        print(f"  [2/4] 悬空手腕旋转 wrist_roll (±{amp} ticks)...")
-        w_plus = list(lifted)
-        w_plus[4] = lifted[4] + amp
-        w_minus = list(lifted)
-        w_minus[4] = lifted[4] - amp
-        cur = move_smooth(bus, cur, w_plus, duration_s=0.65, is_follower=False)
-        cur = move_smooth(bus, cur, w_minus, duration_s=1.0, is_follower=False)
-        cur = move_smooth(bus, cur, lifted, duration_s=0.65, is_follower=False)
-
-        print(f"  [3/4] 悬空底座微摆 shoulder_pan (±{amp} ticks)...")
-        p_plus = list(lifted)
-        p_plus[0] = lifted[0] + amp
-        p_minus = list(lifted)
-        p_minus[0] = lifted[0] - amp
-        cur = move_smooth(bus, cur, p_plus, duration_s=0.7, is_follower=False)
-        cur = move_smooth(bus, cur, p_minus, duration_s=1.1, is_follower=False)
-        cur = move_smooth(bus, cur, lifted, duration_s=0.7, is_follower=False)
-
-        g_target = list(lifted)
-        g_step = -grip_delta if lifted[5] > 1850 else grip_delta
-        g_target[5] = lifted[5] + g_step
-        print(f"  [4/4] 夹爪拨片微动 gripper ({g_step:+d} ticks) 并缓落原位...")
-        cur = move_smooth(bus, cur, g_target, duration_s=0.55, is_follower=False)
-        cur = move_smooth(bus, cur, lifted, duration_s=0.55, is_follower=False)
-        return_dur = compute_safe_duration(cur, start, min_s=1.0, max_s=2.2)
-        cur = move_smooth(bus, cur, start, duration_s=return_dur, is_follower=False)
-
-        time.sleep(0.1)
-        end_pos = read_verified_pose(bus, warmup_discard=False)
-        max_err = max(abs(a - b) for a, b in zip(start, end_pos, strict=False))
-        print(f"\n  ✓ 主臂测试完成！回归位置: {end_pos}（最大回位偏差 {max_err} ticks）")
-        return 0
+        report = run_leader_gentle_test(
+            port=port,
+            start=start,
+            profile=profile,
+            include_base=include_base,
+            move_fn=_move,
+            read_settled_fn=lambda tgt, **kw: wait_and_read_settled_pose(
+                bus,
+                tgt,
+                settle_timeout_s=0.5,
+                reassert_goal=False,
+                **kw,
+            ),
+            log_fn=lambda msg, _lvl="info": print(f"  {msg}"),
+        )
+        report_ok = bool(report["ok"])
+        return 0 if report_ok else 1
     finally:
         if torque_enabled:
-            released = False
-            for _ in range(3):
-                try:
-                    bus.set_torque(False)
-                    released = True
-                    break
-                except Exception:
-                    time.sleep(0.08)
-            if released:
-                print("  ✓ 已释放主臂力矩（恢复自由拖动示教状态）。")
+            if report_ok or not motion_started:
+                released = False
+                for _ in range(3):
+                    try:
+                        bus.set_torque(False)
+                        released = True
+                        break
+                    except Exception:
+                        time.sleep(0.08)
+                if released:
+                    print("  ✓ 已下发释放主臂力矩指令（恢复自由拖动示教状态）。")
+                else:
+                    print("  [警告] 释放主臂力矩通信异常，请检查主臂串口连接或重新上电！")
             else:
-                print("  [警告] 释放主臂力矩通信异常，请检查主臂串口连接或重新上电！")
+                print("  ⚠️ 自检中止，未自动卸力，实际受力状态未知（请先托稳主臂并确认现场状态后再操作）。")
         bus.disconnect()
 
 
 # ============================================================================
-# 子命令 2：小幅度测试从臂（先微抬臂离桌 -> 夹爪/腕/底座微动 -> 缓落原位，保持力矩）
+# 子命令 2：从臂分轴闭环自检（ID3 先抬 -> ID2 抬升 -> 腕/爪/可选底座 -> 有序回程，保持力矩）
 # ============================================================================
 
 
 def cmd_test_follower(args: argparse.Namespace) -> int:
     ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
     port = args.port or ports["follower_port"]
-    amp = max(40, min(400, int(args.amplitude)))
-    lift_ticks = max(80, min(420, int(getattr(args, "lift", 260))))
+    profile = getattr(args, "profile", "full")
+    include_base = bool(getattr(args, "include_base", False))
+    cfg = load_sorting_config(args.config)
+    joint_limits = get_joint_limits(cfg)
 
     print("═" * 70)
-    print(f"  [T-2] 小幅度测试从臂 (Follower / 操作臂)  |  串口: {port}")
+    print(f"  [T-2] 从臂分轴闭环自检 (Follower / 操作臂)  |  串口: {port}")
     print("═" * 70)
-    print(f"  动作计划 : 先微抬臂离桌 (-{lift_ticks}) -> 夹爪微开合 -> 手腕旋转 ±{amp} -> 底座微摆 ±{amp} -> 缓落原位")
-    print("  安全机制 : 先抬臂脱离折叠死角防腕部卡死；测试结束后【保持从臂力矩】防止下坠。")
+    if str(profile).replace("-", "_") == "two_axis":
+        print("  动作计划 : 两轴排错 — ID3(+40→+160) -> ID2(-150→-300) -> 回程 ID2(-150→0) -> ID3(+40→0)")
+    else:
+        base_note = " -> ID1(±90)" if include_base else "（默认跳过底座 ID1）"
+        print(f"  动作计划 : 完整自检 — ID3(+40→+160) -> ID2(-150→-300) -> ID4(-80) -> ID5(±200) -> ID6(-360){base_note} -> 有序回程")
+    print("  安全机制 : 先单动 ID3 验证抬起后再动 ID2；全程监测保持轴防下滑；测试结束后【保持从臂力矩】。")
 
-    if not _confirm_motion("请确认从臂 12V 电源已接通且工作区无障碍，是否开始小幅测试从臂？", args.yes):
+    if not _confirm_motion("请确认从臂空爪、12V 电源已接通且工作区净空，是否开始从臂分轴闭环自检？", args.yes):
         return 0
 
     bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
@@ -944,16 +1282,23 @@ def cmd_test_follower(args: argparse.Namespace) -> int:
     try:
         bus.enter_lerobot_mode()
         bus.set_torque(True)
-        start = read_verified_pose(bus, warmup_discard=True)
-        print(f"\n  当前初始位置 : {start}")
+        start = read_stable_start_pose(bus, samples=3, warmup_discard=True)
+        print(f"\n  当前稳态起姿 S : {start}")
 
         report = run_follower_gentle_test(
             port=port,
             start=start,
-            amplitude=amp,
-            lift_ticks=lift_ticks,
-            move_fn=lambda c, t, dur, _pr: move_smooth(bus, c, t, duration_s=dur, is_follower=True),
-            read_settled_fn=lambda tgt: wait_and_read_settled_pose(bus, tgt, settle_timeout_s=0.5),
+            profile=profile,
+            include_base=include_base,
+            joint_limits=joint_limits,
+            move_fn=lambda c, t, dur, _pr: move_smooth(bus, c, t, duration_s=dur, is_follower=True, joint_limits=joint_limits),
+            read_settled_fn=lambda tgt, **kw: wait_and_read_settled_pose(
+                bus,
+                tgt,
+                settle_timeout_s=0.5,
+                reassert_goal=False,
+                **kw,
+            ),
             log_fn=lambda msg, _lvl="info": print(f"  {msg}"),
         )
         return 0 if report["ok"] else 1
@@ -1963,16 +2308,30 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    p_leader = sub.add_parser("test-leader", help="小幅度测试主臂（先微抬臂离桌再转腕，结束后自动卸力矩）")
+    p_leader = sub.add_parser("test-leader", help="主臂分轴闭环自检（先 ID3 后 ID2，安全回位后自动卸力矩）")
     p_leader.add_argument("--port", default=None, help="主臂串口（默认读取 teleoperate.yaml）")
-    p_leader.add_argument("--amplitude", type=int, default=140, help="微动幅度 ticks（默认 140，安全范围 40~320）")
-    p_leader.add_argument("--lift", type=int, default=260, help="先微抬大臂高度 ticks（默认 260，防止折叠位转腕卡住）")
+    p_leader.add_argument(
+        "--profile",
+        choices=("two-axis", "two_axis", "full"),
+        default="full",
+        help="自检模式：two-axis=仅两轴排错(ID3→ID2→回程) / full=完整自检(默认)",
+    )
+    p_leader.add_argument("--include-base", action="store_true", help="启用可选底座 ID1 ±90 测试（默认跳过，需先确认净空）")
+    p_leader.add_argument("--amplitude", type=int, default=140, help="兼容旧参数（保留不报错）")
+    p_leader.add_argument("--lift", type=int, default=260, help="兼容旧参数（保留不报错）")
     p_leader.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
 
-    p_follower = sub.add_parser("test-follower", help="小幅度测试从臂（先微抬臂离桌再夹爪/转腕/微摆，全程保持力矩）")
+    p_follower = sub.add_parser("test-follower", help="从臂分轴闭环自检（先 ID3 后 ID2，全程保持力矩）")
     p_follower.add_argument("--port", default=None, help="从臂串口（默认读取 teleoperate.yaml）")
-    p_follower.add_argument("--amplitude", type=int, default=180, help="微动幅度 ticks（默认 180，安全范围 40~400）")
-    p_follower.add_argument("--lift", type=int, default=260, help="先微抬大臂高度 ticks（默认 260，防止折叠位转腕卡住）")
+    p_follower.add_argument(
+        "--profile",
+        choices=("two-axis", "two_axis", "full"),
+        default="full",
+        help="自检模式：two-axis=仅两轴排错(ID3→ID2→回程) / full=完整自检(默认)",
+    )
+    p_follower.add_argument("--include-base", action="store_true", help="启用可选底座 ID1 ±90 测试（默认跳过，需先确认净空）")
+    p_follower.add_argument("--amplitude", type=int, default=180, help="兼容旧参数（保留不报错）")
+    p_follower.add_argument("--lift", type=int, default=260, help="兼容旧参数（保留不报错）")
     p_follower.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
 
     p_move = sub.add_parser("move-pose", help="单点平滑移动从臂到指定命名点位（自动限速 + 稳态校验）")
