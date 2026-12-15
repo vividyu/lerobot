@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -316,11 +317,11 @@ class TestTrajectoryRecordAndReplay:
         # Leader stays torque-off; Follower stays torque-on (never False)
         assert leader_bus.torque_calls == [False]
         assert follower_bus.torque_calls == [True]
-        # Leader ID2=739 maps to 3357, which MUST be clamped to <= 3120 on Follower!
-        assert all(wp[1] <= 3120 for wp in follower_bus.writes)
+        # Full range (0..4095) by default: no artificial ID2 soft limit clamping
+        assert any(wp[1] > 3120 for wp in follower_bus.writes)
         loaded = quick_test.load_trajectory("lightbox", traj_dir)
         assert loaded["frame_count"] >= 4
-        assert all(f[1] <= 3120 for f in loaded["frames"])
+        assert loaded["end_pose"][1] < 3000
         cfg = quick_test.load_sorting_config(cfg_path)
         assert cfg["poses"]["lightbox"] == loaded["end_pose"]
         assert cfg["poses"]["home"] == loaded["start_pose"]
@@ -434,10 +435,26 @@ class TestTrajectoryRecordAndReplay:
             )
         assert rc_rev == 0
         assert bus_rev.torque_calls == [True]
-        assert bus_rev.writes[-1] == [1046, 3120, 1031, 2104, 2009, 2671]
+        assert bus_rev.writes[-1] == [1046, 3142, 1031, 2104, 2009, 2671]
 
     def test_soft_joint_limits_clamp_leader_desk_overtravel_and_guard_endpoint(self, tmp_path):
         cfg_path = tmp_path / "sorting.json"
+        # Explicitly configure an optional custom ID2 limit=3120 to verify custom clamping still works
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "joint_limits": [
+                        [0, 4095],
+                        [0, 3120],
+                        [0, 4095],
+                        [0, 4095],
+                        [0, 4095],
+                        [1195, 2833],
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
         traj_dir = tmp_path / "trajs"
 
         # Old-style trajectory whose start has Leader desk overtravel ID2=3357 (> Follower limit 3120)

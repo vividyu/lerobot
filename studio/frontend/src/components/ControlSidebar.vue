@@ -99,7 +99,7 @@ const hwLeaderPort = ref(props.yamlConfig.leader_port || 'COM6')
 const hwFrontCam = ref(props.yamlConfig.front_cam || '0')
 const hwWristCam = ref(props.yamlConfig.wrist_cam || '1')
 const hwFps = ref(props.yamlConfig.fps || 30)
-const hwId2Limit = ref(props.id2MaxLimit || 3120)
+const hwId2Limit = ref(props.id2MaxLimit || 4095)
 const hwOpenGripper = ref(props.openGripperVal || 1550)
 const connectLeaderAlso = ref(false)
 const probedPorts = ref<PortProbeItem[]>([])
@@ -594,7 +594,7 @@ defineExpose({ setProbedPorts })
               <input v-model="hwWristCam" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200" />
             </label>
             <label class="space-y-1">
-              <span class="text-[11px] text-amber-300">ID2 下限保护</span>
+              <span class="text-[11px] text-amber-300">ID2 上限 (4095=不限)</span>
               <input v-model.number="hwId2Limit" type="number" class="w-full bg-slate-900 border border-amber-700/60 rounded px-2 py-1 font-mono text-amber-200" />
             </label>
             <label class="space-y-1">

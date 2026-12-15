@@ -49,7 +49,7 @@ const telemetry = ref<TelemetrySnapshot>({
   limit_status: ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'],
   joint_limits: [
     [0, 4095],
-    [0, 3120],
+    [0, 4095],
     [0, 4095],
     [0, 4095],
     [0, 4095],
@@ -72,7 +72,7 @@ const yamlConfig = ref<HardwareYamlConfig>({
   wrist_cam: '1',
   fps: 30,
 })
-const id2MaxLimit = ref(3120)
+const id2MaxLimit = ref(4095)
 const openGripperVal = ref(1550)
 const datasets = ref<{ repo_id: string; root: string }[]>([])
 const policies = ref<{ label: string; path: string }[]>([])
