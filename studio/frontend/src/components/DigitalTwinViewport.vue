@@ -667,6 +667,13 @@ onBeforeUnmount(() => {
         >
           ✕ 自检失败 [{{ telemetry.last_test_report.failed_stage }}]: {{ telemetry.last_test_report.failed_axis_labels.join(', ') || telemetry.last_test_report.reason }}
         </span>
+        <span
+          v-else-if="telemetry.last_motion_report && !telemetry.last_motion_report.ok"
+          class="px-2 py-1 rounded-md border border-rose-500/70 bg-rose-600/25 text-rose-100 text-xs font-semibold max-w-md truncate"
+          :title="telemetry.last_motion_report.reason"
+        >
+          ✕ {{ telemetry.last_motion_report.label }}未到位: {{ telemetry.last_motion_report.reason }}
+        </span>
       </div>
 
       <!-- Live TCP Coordinate Readout -->

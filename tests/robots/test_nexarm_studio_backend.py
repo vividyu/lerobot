@@ -521,15 +521,16 @@ def test_studio_follower_test_separates_commanded_vs_actual_and_catches_j2_stall
 
         snap = mgr.get_snapshot()
         assert observed_divergence["seen"] is True
-        # Real measured J2 must stay 3140 (never overwritten with 2880 target)
+        # Real measured J2 must stay 3140 (never overwritten with target)
         assert snap["follower_ticks"][1] == 3140
         assert snap["commanded_ticks"] is None  # cleared after motion completes
         rep = snap["last_test_report"]
         assert rep is not None
         assert rep["ok"] is False
-        assert rep["failed_stage"] == "1/5 预抬臂离桌"
+        assert rep["failed_stage"] == "2/7 ID2 分步抬起 (-150)"
         assert rep["failed_axes"] == [1]
-        # Aborted after Stage 1 -> never sent wrist roll (J5) or base pan (J1)
+        # Aborted after Stage 2a -> never sent wrist (J4/J5), gripper (J6), or base (J1)
+        assert all(int(round(wp[3])) == baseline[3] for wp in buses["COM3"].written_goals)
         assert all(int(round(wp[4])) == baseline[4] for wp in buses["COM3"].written_goals)
         assert all(int(round(wp[0])) == baseline[0] for wp in buses["COM3"].written_goals)
     finally:
@@ -586,6 +587,81 @@ def test_studio_follower_test_mid_motion_estop_zero_post_writes_and_latched(tmp_
         assert snap["last_test_report"]["ok"] is False
     finally:
         mgr.shutdown()
+
+
+def test_studio_jog_zero_displacement_fails_honestly_and_missing_profile_rejected_with_audit(tmp_path: Path):
+    """Reproduce 14:14:44 jog false-pass & stale-tab missing-profile request: both must fail honestly and audit."""
+    from unittest.mock import patch
+
+    baseline = [983, 3140, 1007, 2011, 2116, 2570]
+    logs_seen: list[tuple[str, str]] = []
+
+    class _NoMoveBus(_FakeBus):
+        def __init__(self, port: str):
+            super().__init__(port)
+            self.positions = list(baseline)
+
+        def write_positions(self, positions: list[float]) -> None:
+            if not self.connected:
+                raise RuntimeError("Bus not connected")
+            self.written_goals.append([float(v) for v in positions])
+            # Simulate hardware refusing to move (jitters by at most +1 tick, never follows +40)
+            self.positions[2] = 1008 if len(self.written_goals) % 2 else 1007
+
+    def _factory(port: str, **kwargs: Any) -> _NoMoveBus:
+        return _NoMoveBus(port)
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    audit_path = tmp_path / "audit.jsonl"
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        bus_factory=_factory,
+        log_callback=lambda msg, lvl="info": logs_seen.append((lvl, msg)),
+    )
+    mgr.connect("COM3")
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=audit_path)
+
+    with TestClient(app) as client:
+        # 1. Missing profile (old cached Edge tab) MUST be rejected with 400 and persisted in audit log
+        r_old = client.post("/api/motion/test-arm", json={"target": "follower", "amplitude": 180, "lift": 260})
+        assert r_old.status_code == 400
+        assert "profile" in r_old.json()["detail"]
+
+        # 2. Jog +40 on ID3 with zero actual movement MUST NOT claim success
+        target = list(baseline)
+        target[2] = 1047
+        with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
+            r_jog = client.post("/api/motion/jog", json={"ticks": target, "duration_s": 0.1})
+            assert r_jog.status_code == 200
+            if mgr._motion_thread is not None:
+                mgr._motion_thread.join(timeout=5.0)
+
+        snap = client.get("/api/telemetry").json()
+        assert snap["torque_verified"] is False
+        mrep = snap["last_motion_report"]
+        assert mrep is not None
+        assert mrep["ok"] is False
+        assert mrep["failed_axes"] == [2]
+        assert mrep["start"][2] == 1007
+        assert mrep["target"][2] == 1047
+        assert mrep["actual"][2] in (1007, 1008)
+        assert len(mrep["feedback_samples"]) >= 1
+        assert not any("实测到位" in msg for _, msg in logs_seen)
+        assert any("点动移动失败" in msg for lvl, msg in logs_seen if lvl == "err")
+
+        # 3. Audit JSONL persisted both rejection (missing profile) and acceptance (jog)
+        lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert any(e["endpoint"] == "/api/motion/test-arm" and e["status"] == "rejected" for e in lines)
+        assert any(e["endpoint"] == "/api/motion/jog" and e["status"] == "accepted" for e in lines)
+
+        # 4. Index page returns no-store cache headers to prevent stale Edge UI
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200
+        if "text/html" in r_idx.headers.get("content-type", ""):
+            assert "no-store" in r_idx.headers.get("cache-control", "")
 
 
 
