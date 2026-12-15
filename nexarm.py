@@ -1427,11 +1427,10 @@ for p in list_ports.comports():
                 row["mapped"] = map_leader_to_follower(direct_pos)
                 row["detail"] = f"CMD 96 正常 + CMD 68=1 回包确认主臂 ({avg_ms}ms)"
             elif avg_ms is not None and avg_ms >= 9.5:
-                # 兜底：若 CMD 68=1 偶发未回但读耗时符合主臂特征 (>=9.5ms)，再确认一次并判为主臂
-                row["role"] = "leader"
+                # 严禁仅凭高延迟自动把设备改判为主臂（从臂总线异常/超时时也会 >=9.5ms）
+                row["role"] = "ambiguous"
                 row["positions"] = direct_pos
-                row["mapped"] = map_leader_to_follower(direct_pos)
-                row["detail"] = f"CMD 96 耗时特征确认主臂 ({avg_ms}ms)"
+                row["detail"] = f"无 CMD 68=1 回包但读耗时偏高 ({avg_ms}ms)，未确认角色（疑似高延迟从臂或主臂丢包）"
             else:
                 row["role"] = "follower"
                 row["positions"] = direct_pos
@@ -1454,16 +1453,13 @@ for p in list_ports.comports():
         bus.disconnect()
     rows.append(row)
 
-# 多端口一致性防呆校验：若两个串口均被标为 follower，按读耗时拆分（更慢 >=9.5ms 者为主臂）
-followers = [r for r in rows if r["role"] == "follower" and r.get("avg_ms") is not None]
+# 多端口一致性防呆校验：禁止仅凭耗时差自动把两个未回包 CMD 68 的端口改判为主臂，改为保持歧义态
+followers = [r for r in rows if r["role"] == "follower"]
 leaders = [r for r in rows if r["role"] == "leader"]
-if len(followers) == 2 and not leaders:
-    followers.sort(key=lambda r: float(r["avg_ms"]))
-    slow = followers[1]
-    if float(slow["avg_ms"]) - float(followers[0]["avg_ms"]) >= 4.0:
-        slow["role"] = "leader"
-        slow["mapped"] = map_leader_to_follower(slow["positions"])
-        slow["detail"] = f"双端口耗时对比校正为主臂 ({slow['avg_ms']}ms)"
+if len(followers) > 1 and not leaders:
+    for r in followers:
+        r["role"] = "ambiguous"
+        r["detail"] = f"多口均无 CMD 68=1 回包，保持未确认防止误判 ({r.get('avg_ms')}ms)"
 
 print(json.dumps(rows, ensure_ascii=False))
 """

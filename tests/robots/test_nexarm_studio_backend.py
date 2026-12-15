@@ -467,3 +467,125 @@ def test_external_job_popen_failure_rolls_back_state_and_preview_caps_at_180(tmp
         assert r_ext.headers.get("access-control-allow-origin") is None
 
 
+def test_studio_follower_test_separates_commanded_vs_actual_and_catches_j2_stall(tmp_path: Path):
+    """Studio self-test must NOT overwrite follower_ticks with commanded target and must fail Stage 1 if J2 stalls."""
+    from unittest.mock import patch
+
+    baseline = [980, 3140, 1006, 2011, 2116, 2570]
+    observed_divergence = {"seen": False}
+
+    class _StalledJ2Bus(_FakeBus):
+        def __init__(self, port: str):
+            super().__init__(port)
+            self.positions = list(baseline)
+
+        def write_positions(self, positions: list[float]) -> None:
+            if not self.connected:
+                raise RuntimeError("Bus not connected")
+            cmd = [int(round(v)) for v in positions]
+            self.written_goals.append([float(v) for v in cmd])
+            # J2 (index 1) is mechanically/electrically stuck at 3140; other axes follow
+            for i in range(6):
+                if i != 1:
+                    self.positions[i] = cmd[i]
+
+    buses: dict[str, _StalledJ2Bus] = {}
+
+    def _factory(port: str, **kwargs: Any) -> _StalledJ2Bus:
+        bus = _StalledJ2Bus(port)
+        buses[port] = bus
+        return bus
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        bus_factory=_factory,
+    )
+    orig_refresh_cmd = mgr._refresh_commanded_unlocked
+
+    def _spy_cmd(ticks: list[int | float] | None) -> None:
+        orig_refresh_cmd(ticks)
+        if ticks is not None and int(ticks[1]) <= 3000 and mgr._snapshot.follower_ticks[1] == 3140:
+            observed_divergence["seen"] = True
+
+    mgr._refresh_commanded_unlocked = _spy_cmd  # type: ignore[method-assign]
+    try:
+        mgr.connect("COM3")
+        with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
+            mgr.test_follower_gentle(amplitude=180, lift_ticks=260)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=5.0)
+
+        snap = mgr.get_snapshot()
+        assert observed_divergence["seen"] is True
+        # Real measured J2 must stay 3140 (never overwritten with 2880 target)
+        assert snap["follower_ticks"][1] == 3140
+        assert snap["commanded_ticks"] is None  # cleared after motion completes
+        rep = snap["last_test_report"]
+        assert rep is not None
+        assert rep["ok"] is False
+        assert rep["failed_stage"] == "1/5 预抬臂离桌"
+        assert rep["failed_axes"] == [1]
+        # Aborted after Stage 1 -> never sent wrist roll (J5) or base pan (J1)
+        assert all(int(round(wp[4])) == baseline[4] for wp in buses["COM3"].written_goals)
+        assert all(int(round(wp[0])) == baseline[0] for wp in buses["COM3"].written_goals)
+    finally:
+        mgr.shutdown()
+
+
+def test_studio_follower_test_mid_motion_estop_zero_post_writes_and_latched(tmp_path: Path):
+    """Scenario (h): mid-test E-Stop aborts immediately with ZERO write_positions after E-Stop."""
+    from unittest.mock import patch
+
+    baseline = [980, 3140, 1006, 2011, 2116, 2570]
+    estop_state = {"triggered": False, "writes_after": 0}
+    mgr_holder: dict[str, NexArmBusManager] = {}
+
+    class _EstopTriggerBus(_FakeBus):
+        def __init__(self, port: str):
+            super().__init__(port)
+            self.positions = list(baseline)
+
+        def write_positions(self, positions: list[float]) -> None:
+            if estop_state["triggered"]:
+                estop_state["writes_after"] += 1
+            super().write_positions(positions)
+            if not estop_state["triggered"] and len(self.written_goals) == 12:
+                estop_state["triggered"] = True
+                mgr_holder["mgr"].estop()
+
+    def _factory(port: str, **kwargs: Any) -> _EstopTriggerBus:
+        return _EstopTriggerBus(port)
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        bus_factory=_factory,
+    )
+    mgr_holder["mgr"] = mgr
+    try:
+        mgr.connect("COM3")
+        with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
+            mgr.test_follower_gentle(amplitude=180, lift_ticks=260)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=5.0)
+
+        snap = mgr.get_snapshot()
+        assert estop_state["triggered"] is True
+        assert estop_state["writes_after"] == 0
+        assert snap["estop"] is True
+        assert snap["state"] == "ESTOP"
+        assert snap["last_test_report"] is not None
+        assert snap["last_test_report"]["aborted"] is True
+        assert snap["last_test_report"]["ok"] is False
+    finally:
+        mgr.shutdown()
+
+
+

@@ -416,19 +416,299 @@ def wait_and_read_settled_pose(
     *,
     settle_timeout_s: float = 0.7,
     tolerance_ticks: int = 35,
+    reassert_goal: bool = False,
+    should_abort_fn: Any = None,
 ) -> tuple[list[int], list[int]]:
-    """Re-assert goal briefly and wait for heavy joints (e.g. HX-65HM) to settle."""
-    bus.write_positions(goal)
-    deadline = time.perf_counter() + max(0.1, settle_timeout_s)
+    """Wait for heavy joints (e.g. HX-65HM) to settle and return (actual_pos, diffs).
+
+    By default does NOT emit extra `write_positions` calls so settling/cleanup never sends
+    unexpected motion commands after an E-Stop or cancellation.
+    """
+    if reassert_goal and not (should_abort_fn is not None and should_abort_fn()):
+        bus.write_positions(goal)
+    deadline = time.perf_counter() + max(0.05, settle_timeout_s)
     last_pos = read_verified_pose(bus, warmup_discard=False)
     while time.perf_counter() < deadline:
+        if should_abort_fn is not None and should_abort_fn():
+            break
         diffs = [last_pos[i] - goal[i] for i in range(JOINT_COUNT)]
         if max(abs(d) for d in diffs) <= tolerance_ticks:
             return last_pos, diffs
-        time.sleep(0.08)
+        time.sleep(0.05)
         last_pos = read_verified_pose(bus, warmup_discard=False)
     diffs = [last_pos[i] - goal[i] for i in range(JOINT_COUNT)]
     return last_pos, diffs
+
+
+# ============================================================================
+# 从臂分段实测验证引擎（CLI 与 Studio 共用，杜绝“零位移却报 0 偏差通过”）
+# ============================================================================
+
+
+def verify_motion_stage(
+    *,
+    stage: str,
+    port: str,
+    baseline: list[int],
+    target: list[int],
+    active_axes: list[int],
+    read_settled_fn: Any,
+    is_return_stage: bool = False,
+    return_max_err: int = 80,
+) -> dict[str, Any]:
+    """Read actual feedback after a stage move and verify direction, effective displacement, and settling."""
+    t0 = time.perf_counter()
+    try:
+        actual, _diffs = read_settled_fn(target)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "stage": stage,
+            "port": port,
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "baseline": list(baseline),
+            "target": list(target),
+            "actual": None,
+            "checked_axes": list(active_axes),
+            "failed_axes": list(active_axes),
+            "reason": f"阶段 [{stage}] 回读超时或异常: {exc}",
+        }
+
+    if not is_pose_sane(actual):
+        return {
+            "ok": False,
+            "stage": stage,
+            "port": port,
+            "ts": datetime.now().isoformat(timespec="milliseconds"),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "baseline": list(baseline),
+            "target": list(target),
+            "actual": list(actual),
+            "checked_axes": list(active_axes),
+            "failed_axes": list(active_axes),
+            "reason": f"阶段 [{stage}] 回读姿态异常: {actual}",
+        }
+
+    failed_axes: list[int] = []
+    reasons: list[str] = []
+    checked_axes: list[int] = []
+
+    if is_return_stage:
+        checked_axes = list(active_axes) if active_axes else list(range(JOINT_COUNT))
+        for idx in checked_axes:
+            err = abs(int(actual[idx]) - int(target[idx]))
+            if err > return_max_err:
+                failed_axes.append(idx)
+                reasons.append(
+                    f"J{idx + 1} {JOINT_NAMES[idx]} 回位超差 (目标={target[idx]}, 实测={actual[idx]}, 偏差={err} > {return_max_err})"
+                )
+    else:
+        for idx in active_axes:
+            exp_delta = int(target[idx]) - int(baseline[idx])
+            if abs(exp_delta) < 15:
+                continue
+            checked_axes.append(idx)
+            act_delta = int(actual[idx]) - int(baseline[idx])
+            err = abs(int(target[idx]) - int(actual[idx]))
+            min_disp = max(25, int(round(0.35 * abs(exp_delta))))
+            max_tol = max(75, int(round(0.45 * abs(exp_delta))))
+
+            if act_delta * exp_delta <= 0 or abs(act_delta) < min_disp:
+                failed_axes.append(idx)
+                reasons.append(
+                    f"J{idx + 1} {JOINT_NAMES[idx]} 无有效同向位移 "
+                    f"(起点={baseline[idx]}, 目标={target[idx]} [{exp_delta:+d}], 实测={actual[idx]} [{act_delta:+d}])"
+                )
+            elif err > max_tol:
+                failed_axes.append(idx)
+                reasons.append(
+                    f"J{idx + 1} {JOINT_NAMES[idx]} 未到位 "
+                    f"(目标={target[idx]}, 实测={actual[idx]}, 偏差={err} > {max_tol})"
+                )
+
+    return {
+        "ok": len(failed_axes) == 0,
+        "stage": stage,
+        "port": port,
+        "ts": datetime.now().isoformat(timespec="milliseconds"),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "baseline": list(baseline),
+        "target": list(target),
+        "actual": [int(v) for v in actual],
+        "checked_axes": checked_axes,
+        "failed_axes": failed_axes,
+        "reason": "; ".join(reasons) if reasons else "OK",
+    }
+
+
+def run_follower_gentle_test(
+    *,
+    port: str,
+    start: list[int],
+    amplitude: int,
+    lift_ticks: int,
+    move_fn: Any,
+    read_settled_fn: Any,
+    should_abort_fn: Any = lambda: False,
+    log_fn: Any = print,
+    on_feedback_fn: Any = None,
+) -> dict[str, Any]:
+    """Execute staged follower self-test with per-stage closed-loop verification.
+
+    Shared by both CLI (`cmd_test_follower`) and Studio (`NexArmBusManager.test_follower_gentle`).
+    Immediately aborts subsequent stages if pre-lift or any axis fails to move, and never
+    reports untested axes (e.g. J4 or skipped J3) as passed.
+    """
+    amp = max(40, min(400, int(amplitude)))
+    lift = max(80, min(420, int(lift_ticks)))
+    lifted = build_lifted_test_pose(start, is_follower=True, lift_ticks=lift)
+
+    stages: list[dict[str, Any]] = []
+    passed_axes: set[int] = set()
+    skipped_axes: dict[int, str] = {3: "J4 wrist_flex (本测试未安排动作)"}
+    if lifted[2] == start[2]:
+        skipped_axes[2] = f"J3 elbow_flex (起点 {start[2]} ≥ 1600 跳过预抬)"
+
+    def _axis_labels(indices: list[int] | set[int]) -> list[str]:
+        return [f"J{i + 1}({JOINT_NAMES[i]})" for i in sorted(set(indices))]
+
+    def _finish(ok: bool, *, aborted: bool = False, reason: str = "", failed_stage: str = "", failed_axes: list[int] | None = None) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "aborted": aborted,
+            "port": port,
+            "start_pose": list(start),
+            "passed_axes": sorted(passed_axes),
+            "passed_axis_labels": _axis_labels(passed_axes),
+            "untested_axes": dict(skipped_axes),
+            "failed_stage": failed_stage,
+            "failed_axes": list(failed_axes or []),
+            "failed_axis_labels": _axis_labels(failed_axes or []),
+            "reason": reason,
+            "stages": stages,
+        }
+
+    def _run_and_verify(
+        stage: str,
+        cur_pose: list[int],
+        target_pose: list[int],
+        duration_s: float,
+        active_axes: list[int],
+        progress_range: tuple[float, float],
+        *,
+        is_return: bool = False,
+        record_passed: bool = True,
+    ) -> tuple[bool, list[int], dict[str, Any] | None]:
+        if should_abort_fn():
+            return False, cur_pose, None
+        sent_end = move_fn(cur_pose, target_pose, duration_s, progress_range)
+        if should_abort_fn():
+            return False, sent_end, None
+        res = verify_motion_stage(
+            stage=stage,
+            port=port,
+            baseline=cur_pose,
+            target=target_pose,
+            active_axes=active_axes,
+            read_settled_fn=read_settled_fn,
+            is_return_stage=is_return,
+        )
+        stages.append(res)
+        if res["actual"] is not None and on_feedback_fn is not None:
+            on_feedback_fn(res["actual"])
+        if not res["ok"]:
+            return False, res["actual"] or sent_end, res
+        if record_passed and not is_return:
+            for ax in res["checked_axes"]:
+                passed_axes.add(ax)
+        return True, res["actual"] or sent_end, res
+
+    cur = list(start)
+
+    # [1/5] 预抬臂离桌：必须实测确认 J2（以及参与预抬的 J3）确实抬起，失败则立即中止，绝不带病转腕/摆底座
+    lift_axes = [1, 2] if lifted[2] != start[2] else [1]
+    log_fn(f"小幅测试从臂：[1/5] 预抬臂离桌 (J2: {start[1]}->{lifted[1]}, J3: {start[2]}->{lifted[2]})...", "info")
+    ok, cur, res = _run_and_verify("1/5 预抬臂离桌", cur, lifted, 0.95, lift_axes, (0.0, 0.2))
+    if should_abort_fn():
+        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 1/5）", failed_stage="1/5 预抬臂离桌")
+    if not ok and res is not None:
+        log_fn(f"❌ 从臂自检失败 [{res['stage']}]（已中止后续转腕/摆底座动作）: {res['reason']}", "err")
+        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
+
+    # [2/5] 悬空夹爪微开合
+    g_target = list(lifted)
+    if lifted[5] > 2050:
+        g_target[5] = max(1500, lifted[5] - 450)
+    else:
+        g_target[5] = min(2550, lifted[5] + 450)
+    log_fn(f"小幅测试从臂：[2/5] 悬空夹爪动作 (J6: {lifted[5]}->{g_target[5]}->{lifted[5]})...", "info")
+    ok, cur, res = _run_and_verify("2/5 夹爪峰值动作", cur, g_target, 0.65, [5], (0.2, 0.3))
+    if should_abort_fn():
+        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 2/5）", failed_stage="2/5 夹爪峰值动作")
+    if not ok and res is not None:
+        log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
+        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
+    ok, cur, res = _run_and_verify("2/5 夹爪回中", cur, lifted, 0.65, [5], (0.3, 0.4))
+    if should_abort_fn():
+        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 2/5 回中）", failed_stage="2/5 夹爪回中")
+    if not ok and res is not None:
+        log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
+        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
+
+    # [3/5] 悬空手腕旋转 wrist_roll (±amp)
+    w_plus = list(lifted)
+    w_plus[4] = min(POSITION_MAX, lifted[4] + amp)
+    w_minus = list(lifted)
+    w_minus[4] = max(POSITION_MIN, lifted[4] - amp)
+    log_fn(f"小幅测试从臂：[3/5] 悬空手腕旋转 J5 (±{amp} ticks)...", "info")
+    for st_name, tgt, dur, pr in (
+        ("3/5 手腕正向旋转", w_plus, 0.7, (0.4, 0.5)),
+        ("3/5 手腕反向旋转", w_minus, 1.0, (0.5, 0.62)),
+        ("3/5 手腕回中", lifted, 0.7, (0.62, 0.7)),
+    ):
+        ok, cur, res = _run_and_verify(st_name, cur, tgt, dur, [4], pr)
+        if should_abort_fn():
+            return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{st_name}）", failed_stage=st_name)
+        if not ok and res is not None:
+            log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
+            return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
+
+    # [4/5] 悬空底座微摆 shoulder_pan (±amp)
+    p_plus = list(lifted)
+    p_plus[0] = min(POSITION_MAX, lifted[0] + amp)
+    p_minus = list(lifted)
+    p_minus[0] = max(POSITION_MIN, lifted[0] - amp)
+    log_fn(f"小幅测试从臂：[4/5] 悬空底座微摆 J1 (±{amp} ticks)...", "info")
+    for st_name, tgt, dur, pr in (
+        ("4/5 底座正向微摆", p_plus, 0.75, (0.7, 0.78)),
+        ("4/5 底座反向微摆", p_minus, 1.1, (0.78, 0.86)),
+        ("4/5 底座回中", lifted, 0.75, (0.86, 0.92)),
+    ):
+        ok, cur, res = _run_and_verify(st_name, cur, tgt, dur, [0], pr)
+        if should_abort_fn():
+            return _finish(False, aborted=True, reason=f"测试被急停或用户中止（{st_name}）", failed_stage=st_name)
+        if not ok and res is not None:
+            log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
+            return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
+
+    # [5/5] 缓落回起点并验证最终回位精度
+    log_fn("小幅测试从臂：[5/5] 缓落回归起点并验证到位误差...", "info")
+    ok, cur, res = _run_and_verify("5/5 回归起点", cur, start, 1.0, list(range(JOINT_COUNT)), (0.92, 1.0), is_return=True, record_passed=False)
+    if should_abort_fn():
+        return _finish(False, aborted=True, reason="测试被急停或用户中止（阶段 5/5）", failed_stage="5/5 回归起点")
+    if not ok and res is not None:
+        log_fn(f"❌ 从臂自检失败 [{res['stage']}]: {res['reason']}", "err")
+        return _finish(False, reason=res["reason"], failed_stage=res["stage"], failed_axes=res["failed_axes"])
+
+    max_err = max(abs(cur[i] - start[i]) for i in range(JOINT_COUNT))
+    passed_str = ", ".join(_axis_labels(passed_axes))
+    untested_str = "；".join(skipped_axes.values())
+    log_fn(
+        f"✓ 从臂分段自检通过！实测通过轴: [{passed_str}] | 未测轴: [{untested_str}] | 最大回位偏差 {max_err} ticks",
+        "ok",
+    )
+    return _finish(True, reason=f"分段实测通过（最大回位偏差 {max_err} ticks）")
 
 
 def interpolate_poses(
@@ -666,47 +946,17 @@ def cmd_test_follower(args: argparse.Namespace) -> int:
         bus.set_torque(True)
         start = read_verified_pose(bus, warmup_discard=True)
         print(f"\n  当前初始位置 : {start}")
-        cur = list(start)
-        lifted = build_lifted_test_pose(start, is_follower=True, lift_ticks=lift_ticks)
 
-        print(f"\n  [1/4] 微微抬臂离桌 (ID2: {start[1]} -> {lifted[1]}, ID3: {start[2]} -> {lifted[2]})...")
-        cur = move_smooth(bus, cur, lifted, duration_s=0.95, is_follower=True)
-
-        g_target = list(lifted)
-        if lifted[5] > 2050:
-            g_target[5] = max(1500, lifted[5] - 450)
-            g_label = f"微张开 -> {g_target[5]}"
-        else:
-            g_target[5] = min(2550, lifted[5] + 450)
-            g_label = f"微合拢 -> {g_target[5]}"
-        print(f"  [2/4] 悬空夹爪动作 gripper ({g_label} -> 回归 {lifted[5]})...")
-        cur = move_smooth(bus, cur, g_target, duration_s=0.65, is_follower=True)
-        time.sleep(0.15)
-        cur = move_smooth(bus, cur, lifted, duration_s=0.65, is_follower=True)
-
-        print(f"  [3/4] 悬空手腕旋转 wrist_roll (±{amp} ticks)...")
-        w_plus = list(lifted)
-        w_plus[4] = lifted[4] + amp
-        w_minus = list(lifted)
-        w_minus[4] = lifted[4] - amp
-        cur = move_smooth(bus, cur, w_plus, duration_s=0.7, is_follower=True)
-        cur = move_smooth(bus, cur, w_minus, duration_s=1.1, is_follower=True)
-        cur = move_smooth(bus, cur, lifted, duration_s=0.7, is_follower=True)
-
-        print(f"  [4/4] 悬空底座微摆 shoulder_pan (±{amp} ticks) 并缓落原位...")
-        p_plus = list(lifted)
-        p_plus[0] = lifted[0] + amp
-        p_minus = list(lifted)
-        p_minus[0] = lifted[0] - amp
-        cur = move_smooth(bus, cur, p_plus, duration_s=0.75, is_follower=True)
-        cur = move_smooth(bus, cur, p_minus, duration_s=1.2, is_follower=True)
-        cur = move_smooth(bus, cur, lifted, duration_s=0.75, is_follower=True)
-        cur = move_smooth(bus, cur, start, duration_s=1.0, is_follower=True)
-
-        end_pos, diffs = wait_and_read_settled_pose(bus, start, settle_timeout_s=0.5)
-        max_err = max(abs(d) for d in diffs)
-        print(f"\n  ✓ 从臂测试完成！最终位置: {end_pos}（最大回位偏差 {max_err} ticks，力矩已保持）")
-        return 0
+        report = run_follower_gentle_test(
+            port=port,
+            start=start,
+            amplitude=amp,
+            lift_ticks=lift_ticks,
+            move_fn=lambda c, t, dur, _pr: move_smooth(bus, c, t, duration_s=dur, is_follower=True),
+            read_settled_fn=lambda tgt: wait_and_read_settled_pose(bus, tgt, settle_timeout_s=0.5),
+            log_fn=lambda msg, _lvl="info": print(f"  {msg}"),
+        )
+        return 0 if report["ok"] else 1
     finally:
         # 不发 exit_lerobot_mode (CMD 68=0)，避免触发从臂固件重启或向 AT32 透传未知命令
         bus.disconnect()
