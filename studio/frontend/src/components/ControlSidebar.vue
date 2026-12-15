@@ -514,12 +514,12 @@ defineExpose({ setProbedPorts })
           </div>
           <label class="flex items-center gap-2 text-xs text-slate-400">
             <input v-model="jadeDryRun" type="checkbox" class="rounded border-slate-600 bg-slate-900" />
-            仅视觉演练 (--dry-run，不移动机械臂)
+            仅视觉演练 (--vision-only，不动臂、不写台账)
           </label>
           <button
             class="btn-industrial w-full bg-cyan-600/85 hover:bg-cyan-500 text-white font-semibold"
             :disabled="jobStatus.running"
-            @click="emit('start-job', { kind: 'jade_sorting', params: { backend_url: gemBackendUrl, policy_path: rolloutPolicyPath, dry_run: jadeDryRun } })"
+            @click="emit('start-job', { kind: 'jade_sorting', params: { backend_url: gemBackendUrl, policy_path: rolloutPolicyPath, vision_only: jadeDryRun } })"
           >
             <Sparkles class="w-3.5 h-3.5" /> 启动玉石抓放分拣联动
           </button>

@@ -118,3 +118,133 @@ class TestBackendHttpHelpers:
             called_url = mock_sess.post.call_args_list[1].args[0]
             assert "/api/sorting/tasks/NEXARM-" in called_url
             assert called_url.endswith("/complete")
+
+
+class TestReviewRegressions:
+    def test_config_roundtrip_preserves_joint_limits_sync_mode_and_extra_keys(self, tmp_path):
+        """A4: jade_sorting save/load must never strip joint_limits, sync_mode, or unknown fields."""
+        cfg_path = tmp_path / "sorting_bins.json"
+        original = {
+            "backend_url": "http://127.0.0.1:8000",
+            "joint_limits": [[0, 4095], [0, 4095], [0, 4095], [0, 4095], [0, 4095], [1195, 2833]],
+            "sync_mode": "espnow",
+            "custom_flag": "keep_me",
+        }
+        cfg_path.write_text(__import__("json").dumps(original), encoding="utf-8")
+        loaded = jade_sorting.load_sorting_config(cfg_path)
+        assert loaded["joint_limits"] == original["joint_limits"]
+        assert loaded["sync_mode"] == "espnow"
+        assert loaded["custom_flag"] == "keep_me"
+
+        jade_sorting.save_sorting_config(loaded, cfg_path)
+        reloaded = __import__("json").loads(cfg_path.read_text(encoding="utf-8"))
+        assert reloaded["joint_limits"] == original["joint_limits"]
+        assert reloaded["sync_mode"] == "espnow"
+        assert reloaded["custom_flag"] == "keep_me"
+
+    def test_vision_only_never_opens_robot_or_reports_ledger(self, tmp_path):
+        """A1: --vision-only must perform zero serial opens, zero robot actions, and zero ledger reports."""
+        cfg_path = tmp_path / "sorting.json"
+        inf_yaml = tmp_path / "inference.yaml"
+        inf_yaml.write_text(
+            "robot:\n  port: COM3\n  cameras:\n    wrist:\n      index_or_path: 1\n      width: 640\n      height: 480\n      fps: 30\n",
+            encoding="utf-8",
+        )
+        fake_frame = np.zeros((120, 160, 3), dtype=np.uint8)
+        with (
+            patch.object(jade_sorting, "check_backend_health", return_value={"health": {"status": "ok", "models_loaded": True}}),
+            patch.object(jade_sorting, "capture_camera_frame", return_value=fake_frame) as mock_cap,
+            patch.object(
+                jade_sorting,
+                "classify_image_bytes",
+                return_value={"classification": {"top1_class_name": "翡翠", "top1_confidence": 0.92}, "inspection_ms": 42},
+            ),
+            patch.object(jade_sorting, "report_sorting_completion") as mock_report,
+            patch.object(jade_sorting, "NexArmMotorsBus") as mock_bus,
+            patch.object(jade_sorting, "_load_act_policy_and_processors") as mock_policy,
+        ):
+            rc = jade_sorting.main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--inference-config",
+                    str(inf_yaml),
+                    "run",
+                    "--vision-only",
+                    "--once",
+                ]
+            )
+        assert rc == 0
+        mock_cap.assert_called_once_with(1)
+        mock_bus.assert_not_called()
+        mock_policy.assert_not_called()
+        mock_report.assert_not_called()
+
+    def test_act_pick_phase_imports_feature_utils_and_sends_6dof_action(self):
+        """B1: _run_act_pick_phase imports build_dataset_frame & hw_to_dataset_features from feature_utils cleanly."""
+        import torch
+
+        class _FakeRobot:
+            robot_type = "nexarm_follower"
+            observation_features = {f"{n}.pos": float for n in jade_sorting.JOINT_NAMES}
+
+            def __init__(self):
+                self.actions = []
+
+            def get_observation(self):
+                return {f"{n}.pos": 2048.0 for n in jade_sorting.JOINT_NAMES}
+
+            def send_action(self, action):
+                self.actions.append(action)
+                return action
+
+        class _FakePolicy:
+            def __init__(self):
+                self.reset_called = False
+
+            def reset(self):
+                self.reset_called = True
+
+        robot = _FakeRobot()
+        policy = _FakePolicy()
+        policy_cfg = MagicMock(use_amp=False)
+
+        with patch("lerobot.common.control_utils.predict_action", return_value=torch.tensor([[1000.0, 2000.0, 1500.0, 2048.0, 2048.0, 2400.0]])):
+            jade_sorting._run_act_pick_phase(
+                robot=robot,
+                policy=policy,
+                policy_cfg=policy_cfg,
+                preprocessor=lambda x: x,
+                postprocessor=lambda x: x,
+                device=torch.device("cpu"),
+                task="pick jade",
+                duration_s=0.02,
+                fps=50,
+            )
+        assert policy.reset_called is True
+        assert len(robot.actions) >= 1
+        assert len(robot.actions[0]) == 6
+
+    def test_follower_connect_rolls_back_bus_and_first_camera_on_second_camera_error(self):
+        """B1: NexArmFollower.connect must disconnect bus and cam1 if cam2.connect() fails."""
+        from lerobot.robots.nexarm_follower import NexArmFollower, NexArmFollowerConfig
+
+        cfg = NexArmFollowerConfig(port="COM3")
+        follower = NexArmFollower(cfg)
+        follower.bus = MagicMock(is_connected=False)
+
+        def _bus_connect():
+            follower.bus.is_connected = True
+
+        follower.bus.connect.side_effect = _bus_connect
+        cam1 = MagicMock()
+        cam2 = MagicMock()
+        cam2.connect.side_effect = RuntimeError("Camera 2 busy")
+        follower.cameras = {"front": cam1, "wrist": cam2}
+
+        with pytest.raises(RuntimeError, match="Camera 2 busy"):
+            follower.connect(calibrate=False)
+
+        cam1.disconnect.assert_called_once()
+        follower.bus.disconnect.assert_called_once()
+

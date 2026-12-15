@@ -139,8 +139,10 @@ def describe_limit_clamps(raw_pose: list[int], clamped_pose: list[int]) -> list[
 
 
 def save_sorting_config(cfg: dict[str, Any], path: Path = DEFAULT_SORTING_CONFIG) -> None:
+    import uuid
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
 
@@ -201,7 +203,7 @@ def resample_trajectory(
     eff_fps = max(1.0, float(src_fps)) * max(0.1, float(speed))
     target_hz = max(10, int(play_hz))
     duration_s = (len(frames) - 1) / eff_fps
-    out_steps = max(len(frames) - 1, int(round(duration_s * target_hz)))
+    out_steps = max(1, int(round(duration_s * target_hz)))
     if out_steps <= 0:
         return [clamp_follower_pose(frames[-1], joint_limits=joint_limits)]
 
@@ -317,7 +319,13 @@ def clamp_raw_pose(pose: list[int | float]) -> list[int]:
     """Clamp 6 joint values to raw [0, 4095] (safe for Leader arm)."""
     if len(pose) != JOINT_COUNT:
         raise ValueError(f"Expected {JOINT_COUNT} joint values, got {len(pose)}")
-    return [max(POSITION_MIN, min(POSITION_MAX, int(round(v)))) for v in pose]
+    out: list[int] = []
+    for idx, v in enumerate(pose):
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"Non-finite joint value at index {idx}: {v}")
+        out.append(max(POSITION_MIN, min(POSITION_MAX, int(round(fv)))))
+    return out
 
 
 def clamp_follower_pose(
@@ -1422,6 +1430,7 @@ def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
 
         deadline = time.perf_counter() + max(2.5, wait_s)
         entered = False
+        rejected = False
         while True:
             reply128 = bus2._send(
                 build_frame(SYSTEM_ID, CMD_SYNC_TEACH_ENTER),
@@ -1430,11 +1439,20 @@ def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
                 expected_cmd=CMD_SYNC_TEACH_ENTER,
             )
             if reply128 is not None:
+                args128 = reply128[1]
+                # 固件回包 args[0]==0 表示当前模式拒绝进入同步录教
+                if args128 and args128[0] == 0:
+                    rejected = True
+                    break
                 entered = True
                 break
             if time.perf_counter() >= deadline:
                 break
             time.sleep(0.45)
+
+        if rejected:
+            print("  [拒绝] 从臂固件拒绝进入 CMD 128 同步态，已保持原配置未写入 espnow。")
+            return 2
 
         if not entered:
             print("  [超时] 未收到从臂 CMD 128 应答，请确认从臂已启动完成或轻按一次从臂 BOOT/Key0 键切换。")
@@ -1457,7 +1475,10 @@ def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
         # 仅等待 35ms（而不是 350ms！），在 arm.move 几乎未动时立刻发 CMD 33=1 接管并恢复正常加速度
         time.sleep(0.035)
         bus2._send(build_frame(SYSTEM_ID, CMD_ESPNOW_SYNC_CTRL, bytes([1])), expect_reply=False)
-        time.sleep(0.12)
+        time.sleep(0.05)
+        # 恢复默认运动加速度 (0=最大默认)，避免残留 ACC=5 造成后续动作发粘卡顿
+        bus2._send(build_frame(SYSTEM_ID, CMD_SET_MOVE_ACC, bytes([0])), expect_reply=False)
+        time.sleep(0.08)
 
         _update_saved_sync_mode(args.config, "espnow")
         print("  ✓ 从臂已平稳切换为【ESP-NOW 无线主从同步模式】（已抑制复位大摆动，蜂鸣器嘀嘀两声确认）！")

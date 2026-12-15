@@ -171,105 +171,157 @@ class LogHub:
 
 
 class ExternalJobManager:
-    """Manages long-running LeRobot / gem-ai CLI tasks while coordinating COM port ownership."""
+    """Manages long-running LeRobot / gem-ai CLI tasks while coordinating COM port & camera ownership."""
 
-    def __init__(self, bus_manager: NexArmBusManager, log_hub: LogHub) -> None:
+    def __init__(
+        self,
+        bus_manager: NexArmBusManager,
+        log_hub: LogHub,
+        *,
+        shutdown_flag: threading.Event | None = None,
+        on_release_cameras: Any | None = None,
+    ) -> None:
         self.bus = bus_manager
         self.logs = log_hub
+        self._shutdown_flag = shutdown_flag
+        self._on_release_cameras = on_release_cameras
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._starting: bool = False
         self._active_kind: str = ""
         self._needs_serial: bool = False
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            running = self._proc is not None and self._proc.poll() is None
+            running = self._starting or (self._proc is not None and self._proc.poll() is None)
             return {
                 "running": running,
                 "kind": self._active_kind if running else "",
-                "pid": self._proc.pid if (running and self._proc is not None) else None,
+                "pid": self._proc.pid if (self._proc is not None and self._proc.poll() is None) else None,
             }
 
-    def start(self, kind: str, cmd: list[str], *, needs_serial: bool = True, new_console: bool = False) -> dict[str, Any]:
+    def _should_auto_reconnect(self) -> bool:
+        if self._shutdown_flag is not None and self._shutdown_flag.is_set():
+            return False
+        snap = self.bus.get_snapshot()
+        if snap.get("estop") or snap.get("sync_mode") == "espnow":
+            return False
+        return True
+
+    def start(
+        self,
+        kind: str,
+        cmd: list[str],
+        *,
+        needs_serial: bool = True,
+        uses_camera: bool = False,
+        new_console: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if self._starting or (self._proc is not None and self._proc.poll() is None):
                 raise RuntimeError(f"已有外部任务正在运行：{self._active_kind}，请先停止。")
-
-        if needs_serial:
-            self.bus.acquire_for_external_job(f"外部任务: {kind}")
-
-        self.logs.emit(f"▶ 启动任务 [{kind}]: {' '.join(cmd)}", "cmd")
-
-        if new_console and os.name == "nt":
-            proc = subprocess.Popen(cmd, cwd=str(FINSH_ROOT), creationflags=subprocess.CREATE_NEW_CONSOLE)
-            with self._lock:
-                self._proc = proc
-                self._active_kind = kind
-                self._needs_serial = needs_serial
-
-            def _watch_console() -> None:
-                rc = proc.wait()
-                self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] 独立终端任务 {kind}", "ok" if rc == 0 else "warn")
-                with self._lock:
-                    self._proc = None
-                    self._active_kind = ""
-                if needs_serial:
-                    self.bus.release_from_external_job(auto_reconnect=True)
-
-            threading.Thread(target=_watch_console, daemon=True).start()
-            return self.status()
-
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(FINSH_ROOT),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=creationflags,
-        )
-        with self._lock:
-            self._proc = proc
+            self._starting = True
             self._active_kind = kind
             self._needs_serial = needs_serial
 
-        def _pump() -> None:
-            rc = -1
+        if uses_camera and self._on_release_cameras is not None:
             try:
-                assert proc.stdout is not None
-                for raw in proc.stdout:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    lvl = "info"
-                    if "⚠️" in line or "[警告]" in line or "[软限位" in line:
-                        lvl = "warn"
-                    elif "Error" in line or "Traceback" in line or "[错误]" in line or "[失败]" in line:
-                        lvl = "err"
-                    elif "✓" in line or "完成" in line:
-                        lvl = "ok"
-                    self.logs.emit(line, lvl)
-                rc = proc.wait()
-            except Exception as exc:
-                self.logs.emit(f"[任务异常] {kind}: {exc}", "err")
-            finally:
-                self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] {kind}", "ok" if rc == 0 else "warn")
-                with self._lock:
-                    self._proc = None
-                    self._active_kind = ""
-                if needs_serial:
-                    self.bus.release_from_external_job(auto_reconnect=True)
+                self._on_release_cameras()
+                time.sleep(0.08)
+            except Exception:
+                pass
 
-        threading.Thread(target=_pump, daemon=True).start()
-        return self.status()
+        acquired_serial = False
+        try:
+            if needs_serial:
+                self.bus.acquire_for_external_job(f"外部任务: {kind}")
+                acquired_serial = True
+
+            self.logs.emit(f"▶ 启动任务 [{kind}]: {' '.join(cmd)}", "cmd")
+
+            if new_console and os.name == "nt":
+                proc = subprocess.Popen(cmd, cwd=str(FINSH_ROOT), creationflags=subprocess.CREATE_NEW_CONSOLE)
+                with self._lock:
+                    self._proc = proc
+                    self._starting = False
+
+                def _watch_console() -> None:
+                    rc = proc.wait()
+                    self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] 独立终端任务 {kind}", "ok" if rc == 0 else "warn")
+                    is_owner = False
+                    with self._lock:
+                        if self._proc is proc:
+                            self._proc = None
+                            self._active_kind = ""
+                            is_owner = True
+                    if is_owner and needs_serial:
+                        self.bus.release_from_external_job(auto_reconnect=self._should_auto_reconnect())
+
+                threading.Thread(target=_watch_console, daemon=True).start()
+                return self.status()
+
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(FINSH_ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=creationflags,
+            )
+            with self._lock:
+                self._proc = proc
+                self._starting = False
+
+            def _pump() -> None:
+                rc = -1
+                try:
+                    assert proc.stdout is not None
+                    for raw in proc.stdout:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        lvl = "info"
+                        if "⚠️" in line or "[警告]" in line or "[软限位" in line:
+                            lvl = "warn"
+                        elif "Error" in line or "Traceback" in line or "[错误]" in line or "[失败]" in line:
+                            lvl = "err"
+                        elif "✓" in line or "完成" in line:
+                            lvl = "ok"
+                        self.logs.emit(line, lvl)
+                    rc = proc.wait()
+                except Exception as exc:
+                    self.logs.emit(f"[任务异常] {kind}: {exc}", "err")
+                finally:
+                    self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] {kind}", "ok" if rc == 0 else "warn")
+                    is_owner = False
+                    with self._lock:
+                        if self._proc is proc:
+                            self._proc = None
+                            self._active_kind = ""
+                            is_owner = True
+                    if is_owner and needs_serial:
+                        self.bus.release_from_external_job(auto_reconnect=self._should_auto_reconnect())
+
+            threading.Thread(target=_pump, daemon=True).start()
+            return self.status()
+        except Exception:
+            with self._lock:
+                self._starting = False
+                if self._proc is None:
+                    self._active_kind = ""
+                    self._needs_serial = False
+            if acquired_serial:
+                self.bus.release_from_external_job(auto_reconnect=self._should_auto_reconnect())
+            raise
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
@@ -305,8 +357,20 @@ def create_app(
     bus = bus_manager or NexArmBusManager(log_callback=log_hub.emit)
     if bus._log_cb is None:
         bus._log_cb = log_hub.emit
-    jobs = ExternalJobManager(bus, log_hub)
     shutdown_flag = threading.Event()
+    camera_gen_lock = threading.Lock()
+    camera_state = {"gen": 0}
+
+    def _release_all_cameras() -> None:
+        with camera_gen_lock:
+            camera_state["gen"] += 1
+
+    jobs = ExternalJobManager(
+        bus,
+        log_hub,
+        shutdown_flag=shutdown_flag,
+        on_release_cameras=_release_all_cameras,
+    )
     ws_state_lock = threading.Lock()
     ws_clients = {"telemetry": 0, "had_client": False}
     close_timer: dict[str, threading.Timer | None] = {"t": None}
@@ -375,7 +439,7 @@ def create_app(
     app.state.exit_on_window_close = exit_on_window_close
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -430,24 +494,34 @@ def create_app(
 
     @app.post("/api/ports/probe")
     def api_probe_ports() -> dict[str, Any]:
+        if jobs.status()["running"]:
+            raise HTTPException(status_code=409, detail="当前有外部任务正在运行，无法探测串口。")
         bus.acquire_for_external_job("免拔线智能识别串口")
-        detected_follower: str | None = None
-        detected_leader: str | None = None
+        detected_followers: list[str] = []
+        detected_leaders: list[str] = []
         try:
             probe = launcher_core.EnvProbeResult(python_exe=Path(sys.executable), env_name="nexarm", ok=True)
             rows = launcher_core.auto_probe_nexarm_ports(probe)
             for r in rows:
                 role = r.get("role")
                 port = str(r.get("port") or "").strip()
-                if role == "follower" and port and detected_follower is None:
-                    detected_follower = port
-                elif role == "leader" and port and detected_leader is None:
-                    detected_leader = port
+                if role == "follower" and port:
+                    detected_followers.append(port)
+                elif role == "leader" and port:
+                    detected_leaders.append(port)
                 log_hub.emit(
                     f"串口探测 {port}: {role} ({r.get('detail')})",
                     "ok" if role in ("leader", "follower") else "info",
                 )
-            if detected_follower or detected_leader:
+
+            ambiguous = len(detected_followers) > 1 or len(detected_leaders) > 1
+            detected_follower = detected_followers[0] if len(detected_followers) == 1 else None
+            detected_leader = detected_leaders[0] if len(detected_leaders) == 1 else None
+            same_port = bool(detected_follower and detected_leader and detected_follower.upper() == detected_leader.upper())
+
+            if ambiguous or same_port:
+                log_hub.emit("⚠️ 探测结果存在歧义或同端口冲突，未自动覆盖 YAML，请人工核对端口。", "warn")
+            elif detected_follower or detected_leader:
                 bus.update_ports(follower_port=detected_follower, leader_port=detected_leader)
                 updated = launcher_core.sync_hardware_to_all_yamls(
                     follower_port=detected_follower,
@@ -462,9 +536,11 @@ def create_app(
                 "ports": rows,
                 "follower_port": detected_follower,
                 "leader_port": detected_leader,
+                "ambiguous": ambiguous or same_port,
             }
         finally:
-            bus.release_from_external_job(auto_reconnect=True)
+            auto_reconn = not shutdown_flag.is_set() and bus.get_snapshot().get("sync_mode") != "espnow"
+            bus.release_from_external_job(auto_reconnect=auto_reconn)
 
     @app.post("/api/config/hardware")
     def api_save_hardware_config(req: HardwareConfigPayload) -> dict[str, Any]:
@@ -518,7 +594,10 @@ def create_app(
 
     @app.post("/api/motion/reset-estop")
     def api_reset_estop() -> dict[str, Any]:
-        return bus.reset_estop()
+        try:
+            return bus.reset_estop()
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/sync-mode")
     def api_sync_mode(req: SyncModeRequest) -> dict[str, Any]:
@@ -612,12 +691,15 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         cal = bus.get_calibration()
-        # 抽样最多 180 帧返回给前端做 3D 虚影动画与路径线绘制
+        # 均匀抽样严格 <= 180 帧，必含首尾两帧，保证 3D 虚影动画与时间轴一致
         frames = traj["frames"]
-        stride = max(1, len(frames) // 180)
-        sampled = frames[::stride]
-        if sampled[-1] != frames[-1]:
-            sampled.append(frames[-1])
+        max_preview = 180
+        if len(frames) <= max_preview:
+            sampled = list(frames)
+        else:
+            last_idx = len(frames) - 1
+            indices = [int(round(k * last_idx / (max_preview - 1))) for k in range(max_preview)]
+            sampled = [frames[i] for i in indices]
         urdf_frames = [ticks_to_urdf_joints(f, cal) for f in sampled]
         return {
             "name": traj["name"],
@@ -681,7 +763,7 @@ def create_app(
                 cmd = [py, "-m", "lerobot.scripts.lerobot_teleoperate", "--config_path=examples/nexarm/teleoperate.yaml"]
                 if "display_data" in p:
                     cmd.append(f"--display_data={'true' if p['display_data'] else 'false'}")
-                return jobs.start(kind, cmd, needs_serial=True)
+                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True)
             if kind == "record":
                 cmd = [
                     py,
@@ -697,7 +779,7 @@ def create_app(
                 ]
                 if p.get("resume"):
                     cmd.append("--resume=true")
-                return jobs.start(kind, cmd, needs_serial=True, new_console=True)
+                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True, new_console=True)
             if kind == "train":
                 cmd = [
                     py,
@@ -726,21 +808,36 @@ def create_app(
                     f"--duration={p.get('duration', 30)}",
                     f"--robot.max_relative_target={p.get('max_relative_target', 200.0)}",
                 ]
-                return jobs.start(kind, cmd, needs_serial=True)
+                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True)
             if kind == "check_backend":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
                 return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "check-backend"], needs_serial=False)
             if kind == "classify_once":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
                 cam = str(p.get("camera") or "wrist")
-                return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "classify-once", f"--camera={cam}"], needs_serial=False)
+                return jobs.start(
+                    kind,
+                    [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "classify-once", f"--camera={cam}"],
+                    needs_serial=False,
+                    uses_camera=True,
+                )
             if kind == "jade_sorting":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
+                # 勾选“仅视觉演练”时严格走 --vision-only：不打开串口、不动臂、不加载 ACT、不上报台账
+                if p.get("vision_only") or p.get("dry_run"):
+                    cam = str(p.get("camera") or "wrist")
+                    cmd = [
+                        py,
+                        str(launcher_core.JADE_SORTING_SCRIPT),
+                        f"--backend-url={url}",
+                        "run",
+                        "--vision-only",
+                        f"--classify-camera={cam}",
+                    ]
+                    return jobs.start(kind, cmd, needs_serial=False, uses_camera=True, new_console=True)
                 pol = str(p.get("policy_path") or "outputs/train/nexarm_act/checkpoints/last/pretrained_model")
                 cmd = [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "run", f"--policy-path={pol}"]
-                if p.get("dry_run"):
-                    cmd.append("--dry-run")
-                return jobs.start(kind, cmd, needs_serial=True, new_console=True)
+                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True, new_console=True)
             raise ValueError(f"Unsupported job kind: {kind}")
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -759,6 +856,9 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"未配置摄像头 `{cam_name}`")
         cam_idx = int(idx_str)
 
+        with camera_gen_lock:
+            my_cam_gen = camera_state["gen"]
+
         def _gen():
             cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(cam_idx)
             if not cap.isOpened():
@@ -767,7 +867,7 @@ def create_app(
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             try:
-                while not shutdown_flag.is_set():
+                while not shutdown_flag.is_set() and camera_state["gen"] == my_cam_gen:
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         time.sleep(0.05)

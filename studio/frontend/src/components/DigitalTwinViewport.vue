@@ -639,6 +639,12 @@ onBeforeUnmount(() => {
           </span>
         </span>
         <span
+          v-if="telemetry.telemetry_stale"
+          class="px-2 py-1 rounded-md border border-rose-500/60 bg-rose-500/20 text-rose-200 text-xs font-semibold animate-pulse"
+        >
+          ⚠ 串口遥测超时/过期
+        </span>
+        <span
           v-if="anyLimitWarning"
           class="px-2 py-1 rounded-md border border-amber-500/60 bg-amber-500/20 text-amber-200 text-xs font-semibold"
         >

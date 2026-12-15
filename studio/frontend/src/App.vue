@@ -220,7 +220,7 @@ async function handleEstopToggle() {
   } else {
     try {
       await studioApi.estop()
-      notify('🛑 已触发急停 E-STOP（从臂已保持锁力防坠落）', 'err')
+      notify('🛑 已触发急停 E-STOP（已停发运动指令并锁存，请确认机械臂静止后再复位）', 'err')
     } catch (err) {
       notify(String(err), 'err')
     }

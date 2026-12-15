@@ -384,3 +384,86 @@ def test_leader_lifted_test_pose_reaches_horizontal():
     assert lifted[1] >= qt.LEADER_HORIZONTAL_LIFT_ID2
     assert lifted[2] >= desk_leader[2] + 160
 
+
+def test_estop_persists_across_reconnect_and_external_job_release(tmp_path: Path):
+    """A2: E-Stop latch must NOT be silently cleared by connect() or release_from_external_job()."""
+    mgr, _buses = _make_manager(tmp_path)
+    try:
+        mgr.connect("COM4")
+        mgr.estop()
+        assert mgr.get_snapshot()["estop"] is True
+
+        # Reconnecting must preserve ESTOP latch
+        snap_reconn = mgr.connect("COM4")
+        assert snap_reconn["estop"] is True
+        assert snap_reconn["state"] == "ESTOP"
+
+        # External job release must preserve ESTOP latch
+        mgr.release_from_external_job(auto_reconnect=True)
+        assert mgr.get_snapshot()["estop"] is True
+
+        # Motion remains blocked until explicit reset_estop()
+        with pytest.raises(RuntimeError):
+            mgr.jog_to([1100, 2500, 1200, 2048, 2048, 1800], duration_s=0.05)
+
+        reset = mgr.reset_estop()
+        assert reset["estop"] is False
+        assert reset["state"] == "IDLE_MONITOR"
+    finally:
+        mgr.shutdown()
+
+
+def test_external_job_popen_failure_rolls_back_state_and_preview_caps_at_180(tmp_path: Path):
+    """A3 + C2 + C5: Popen failure rolls back EXTERNAL_TASK; 479-frame preview returns <= 180 frames; CORS restricts origins."""
+    from unittest.mock import patch
+
+    mgr, _buses = _make_manager(tmp_path)
+    # Seed a 479-frame trajectory (matching lightbox.json)
+    frames_479 = [[1000 + (i % 50), 2500, 1200, 2048, 2048, 2000] for i in range(479)]
+    (tmp_path / "trajectories" / "long_traj.json").write_text(
+        json.dumps(
+            {
+                "name": "long_traj",
+                "mode": "teleop",
+                "fps": 60,
+                "frame_count": 479,
+                "duration_s": 8.0,
+                "created_at": "2026-12-15 12:00:00",
+                "frames": frames_479,
+            }
+        ),
+        encoding="utf-8",
+    )
+    mgr.connect("COM4")
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False)
+
+    with TestClient(app) as client:
+        # C2: 479-frame trajectory preview must return strictly <= 180 frames with exact first & last
+        r_prev = client.get("/api/trajectories/long_traj")
+        assert r_prev.status_code == 200
+        prev_body = r_prev.json()
+        assert len(prev_body["sampled_ticks"]) == 180
+        assert prev_body["sampled_ticks"][0] == frames_479[0]
+        assert prev_body["sampled_ticks"][-1] == frames_479[-1]
+
+        # A3: Popen failure must roll back bus out of EXTERNAL_TASK
+        with patch("backend.server.subprocess.Popen", side_effect=OSError("spawn failed")):
+            r_fail = client.post("/api/jobs/start", json={"kind": "teleop", "params": {}})
+            assert r_fail.status_code == 409
+        assert client.get("/api/jobs/status").json()["running"] is False
+        assert client.get("/api/telemetry").json()["state"] != "EXTERNAL_TASK"
+
+        # C5: CORS allows local origin and rejects untrusted external origin
+        r_local = client.options(
+            "/api/health",
+            headers={"Origin": "http://127.0.0.1:8765", "Access-Control-Request-Method": "GET"},
+        )
+        assert r_local.headers.get("access-control-allow-origin") == "http://127.0.0.1:8765"
+
+        r_ext = client.options(
+            "/api/health",
+            headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"},
+        )
+        assert r_ext.headers.get("access-control-allow-origin") is None
+
+

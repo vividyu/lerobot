@@ -499,6 +499,40 @@ class TestNexArmMotorsBus:
         with pytest.raises(ConnectionError, match="Serial port not open"):
             bus.read_positions()
 
+    def test_write_positions_rejects_wrong_length_or_non_finite(self):
+        """B3: write_positions must enforce exactly 6 finite joint values."""
+        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
+            mock_ser = _make_mock_serial()
+            mock_serial_cls.return_value = mock_ser
+            bus = NexArmMotorsBus(port="/dev/null")
+            bus.connect()
+
+            with pytest.raises(ValueError, match="Expected exactly 6"):
+                bus.write_positions([1000, 2000, 1000, 2000, 2000])
+            with pytest.raises(ValueError, match="Non-finite"):
+                bus.write_positions([1000, float("nan"), 1000, 2000, 2000, 2000])
+            assert mock_ser.write.call_count == 0
+
+    def test_try_parse_recovers_after_bogus_length_noise_and_split_header(self):
+        """B3: bogus length byte (0xFF) in noise must not stall parsing of a following valid frame."""
+        bus = NexArmMotorsBus(port="/dev/null")
+        payload = struct.pack("<6h", 1000, 2000, 1500, 2048, 2048, 2500)
+        valid_frame = build_frame(SYSTEM_ID, CMD_READ_POS, payload)
+        # Bogus 0xFF 0xFF 0x01 0xFF (length=255) immediately followed by valid frame
+        buf = bytearray(b"debug\xFF\xFF\x01\xFF" + valid_frame)
+        parsed = bus._try_parse(buf)
+        assert parsed is not None
+        assert parsed[0] == CMD_READ_POS
+        assert parsed[1] == payload
+
+        # Trailing single 0xFF at end of chunk must be preserved for next chunk
+        chunk1 = bytearray(b"noise\xFF")
+        assert bus._try_parse(chunk1) is None
+        assert chunk1 == bytearray(b"\xFF")
+        chunk1.extend(valid_frame[1:])
+        parsed2 = bus._try_parse(chunk1)
+        assert parsed2 is not None and parsed2[0] == CMD_READ_POS
+
 
 # ── Constant / naming tests ───────────────────────────────────────────
 
