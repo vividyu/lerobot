@@ -240,9 +240,11 @@ class TelemetrySnapshot:
     poll_hz: float = 0.0
     latency_ms: float = 0.0
     follower_ticks: list[int] = field(default_factory=lambda: [1024, 3120, 1024, 2048, 2048, 2600])
+    commanded_ticks: list[int] | None = None
     leader_ticks: list[int] | None = None
     leader_mapped: list[int] | None = None
     urdf_joints: dict[str, float] = field(default_factory=dict)
+    commanded_urdf_joints: dict[str, float] | None = None
     tcp: dict[str, float] = field(default_factory=lambda: {"x_mm": 0.0, "y_mm": 0.0, "z_mm": 0.0, "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 0.0})
     limit_status: list[str] = field(default_factory=lambda: ["ok"] * JOINT_COUNT)
     joint_limits: list[list[int]] = field(default_factory=lambda: [list(p) for p in qt.DEFAULT_FOLLOWER_JOINT_LIMITS])
@@ -253,6 +255,7 @@ class TelemetrySnapshot:
     telemetry_stale: bool = False
     consecutive_errors: int = 0
     error: str = ""
+    last_test_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -268,9 +271,11 @@ class TelemetrySnapshot:
             "poll_hz": round(self.poll_hz, 1),
             "latency_ms": round(self.latency_ms, 1),
             "follower_ticks": list(self.follower_ticks),
+            "commanded_ticks": list(self.commanded_ticks) if self.commanded_ticks is not None else None,
             "leader_ticks": list(self.leader_ticks) if self.leader_ticks is not None else None,
             "leader_mapped": list(self.leader_mapped) if self.leader_mapped is not None else None,
             "urdf_joints": dict(self.urdf_joints),
+            "commanded_urdf_joints": dict(self.commanded_urdf_joints) if self.commanded_urdf_joints is not None else None,
             "tcp": dict(self.tcp),
             "limit_status": list(self.limit_status),
             "joint_limits": [list(p) for p in self.joint_limits],
@@ -281,6 +286,7 @@ class TelemetrySnapshot:
             "telemetry_stale": self.telemetry_stale,
             "consecutive_errors": self.consecutive_errors,
             "error": self.error,
+            "last_test_report": dict(self.last_test_report) if self.last_test_report is not None else None,
         }
 
 
@@ -355,8 +361,20 @@ class NexArmBusManager:
         with self._lock:
             self._calibration = saved
             self._refresh_kinematics_unlocked(self._snapshot.follower_ticks)
+            if self._snapshot.commanded_ticks is not None:
+                self._refresh_commanded_unlocked(self._snapshot.commanded_ticks)
         self._emit_log("已保存 URDF 数字孪生零位校准参数。", "ok")
         return saved
+
+    def _refresh_commanded_unlocked(self, ticks: list[int | float] | None) -> None:
+        """Update commanded target pose separately from actual measured follower_ticks."""
+        if ticks is None:
+            self._snapshot.commanded_ticks = None
+            self._snapshot.commanded_urdf_joints = None
+            return
+        clean = [int(round(v)) for v in ticks[:JOINT_COUNT]]
+        self._snapshot.commanded_ticks = clean
+        self._snapshot.commanded_urdf_joints = ticks_to_urdf_joints(clean, self._calibration)
 
     def reload_config_limits(self) -> list[tuple[int, int]]:
         cfg = qt.load_sorting_config(self.config_path)
@@ -636,6 +654,7 @@ class NexArmBusManager:
             self._snapshot.estop = True
             self._snapshot.state = "ESTOP"
             self._snapshot.motion_label = "已急停锁止（已停发指令）"
+            self._refresh_commanded_unlocked(None)
             cancel_ev = self._active_cancel_event
         self._stop_motion_event.set()
         self._stop_record_event.set()
@@ -738,6 +757,8 @@ class NexArmBusManager:
                     if not self._snapshot.estop and my_gen == self._motion_gen:
                         self._snapshot.motion_label = ""
                         self._snapshot.motion_progress = 0.0
+                    if my_gen == self._motion_gen:
+                        self._refresh_commanded_unlocked(None)
 
         self._motion_thread = threading.Thread(target=_wrapped, name=f"nexarm-{state.lower()}", daemon=True)
         self._motion_thread.start()
@@ -774,7 +795,19 @@ class NexArmBusManager:
                 with self._lock:
                     self._snapshot.ts = time.time()
                     self._snapshot.motion_progress = p0 + (p1 - p0) * (idx / len(waypoints))
-                    self._refresh_kinematics_unlocked(wp)
+                    self._refresh_commanded_unlocked(wp)
+                # 周期性读取真实硬件回读刷新数字孪生实体，绝不用指令值冒充实测值
+                if idx == 1 or idx % 8 == 0 or idx == len(waypoints):
+                    act = None
+                    try:
+                        with self._serial_lock:
+                            if self._can_write_motion(gen, cancel_ev):
+                                act = bus.read_positions(retries=1)
+                    except Exception:
+                        act = None
+                    if act is not None and qt.is_pose_sane(act):
+                        with self._lock:
+                            self._refresh_kinematics_unlocked(act)
             next_t += dt
             rem = next_t - time.perf_counter()
             if rem > 0:
@@ -797,9 +830,15 @@ class NexArmBusManager:
             dur = qt.compute_safe_duration(cur, goal, requested_s=duration_s, min_s=0.35, max_s=4.5)
             self._emit_log(f"平滑移动至目标关节 {goal} (耗时 {dur:.2f}s)...", "info")
             end = self._stream_waypoints(self._follower_bus, cur, goal, dur, joint_limits=limits)
-            if not self._stop_motion_event.is_set():
+            if not self._stop_motion_event.is_set() and not self._snapshot.estop:
                 with self._serial_lock:
-                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, end, settle_timeout_s=0.45)
+                    settled, diffs = qt.wait_and_read_settled_pose(
+                        self._follower_bus,
+                        end,
+                        settle_timeout_s=0.45,
+                        reassert_goal=False,
+                        should_abort_fn=lambda: self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop,
+                    )
                 with self._lock:
                     self._refresh_kinematics_unlocked(settled)
                 self._emit_log(f"✓ 移动到位: {settled}（最大偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
@@ -852,9 +891,15 @@ class NexArmBusManager:
             dur = qt.compute_safe_duration(cur, goal)
             self._emit_log(f"平滑移至命名点位 `{pose_name}` -> {goal} ({dur:.2f}s)...", "info")
             end = self._stream_waypoints(self._follower_bus, cur, goal, dur, joint_limits=limits, progress_range=(0.45 if transfer else 0.0, 1.0))
-            if not self._stop_motion_event.is_set():
+            if not self._stop_motion_event.is_set() and not self._snapshot.estop:
                 with self._serial_lock:
-                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, end, settle_timeout_s=0.6)
+                    settled, diffs = qt.wait_and_read_settled_pose(
+                        self._follower_bus,
+                        end,
+                        settle_timeout_s=0.6,
+                        reassert_goal=False,
+                        should_abort_fn=lambda: self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop,
+                    )
                 with self._lock:
                     self._refresh_kinematics_unlocked(settled)
                 self._emit_log(f"✓ 已到达 `{pose_name}`: {settled}（最大偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
@@ -877,47 +922,54 @@ class NexArmBusManager:
         lift = max(80, min(420, int(lift_ticks)))
 
         def _work() -> None:
+            with self._lock:
+                self._snapshot.last_test_report = None
+                port = self._snapshot.follower_port
             with self._serial_lock:
                 assert self._follower_bus is not None
                 self._follower_bus.set_torque(True)
                 start = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
-            lifted = qt.build_lifted_test_pose(start, is_follower=True, lift_ticks=lift)
-            cur = list(start)
-            self._emit_log(f"小幅测试从臂：[1/4] 先微抬臂离桌 {start[1]} -> {lifted[1]}...", "info")
-            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.9, progress_range=(0.0, 0.2))
-            if self._stop_motion_event.is_set():
-                return
+            with self._lock:
+                self._refresh_kinematics_unlocked(start)
 
-            g_target = list(lifted)
-            g_target[5] = max(1500, lifted[5] - 450) if lifted[5] > 2050 else min(2550, lifted[5] + 450)
-            self._emit_log("小幅测试从臂：[2/4] 悬空夹爪微开合...", "info")
-            cur = self._stream_waypoints(self._follower_bus, cur, g_target, 0.6, progress_range=(0.2, 0.3))
-            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.6, progress_range=(0.3, 0.4))
-            if self._stop_motion_event.is_set():
-                return
+            def _should_abort() -> bool:
+                return self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop
 
-            w_p, w_m = list(lifted), list(lifted)
-            w_p[4], w_m[4] = lifted[4] + amp, lifted[4] - amp
-            self._emit_log(f"小幅测试从臂：[3/4] 悬空转腕 ±{amp}...", "info")
-            cur = self._stream_waypoints(self._follower_bus, cur, w_p, 0.65, progress_range=(0.4, 0.5))
-            cur = self._stream_waypoints(self._follower_bus, cur, w_m, 1.0, progress_range=(0.5, 0.62))
-            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.65, progress_range=(0.62, 0.7))
-            if self._stop_motion_event.is_set():
-                return
+            def _move(cur_p: list[int], tgt_p: list[int], dur_s: float, p_range: tuple[float, float]) -> list[int]:
+                return self._stream_waypoints(
+                    self._follower_bus, cur_p, tgt_p, dur_s, progress_range=p_range
+                )
 
-            p_p, p_m = list(lifted), list(lifted)
-            p_p[0], p_m[0] = lifted[0] + amp, lifted[0] - amp
-            self._emit_log(f"小幅测试从臂：[4/4] 底座微摆 ±{amp} 并缓落原位...", "info")
-            cur = self._stream_waypoints(self._follower_bus, cur, p_p, 0.7, progress_range=(0.7, 0.78))
-            cur = self._stream_waypoints(self._follower_bus, cur, p_m, 1.1, progress_range=(0.78, 0.88))
-            cur = self._stream_waypoints(self._follower_bus, cur, lifted, 0.7, progress_range=(0.88, 0.93))
-            cur = self._stream_waypoints(self._follower_bus, cur, start, 0.95, progress_range=(0.93, 1.0))
-            if not self._stop_motion_event.is_set():
+            def _read_settled(tgt_p: list[int]) -> tuple[list[int], list[int]]:
                 with self._serial_lock:
-                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, start, settle_timeout_s=0.45)
+                    assert self._follower_bus is not None
+                    return qt.wait_and_read_settled_pose(
+                        self._follower_bus,
+                        tgt_p,
+                        settle_timeout_s=0.45,
+                        reassert_goal=False,
+                        should_abort_fn=_should_abort,
+                    )
+
+            def _on_feedback(act_p: list[int]) -> None:
                 with self._lock:
-                    self._refresh_kinematics_unlocked(settled)
-                self._emit_log(f"✓ 从臂小幅测试完成（最大回位偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
+                    self._refresh_kinematics_unlocked(act_p)
+
+            report = qt.run_follower_gentle_test(
+                port=port,
+                start=start,
+                amplitude=amp,
+                lift_ticks=lift,
+                move_fn=_move,
+                read_settled_fn=_read_settled,
+                should_abort_fn=_should_abort,
+                log_fn=self._emit_log,
+                on_feedback_fn=_on_feedback,
+            )
+            with self._lock:
+                self._snapshot.last_test_report = report
+                if not report["ok"] and not report["aborted"]:
+                    self._snapshot.error = report["reason"]
 
         self._launch_motion("JOG_CONTROL", "小幅度测试从臂", _work)
         return self.get_snapshot()
@@ -996,7 +1048,18 @@ class NexArmBusManager:
                 with self._lock:
                     self._snapshot.ts = time.time()
                     self._snapshot.motion_progress = 0.12 + 0.88 * (idx / total)
-                    self._refresh_kinematics_unlocked(wp)
+                    self._refresh_commanded_unlocked(wp)
+                if idx == 1 or idx % 8 == 0 or idx == total:
+                    act = None
+                    try:
+                        with self._serial_lock:
+                            if self._can_write_motion(play_gen, play_cancel):
+                                act = self._follower_bus.read_positions(retries=1)
+                    except Exception:
+                        act = None
+                    if act is not None and qt.is_pose_sane(act):
+                        with self._lock:
+                            self._refresh_kinematics_unlocked(act)
                 next_t += dt
                 rem = next_t - time.perf_counter()
                 if rem > 0:
@@ -1009,9 +1072,15 @@ class NexArmBusManager:
                 og[5] = max(qt.GRIPPER_MIN, min(qt.GRIPPER_MAX, open_grip))
                 last_sent = self._stream_waypoints(self._follower_bus, last_sent, og, 0.55, joint_limits=limits, progress_range=(0.95, 1.0))
 
-            if not self._stop_motion_event.is_set():
+            if not self._stop_motion_event.is_set() and not self._snapshot.estop:
                 with self._serial_lock:
-                    settled, diffs = qt.wait_and_read_settled_pose(self._follower_bus, last_sent, settle_timeout_s=0.6)
+                    settled, diffs = qt.wait_and_read_settled_pose(
+                        self._follower_bus,
+                        last_sent,
+                        settle_timeout_s=0.6,
+                        reassert_goal=False,
+                        should_abort_fn=lambda: self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop,
+                    )
                 with self._lock:
                     self._refresh_kinematics_unlocked(settled)
                 self._emit_log(f"✓ 轨迹 `{name}` 回放完成！实测终点 {settled}（最大偏差 {max(abs(d) for d in diffs)} ticks）", "ok")
@@ -1096,7 +1165,9 @@ class NexArmBusManager:
                                 self._snapshot.ts = time.time()
                                 self._snapshot.record_frames = len(frames)
                                 self._snapshot.record_fps = len(frames) / max(0.05, elapsed)
-                                self._refresh_kinematics_unlocked(rec)
+                                self._refresh_commanded_unlocked(cur_cmd)
+                                if f_act is not None and qt.is_pose_sane(f_act):
+                                    self._refresh_kinematics_unlocked(f_act)
                     elif mode == "follower":
                         assert self._follower_bus is not None
                         try:

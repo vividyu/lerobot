@@ -98,6 +98,13 @@ const anyLimitWarning = computed(() =>
   props.telemetry.limit_status.some((s) => s === 'warn' || s === 'limit'),
 )
 
+const liveCommandedGhostActive = computed(
+  () =>
+    !props.previewTrajectory &&
+    !(props.ghostActive && props.ghostUrdfJoints) &&
+    Boolean(props.telemetry.commanded_urdf_joints),
+)
+
 const stateBadge = computed(() => {
   const s = props.telemetry.state
   switch (s) {
@@ -581,6 +588,9 @@ function initScene() {
         ghostJoints = traj.sampled_urdf[safeIdx]
       } else if (props.ghostActive && props.ghostUrdfJoints) {
         ghostJoints = props.ghostUrdfJoints
+      } else if (props.telemetry.commanded_urdf_joints) {
+        // 运动执行时单独用青色虚影渲染指令目标，实体模型始终仅由真实回读驱动
+        ghostJoints = props.telemetry.commanded_urdf_joints
       }
 
       if (ghostJoints) {
@@ -650,6 +660,13 @@ onBeforeUnmount(() => {
         >
           ⚠ 关节接近软限位
         </span>
+        <span
+          v-if="telemetry.last_test_report && !telemetry.last_test_report.ok && !telemetry.last_test_report.aborted"
+          class="px-2 py-1 rounded-md border border-rose-500/70 bg-rose-600/25 text-rose-100 text-xs font-semibold max-w-md truncate"
+          :title="telemetry.last_test_report.reason"
+        >
+          ✕ 自检失败 [{{ telemetry.last_test_report.failed_stage }}]: {{ telemetry.last_test_report.failed_axis_labels.join(', ') || telemetry.last_test_report.reason }}
+        </span>
       </div>
 
       <!-- Live TCP Coordinate Readout -->
@@ -704,13 +721,20 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Ghost Preview Indicator Badge (when jogging in ghost mode) -->
+    <!-- Ghost Preview Indicator Badge (when jogging in ghost mode or live commanded target active) -->
     <div
       v-if="ghostActive && !previewTrajectory"
       class="pointer-events-none absolute bottom-3 left-3 hud-pill px-3 py-1.5 flex items-center gap-2 border-sky-500/50 text-sky-200 text-xs"
     >
       <Eye class="w-4 h-4 text-sky-400" />
       <span>3D 虚影预演模式已激活 — 确认无碰撞后可在右侧一键下发真机</span>
+    </div>
+    <div
+      v-else-if="liveCommandedGhostActive"
+      class="pointer-events-none absolute bottom-3 left-3 hud-pill px-3 py-1.5 flex items-center gap-2 border-sky-500/40 text-sky-200 text-xs"
+    >
+      <Eye class="w-4 h-4 text-sky-400" />
+      <span>目标虚影（下发指令）vs 实体（实测回读）已分离显示</span>
     </div>
 
     <!-- Trajectory 3D Ghost Preview Scrubber Overlay -->
