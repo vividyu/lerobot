@@ -206,12 +206,15 @@ def compute_tcp_pose(urdf_joints: dict[str, float]) -> dict[str, float]:
 
 
 def compute_limit_status(ticks: list[int], joint_limits: list[tuple[int, int]]) -> list[str]:
-    """Return per-joint status: 'ok' | 'warn' (within 50 ticks of limit) | 'limit' (at/beyond limit)."""
+    """Return per-joint status: 'ok' | 'warn' (within 50 ticks of custom limit) | 'limit' (at/beyond custom limit)."""
     out: list[str] = []
     for idx, (val, (lo, hi)) in enumerate(zip(ticks, joint_limits, strict=False)):
-        if val <= lo or val >= hi:
+        # 未启用人为软限位（全行程 0~4095）或夹爪物理末端不报软限位告警
+        if (idx < 5 and lo <= 0 and hi >= 4095) or idx == 5:
+            out.append("ok")
+        elif (lo > 0 and val <= lo) or (hi < 4095 and val >= hi):
             out.append("limit")
-        elif (val - lo) <= 50 or (hi - val) <= 50:
+        elif (lo > 0 and (val - lo) <= 50) or (hi < 4095 and (hi - val) <= 50):
             out.append("warn")
         else:
             out.append("ok")

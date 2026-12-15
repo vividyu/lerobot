@@ -129,7 +129,7 @@ class HardwareConfigPayload(BaseModel):
     front_cam: str = "0"
     wrist_cam: str = "1"
     fps: int = 30
-    id2_max_limit: int = 3120
+    id2_max_limit: int = 4095
     open_gripper: int = 1550
 
 
