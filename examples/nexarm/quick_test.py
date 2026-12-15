@@ -62,13 +62,12 @@ GRIPPER_MAX = 2833
 DEFAULT_OPEN_GRIPPER = 1550
 DEFAULT_CLOSE_GRIPPER = 2600
 
-# 从臂 6 轴软限位（防止主臂无物理下限导致的超限映射值把从臂强压进桌面/硬限位卡死）
-# 实测从臂 ID2 休息硬限位约 3141，默认上限设 3120 保留 ~20 ticks 安全缓冲
+# 从臂 6 轴默认行程范围（J1~J5 放开全行程 0~4095，不设人为软限位；仅 J6 夹爪保留物理行程 1195~2833）
 DEFAULT_FOLLOWER_JOINT_LIMITS: tuple[tuple[int, int], ...] = (
     (0, 4095),
-    (500, 3120),
-    (800, 3500),
-    (500, 3600),
+    (0, 4095),
+    (0, 4095),
+    (0, 4095),
     (0, 4095),
     (GRIPPER_MIN, GRIPPER_MAX),
 )

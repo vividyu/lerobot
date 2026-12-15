@@ -150,12 +150,15 @@ def test_compute_tcp_pose_finite_and_changes_with_joint1():
 
 
 def test_compute_limit_status_boundaries():
-    limits = [(0, 4095), (0, 3120), (0, 4095), (0, 4095), (0, 4095), (1195, 2833)]
-    statuses = compute_limit_status([2000, 3120, 4070, 2048, 2048, 2000], limits)
+    limits = [(0, 4095), (0, 3120), (0, 3500), (0, 4095), (0, 4095), (1195, 2833)]
+    statuses = compute_limit_status([2000, 3120, 3470, 2048, 2048, 2000], limits)
     assert statuses[0] == "ok"
     assert statuses[1] == "limit"
     assert statuses[2] == "warn"
     assert statuses[5] == "ok"
+    # Full range [0, 4095] never triggers false soft-limit warnings
+    full = [(0, 4095)] * 5 + [(1195, 2833)]
+    assert compute_limit_status([0, 3300, 4095, 2048, 2048, 2833], full) == ["ok"] * 6
 
 
 def test_urdf_calibration_persistence_and_clamping(tmp_path: Path):
