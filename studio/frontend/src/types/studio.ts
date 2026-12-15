@@ -27,8 +27,12 @@ export interface JobStatus {
 export interface SelfTestReport {
   ok: boolean
   aborted: boolean
+  arm_role?: 'follower' | 'leader'
+  profile?: 'two_axis' | 'full'
+  include_base?: boolean
   port: string
   start_pose: number[]
+  axis_status?: Record<string, 'passed' | 'failed' | 'untested'>
   passed_axes: number[]
   passed_axis_labels: string[]
   untested_axes: Record<string, string>
@@ -39,12 +43,27 @@ export interface SelfTestReport {
   stages: Record<string, unknown>[]
 }
 
+export interface MotionReport {
+  ok: boolean
+  label: string
+  port: string
+  ts: string
+  start: number[]
+  target: number[]
+  actual: number[] | null
+  diffs: number[] | null
+  moved_axes: number[]
+  failed_axes: number[]
+  reason: string
+}
+
 export interface TelemetrySnapshot {
   ts: number
   state: RobotState
   sync_mode: 'pc' | 'espnow'
   estop: boolean
   torque_enabled: boolean
+  torque_verified?: boolean
   follower_connected: boolean
   leader_connected: boolean
   follower_port: string
@@ -67,6 +86,7 @@ export interface TelemetrySnapshot {
   telemetry_stale?: boolean
   consecutive_errors?: number
   error: string
+  last_motion_report?: MotionReport | null
   last_test_report?: SelfTestReport | null
   job?: JobStatus
 }

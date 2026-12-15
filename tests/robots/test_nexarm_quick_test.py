@@ -105,7 +105,7 @@ class TestQuickMotionCommands:
         first_wrist_idx = next(i for i, wp in enumerate(fake_bus.writes) if wp[4] != start_pose[4])
         assert fake_bus.writes[first_wrist_idx][1] >= start_pose[1] + 200
 
-    def test_test_leader_disables_torque_even_on_exception(self, tmp_path):
+    def test_test_leader_keeps_torque_on_mid_air_fault_and_releases_on_preflight_abort(self, tmp_path):
         start_pose = [995, 738, 1003, 2044, 2178, 2019]
         fake_bus = _FakeBus(start_pose, fail_on_write_idx=5)
 
@@ -116,9 +116,21 @@ class TestQuickMotionCommands:
             with pytest.raises(RuntimeError, match="Simulated serial write fault"):
                 quick_test.main(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
 
-        # Critical safety invariant: Leader torque MUST be released even after mid-motion fault
-        assert fake_bus.torque_calls == [True, False]
+        # Safety invariant: once motion has started (arm may be lifted), do NOT suddenly drop torque on fault
+        assert fake_bus.torque_calls == [True]
         assert not fake_bus.connected
+
+        # Pre-flight rejection (no motion ever sent) safely releases torque
+        bad_pose = [995, 2500, 1003, 2044, 2178, 2019]
+        preflight_bus = _FakeBus(bad_pose)
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=preflight_bus),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
+        assert rc == 1
+        assert preflight_bus.writes == []
+        assert preflight_bus.torque_calls == [True, False]
 
     def test_test_follower_keeps_torque_enabled_on_exit(self, tmp_path):
         start_pose = [994, 3142, 1012, 2039, 2176, 2715]
@@ -641,7 +653,10 @@ class _SimFollowerBus:
         frozen_axes: set[int] | None = None,
         lag_reads: int = 0,
         timeout_on_read_after_writes: int | None = None,
+        axis_cap_delta: dict[int, int] | None = None,
+        slip_axis_when_other_moves: tuple[int, int, int] | None = None,
         return_bias: dict[int, int] | None = None,
+        block_id2_return: bool = False,
     ):
         self.connected = False
         self.torque_calls: list[bool] = []
@@ -653,7 +668,13 @@ class _SimFollowerBus:
         self.lag_reads = int(lag_reads)
         self._reads_since_write = 0
         self.timeout_on_read_after_writes = timeout_on_read_after_writes
+        # axis_cap_delta: {axis_idx: max_abs_delta_from_start}
+        self.axis_cap_delta = dict(axis_cap_delta or {})
+        # slip_axis_when_other_moves: (trigger_axis, slip_axis, slip_delta)
+        self.slip_axis_when_other_moves = slip_axis_when_other_moves
         self.return_bias = dict(return_bias or {})
+        self.block_id2_return = block_id2_return
+        self._id2_reached_peak = False
 
     def connect(self) -> None:
         self.connected = True
@@ -671,14 +692,38 @@ class _SimFollowerBus:
         cmd = [int(v) for v in positions]
         self.writes.append(cmd)
         self._reads_since_write = 0
+        if abs(cmd[1] - self.start_pose[1]) >= 280:
+            self._id2_reached_peak = True
+
         next_pose = list(self.actual_pose)
         for i in range(6):
-            if i not in self.frozen_axes:
-                next_pose[i] = cmd[i]
-        # Apply optional bias when returning back to start pose (final stage)
-        if self.return_bias and len(self.writes) > 200 and max(abs(cmd[i] - self.start_pose[i]) for i in range(6)) <= 5:
+            if i in self.frozen_axes:
+                continue
+            if self.block_id2_return and i == 1 and self._id2_reached_peak and abs(cmd[1] - self.start_pose[1]) < 260:
+                continue
+            val = cmd[i]
+            if i in self.axis_cap_delta:
+                cap = self.axis_cap_delta[i]
+                delta = val - self.start_pose[i]
+                if abs(delta) > cap:
+                    val = self.start_pose[i] + (cap if delta > 0 else -cap)
+            next_pose[i] = val
+
+        # Simulate supporting axis slipping (e.g. ID3 drops -70 ticks while ID2 moves)
+        if self.slip_axis_when_other_moves is not None:
+            trig_ax, slip_ax, slip_delta = self.slip_axis_when_other_moves
+            if abs(cmd[trig_ax] - self.start_pose[trig_ax]) >= 100:
+                next_pose[slip_ax] = max(0, min(4095, cmd[slip_ax] + slip_delta))
+
+        # Apply optional residual bias on final return to start pose
+        if (
+            self.return_bias
+            and self._id2_reached_peak
+            and max(abs(cmd[i] - self.start_pose[i]) for i in range(6)) <= 5
+        ):
             for ax, delta in self.return_bias.items():
                 next_pose[ax] = max(0, min(4095, next_pose[ax] + delta))
+
         self.pending_pose = next_pose
         if self.lag_reads == 0:
             self.actual_pose = list(next_pose)
@@ -693,15 +738,16 @@ class _SimFollowerBus:
 
 
 BASELINE_COM3 = [980, 3140, 1006, 2011, 2116, 2570]
+BASELINE_LEADER_COM4 = [981, 920, 1000, 2013, 2120, 1983]
 
 
 class TestFollowerClosedLoopVerification:
-    """Offline regression suite covering all 9 scenarios from NexArm从臂测试专项复核.md."""
+    """Offline regression suite for per-axis staged self-test (Follower & Leader) and port probe."""
 
-    def test_a_all_active_axes_follow_passes_and_marks_j4_untested(self):
+    def test_a_follower_full_default_skips_id1_and_executes_id3_before_id2_and_returns_in_order(self):
         bus = _SimFollowerBus(BASELINE_COM3)
         reports: list[dict] = []
-        orig_run = quick_test.run_follower_gentle_test
+        orig_run = quick_test.run_arm_staged_self_test
 
         def _spy(**kwargs):
             rep = orig_run(**kwargs)
@@ -710,33 +756,112 @@ class TestFollowerClosedLoopVerification:
 
         with (
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
-            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
             rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 0
-        assert len(reports) == 1
         rep = reports[0]
         assert rep["ok"] is True
-        assert rep["passed_axes"] == [0, 1, 2, 4, 5]
-        # J4 has no motion in self-test and must NEVER be reported as passed
-        assert 3 not in rep["passed_axes"]
-        assert 3 in rep["untested_axes"]
+        assert len(rep["stages"]) == 16  # full without ID1 base
+        # Default skips ID1 -> MUST NOT claim 6 axes passed
+        assert rep["passed_axes"] == [1, 2, 3, 4, 5]
+        assert rep["axis_status"]["J1"] == "untested"
+        assert 0 in rep["untested_axes"]
+        assert all(wp[0] == BASELINE_COM3[0] for wp in bus.writes)
+        # Strict order: ID3 reaches +160 BEFORE ID2 ever moves from start
+        first_id2_idx = next(i for i, wp in enumerate(bus.writes) if wp[1] != BASELINE_COM3[1])
+        assert bus.writes[first_id2_idx - 1][2] == BASELINE_COM3[2] + 160
+        # Strict return order: ID2 returns to start BEFORE ID3 descends from +160
+        last_id2_nonzero = max(i for i, wp in enumerate(bus.writes) if wp[1] != BASELINE_COM3[1])
+        assert bus.writes[last_id2_nonzero][2] == BASELINE_COM3[2] + 160
+        assert bus.writes[-1] == BASELINE_COM3
 
-    def test_b_only_j2_stuck_fails_stage1_and_aborts_before_wrist_or_pan(self):
-        bus = _SimFollowerBus(BASELINE_COM3, frozen_axes={1})
+    def test_a2_follower_two_axis_and_full_with_base_segment_counts(self):
+        # two-axis profile: 8 segments (1->2->7), passes ONLY J2 & J3
+        bus_2 = _SimFollowerBus(BASELINE_COM3)
+        rep_2: list[dict] = []
+        orig_run = quick_test.run_arm_staged_self_test
+
+        def _spy_2(**kwargs):
+            r = orig_run(**kwargs)
+            rep_2.append(r)
+            return r
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_2),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy_2),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc_2 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+        assert rc_2 == 0
+        assert len(rep_2[0]["stages"]) == 8
+        assert rep_2[0]["passed_axes"] == [1, 2]
+        assert set(rep_2[0]["untested_axes"].keys()) == {0, 3, 4, 5}
+        assert all(wp[3] == BASELINE_COM3[3] and wp[4] == BASELINE_COM3[4] and wp[5] == BASELINE_COM3[5] for wp in bus_2.writes)
+
+        # full + --include-base: 20 segments, passes all 6 axes
+        bus_6 = _SimFollowerBus(BASELINE_COM3)
+        rep_6: list[dict] = []
+
+        def _spy_6(**kwargs):
+            r = orig_run(**kwargs)
+            rep_6.append(r)
+            return r
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_6),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy_6),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc_6 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "full", "--include-base", "-y"])
+        assert rc_6 == 0
+        assert len(rep_6[0]["stages"]) == 20
+        assert rep_6[0]["passed_axes"] == [0, 1, 2, 3, 4, 5]
+        assert rep_6[0]["untested_axes"] == {}
+
+    def test_a3_leader_staged_self_test_uses_mirrored_id2_and_scaled_gripper(self):
+        bus = _SimFollowerBus(BASELINE_LEADER_COM4)
         reports: list[dict] = []
-        orig_run = quick_test.run_follower_gentle_test
+        orig_run = quick_test.run_arm_staged_self_test
 
         def _spy(**kwargs):
-            rep = orig_run(**kwargs)
-            reports.append(rep)
-            return rep
+            r = orig_run(**kwargs)
+            reports.append(r)
+            return r
 
         with (
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
-            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-leader", "--port", "COM4", "-y"])
+
+        assert rc == 0
+        rep = reports[0]
+        assert rep["arm_role"] == "leader"
+        assert rep["passed_axes"] == [1, 2, 3, 4, 5]
+        assert 0 in rep["untested_axes"]
+        # Leader ID2 lifts POSITIVE (+300), gripper opens -90 (1/4 of follower -360)
+        assert max(wp[1] for wp in bus.writes) == BASELINE_LEADER_COM4[1] + 300
+        assert min(wp[5] for wp in bus.writes) == BASELINE_LEADER_COM4[5] - 90
+        # Returned cleanly to folded start -> torque safely released
+        assert bus.torque_calls == [True, False]
+
+    def test_b1_id3_stuck_has_zero_id2_displacement_commands(self):
+        bus = _SimFollowerBus(BASELINE_COM3, frozen_axes={2})
+        reports: list[dict] = []
+        orig_run = quick_test.run_arm_staged_self_test
+
+        def _spy(**kwargs):
+            r = orig_run(**kwargs)
+            reports.append(r)
+            return r
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
             rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
@@ -744,12 +869,89 @@ class TestFollowerClosedLoopVerification:
         assert rc == 1
         rep = reports[0]
         assert rep["ok"] is False
-        assert rep["failed_stage"] == "1/5 预抬臂离桌"
-        assert rep["failed_axes"] == [1]
-        assert "J2" in rep["reason"]
-        # Must abort immediately after Stage 1: never send wrist roll (J5) or base pan (J1) motion
+        assert "ID3" in rep["failed_stage"]
+        assert rep["failed_axes"] == [2]
+        # CRITICAL INVARIANT: when ID3 fails, ZERO ID2 displacement commands are ever sent
+        assert all(wp[1] == BASELINE_COM3[1] for wp in bus.writes)
         assert all(wp[4] == BASELINE_COM3[4] for wp in bus.writes)
-        assert all(wp[0] == BASELINE_COM3[0] for wp in bus.writes)
+
+    def test_b2_id3_under_travel_90_out_of_160_rejected_before_id2(self):
+        # Design doc explicitly forbids passing when ID3 target is +160 but actual only reaches +90
+        bus = _SimFollowerBus(BASELINE_COM3, axis_cap_delta={2: 90})
+        reports: list[dict] = []
+        orig_run = quick_test.run_arm_staged_self_test
+
+        def _spy(**kwargs):
+            r = orig_run(**kwargs)
+            reports.append(r)
+            return r
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 1
+        rep = reports[0]
+        assert rep["failed_stage"] == "1/7 ID3 抬升到位 (+160)"
+        assert rep["failed_axes"] == [2]
+        assert all(wp[1] == BASELINE_COM3[1] for wp in bus.writes)
+
+    def test_b3_only_id2_stuck_fails_stage2_with_zero_wrist_or_gripper_motion(self):
+        bus = _SimFollowerBus(BASELINE_COM3, frozen_axes={1})
+        reports: list[dict] = []
+        orig_run = quick_test.run_arm_staged_self_test
+
+        def _spy(**kwargs):
+            r = orig_run(**kwargs)
+            reports.append(r)
+            return r
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 1
+        rep = reports[0]
+        assert rep["ok"] is False
+        assert "ID2" in rep["failed_stage"]
+        assert rep["failed_axes"] == [1]
+        # Aborted before wrist (J4/J5), gripper (J6), and base (J1)
+        assert all(wp[3] == BASELINE_COM3[3] for wp in bus.writes)
+        assert all(wp[4] == BASELINE_COM3[4] for wp in bus.writes)
+        assert all(wp[5] == BASELINE_COM3[5] for wp in bus.writes)
+
+    def test_b4_id3_slips_down_during_id2_motion_stops_immediately(self):
+        # Hold-axis monitor: when ID2 moves >=100 ticks, ID3 slips downward by -90 ticks (> follower hold_tol 65)
+        bus = _SimFollowerBus(BASELINE_COM3, slip_axis_when_other_moves=(1, 2, -90))
+        reports: list[dict] = []
+        orig_run = quick_test.run_arm_staged_self_test
+
+        def _spy(**kwargs):
+            r = orig_run(**kwargs)
+            reports.append(r)
+            return r
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 1
+        rep = reports[0]
+        assert rep["ok"] is False
+        assert "ID2" in rep["failed_stage"]
+        assert 2 in rep["failed_axes"]
+        assert "保持轴" in rep["reason"]
+        # Must stop before wrist/gripper and NEVER blindly return
+        assert all(wp[3] == BASELINE_COM3[3] and wp[4] == BASELINE_COM3[4] for wp in bus.writes)
 
     def test_c_all_axes_frozen_fails_stage1_no_false_pass(self):
         bus = _SimFollowerBus(BASELINE_COM3, frozen_axes={0, 1, 2, 3, 4, 5})
@@ -760,42 +962,38 @@ class TestFollowerClosedLoopVerification:
             rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
-        # Must stop at Stage 1 and never proceed to wrist/pan
-        assert all(wp[4] == BASELINE_COM3[4] for wp in bus.writes)
+        assert all(wp[1] == BASELINE_COM3[1] for wp in bus.writes)
 
     def test_d_readback_timeout_fails_cleanly(self):
         bus = _SimFollowerBus(BASELINE_COM3, timeout_on_read_after_writes=5)
         reports: list[dict] = []
-        orig_run = quick_test.run_follower_gentle_test
+        orig_run = quick_test.run_arm_staged_self_test
 
         def _spy(**kwargs):
-            rep = orig_run(**kwargs)
-            reports.append(rep)
-            return rep
+            r = orig_run(**kwargs)
+            reports.append(r)
+            return r
 
         with (
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
-            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
             rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
         assert reports[0]["ok"] is False
-        assert reports[0]["failed_stage"] == "1/5 预抬臂离桌"
         assert "超时" in reports[0]["reason"]
 
     def test_e_delayed_feedback_passes_when_settles_and_fails_when_never_reaches(self):
-        # e1: settles within timeout (2 reads lag) -> PASS
         bus_ok = _SimFollowerBus(BASELINE_COM3, lag_reads=2)
         with (
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_ok),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_ok = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc_ok = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
         assert rc_ok == 0
 
-        # e2: lags far beyond settle window -> FAIL in Stage 1
         bus_slow = _SimFollowerBus(BASELINE_COM3, lag_reads=10_000)
         t_clock = {"t": 0.0}
 
@@ -808,57 +1006,53 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test.time, "sleep"),
             patch.object(quick_test.time, "perf_counter", side_effect=_advancing_perf),
         ):
-            rc_slow = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc_slow = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
         assert rc_slow == 1
 
-    def test_f_final_return_error_exceeds_tolerance_fails(self):
-        bus = _SimFollowerBus(BASELINE_COM3, return_bias={0: 150})
-        reports: list[dict] = []
-        orig_run = quick_test.run_follower_gentle_test
-
-        def _spy(**kwargs):
-            rep = orig_run(**kwargs)
-            reports.append(rep)
-            return rep
-
+    def test_f_return_stage_failures_prevent_id3_drop_and_fail_overall(self):
+        # f1: ID2 fails to return in Step 7a -> ID3 must NEVER descend below +160
+        bus_r1 = _SimFollowerBus(BASELINE_COM3, block_id2_return=True)
         with (
-            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
-            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_r1),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc_r1 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+        assert rc_r1 == 1
+        # Once ID2 moved, ID3 must stay at +160 (never commanded back to +40 or 0 after ID2 return failed)
+        first_id2 = next(i for i, wp in enumerate(bus_r1.writes) if wp[1] != BASELINE_COM3[1])
+        assert all(wp[2] == BASELINE_COM3[2] + 160 for wp in bus_r1.writes[first_id2:])
 
+        # f2: Final all-axis return drift exceeds 40 ticks -> FAIL
+        bus_r2 = _SimFollowerBus(BASELINE_COM3, return_bias={0: 150})
+        reports: list[dict] = []
+        orig_run = quick_test.run_arm_staged_self_test
+
+        def _spy(**kwargs):
+            r = orig_run(**kwargs)
+            reports.append(r)
+            return r
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_r2),
+            patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc_r2 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+        assert rc_r2 == 1
+        assert reports[0]["failed_stage"] == "7/7 回程 ID3 归零 (0)"
+        assert 0 in reports[0]["failed_axes"]
+
+    def test_g_preflight_rejects_out_of_limits_or_non_folded_start_with_zero_writes(self):
+        # Gripper at 1300 cannot open -360 without violating GRIPPER_MIN (1195) -> MUST refuse without clamping!
+        tight_grip = [980, 3140, 1006, 2011, 2116, 1300]
+        bus = _SimFollowerBus(tight_grip)
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "--profile", "full", "-y"])
         assert rc == 1
-        rep = reports[0]
-        assert rep["ok"] is False
-        assert rep["failed_stage"] == "5/5 回归起点"
-        assert rep["failed_axes"] == [0]
-
-    def test_g_j3_skipped_when_start_above_1600_reported_as_untested(self):
-        high_j3_start = [980, 3140, 1750, 2011, 2116, 2570]
-        bus = _SimFollowerBus(high_j3_start)
-        reports: list[dict] = []
-        orig_run = quick_test.run_follower_gentle_test
-
-        def _spy(**kwargs):
-            rep = orig_run(**kwargs)
-            reports.append(rep)
-            return rep
-
-        with (
-            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
-            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
-            patch.object(quick_test.time, "sleep"),
-        ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
-
-        assert rc == 0
-        rep = reports[0]
-        assert rep["ok"] is True
-        assert rep["passed_axes"] == [0, 1, 4, 5]
-        assert 2 not in rep["passed_axes"]
-        assert 2 in rep["untested_axes"]
-        assert 3 in rep["untested_axes"]
+        assert bus.writes == []
 
     def test_i_high_latency_follower_stays_ambiguous_not_leader(self):
         """Scenario (i): reply68=None with avg_ms=25ms must stay 'ambiguous', never 'leader'."""
@@ -907,12 +1101,14 @@ class TestFollowerClosedLoopVerification:
             fake_tools_mod.list_ports = fake_lp_mod  # type: ignore[attr-defined]
             fake_serial_mod.tools = fake_tools_mod  # type: ignore[attr-defined]
 
-            fake_nexarm_motor_mod = types.ModuleType("lerobot.motors.nexarm")
+            fake_nexarm_pkg = types.ModuleType("lerobot.motors.nexarm")
+            fake_nexarm_motor_mod = types.ModuleType("lerobot.motors.nexarm.nexarm")
             fake_nexarm_motor_mod.CMD_LEROBOT_MODE = 68  # type: ignore[attr-defined]
             fake_nexarm_motor_mod.SYSTEM_ID = 0xFD  # type: ignore[attr-defined]
             fake_nexarm_motor_mod.NexArmMotorsBus = _SlowFollowerBus  # type: ignore[attr-defined]
             fake_nexarm_motor_mod.build_frame = lambda *_a, **_kw: b"\xff\xff"  # type: ignore[attr-defined]
             fake_nexarm_motor_mod.map_leader_to_follower = lambda p: list(p)  # type: ignore[attr-defined]
+            fake_nexarm_pkg.nexarm = fake_nexarm_motor_mod  # type: ignore[attr-defined]
 
             buf = io.StringIO()
             with (
@@ -922,7 +1118,8 @@ class TestFollowerClosedLoopVerification:
                         "serial": fake_serial_mod,
                         "serial.tools": fake_tools_mod,
                         "serial.tools.list_ports": fake_lp_mod,
-                        "lerobot.motors.nexarm": fake_nexarm_motor_mod,
+                        "lerobot.motors.nexarm": fake_nexarm_pkg,
+                        "lerobot.motors.nexarm.nexarm": fake_nexarm_motor_mod,
                     },
                 ),
                 patch("time.perf_counter", fake_time.perf_counter),
@@ -943,6 +1140,101 @@ class TestFollowerClosedLoopVerification:
         assert rows[0]["avg_ms"] == 25.0
         assert rows[0]["role"] == "ambiguous"
         assert rows[0]["role"] != "leader"
+
+    @pytest.mark.parametrize("delta,expect_stage1a_ok", [(0, False), (1, False), (24, False), (25, True)])
+    def test_stage1_exact_displacement_boundaries_0_1_24_25(self, delta: int, expect_stage1a_ok: bool):
+        """Strict Stage 1a (+40) boundary verification: +0/+1/+24 MUST FAIL, +25 MUST PASS Stage 1a."""
+        start = list(BASELINE_COM3)
+        target = list(start)
+        target[2] = start[2] + 40
+
+        class _FixedDeltaBus(_SimFollowerBus):
+            def read_positions(self, retries: int = 3) -> list[int]:
+                pose = list(self.start_pose)
+                pose[2] = self.start_pose[2] + delta
+                return pose
+
+        bus = _FixedDeltaBus(start)
+        t_clock = {"t": 0.0}
+
+        def _advancing_perf() -> float:
+            t_clock["t"] += 0.2
+            return t_clock["t"]
+
+        with (
+            patch.object(quick_test.time, "sleep"),
+            patch.object(quick_test.time, "perf_counter", side_effect=_advancing_perf),
+        ):
+            res = quick_test.verify_motion_stage(
+                stage="1/7 ID3 试探抬起 (+40)",
+                port="COM3",
+                start_pose=start,
+                baseline=start,
+                target=target,
+                active_axes=[2],
+                hold_axes=[1],
+                min_disp=25,
+                max_err=15,
+                hold_tol=30,
+                read_settled_fn=lambda tgt, **kw: quick_test.wait_and_read_settled_pose(
+                    bus, tgt, settle_timeout_s=0.5, reassert_goal=False, **kw
+                ),
+            )
+        assert res["ok"] is expect_stage1a_ok
+
+    @pytest.mark.parametrize("role,baseline", [("follower", BASELINE_COM3), ("leader", BASELINE_LEADER_COM4)])
+    def test_stage1_wait_does_not_exit_early_on_plus5_then_plus40_both_roles(self, role: str, baseline: list[int]):
+        """First settle read at +5 (err=35) must NOT exit early; second read at +40 MUST PASS for both roles."""
+        start = list(baseline)
+        target = list(start)
+        target[2] = start[2] + 40
+
+        p_plus5 = list(start)
+        p_plus5[2] = start[2] + 5
+        p_plus40 = list(target)
+
+        reads = iter([p_plus5, p_plus40])
+
+        class _TwoStepBus(_SimFollowerBus):
+            def read_positions(self, retries: int = 3) -> list[int]:
+                return next(reads, list(p_plus40))
+
+        bus = _TwoStepBus(start)
+        with patch.object(quick_test.time, "sleep"):
+            res = quick_test.verify_motion_stage(
+                stage=f"1/7 ID3 试探抬起 (+40) [{role}]",
+                port="COM3" if role == "follower" else "COM4",
+                start_pose=start,
+                baseline=start,
+                target=target,
+                active_axes=[2],
+                hold_axes=[1],
+                min_disp=25,
+                max_err=15,
+                hold_tol=30,
+                read_settled_fn=lambda tgt, **kw: quick_test.wait_and_read_settled_pose(
+                    bus, tgt, settle_timeout_s=0.5, reassert_goal=False, **kw
+                ),
+            )
+        assert res["ok"] is True
+        assert res["actual"][2] == start[2] + 40
+
+    def test_stage1_disconnect_oserror_fails_cleanly_without_id2_writes(self):
+        class _DisconnectBus(_SimFollowerBus):
+            def read_positions(self, retries: int = 3) -> list[int]:
+                if len(self.writes) > 0:
+                    raise OSError("Simulated USB disconnect")
+                return list(self.start_pose)
+
+        bus = _DisconnectBus(BASELINE_COM3)
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+
+        assert rc == 1
+        assert all(wp[1] == BASELINE_COM3[1] for wp in bus.writes)
 
 
 

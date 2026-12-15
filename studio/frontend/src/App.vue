@@ -214,6 +214,12 @@ async function handleToggleSyncMode() {
   }, `正在切换至 ${label} 模式...`)
 }
 
+async function handleForceDisableEspNow() {
+  await runAction(async () => {
+    await studioApi.switchSyncMode('off')
+  }, '正在通过 RTS 硬件复位强制关闭从臂 ESP-NOW 无线同步（约 5 秒）...')
+}
+
 async function handleEstopToggle() {
   if (telemetry.value.estop) {
     await runAction(() => studioApi.resetEstop(), '已复位急停，恢复控制权限')
@@ -241,7 +247,7 @@ async function handleApplyGhostToRobot() {
   await runAction(async () => {
     await studioApi.jogTo(ghostTicks.value, 0.8)
     ghostDirty.value = false
-  }, '已平滑下发 3D 虚影姿态到实体从臂')
+  }, '已受理 3D 虚影点动请求（异步执行中，请核对实测反馈）')
 }
 
 async function handleLiveJog(ticks: number[]) {
@@ -312,8 +318,9 @@ onMounted(refreshInitialState)
           <span
             class="px-2 py-0.5 rounded border"
             :class="telemetry.torque_enabled ? 'bg-emerald-500/10 border-emerald-600/40 text-emerald-300' : 'bg-amber-500/15 border-amber-500/40 text-amber-300'"
+            title="CMD 98 无硬件应答：此处仅表示软件最近下发的力矩请求，不能证实舵机扭矩开关(40)实际状态"
           >
-            力矩: {{ telemetry.torque_enabled ? 'LOCKED' : 'FREE' }}
+            力矩请求: {{ telemetry.torque_enabled ? 'LOCKED' : 'FREE' }}{{ telemetry.torque_verified ? '' : '(未证实)' }}
           </span>
         </div>
       </div>
@@ -336,6 +343,15 @@ onMounted(refreshInitialState)
           <Laptop v-else class="w-3.5 h-3.5 text-sky-400" />
           <span>{{ telemetry.sync_mode === 'espnow' ? '📡 ESP-NOW 主从同步' : '💻 PC 纯净控制' }}</span>
           <span class="text-[10px] opacity-70 ml-0.5">⇄ 切换</span>
+        </button>
+
+        <button
+          class="btn-industrial px-2.5 py-1.5 border border-slate-600/70 bg-slate-800/80 hover:bg-slate-700 text-slate-200 text-xs"
+          :disabled="busy || telemetry.estop"
+          title="即使界面显示 PC 纯净控制，若刚上电仍受 ESP-NOW 250Hz 覆盖，点击此处强制 RTS 复位关闭无线同步"
+          @click="handleForceDisableEspNow"
+        >
+          强制关同步
         </button>
 
         <!-- High-Contrast Industrial E-STOP -->
@@ -374,11 +390,17 @@ onMounted(refreshInitialState)
         @play-trajectory="handlePlayTrajectory"
         @start-record="handleStartRecord"
         @stop-record="handleStopRecord"
-        @move-pose="(p) => runAction(() => studioApi.movePose(p.pose, p.gripper_mode), `正在移动至 ${p.pose}`)"
-        @save-pose="(pose) => runAction(() => studioApi.savePose(pose), `已保存当前位置为 ${pose}`)"
-        @set-torque="(en) => runAction(() => studioApi.setTorque(en), en ? '已锁定从臂力矩' : '已释放从臂力矩')"
-        @set-gripper="(act) => runAction(() => studioApi.setGripper(act), act === 'open' ? '已张开夹爪' : '已合拢夹爪')"
-        @test-arm="(p) => runAction(() => studioApi.testArm(p.target, p.amplitude, p.lift), `已启动${p.target === 'follower' ? '从臂' : '主臂'}预抬臂自检`)"
+        @move-pose="(p) => runAction(() => studioApi.movePose(p.pose, p.gripper_mode), `已受理点位移动请求: ${p.pose}（异步执行中）`)"
+        @save-pose="(pose) => runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
+        @set-torque="(en) => runAction(() => studioApi.setTorque(en), en ? '已下发锁止力矩指令 (CMD 98=1，无硬件应答)' : '已下发释放力矩指令 (CMD 98=0，无硬件应答)')"
+        @set-gripper="(act) => runAction(() => studioApi.setGripper(act), act === 'open' ? '已受理张开夹爪请求（异步执行中）' : '已受理合拢夹爪请求（异步执行中）')"
+        @test-arm="
+          (p) =>
+            runAction(
+              () => studioApi.testArm(p.target, p.profile, p.include_base),
+              `已受理${p.target === 'follower' ? '从臂' : '主臂'}分轴自检请求 (${p.profile === 'two_axis' ? '两轴排错' : p.include_base ? '6轴含底座' : '5轴不含底座'})`,
+            )
+        "
         @connect="(p) => runAction(() => studioApi.connect(p), `已连接从臂 ${p.follower_port}`)"
         @disconnect="() => runAction(() => studioApi.disconnect(), '已断开并释放串口')"
         @probe-ports="handleProbePorts"
