@@ -75,19 +75,30 @@ class NexArmFollower(Robot):
         if self.bus.is_connected:
             return
 
-        self.bus.connect()
-        self.bus.enter_lerobot_mode()
+        opened_cams = []
+        try:
+            self.bus.connect()
+            self.bus.enter_lerobot_mode()
 
-        if calibrate and not self.is_calibrated:
-            self.calibrate()
-        elif self.calibration_fpath.is_file() and not self.calibration:
-            self._load_calibration()
+            if calibrate and not self.is_calibrated:
+                self.calibrate()
+            elif self.calibration_fpath.is_file() and not self.calibration:
+                self._load_calibration()
 
-        for cam in self.cameras.values():
-            cam.connect()
+            for cam in self.cameras.values():
+                cam.connect()
+                opened_cams.append(cam)
 
-        self.configure()
-        logger.info(f"{self} connected.")
+            self.configure()
+            logger.info(f"{self} connected.")
+        except Exception:
+            for cam in reversed(opened_cams):
+                with contextlib.suppress(Exception):
+                    cam.disconnect()
+            if self.bus.is_connected:
+                with contextlib.suppress(Exception):
+                    self.bus.disconnect()
+            raise
 
     def calibrate(self) -> None:
         for i, name in enumerate(JOINT_NAMES):

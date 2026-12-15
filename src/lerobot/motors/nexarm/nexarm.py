@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import struct
 import threading
 import time
@@ -82,6 +83,8 @@ def parse_frame(data: bytes) -> tuple[int, int, bytes] | None:
         return None
     device_id = data[2]
     length = data[3]
+    if length < 2 or length > 64:
+        return None
     total = 4 + length
     if len(data) < total:
         return None
@@ -191,16 +194,27 @@ class NexArmMotorsBus:
         return None
 
     def _try_parse(self, buf: bytearray) -> tuple[int, bytes] | None:
+        max_buf_bytes = 1024
+        if len(buf) > max_buf_bytes:
+            del buf[: len(buf) - max_buf_bytes]
         while len(buf) >= 6:
             idx = bytes(buf).find(b"\xFF\xFF")
             if idx < 0:
-                buf.clear()
+                # 保留末尾可能截断的单个 0xFF 字节，防止跨块帧头丢失
+                if buf and buf[-1] == 0xFF:
+                    del buf[:-1]
+                else:
+                    buf.clear()
                 return None
             if idx > 0:
                 del buf[:idx]
             if len(buf) < 4:
                 return None
             length = buf[3]
+            if length < 2 or length > 64:
+                # 非法帧长（噪声伪帧头），仅前移 1 字节重同步，避免跳过重叠的 0xFF 0xFF 真实帧头
+                del buf[:1]
+                continue
             total = 4 + length
             if len(buf) < total:
                 return None
@@ -209,7 +223,7 @@ class NexArmMotorsBus:
                 del buf[:total]
                 return (parsed[1], parsed[2])
             else:
-                del buf[:2]
+                del buf[:1]
         return None
 
     def read_positions(self, retries: int = 3) -> list[int]:
@@ -232,11 +246,16 @@ class NexArmMotorsBus:
                 time.sleep(0.005)
         raise TimeoutError("No position reply from NexArm")
 
-    def write_positions(self, positions: list[int]) -> None:
+    def write_positions(self, positions: list[int | float]) -> None:
         """Write 6 servo positions via CMD 97 (no reply)."""
+        if len(positions) != JOINT_COUNT:
+            raise ValueError(f"Expected exactly {JOINT_COUNT} joint positions, got {len(positions)}")
         args = b""
-        for p in positions:
-            args += struct.pack("<h", max(POSITION_MIN, min(POSITION_MAX, int(p))))
+        for idx, p in enumerate(positions):
+            fp = float(p)
+            if not math.isfinite(fp):
+                raise ValueError(f"Non-finite joint position at index {idx}: {p}")
+            args += struct.pack("<h", max(POSITION_MIN, min(POSITION_MAX, int(round(fp)))))
         frame = build_frame(SYSTEM_ID, CMD_WRITE_POS, args)
         self._send(frame, expect_reply=False)
 

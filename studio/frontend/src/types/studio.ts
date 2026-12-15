@@ -47,6 +47,8 @@ export interface TelemetrySnapshot {
   motion_progress: number
   record_frames: number
   record_fps: number
+  telemetry_stale?: boolean
+  consecutive_errors?: number
   error: string
   job?: JobStatus
 }

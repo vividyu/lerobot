@@ -2928,6 +2928,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已发现数据集   : {len(datasets)} 个")
         print(f"已发现模型     : {len(policies)} 个")
         print(f"后端联动配置   : {read_sorting_summary()}")
+        studio_dist_ok = (FINSH_ROOT / "studio" / "frontend" / "dist" / "index.html").is_file()
+        studio_mods = []
+        for mod in ("fastapi", "uvicorn", "websockets"):
+            rc = subprocess.run(
+                [str(env_probe.python_exe), "-c", f"import {mod}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            studio_mods.append(f"{mod}={'OK' if rc == 0 else '缺失'}")
+        print(f"Studio 就绪态  : {', '.join(studio_mods)} | dist={'已构建' if studio_dist_ok else '未构建'}")
         return 0 if env_probe.ok else 1
 
     if args.command:

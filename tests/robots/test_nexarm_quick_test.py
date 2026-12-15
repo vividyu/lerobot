@@ -532,7 +532,9 @@ class TestTrajectoryRecordAndReplay:
             patch.object(quick_test, "_pulse_esp32_rts_reset") as mock_rts,
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["disable-sync", "--port", "COM4", "--wait-seconds", "1.0"])
+            rc = quick_test.main(
+                ["--config", str(tmp_path / "sorting.json"), "disable-sync", "--port", "COM4", "--wait-seconds", "1.0"]
+            )
 
         assert rc == 0
         mock_rts.assert_called_once()
@@ -551,6 +553,13 @@ class TestTrajectoryRecordAndReplay:
         # Verify per-step delta shrunk significantly compared to raw 30Hz (40 -> ~12)
         max_step = max(abs(upsampled[i][1] - upsampled[i - 1][1]) for i in range(1, len(upsampled)))
         assert max_step <= 15
+
+        # C1: speed=2.0 on 101 frames @ 100Hz (1.0s) must genuinely downsample to 51 frames (0.5s)
+        frames_100 = [[1000, 3000 - i * 10, 1000, 2000, 2000, 2500] for i in range(101)]
+        fast = quick_test.resample_trajectory(frames_100, src_fps=100.0, speed=2.0, play_hz=100)
+        assert len(fast) == 51
+        assert fast[0] == frames_100[0]
+        assert fast[-1] == frames_100[-1]
 
     def test_sync_mode_espnow_sends_128_129_33_and_saves_mode(self, tmp_path):
         cfg_path = tmp_path / "sorting.json"
@@ -585,9 +594,41 @@ class TestTrajectoryRecordAndReplay:
 
         assert rc == 0
         mock_rts.assert_called_once()
-        assert sent_cmds == [(128, b""), (56, b"\x05"), (129, b""), (33, b"\x01")]
+        assert sent_cmds == [(128, b""), (56, b"\x05"), (129, b""), (33, b"\x01"), (56, b"\x00")]
         saved = quick_test.load_sorting_config(cfg_path)
         assert saved["sync_mode"] == "espnow"
+
+    def test_sync_mode_espnow_aborts_when_cmd128_rejected(self, tmp_path):
+        """A5: if firmware rejects CMD 128 with payload 0x00, must abort and NOT write sync_mode=espnow."""
+        cfg_path = tmp_path / "sorting.json"
+        cfg_path.write_text(json.dumps({"sync_mode": "pc"}), encoding="utf-8")
+        bus1 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
+        bus2 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
+
+        def _bus2_read(retries: int = 3) -> list[int]:
+            raise TimeoutError("not in bridge mode")
+
+        def _bus2_send(frame: bytes, expect_reply: bool = True, reply_timeout: float = 0.15, expected_cmd: int | None = None):
+            cmd = frame[4]
+            if cmd == 128:
+                return (128, b"\x00")
+            return None
+
+        bus2.read_positions = _bus2_read  # type: ignore[method-assign]
+        bus2._send = _bus2_send  # type: ignore[attr-defined]
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", side_effect=[bus1, bus2]),
+            patch.object(quick_test, "_read_arm_snapshot", return_value=(None, "离线")),
+            patch.object(quick_test, "_pulse_esp32_rts_reset"),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(
+                ["--config", str(cfg_path), "sync-mode", "--mode", "espnow", "--port", "COM4", "--wait-seconds", "1.0"]
+            )
+
+        assert rc == 2
+        assert quick_test.load_sorting_config(cfg_path).get("sync_mode") == "pc"
 
 
 

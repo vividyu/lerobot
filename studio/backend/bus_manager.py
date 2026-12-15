@@ -250,6 +250,8 @@ class TelemetrySnapshot:
     motion_progress: float = 0.0
     record_frames: int = 0
     record_fps: float = 0.0
+    telemetry_stale: bool = False
+    consecutive_errors: int = 0
     error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -276,6 +278,8 @@ class TelemetrySnapshot:
             "motion_progress": round(self.motion_progress, 3),
             "record_frames": self.record_frames,
             "record_fps": round(self.record_fps, 1),
+            "telemetry_stale": self.telemetry_stale,
+            "consecutive_errors": self.consecutive_errors,
             "error": self.error,
         }
 
@@ -303,6 +307,8 @@ class NexArmBusManager:
         self._stop_motion_event = threading.Event()
         self._stop_record_event = threading.Event()
         self._shutdown_event = threading.Event()
+        self._motion_gen: int = 0
+        self._active_cancel_event: threading.Event | None = None
 
         self._follower_bus: Any | None = None
         self._leader_bus: Any | None = None
@@ -461,8 +467,13 @@ class NexArmBusManager:
                     with self._lock:
                         self._refresh_kinematics_unlocked(pos)
                         self._snapshot.follower_connected = True
-                        self._snapshot.state = "IDLE_MONITOR"
-                        self._snapshot.estop = False
+                        self._snapshot.telemetry_stale = False
+                        self._snapshot.consecutive_errors = 0
+                        # 急停锁存独立于连接状态：重连绝不自动解除 E-STOP
+                        if self._snapshot.estop:
+                            self._snapshot.state = "ESTOP"
+                        else:
+                            self._snapshot.state = "IDLE_MONITOR"
                         self._snapshot.error = ""
                     self._emit_log(f"✓ 已连接从臂 ({f_port})，初始姿态 {pos}，实时数字孪生已激活。", "ok")
                 else:
@@ -530,8 +541,9 @@ class NexArmBusManager:
             self._snapshot.leader_ticks = None
             self._snapshot.leader_mapped = None
             if self._snapshot.state != "EXTERNAL_TASK":
-                self._snapshot.state = "DISCONNECTED"
-            self._snapshot.motion_label = ""
+                self._snapshot.state = "ESTOP" if self._snapshot.estop else "DISCONNECTED"
+            if not self._snapshot.estop:
+                self._snapshot.motion_label = ""
             self._snapshot.motion_progress = 0.0
         return self.get_snapshot()
 
@@ -545,9 +557,12 @@ class NexArmBusManager:
 
     def release_from_external_job(self, *, auto_reconnect: bool = True) -> None:
         with self._lock:
-            self._snapshot.state = "DISCONNECTED"
-            self._snapshot.motion_label = ""
-        if auto_reconnect:
+            estop_active = self._snapshot.estop
+            self._snapshot.state = "ESTOP" if estop_active else "DISCONNECTED"
+            if not estop_active:
+                self._snapshot.motion_label = ""
+        # 急停锁存或网关关停中禁止自动重连抢占串口
+        if auto_reconnect and not estop_active and not self._shutdown_event.is_set():
             self.connect()
 
     # ------------------------------------------------------------------------
@@ -580,6 +595,9 @@ class NexArmBusManager:
                             l_pos = None
             except Exception as exc:
                 with self._lock:
+                    self._snapshot.consecutive_errors += 1
+                    if self._snapshot.consecutive_errors >= 8:
+                        self._snapshot.telemetry_stale = True
                     self._snapshot.error = str(exc)
                 time.sleep(0.12)
                 continue
@@ -595,6 +613,8 @@ class NexArmBusManager:
                     self._snapshot.ts = time.time()
                     self._snapshot.poll_hz = ema_hz
                     self._snapshot.latency_ms = latency_ms
+                    self._snapshot.consecutive_errors = 0
+                    self._snapshot.telemetry_stale = False
                     self._snapshot.error = ""
                     self._refresh_kinematics_unlocked(f_pos)
                     if l_pos is not None and qt.is_pose_sane(l_pos):
@@ -610,18 +630,27 @@ class NexArmBusManager:
     # ------------------------------------------------------------------------
 
     def estop(self) -> dict[str, Any]:
-        """Highest-priority emergency stop: abort active motion immediately while holding torque."""
+        """Highest-priority emergency stop: abort active motion immediately and latch ESTOP."""
+        with self._lock:
+            self._motion_gen += 1
+            self._snapshot.estop = True
+            self._snapshot.state = "ESTOP"
+            self._snapshot.motion_label = "已急停锁止（已停发指令）"
+            cancel_ev = self._active_cancel_event
         self._stop_motion_event.set()
         self._stop_record_event.set()
-        with self._lock:
-            self._snapshot.estop = True
-            if self._snapshot.follower_connected:
-                self._snapshot.state = "ESTOP"
-            self._snapshot.motion_label = "已急停锁止（力矩保持）"
-        self._emit_log("🛑 [E-STOP] 已触发急停！所有运动已立即中止，从臂保持力矩原地悬停。", "err")
+        if cancel_ev is not None:
+            cancel_ev.set()
+        self._emit_log("🛑 [E-STOP] 已触发急停！已立即停发运动指令并锁存急停状态（请核实机械臂已静止后再复位）。", "err")
         return self.get_snapshot()
 
     def reset_estop(self) -> dict[str, Any]:
+        # 必须等待旧运动线程彻底退出后才允许解锁，防止旧线程复活继续发指令
+        th = self._motion_thread
+        if th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=2.5)
+            if th.is_alive():
+                raise RuntimeError("旧运动线程尚未完全退出，暂不能复位急停，请稍候重试。")
         self._stop_motion_event.clear()
         with self._lock:
             self._snapshot.estop = False
@@ -657,10 +686,32 @@ class NexArmBusManager:
             if self._snapshot.state not in ("IDLE_MONITOR", "ESTOP" if allow_estop else "IDLE_MONITOR"):
                 raise RuntimeError(f"机械臂正忙（当前状态：{self._snapshot.state}），请等待完成或点击急停。")
 
-    def _launch_motion(self, state: str, label: str, worker: Callable[[], None]) -> None:
-        self._ensure_ready_for_motion()
-        self._stop_motion_event.clear()
+    def _can_write_motion(self, gen: int, cancel_ev: threading.Event | None) -> bool:
+        """Must be checked inside _serial_lock right before every hardware write."""
         with self._lock:
+            if self._snapshot.estop or self._shutdown_event.is_set():
+                return False
+            if gen != self._motion_gen:
+                return False
+        if cancel_ev is not None and cancel_ev.is_set():
+            return False
+        return True
+
+    def _safe_write_positions(self, bus: Any, wp: list[int], gen: int, cancel_ev: threading.Event | None) -> bool:
+        with self._serial_lock:
+            if not self._can_write_motion(gen, cancel_ev):
+                return False
+            bus.write_positions(wp)
+            return True
+
+    def _launch_motion(self, state: str, label: str, worker: Callable[[], None]) -> None:
+        with self._lock:
+            self._ensure_ready_for_motion()
+            self._stop_motion_event.clear()
+            self._motion_gen += 1
+            my_gen = self._motion_gen
+            my_cancel = threading.Event()
+            self._active_cancel_event = my_cancel
             self._snapshot.state = state
             self._snapshot.motion_label = label
             self._snapshot.motion_progress = 0.0
@@ -675,9 +726,16 @@ class NexArmBusManager:
                 self._emit_log(f"[运动异常] {label}: {exc}", "err")
             finally:
                 with self._lock:
-                    if not self._snapshot.estop and self._snapshot.follower_connected and self._snapshot.state == state:
+                    if self._active_cancel_event is my_cancel:
+                        self._active_cancel_event = None
+                    if (
+                        my_gen == self._motion_gen
+                        and not self._snapshot.estop
+                        and self._snapshot.follower_connected
+                        and self._snapshot.state == state
+                    ):
                         self._snapshot.state = "IDLE_MONITOR"
-                    if not self._snapshot.estop:
+                    if not self._snapshot.estop and my_gen == self._motion_gen:
                         self._snapshot.motion_label = ""
                         self._snapshot.motion_progress = 0.0
 
@@ -696,6 +754,9 @@ class NexArmBusManager:
         hz: int = qt.DEFAULT_SMOOTH_HZ,
         progress_range: tuple[float, float] = (0.0, 1.0),
     ) -> list[int]:
+        with self._lock:
+            gen = self._motion_gen
+            cancel_ev = self._active_cancel_event
         steps = max(1, int(round(max(0.05, duration_s) * hz)))
         waypoints = qt.interpolate_poses(start, target, steps, is_follower=is_follower, joint_limits=joint_limits)
         dt = max(0.05, duration_s) / steps
@@ -706,8 +767,8 @@ class NexArmBusManager:
         for idx, wp in enumerate(waypoints, start=1):
             if self._stop_motion_event.is_set() or self._shutdown_event.is_set():
                 return last
-            with self._serial_lock:
-                bus.write_positions(wp)
+            if not self._safe_write_positions(bus, wp, gen, cancel_ev):
+                return last
             last = wp
             if is_follower:
                 with self._lock:
@@ -920,13 +981,17 @@ class NexArmBusManager:
             next_t = time.perf_counter()
             last_sent = list(cur)
             total = len(play_frames)
+            with self._lock:
+                play_gen = self._motion_gen
+                play_cancel = self._active_cancel_event
             for idx, frame in enumerate(play_frames, start=1):
                 if self._stop_motion_event.is_set() or self._shutdown_event.is_set():
-                    self._emit_log("回放已中止，从臂保持力矩原地悬停。", "warn")
+                    self._emit_log("回放已中止，已停止下发指令。", "warn")
                     return
                 wp = _apply_g(frame)
-                with self._serial_lock:
-                    self._follower_bus.write_positions(wp)
+                if not self._safe_write_positions(self._follower_bus, wp, play_gen, play_cancel):
+                    self._emit_log("回放已中止（急停/代次取消），已停止下发指令。", "warn")
+                    return
                 last_sent = wp
                 with self._lock:
                     self._snapshot.ts = time.time()
@@ -1002,6 +1067,9 @@ class NexArmBusManager:
                 t_start = time.perf_counter()
                 next_t = t_start
 
+                with self._lock:
+                    rec_gen = self._motion_gen
+                    rec_cancel = self._active_cancel_event
                 while not self._stop_record_event.is_set() and not self._stop_motion_event.is_set() and not self._shutdown_event.is_set():
                     elapsed = time.perf_counter() - t_start
                     if elapsed >= 90.0:
@@ -1020,7 +1088,8 @@ class NexArmBusManager:
                         if l_raw is not None and qt.is_pose_sane(l_raw):
                             mapped = qt.clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=limits)
                             cur_cmd = qt.clamp_step_pose(cur_cmd, mapped, joint_limits=limits)
-                            self._follower_bus.write_positions(cur_cmd)
+                            if not self._safe_write_positions(self._follower_bus, cur_cmd, rec_gen, rec_cancel):
+                                break
                             rec = qt.clamp_follower_pose(f_act, joint_limits=limits) if (f_act is not None and qt.is_pose_sane(f_act)) else list(cur_cmd)
                             frames.append(rec)
                             with self._lock:
@@ -1065,29 +1134,46 @@ class NexArmBusManager:
                         next_t = time.perf_counter()
 
                 total_t = max(0.05, time.perf_counter() - t_start)
+                aborted = self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop
                 if len(frames) >= 2:
                     m_fps = len(frames) / total_t
                     saved_fps = round(m_fps, 1) if (total_t >= 0.4 and 5.0 <= m_fps <= target_fps * 1.15) else float(target_fps)
                     trimmed = qt.trim_idle_ends(frames)
-                    out = qt.save_trajectory(clean_name, trimmed, fps=saved_fps, mode=mode, traj_dir=self.traj_dir)
-                    cfg = qt.load_sorting_config(self.config_path)
-                    if clean_name in cfg.get("poses", {}):
-                        cfg["poses"][clean_name] = list(trimmed[-1])
-                        qt.save_sorting_config(cfg, self.config_path)
-                    self._last_record_result = {
-                        "saved": True,
-                        "name": clean_name,
-                        "frames": len(trimmed),
-                        "fps": saved_fps,
-                    }
-                    self._emit_log(f"✓ 轨迹 `{clean_name}` 已保存（{len(trimmed)} 帧 @ 实测 {saved_fps:.1f}Hz -> {out.name}）", "ok")
+                    if aborted:
+                        draft_name = f"{clean_name}_aborted"
+                        out = qt.save_trajectory(draft_name, trimmed, fps=saved_fps, mode=mode, traj_dir=self.traj_dir)
+                        self._last_record_result = {
+                            "saved": False,
+                            "aborted": True,
+                            "draft_name": draft_name,
+                            "name": clean_name,
+                            "frames": len(trimmed),
+                            "fps": saved_fps,
+                        }
+                        self._emit_log(
+                            f"⚠️ 录制因急停/异常中断，未覆盖原轨迹 `{clean_name}`，已另存草稿 {out.name}（{len(trimmed)} 帧）。",
+                            "warn",
+                        )
+                    else:
+                        out = qt.save_trajectory(clean_name, trimmed, fps=saved_fps, mode=mode, traj_dir=self.traj_dir)
+                        cfg = qt.load_sorting_config(self.config_path)
+                        if clean_name in cfg.get("poses", {}):
+                            cfg["poses"][clean_name] = list(trimmed[-1])
+                            qt.save_sorting_config(cfg, self.config_path)
+                        self._last_record_result = {
+                            "saved": True,
+                            "name": clean_name,
+                            "frames": len(trimmed),
+                            "fps": saved_fps,
+                        }
+                        self._emit_log(f"✓ 轨迹 `{clean_name}` 已保存（{len(trimmed)} 帧 @ 实测 {saved_fps:.1f}Hz -> {out.name}）", "ok")
                 else:
                     self._last_record_result = {"saved": False, "name": clean_name, "frames": len(frames), "fps": float(target_fps)}
                     self._emit_log("录制帧数不足 2 帧，未保存轨迹。", "warn")
             finally:
                 if io_pool is not None:
                     io_pool.shutdown(wait=False)
-                if mode == "follower" and self._follower_bus is not None:
+                if mode == "follower" and self._follower_bus is not None and not self._snapshot.estop and not self._shutdown_event.is_set():
                     with self._serial_lock:
                         try:
                             self._follower_bus.set_torque(True)
