@@ -7,6 +7,7 @@
 1. Conda 环境与依赖完整性检查：默认定位 `nexarm` 环境（支持 `--conda-env` 指定），
    若尚未创建或依赖缺失，支持一键创建 Python 3.12 `nexarm` 环境并执行可编辑安装
    （`pip install -e ".[nexarm,hardware,dataset,viz]"`），可选安装训练依赖与 CUDA PyTorch。
+   默认启动 Studio 前检查网关依赖，`--setup-studio` 可单独补装并退出。
 2. 状态总览看板：实时展示 Conda/Python/PyTorch/CUDA 状态、主从臂串口与摄像头 YAML 配置、
    已录制的本地数据集列表与已训练好的策略模型检查点。
 3. 全流程循环数字菜单：
@@ -28,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -62,10 +64,21 @@ EVAL_OUTPUTS_DIR = OUTPUTS_DIR / "eval"
 HF_LEROBOT_CACHE = Path.home() / ".cache" / "huggingface" / "lerobot"
 
 DEFAULT_CONDA_ENV = "nexarm"
+DEFAULT_STUDIO_PORT = 8765
+FALLBACK_STUDIO_PORT = 18765
 DEFAULT_PYTHON_VERSION = "3.12"
 DEFAULT_BAUDRATE = 1_000_000
 DEFAULT_CUDA_TAG = "cu128"  # 兼容 RTX 40 系列 (sm_89) 与 RTX 50 系列 (sm_120)，需驱动 >= 570.65
 MIN_CU128_DRIVER = 570.0
+
+# Studio 的导入名与 pip 包名。单独修复网关时无需重新解析训练环境或更换 PyTorch。
+STUDIO_PACKAGES = {
+    "fastapi": "fastapi>=0.110,<1",
+    "pydantic": "pydantic>=2,<3",
+    "uvicorn": "uvicorn>=0.27",
+    "websockets": "websockets>=12",
+    "yaml": "PyYAML>=6",
+}
 
 # 依赖探测清单：(import 模块名, 显示名, 是否为核心必需)
 REQUIRED_MODULES: tuple[tuple[str, str, bool], ...] = (
@@ -544,6 +557,76 @@ print(json.dumps(res, ensure_ascii=False))
     )
 
 
+def studio_dependency_errors(probe: EnvProbeResult) -> list[str]:
+    """在网关实际使用的解释器中导入依赖，识别缺包、版本冲突和损坏的安装。"""
+    code = """
+import importlib
+import json
+import sys
+from importlib.metadata import version
+from packaging.requirements import Requirement
+
+errors = []
+for module, spec in json.loads(sys.argv[1]).items():
+    try:
+        importlib.import_module(module)
+        requirement = Requirement(spec)
+        installed = version(requirement.name)
+        if installed not in requirement.specifier:
+            errors.append(f"{spec}（当前 {installed}）")
+    except Exception as exc:
+        errors.append(f"{spec}（{exc}）")
+print(json.dumps(errors))
+"""
+    result = subprocess.run(
+        [str(probe.python_exe), "-c", code, json.dumps(STUDIO_PACKAGES)],
+        env=build_conda_subproc_env(probe),
+        cwd=FINSH_ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=True,
+    )
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def ensure_studio_dependencies(probe: EnvProbeResult, *, install: bool, check_only: bool) -> bool:
+    print(f"Studio 目标环境: {probe.env_name} ({probe.python_exe})")
+    try:
+        issues = studio_dependency_errors(probe)
+        if not issues:
+            print(green("Studio 网关依赖检查通过。"))
+            return True
+        print(yellow("Studio 依赖缺失或不兼容：") + "\n  " + "\n  ".join(issues))
+        if not install:
+            target = "" if probe.env_name == DEFAULT_CONDA_ENV else f' -e "{probe.env_name}"'
+            print(f"可执行 python nexarm.py --setup-studio{target} 单独补装，或用 --tui 进入终端菜单。")
+            if check_only or not sys.stdin or not sys.stdin.isatty():
+                return False
+            if not prompt_yes_no("是否一键配置上述环境中的 Studio 依赖并继续启动？"):
+                return False
+        command = [str(probe.python_exe), "-m", "pip", "install", *STUDIO_PACKAGES.values()]
+        if run_foreground_cmd(probe, command, title="配置 NexArm Studio 网关依赖") != 0:
+            print(red("安装失败，请检查上方 pip 输出后重试。"))
+            return False
+        issues = studio_dependency_errors(probe)
+        if issues:
+            print(red("安装后仍有依赖异常：") + "\n  " + "\n  ".join(issues))
+            return False
+        print(green("Studio 依赖已安装并通过复检。"))
+        return True
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        detail = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        print(red(f"Studio 环境检测失败：{detail}"))
+        return False
+    except (EOFError, KeyboardInterrupt):
+        print(yellow("\n已取消 Studio 配置。"))
+        return False
+
+
 def current_env_guess() -> tuple[str, Path]:
     conda_prefix = os.environ.get("CONDA_PREFIX")
     conda_name = os.environ.get("CONDA_DEFAULT_ENV")
@@ -639,9 +722,14 @@ def install_nexarm_packages(
     if extras:
         print(cyan(f"\n正在 `{env_name}` 环境中安装可编辑依赖: pip install -e \".[{extras}]\" ..."))
         print(dim("（提示：首次下载依赖约需 5~15 分钟，请保持网络畅通勿关闭终端）"))
-        rc = run_foreground_cmd(dummy, [str(python_exe), "-m", "pip", "install", "-e", f".[{extras}]"])
+        cmd = [str(python_exe), "-m", "pip", "install", "-e", f".[{extras}]"]
+        if "nexarm" in extras.split(","):
+            cmd.extend(STUDIO_PACKAGES.values())
+        rc = run_foreground_cmd(dummy, cmd)
         if rc != 0:
-            print(red(f"依赖安装未完全成功（退出码 {rc}）。"))
+            dummy.error = f"依赖安装失败（退出码 {rc}）"
+            print(red(dummy.error))
+            return dummy
 
     return probe_python_env(python_exe, env_name)
 
@@ -704,7 +792,7 @@ def setup_nexarm_conda_env(
     if probe.ok:
         print(green(f"\n环境 `{target.name}` 已就绪！"))
     else:
-        print(yellow(f"\n环境 `{target.name}` 安装后仍缺少核心依赖：{', '.join(probe.missing)}"))
+        print(yellow(f"\n环境 `{target.name}` 配置失败：{probe.error or ', '.join(probe.missing)}"))
     return probe
 
 
@@ -776,14 +864,14 @@ def resolve_target_env(
             selectable.append((str(idx), env))
 
         print(
-            f"  [T] 一键新建 `{DEFAULT_CONDA_ENV}` 完整训推环境 (Python {DEFAULT_PYTHON_VERSION} + "
+            f"  [T] 一键配置 `{DEFAULT_CONDA_ENV}` 完整训推环境 (Python {DEFAULT_PYTHON_VERSION} + Studio + "
             f"{green(DEFAULT_CUDA_TAG)} + {cyan('.[nexarm,hardware,dataset,viz,training]')}) {green('(推荐)')}"
         )
         print(
-            f"  [N] 新建 `{DEFAULT_CONDA_ENV}` 轻量采集/推理环境 (Python {DEFAULT_PYTHON_VERSION} + "
+            f"  [N] 一键配置 `{DEFAULT_CONDA_ENV}` 轻量采集/推理环境 (Python {DEFAULT_PYTHON_VERSION} + Studio + "
             f"{cyan('.[nexarm,hardware,dataset,viz]')})"
         )
-        print(f"  [I] 在当前选中环境 `{probe.env_name}` 中原地安装 {green(DEFAULT_CUDA_TAG)} + {cyan('.[nexarm,hardware,dataset,viz,training]')}")
+        print(f"  [I] 在当前选中环境 `{probe.env_name}` 中原地安装 Studio + {cyan('.[nexarm,hardware,dataset,viz,training]')}")
         print("  [S] 跳过依赖校验，先进入主菜单（仅查看/编辑 YAML 配置或手动排查）")
         print("  [0] 退出脚本")
 
@@ -820,7 +908,7 @@ def resolve_target_env(
             if probe.ok:
                 print(green(f"环境 `{probe.env_name}` 依赖安装完成且校验通过！"))
                 return probe
-            print(yellow(f"仍有缺失核心依赖：{', '.join(probe.missing)}"))
+            print(yellow(f"配置失败：{probe.error or ', '.join(probe.missing)}"))
             continue
 
         picked = next((env for key, env in selectable if key == choice), None)
@@ -2641,10 +2729,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=f"指定要使用的 Conda 环境名称或路径（默认自动优先使用 `{DEFAULT_CONDA_ENV}`）",
     )
-    parser.add_argument(
+    setup = parser.add_mutually_exclusive_group()
+    setup.add_argument(
         "--setup",
         action="store_true",
-        help=f"一键创建（或复用）`{DEFAULT_CONDA_ENV}` Python {DEFAULT_PYTHON_VERSION} 环境并安装 NexArm/LeRobot 依赖",
+        help=f"一键创建或复用 {DEFAULT_CONDA_ENV} 环境，安装 LeRobot、训练和 Studio 依赖。配合 --check-only 可在配置后退出",
+    )
+    setup.add_argument(
+        "--setup-studio",
+        action="store_true",
+        help="为已有 NexArm 环境补装并校验 Studio 网关依赖后退出，不启动网关",
     )
     parser.add_argument(
         "--check-only",
@@ -2671,8 +2765,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--port",
         type=int,
-        default=8765,
-        help="NexArm Industrial Studio 后端服务监听端口（默认 8765）",
+        help=f"指定 Studio 端口。默认优先使用 {DEFAULT_STUDIO_PORT}，不可用时自动换端口。传 0 由系统分配",
     )
     parser.add_argument(
         "--no-browser",
@@ -2810,7 +2903,29 @@ def _maximize_window_by_title_async(title_keyword: str, timeout_s: float = 8.0) 
     threading.Thread(target=_worker, name="nexarm-maximize-win", daemon=True).start()
 
 
-def launch_studio(env_probe: EnvProbeResult, *, port: int = 8765, open_browser: bool = True) -> int:
+def select_studio_port(requested: int | None) -> int:
+    """在启动硬件网关前试绑定本机端口，避开已占用和 Windows 保留的端口。"""
+    if requested is not None and not 0 <= requested <= 65535:
+        raise ValueError("端口号应在 0 到 65535 之间")
+
+    def probe(candidate: int) -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", candidate))
+            sock.listen(1)
+            return sock.getsockname()[1]
+
+    if requested is not None:
+        return probe(requested)
+    for candidate in (DEFAULT_STUDIO_PORT, FALLBACK_STUDIO_PORT):
+        try:
+            return probe(candidate)
+        except OSError as exc:
+            reason = "系统保留或禁止访问" if isinstance(exc, PermissionError) else str(exc)
+            print(yellow(f"本机端口 {candidate} 不可用（{reason}），自动尝试其他端口。"))
+    return probe(0)
+
+
+def launch_studio(env_probe: EnvProbeResult, *, port: int | None = None, open_browser: bool = True) -> int:
     """启动 NexArm Industrial Studio (FastAPI + Vue 3 / Three.js 3D 数字孪生工控台)。"""
     import urllib.request
     import webbrowser
@@ -2818,6 +2933,15 @@ def launch_studio(env_probe: EnvProbeResult, *, port: int = 8765, open_browser: 
     server_script = FINSH_ROOT / "studio" / "backend" / "server.py"
     if not server_script.is_file():
         raise FileNotFoundError(f"未找到 Studio 后端入口: {server_script}")
+
+    try:
+        port = select_studio_port(port)
+    except (ValueError, OSError) as exc:
+        if port is None:
+            print(red(f"Studio 无法在 127.0.0.1 分配监听端口（{exc}）。"))
+        else:
+            print(red(f"Studio 无法使用端口 {port}（{exc}）。请省略 --port 自动选择，或指定其他端口。"))
+        return 1
 
     url = f"http://127.0.0.1:{port}"
     health_url = f"{url}/api/health"
@@ -2830,7 +2954,7 @@ def launch_studio(env_probe: EnvProbeResult, *, port: int = 8765, open_browser: 
     if os.name == "nt":
         # 独立进程组，避免 Ctrl+C 直接打断 Uvicorn 产生 CancelledError 堆栈，由启动器统一优雅关停
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    proc = subprocess.Popen(cmd, env=build_conda_subproc_env(env_probe), **popen_kwargs)
 
     ready = False
     deadline = time.monotonic() + 18.0
@@ -2901,12 +3025,32 @@ def main(argv: list[str] | None = None) -> int:
     print(bold("  NexArm 模仿学习机械臂（LeRobot / finsh）环境自检"))
     print(cyan("═" * 64))
 
+    interactive = bool(sys.stdin and sys.stdin.isatty()) and not (args.check_only or args.setup_studio or args.setup)
     env_probe = resolve_target_env(
-        requested_env=args.conda_env,
+        requested_env=args.conda_env or (DEFAULT_CONDA_ENV if args.setup_studio else None),
         setup_flag=args.setup,
         conda_exe=conda_exe,
-        non_interactive=args.check_only,
+        non_interactive=not interactive,
     )
+
+    studio_mode = not (args.command or args.tk or args.tui)
+    if not env_probe.ok and (args.setup or args.setup_studio or studio_mode):
+        if interactive:
+            # 用户在环境菜单选择了 [S]，仅进入终端菜单排查。
+            run_interactive_menu(env_probe)
+            return 0
+        print(red(f"核心环境未就绪：{env_probe.error or ', '.join(env_probe.missing)}"))
+        print("可执行 python nexarm.py --setup --check-only 创建或修复完整环境。")
+        if not args.check_only:
+            return 1
+
+    studio_ok = False
+    if env_probe.ok and (studio_mode or args.setup_studio or args.check_only):
+        studio_ok = ensure_studio_dependencies(
+            env_probe, install=args.setup_studio or args.setup, check_only=args.check_only
+        )
+        if not args.check_only and (args.setup_studio or not studio_ok):
+            return 0 if studio_ok else 1
 
     if args.check_only:
         teleop_cfg = read_nexarm_yaml(TELEOP_YAML)
@@ -2935,17 +3079,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已发现模型     : {len(policies)} 个")
         print(f"后端联动配置   : {read_sorting_summary()}")
         studio_dist_ok = (FINSH_ROOT / "studio" / "frontend" / "dist" / "index.html").is_file()
-        studio_mods = []
-        for mod in ("fastapi", "uvicorn", "websockets"):
-            rc = subprocess.run(
-                [str(env_probe.python_exe), "-c", f"import {mod}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            ).returncode
-            studio_mods.append(f"{mod}={'OK' if rc == 0 else '缺失'}")
-        print(f"Studio 就绪态  : {', '.join(studio_mods)} | dist={'已构建' if studio_dist_ok else '未构建'}")
-        return 0 if env_probe.ok else 1
+        studio_status = ("完整" if studio_ok else "异常") if env_probe.ok else "未检查"
+        print(f"Studio 就绪态  : 依赖={studio_status} | dist={'已构建' if studio_dist_ok else '未构建'}")
+        return 0 if env_probe.ok and (studio_ok or not (studio_mode or args.setup_studio)) else 1
 
     if args.command:
         return dispatch_direct_command(env_probe, args.command, args.extra_args)
