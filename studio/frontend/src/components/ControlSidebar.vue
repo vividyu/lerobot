@@ -24,12 +24,14 @@ import {
   Unplug,
   Video,
 } from 'lucide-vue-next'
-import type {
-  HardwareYamlConfig,
-  JobStatus,
-  PortProbeItem,
-  TelemetrySnapshot,
-  TrajectorySummary,
+import {
+  DEFAULT_LIGHTBOX_CONFIG,
+  type HardwareYamlConfig,
+  type JobStatus,
+  type LightboxConfig,
+  type PortProbeItem,
+  type TelemetrySnapshot,
+  type TrajectorySummary,
 } from '../types/studio'
 
 const props = defineProps<{
@@ -41,6 +43,7 @@ const props = defineProps<{
   datasets: { repo_id: string; root: string }[]
   policies: { label: string; path: string }[]
   jobStatus: JobStatus
+  lightboxConfig: LightboxConfig
   busy: boolean
 }>()
 
@@ -67,6 +70,7 @@ const emit = defineEmits<{
     id2_max_limit: number
     open_gripper: number
   }): void
+  (e: 'save-lightbox', payload: LightboxConfig): void
   (e: 'start-job', payload: { kind: string; params: Record<string, unknown> }): void
   (e: 'stop-job'): void
 }>()
@@ -105,6 +109,26 @@ const hwId2Limit = ref(props.id2MaxLimit || 4095)
 const hwOpenGripper = ref(props.openGripperVal || 1550)
 const connectLeaderAlso = ref(false)
 const probedPorts = ref<PortProbeItem[]>([])
+const lbDraft = ref<LightboxConfig>({
+  ...DEFAULT_LIGHTBOX_CONFIG,
+  ...props.lightboxConfig,
+  ap_ratio_ci: [...(props.lightboxConfig?.ap_ratio_ci ?? DEFAULT_LIGHTBOX_CONFIG.ap_ratio_ci)],
+  g_over_l_ratio_ci: [...(props.lightboxConfig?.g_over_l_ratio_ci ?? DEFAULT_LIGHTBOX_CONFIG.g_over_l_ratio_ci)],
+})
+
+watch(
+  () => props.lightboxConfig,
+  (v) => {
+    if (!v) return
+    lbDraft.value = {
+      ...DEFAULT_LIGHTBOX_CONFIG,
+      ...v,
+      ap_ratio_ci: [...(v.ap_ratio_ci ?? DEFAULT_LIGHTBOX_CONFIG.ap_ratio_ci)],
+      g_over_l_ratio_ci: [...(v.g_over_l_ratio_ci ?? DEFAULT_LIGHTBOX_CONFIG.g_over_l_ratio_ci)],
+    }
+  },
+  { deep: true },
+)
 
 watch(
   () => props.yamlConfig,
@@ -670,6 +694,67 @@ defineExpose({ setProbedPorts })
             })"
           >
             <Save class="w-3.5 h-3.5" /> 保存配置并同步全部 YAML
+          </button>
+        </section>
+
+        <!-- Lightbox Geometry & Calibration (Preview / Clearance Only) -->
+        <section class="rounded-md bg-[#0e1624] border border-studio-border/80 p-2.5 space-y-2">
+          <div class="flex items-center justify-between">
+            <div class="text-xs font-semibold text-cyan-300">灯箱边界与偏移标定 (3D)</div>
+            <span
+              class="text-[10px] px-1.5 py-0.5 rounded border font-mono"
+              :class="lbDraft.calibrated ? 'border-emerald-500/50 text-emerald-300 bg-emerald-500/10' : 'border-amber-500/50 text-amber-300 bg-amber-500/10'"
+            >
+              {{ lbDraft.calibrated ? '已标定' : '未标定·示意' }}
+            </span>
+          </div>
+          <label class="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+            <input v-model="lbDraft.calibrated" type="checkbox" class="rounded bg-slate-900 border-slate-600" />
+            <span>已现场卷尺实测（未勾选时不显示推测毫米）</span>
+          </label>
+          <div class="grid grid-cols-2 gap-1.5 text-xs">
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">内宽 W (AB, mm)</span>
+              <input v-model.number="lbDraft.width_mm" type="number" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">内深 L (AD, mm)</span>
+              <input v-model.number="lbDraft.depth_mm" type="number" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">内高 H (mm)</span>
+              <input v-model.number="lbDraft.height_mm" type="number" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">底板高度 z₀ (mm)</span>
+              <input v-model.number="lbDraft.floor_z_mm" type="number" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-amber-300">轴心→入口 OP (mm)</span>
+              <input v-model.number="lbDraft.g_mm" type="number" :disabled="!lbDraft.calibrated" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200 disabled:opacity-50" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-violet-300">A→垂足 AP (mm)</span>
+              <input v-model.number="lbDraft.ap_mm" type="number" :disabled="!lbDraft.calibrated" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200 disabled:opacity-50" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">偏航角 yaw (°)</span>
+              <input v-model.number="lbDraft.yaw_deg" type="number" step="1" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200" />
+            </label>
+            <label class="space-y-0.5">
+              <span class="text-[10px] text-slate-400">门槛高 / 上帘降 (mm)</span>
+              <div class="grid grid-cols-2 gap-1">
+                <input v-model.number="lbDraft.threshold_height_mm" type="number" class="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 font-mono text-slate-200" />
+                <input v-model.number="lbDraft.curtain_drop_mm" type="number" class="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 font-mono text-slate-200" />
+              </div>
+            </label>
+          </div>
+          <button
+            class="btn-industrial w-full bg-cyan-700/80 hover:bg-cyan-600 text-white font-semibold"
+            :disabled="busy"
+            @click="emit('save-lightbox', { ...lbDraft })"
+          >
+            <Save class="w-3.5 h-3.5" /> 应用并保存灯箱边界
           </button>
         </section>
       </template>

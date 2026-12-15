@@ -126,6 +126,30 @@ class CalibrationPayload(BaseModel):
     jaw_max_travel_m: float = 0.032
 
 
+class LightboxConfigPayload(BaseModel):
+    calibrated: bool = False
+    ap_ratio: float = 0.264
+    g_over_l_ratio: float = 0.632
+    origin_x_mm: float = 0.424
+    origin_y_mm: float = 0.0
+    width_mm: float = 300.0
+    depth_mm: float = 260.0
+    height_mm: float = 260.0
+    floor_z_mm: float = 4.0
+    g_mm: float = 164.3
+    ap_mm: float = 79.2
+    yaw_deg: float = 0.0
+    wall_thickness_mm: float = 12.0
+    floor_thickness_mm: float = 8.0
+    threshold_height_mm: float = 16.0
+    threshold_depth_mm: float = 18.0
+    frame_left_width_mm: float = 22.0
+    frame_right_width_mm: float = 22.0
+    curtain_drop_mm: float = 64.0
+    base_plate_half_x_mm: float = 55.0
+    base_plate_half_y_mm: float = 55.0
+
+
 class HardwareConfigPayload(BaseModel):
     follower_port: str
     leader_port: str
@@ -500,6 +524,7 @@ def create_app(
             "datasets": datasets,
             "policies": policies,
             "calibration": bus.get_calibration(),
+            "lightbox": bus.get_lightbox_config(),
         }
 
     @app.get("/api/telemetry")
@@ -821,6 +846,14 @@ def create_app(
     @app.post("/api/urdf/calibration")
     def api_set_cal(req: CalibrationPayload) -> dict[str, Any]:
         return bus.update_calibration(req.model_dump())
+
+    @app.get("/api/lightbox/config")
+    def api_get_lightbox() -> dict[str, Any]:
+        return bus.get_lightbox_config()
+
+    @app.post("/api/lightbox/config")
+    def api_set_lightbox(req: LightboxConfigPayload) -> dict[str, Any]:
+        return bus.update_lightbox_config(req.model_dump())
 
     # ---- 外部作业管理（遥操作 / 采集 / 训练 / 推理 / 玉石联动） ----
 

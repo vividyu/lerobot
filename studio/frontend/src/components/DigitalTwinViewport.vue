@@ -18,16 +18,33 @@ import {
 } from 'lucide-vue-next'
 import {
   computeTcpThreeMeters,
+  DEFAULT_LIGHTBOX_CONFIG,
+  type LightboxConfig,
   type TelemetrySnapshot,
   type TrajectoryDetail,
 } from '../types/studio'
+import {
+  buildLightboxScene,
+  computeRobotLightboxClearance,
+  LINK_LABELS,
+  sampleLinkVertices,
+  type BuiltLightboxScene,
+  type ClearanceResult,
+  type RobotLinkSample,
+} from '../utils/lightboxGeometry'
 
-const props = defineProps<{
-  telemetry: TelemetrySnapshot
-  ghostUrdfJoints: Record<string, number> | null
-  ghostActive: boolean
-  previewTrajectory: TrajectoryDetail | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    telemetry: TelemetrySnapshot
+    ghostUrdfJoints: Record<string, number> | null
+    ghostActive: boolean
+    previewTrajectory: TrajectoryDetail | null
+    lightboxConfig?: LightboxConfig
+  }>(),
+  {
+    lightboxConfig: () => DEFAULT_LIGHTBOX_CONFIG,
+  },
+)
 
 const emit = defineEmits<{
   (e: 'close-preview'): void
@@ -55,11 +72,21 @@ const cameraRef = shallowRef<THREE.PerspectiveCamera | null>(null)
 const controlsRef = shallowRef<OrbitControls | null>(null)
 const realRobotRef = shallowRef<URDFRobot | null>(null)
 const ghostRobotRef = shallowRef<URDFRobot | null>(null)
-const lightboxGroupRef = shallowRef<THREE.Group | null>(null)
+const lightboxBuiltRef = shallowRef<BuiltLightboxScene | null>(null)
+const realClearanceLineRef = shallowRef<THREE.Line | null>(null)
+const realClearanceStartDotRef = shallowRef<THREE.Mesh | null>(null)
+const realClearanceEndDotRef = shallowRef<THREE.Mesh | null>(null)
+const previewClearanceLineRef = shallowRef<THREE.Line | null>(null)
 const trailLineRef = shallowRef<THREE.Line | null>(null)
 const plannedLineRef = shallowRef<THREE.Line | null>(null)
 const tcpMarkerRef = shallowRef<THREE.Group | null>(null)
 const ghostTcpMarkerRef = shallowRef<THREE.Mesh | null>(null)
+
+const realLinkSamples: RobotLinkSample[] = []
+const ghostLinkSamples: RobotLinkSample[] = []
+const realClearance = ref<ClearanceResult | null>(null)
+const previewClearance = ref<ClearanceResult | null>(null)
+let lastClearanceUiAt = 0
 
 const JOINT_KEYS = [
   'joint1',
@@ -165,8 +192,24 @@ watch(
 )
 
 watch(showLightbox, (visible) => {
-  if (lightboxGroupRef.value) lightboxGroupRef.value.visible = visible
+  if (lightboxBuiltRef.value) lightboxBuiltRef.value.root.visible = visible
+  if (!visible) {
+    if (realClearanceLineRef.value) realClearanceLineRef.value.visible = false
+    if (realClearanceStartDotRef.value) realClearanceStartDotRef.value.visible = false
+    if (realClearanceEndDotRef.value) realClearanceEndDotRef.value.visible = false
+    if (previewClearanceLineRef.value) previewClearanceLineRef.value.visible = false
+  }
 })
+
+watch(
+  () => props.lightboxConfig,
+  (cfg) => {
+    rebuildLightboxInScene(cfg)
+  },
+  { deep: true },
+)
+
+const lightboxMetrics = computed(() => lightboxBuiltRef.value?.metrics ?? null)
 
 watch(showTrail, (visible) => {
   if (trailLineRef.value) trailLineRef.value.visible = visible
@@ -195,12 +238,34 @@ function setCameraPreset(preset: 'iso' | 'front' | 'side' | 'top' | 'lightbox') 
   const ctrl = controlsRef.value
   if (!cam || !ctrl) return
 
+  const built = lightboxBuiltRef.value
+  if (built) {
+    if (preset === 'lightbox') {
+      cam.position.copy(built.cameraPreset.pos)
+      ctrl.target.copy(built.cameraPreset.target)
+      ctrl.update()
+      return
+    }
+    if (preset === 'side') {
+      cam.position.copy(built.sideCameraPreset.pos)
+      ctrl.target.copy(built.sideCameraPreset.target)
+      ctrl.update()
+      return
+    }
+    if (preset === 'top') {
+      cam.position.copy(built.topCameraPreset.pos)
+      ctrl.target.copy(built.topCameraPreset.target)
+      ctrl.update()
+      return
+    }
+  }
+
   const presets: Record<string, { pos: [number, number, number]; target: [number, number, number] }> = {
-    iso: { pos: [0.46, 0.36, 0.44], target: [0.1, 0.14, 0.0] },
-    front: { pos: [0.62, 0.18, 0.0], target: [0.05, 0.15, 0.0] },
-    side: { pos: [0.12, 0.18, 0.58], target: [0.12, 0.14, 0.0] },
-    top: { pos: [0.12, 0.72, 0.01], target: [0.12, 0.08, 0.0] },
-    lightbox: { pos: [0.36, 0.28, 0.36], target: [0.22, 0.12, 0.0] },
+    iso: { pos: [0.48, 0.38, 0.48], target: [0.14, 0.14, 0.04] },
+    front: { pos: [0.66, 0.18, 0.04], target: [0.08, 0.15, 0.04] },
+    side: { pos: [0.16, 0.16, 0.62], target: [0.16, 0.14, 0.04] },
+    top: { pos: [0.16, 0.74, 0.04], target: [0.16, 0.04, 0.04] },
+    lightbox: { pos: [0.36, 0.28, 0.42], target: [0.24, 0.12, 0.06] },
   }
   const p = presets[preset]
   cam.position.set(...p.pos)
@@ -208,55 +273,16 @@ function setCameraPreset(preset: 'iso' | 'front' | 'side' | 'top' | 'lightbox') 
   ctrl.update()
 }
 
-function buildVirtualLightbox(): THREE.Group {
-  const group = new THREE.Group()
-  // Positioned in front of NexArm base (+X in Three.js)
-  const w = 0.24
-  const h = 0.22
-  const d = 0.26
-  const cx = 0.28
-  const cy = h / 2 + 0.002
-  const cz = 0.0
-
-  const boxGeo = new THREE.BoxGeometry(w, h, d)
-  const edges = new THREE.EdgesGeometry(boxGeo)
-  const wireMat = new THREE.LineBasicMaterial({
-    color: 0x38bdf8,
-    transparent: true,
-    opacity: 0.45,
-  })
-  const wire = new THREE.LineSegments(edges, wireMat)
-  wire.position.set(cx, cy, cz)
-  group.add(wire)
-
-  // Translucent inspection stage floor inside lightbox
-  const floorGeo = new THREE.PlaneGeometry(w * 0.92, d * 0.92)
-  const floorMat = new THREE.MeshBasicMaterial({
-    color: 0x0ea5e9,
-    transparent: true,
-    opacity: 0.07,
-    side: THREE.DoubleSide,
-  })
-  const floor = new THREE.Mesh(floorGeo, floorMat)
-  floor.rotation.x = -Math.PI / 2
-  floor.position.set(cx, 0.003, cz)
-  group.add(floor)
-
-  // Targetjade pickup ring
-  const ringGeo = new THREE.RingGeometry(0.022, 0.028, 32)
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: 0x34d399,
-    transparent: true,
-    opacity: 0.65,
-    side: THREE.DoubleSide,
-  })
-  const ring = new THREE.Mesh(ringGeo, ringMat)
-  ring.rotation.x = -Math.PI / 2
-  ring.position.set(cx, 0.004, cz)
-  group.add(ring)
-
-  group.visible = showLightbox.value
-  return group
+function rebuildLightboxInScene(cfg: LightboxConfig) {
+  const scene = sceneRef.value
+  if (!scene) return
+  if (lightboxBuiltRef.value) {
+    scene.remove(lightboxBuiltRef.value.root)
+  }
+  const built = buildLightboxScene(cfg)
+  built.root.visible = showLightbox.value
+  scene.add(built.root)
+  lightboxBuiltRef.value = built
 }
 
 function rebuildPlannedTrajectoryLine(traj: TrajectoryDetail | null) {
@@ -386,10 +412,33 @@ function initScene() {
   baseAxes.position.y = 0.002
   scene.add(baseAxes)
 
-  // Virtual Lightbox
-  const lightbox = buildVirtualLightbox()
-  scene.add(lightbox)
-  lightboxGroupRef.value = lightbox
+  // Real-time 3D minimum mesh-to-panel clearance connectors (separate Real vs Preview layers)
+  const realClrLine = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
+    new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.95 }),
+  )
+  realClrLine.frustumCulled = false
+  realClrLine.visible = false
+  scene.add(realClrLine)
+  realClearanceLineRef.value = realClrLine
+
+  const dotGeo = new THREE.SphereGeometry(0.0045, 12, 12)
+  const realDotStart = new THREE.Mesh(dotGeo, new THREE.MeshBasicMaterial({ color: 0x34d399 }))
+  const realDotEnd = new THREE.Mesh(dotGeo, new THREE.MeshBasicMaterial({ color: 0xf59e0b }))
+  realDotStart.visible = false
+  realDotEnd.visible = false
+  scene.add(realDotStart, realDotEnd)
+  realClearanceStartDotRef.value = realDotStart
+  realClearanceEndDotRef.value = realDotEnd
+
+  const previewClrLine = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
+    new THREE.LineDashedMaterial({ color: 0x38bdf8, dashSize: 0.007, gapSize: 0.005, transparent: true, opacity: 0.85 }),
+  )
+  previewClrLine.frustumCulled = false
+  previewClrLine.visible = false
+  scene.add(previewClrLine)
+  previewClearanceLineRef.value = previewClrLine
 
   // Real TCP marker triad
   const tcpMarker = new THREE.Group()
@@ -435,6 +484,9 @@ function initScene() {
   rendererRef.value = renderer
   controlsRef.value = controls
 
+  // Build open-front lightbox from current config (uncalibrated preview ratios or measured mm)
+  rebuildLightboxInScene(props.lightboxConfig)
+
   // Shared STL geometry cache so Real & Ghost robots download the 11 STL files ONLY ONCE
   const stlLoader = new STLLoader()
   const geometryCache = new Map<string, Promise<THREE.BufferGeometry>>()
@@ -470,12 +522,28 @@ function initScene() {
             const linkGuess = fileName.replace(/\.stl$/i, '')
             const mat = isGhost ? createGhostMaterial() : materialForLink(linkGuess)
             const mesh = new THREE.Mesh(geo, mat)
+            const samplePts = linkGuess !== 'base_link' ? sampleLinkVertices(mesh) : []
             if (!isGhost) {
               mesh.castShadow = true
               mesh.receiveShadow = true
               const list = realLinkMaterials.get(linkGuess) ?? []
               list.push(mat)
               realLinkMaterials.set(linkGuess, list)
+              if (samplePts.length > 0) {
+                realLinkSamples.push({
+                  linkName: linkGuess,
+                  label: LINK_LABELS[linkGuess] ?? linkGuess,
+                  mesh,
+                  localPoints: samplePts,
+                })
+              }
+            } else if (samplePts.length > 0) {
+              ghostLinkSamples.push({
+                linkName: linkGuess,
+                label: LINK_LABELS[linkGuess] ?? linkGuess,
+                mesh,
+                localPoints: samplePts,
+              })
             }
             onComplete(mesh)
           })
@@ -611,6 +679,47 @@ function initScene() {
       }
     }
 
+    // 3. Real-time 3D minimum mesh-to-panel clearance (Measured Actual vs Trajectory/Ghost Preview layered separately)
+    const builtLb = lightboxBuiltRef.value
+    if (showLightbox.value && builtLb) {
+      const rClr = realRobot ? computeRobotLightboxClearance(realLinkSamples, builtLb) : null
+      const rLine = realClearanceLineRef.value
+      const rDotA = realClearanceStartDotRef.value
+      const rDotB = realClearanceEndDotRef.value
+      if (rClr && rLine && rDotA && rDotB) {
+        rLine.geometry.setFromPoints([rClr.robotPointWorld, rClr.panelPointWorld])
+        const clrHex = rClr.colliding ? 0xef4444 : rClr.distanceMm < 20 ? 0xf59e0b : 0x34d399
+        ;(rLine.material as THREE.LineBasicMaterial).color.setHex(clrHex)
+        ;(rDotA.material as THREE.MeshBasicMaterial).color.setHex(clrHex)
+        rDotA.position.copy(rClr.robotPointWorld)
+        rDotB.position.copy(rClr.panelPointWorld)
+        rLine.visible = true
+        rDotA.visible = true
+        rDotB.visible = true
+      } else if (rLine && rDotA && rDotB) {
+        rLine.visible = false
+        rDotA.visible = false
+        rDotB.visible = false
+      }
+
+      const pClr = ghostRobot && ghostRobot.visible ? computeRobotLightboxClearance(ghostLinkSamples, builtLb) : null
+      const pLine = previewClearanceLineRef.value
+      if (pClr && pLine) {
+        pLine.geometry.setFromPoints([pClr.robotPointWorld, pClr.panelPointWorld])
+        pLine.computeLineDistances()
+        ;(pLine.material as THREE.LineDashedMaterial).color.setHex(pClr.colliding ? 0xf43f5e : 0x38bdf8)
+        pLine.visible = true
+      } else if (pLine) {
+        pLine.visible = false
+      }
+
+      if (now - lastClearanceUiAt >= 80) {
+        realClearance.value = rClr
+        previewClearance.value = pClr
+        lastClearanceUiAt = now
+      }
+    }
+
     controls.update()
     renderer.render(scene, camera)
   }
@@ -689,6 +798,86 @@ onBeforeUnmount(() => {
           <div><span class="text-slate-400">R</span> {{ telemetry.tcp.roll_deg.toFixed(1) }}°</div>
           <div><span class="text-slate-400">P</span> {{ telemetry.tcp.pitch_deg.toFixed(1) }}°</div>
           <div><span class="text-slate-400">Y</span> {{ telemetry.tcp.yaw_deg.toFixed(1) }}°</div>
+        </div>
+      </div>
+
+      <!-- Lightbox Boundary, Fixed Reference Distances & Real-Time Mesh-to-Panel Clearance -->
+      <div
+        v-if="showLightbox && lightboxMetrics"
+        class="hud-pill px-3 py-2 text-[11px] font-mono leading-relaxed text-slate-300 max-w-[330px] space-y-1"
+      >
+        <div class="flex items-center justify-between gap-2 text-[10px]">
+          <span class="uppercase tracking-wider text-slate-400">灯箱开口与实体净距</span>
+          <span
+            class="px-1.5 py-0.5 rounded border text-[10px] font-semibold"
+            :class="
+              lightboxMetrics.calibrated
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+            "
+          >
+            {{ lightboxMetrics.calibrated ? '已实测标定' : '未标定·示意' }}
+          </span>
+        </div>
+
+        <!-- Fixed Desktop Distances: strictly ratio-only when uncalibrated -->
+        <div v-if="!lightboxMetrics.calibrated" class="text-[10px] text-slate-300 space-y-0.5">
+          <div>
+            <span class="text-amber-300">O→P</span> 轴心至入口 ≈ {{ lightboxMetrics.gOverLRatio.toFixed(2) }}L
+            <span class="text-slate-500">({{ lightboxMetrics.gOverLRatioCi[0] }}–{{ lightboxMetrics.gOverLRatioCi[1] }}L)</span>
+          </div>
+          <div>
+            <span class="text-violet-300">P→M</span> 入口偏B ≈ {{ lightboxMetrics.pmRatio.toFixed(2) }}W
+            <span class="text-slate-500">(AP≈{{ lightboxMetrics.apRatio.toFixed(2) }}W)</span>
+          </div>
+          <div class="text-amber-300/90">仅预览示意，未确认 W/L 前不显示推测毫米，不用于避障放行</div>
+        </div>
+        <div v-else class="text-[10px] text-slate-300 space-y-0.5">
+          <div>
+            <span class="text-amber-300">O→P</span> {{ lightboxMetrics.gMm.toFixed(1) }}mm ·
+            <span class="text-violet-300">P→M</span> {{ lightboxMetrics.pmMm.toFixed(1) }}mm→B
+          </div>
+          <div>
+            底座外沿→门槛 {{ lightboxMetrics.baseEdgeToThresholdMm.toFixed(1) }}mm ·
+            净开口 {{ lightboxMetrics.openingWidthMm.toFixed(0) }}×{{ lightboxMetrics.openingHeightMm.toFixed(0) }}mm
+          </div>
+        </div>
+
+        <!-- Real Measured Layer Clearance (Robot Mesh -> Solid Panels, hollow entrance excluded) -->
+        <div
+          v-if="realClearance"
+          class="pt-1 border-t border-slate-700/70 text-[10px]"
+          :class="realClearance.colliding ? 'text-rose-300 font-semibold' : 'text-emerald-300'"
+        >
+          <span>实测最近: {{ realClearance.linkLabel }} ↔ {{ realClearance.panelLabel }}</span>
+          <span v-if="realClearance.colliding" class="ml-1.5 text-rose-400">
+            {{ lightboxMetrics.calibrated ? '⚠ 实体干涉!' : '⚠ 示意干涉(未标定)' }}
+          </span>
+          <span v-else-if="lightboxMetrics.calibrated" class="ml-1.5 font-semibold">
+            {{ realClearance.distanceMm.toFixed(1) }} mm
+          </span>
+          <span v-else class="ml-1.5 text-slate-400">(未标定)</span>
+        </div>
+
+        <!-- Preview / Ghost Layer Clearance (strictly separated from Real Measured) -->
+        <div
+          v-if="previewClearance"
+          class="text-[10px]"
+          :class="previewClearance.colliding ? 'text-rose-300' : 'text-sky-300'"
+        >
+          <span>预演/目标: {{ previewClearance.linkLabel }} ↔ {{ previewClearance.panelLabel }}</span>
+          <span v-if="previewClearance.colliding" class="ml-1.5 text-rose-400">
+            {{ lightboxMetrics.calibrated ? '⚠ 预演干涉' : '⚠ 示意干涉' }}
+          </span>
+          <span v-else-if="lightboxMetrics.calibrated" class="ml-1.5">
+            {{ previewClearance.distanceMm.toFixed(1) }} mm
+          </span>
+          <span v-else class="ml-1.5 text-slate-400">(未标定)</span>
+        </div>
+
+        <!-- Unmodeled cables / accessories warning -->
+        <div class="text-[10px] text-slate-400 pt-0.5 border-t border-slate-800/80">
+          ⚠ 线缆、右侧外壳与前方收纳盒未建模，请现场核实净空
         </div>
       </div>
     </div>

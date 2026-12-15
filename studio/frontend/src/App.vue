@@ -17,9 +17,11 @@ import { studioApi, useLogSocket, useTelemetrySocket } from './services/studioAp
 import {
   cloneCalibration,
   DEFAULT_CALIBRATION,
+  DEFAULT_LIGHTBOX_CONFIG,
   ticksToUrdfJoints,
   type HardwareYamlConfig,
   type JobStatus,
+  type LightboxConfig,
   type LogEntry,
   type TelemetrySnapshot,
   type TrajectoryDetail,
@@ -63,6 +65,11 @@ const telemetry = ref<TelemetrySnapshot>({
 })
 
 const calibration = ref<UrdfCalibration>(cloneCalibration(DEFAULT_CALIBRATION))
+const lightboxConfig = ref<LightboxConfig>({
+  ...DEFAULT_LIGHTBOX_CONFIG,
+  ap_ratio_ci: [...DEFAULT_LIGHTBOX_CONFIG.ap_ratio_ci],
+  g_over_l_ratio_ci: [...DEFAULT_LIGHTBOX_CONFIG.g_over_l_ratio_ci],
+})
 const trajectories = ref<TrajectorySummary[]>([])
 const previewTrajectory = ref<TrajectoryDetail | null>(null)
 const yamlConfig = ref<HardwareYamlConfig>({
@@ -135,6 +142,14 @@ async function refreshInitialState() {
     jobStatus.value = h.job
     yamlConfig.value = h.yaml
     calibration.value = h.calibration
+    if (h.lightbox) {
+      lightboxConfig.value = {
+        ...DEFAULT_LIGHTBOX_CONFIG,
+        ...h.lightbox,
+        ap_ratio_ci: [...(h.lightbox.ap_ratio_ci ?? DEFAULT_LIGHTBOX_CONFIG.ap_ratio_ci)],
+        g_over_l_ratio_ci: [...(h.lightbox.g_over_l_ratio_ci ?? DEFAULT_LIGHTBOX_CONFIG.g_over_l_ratio_ci)],
+      }
+    }
     datasets.value = h.datasets
     policies.value = h.policies
     if (h.sorting_config?.joint_limits?.[1]?.[1]) {
@@ -272,6 +287,12 @@ async function handleSaveCalibration(cal: UrdfCalibration) {
   }, '已保存 URDF 零位校准参数')
 }
 
+async function handleSaveLightbox(cfg: LightboxConfig) {
+  await runAction(async () => {
+    lightboxConfig.value = await studioApi.saveLightboxConfig(cfg)
+  }, cfg.calibrated ? '已保存实测灯箱边界标定' : '已更新灯箱示意配置（未标定模式）')
+}
+
 onMounted(refreshInitialState)
 </script>
 
@@ -384,6 +405,7 @@ onMounted(refreshInitialState)
         :datasets="datasets"
         :policies="policies"
         :job-status="jobStatus"
+        :lightbox-config="lightboxConfig"
         :busy="busy"
         @refresh-trajectories="refreshTrajectories"
         @preview-trajectory="handlePreviewTrajectory"
@@ -405,6 +427,7 @@ onMounted(refreshInitialState)
         @disconnect="() => runAction(() => studioApi.disconnect(), '已断开并释放串口')"
         @probe-ports="handleProbePorts"
         @save-hardware="(p) => runAction(async () => { await studioApi.saveHardwareConfig(p); await refreshInitialState() }, '已保存硬件配置与软限位')"
+        @save-lightbox="handleSaveLightbox"
         @start-job="(p) => runAction(() => studioApi.startJob(p.kind, p.params), `已启动任务 ${p.kind}`)"
         @stop-job="() => runAction(() => studioApi.stopJob(), '已发送停止信号')"
       />
@@ -417,6 +440,7 @@ onMounted(refreshInitialState)
             :ghost-urdf-joints="ghostUrdfJoints"
             :ghost-active="ghostDirty && ghostMode === 'preview'"
             :preview-trajectory="previewTrajectory"
+            :lightbox-config="lightboxConfig"
             @close-preview="previewTrajectory = null"
             @execute-preview="handleExecutePreview"
           />
