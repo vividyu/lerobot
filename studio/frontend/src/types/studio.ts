@@ -108,6 +108,58 @@ export interface HardwareYamlConfig {
   fps: number
 }
 
+export interface LightboxConfig {
+  calibrated: boolean
+  ap_ratio: number
+  ap_ratio_ci: [number, number]
+  g_over_l_ratio: number
+  g_over_l_ratio_ci: [number, number]
+  origin_x_mm: number
+  origin_y_mm: number
+  width_mm: number
+  depth_mm: number
+  height_mm: number
+  floor_z_mm: number
+  g_mm: number
+  ap_mm: number
+  yaw_deg: number
+  wall_thickness_mm: number
+  floor_thickness_mm: number
+  threshold_height_mm: number
+  threshold_depth_mm: number
+  frame_left_width_mm: number
+  frame_right_width_mm: number
+  curtain_drop_mm: number
+  base_plate_half_x_mm: number
+  base_plate_half_y_mm: number
+}
+
+export const DEFAULT_LIGHTBOX_CONFIG: LightboxConfig = {
+  calibrated: false,
+  ap_ratio: 0.264,
+  ap_ratio_ci: [0.22, 0.31],
+  g_over_l_ratio: 0.632,
+  g_over_l_ratio_ci: [0.59, 0.68],
+  origin_x_mm: 0.424,
+  origin_y_mm: 0.0,
+  width_mm: 300.0,
+  depth_mm: 260.0,
+  height_mm: 260.0,
+  floor_z_mm: 4.0,
+  g_mm: 164.3,
+  ap_mm: 79.2,
+  yaw_deg: 0.0,
+  wall_thickness_mm: 12.0,
+  floor_thickness_mm: 8.0,
+  threshold_height_mm: 16.0,
+  threshold_depth_mm: 18.0,
+  frame_left_width_mm: 22.0,
+  frame_right_width_mm: 22.0,
+  curtain_drop_mm: 64.0,
+  base_plate_half_x_mm: 55.0,
+  base_plate_half_y_mm: 55.0,
+}
+
 export interface HealthPayload {
   status: string
   python: string
@@ -124,6 +176,7 @@ export interface HealthPayload {
   datasets: { repo_id: string; root: string }[]
   policies: { label: string; path: string }[]
   calibration: UrdfCalibration
+  lightbox?: LightboxConfig
 }
 
 export interface TrajectorySummary {
