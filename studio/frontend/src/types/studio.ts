@@ -24,6 +24,21 @@ export interface JobStatus {
   pid: number | null
 }
 
+export interface SelfTestReport {
+  ok: boolean
+  aborted: boolean
+  port: string
+  start_pose: number[]
+  passed_axes: number[]
+  passed_axis_labels: string[]
+  untested_axes: Record<string, string>
+  failed_stage: string
+  failed_axes: number[]
+  failed_axis_labels: string[]
+  reason: string
+  stages: Record<string, unknown>[]
+}
+
 export interface TelemetrySnapshot {
   ts: number
   state: RobotState
@@ -37,9 +52,11 @@ export interface TelemetrySnapshot {
   poll_hz: number
   latency_ms: number
   follower_ticks: number[]
+  commanded_ticks?: number[] | null
   leader_ticks: number[] | null
   leader_mapped: number[] | null
   urdf_joints: Record<string, number>
+  commanded_urdf_joints?: Record<string, number> | null
   tcp: TcpPose
   limit_status: LimitStatus[]
   joint_limits: [number, number][]
@@ -50,6 +67,7 @@ export interface TelemetrySnapshot {
   telemetry_stale?: boolean
   consecutive_errors?: number
   error: string
+  last_test_report?: SelfTestReport | null
   job?: JobStatus
 }
 

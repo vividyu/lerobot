@@ -514,13 +514,14 @@ def create_app(
                     "ok" if role in ("leader", "follower") else "info",
                 )
 
-            ambiguous = len(detected_followers) > 1 or len(detected_leaders) > 1
+            has_ambiguous_port = any(r.get("role") == "ambiguous" for r in rows)
+            ambiguous = len(detected_followers) > 1 or len(detected_leaders) > 1 or has_ambiguous_port
             detected_follower = detected_followers[0] if len(detected_followers) == 1 else None
             detected_leader = detected_leaders[0] if len(detected_leaders) == 1 else None
             same_port = bool(detected_follower and detected_leader and detected_follower.upper() == detected_leader.upper())
 
             if ambiguous or same_port:
-                log_hub.emit("⚠️ 探测结果存在歧义或同端口冲突，未自动覆盖 YAML，请人工核对端口。", "warn")
+                log_hub.emit("⚠️ 探测结果存在歧义或未确认端口，未自动覆盖 YAML，请人工核对端口。", "warn")
             elif detected_follower or detected_leader:
                 bus.update_ports(follower_port=detected_follower, leader_port=detected_leader)
                 updated = launcher_core.sync_hardware_to_all_yamls(

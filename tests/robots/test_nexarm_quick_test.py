@@ -631,6 +631,321 @@ class TestTrajectoryRecordAndReplay:
         assert quick_test.load_sorting_config(cfg_path).get("sync_mode") == "pc"
 
 
+class _SimFollowerBus:
+    """Offline mock bus with independent initial/commanded/actual feedback states."""
+
+    def __init__(
+        self,
+        initial_pose: list[int],
+        *,
+        frozen_axes: set[int] | None = None,
+        lag_reads: int = 0,
+        timeout_on_read_after_writes: int | None = None,
+        return_bias: dict[int, int] | None = None,
+    ):
+        self.connected = False
+        self.torque_calls: list[bool] = []
+        self.writes: list[list[int]] = []
+        self.start_pose = list(initial_pose)
+        self.actual_pose = list(initial_pose)
+        self.pending_pose = list(initial_pose)
+        self.frozen_axes = set(frozen_axes or ())
+        self.lag_reads = int(lag_reads)
+        self._reads_since_write = 0
+        self.timeout_on_read_after_writes = timeout_on_read_after_writes
+        self.return_bias = dict(return_bias or {})
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def disconnect(self) -> None:
+        self.connected = False
+
+    def enter_lerobot_mode(self) -> None:
+        pass
+
+    def set_torque(self, enable: bool) -> None:
+        self.torque_calls.append(bool(enable))
+
+    def write_positions(self, positions: list[int]) -> None:
+        cmd = [int(v) for v in positions]
+        self.writes.append(cmd)
+        self._reads_since_write = 0
+        next_pose = list(self.actual_pose)
+        for i in range(6):
+            if i not in self.frozen_axes:
+                next_pose[i] = cmd[i]
+        # Apply optional bias when returning back to start pose (final stage)
+        if self.return_bias and len(self.writes) > 200 and max(abs(cmd[i] - self.start_pose[i]) for i in range(6)) <= 5:
+            for ax, delta in self.return_bias.items():
+                next_pose[ax] = max(0, min(4095, next_pose[ax] + delta))
+        self.pending_pose = next_pose
+        if self.lag_reads == 0:
+            self.actual_pose = list(next_pose)
+
+    def read_positions(self, retries: int = 3) -> list[int]:
+        if self.timeout_on_read_after_writes is not None and len(self.writes) >= self.timeout_on_read_after_writes:
+            raise TimeoutError("Simulated readback timeout")
+        self._reads_since_write += 1
+        if self.lag_reads > 0 and self._reads_since_write >= self.lag_reads:
+            self.actual_pose = list(self.pending_pose)
+        return list(self.actual_pose)
+
+
+BASELINE_COM3 = [980, 3140, 1006, 2011, 2116, 2570]
+
+
+class TestFollowerClosedLoopVerification:
+    """Offline regression suite covering all 9 scenarios from NexArm从臂测试专项复核.md."""
+
+    def test_a_all_active_axes_follow_passes_and_marks_j4_untested(self):
+        bus = _SimFollowerBus(BASELINE_COM3)
+        reports: list[dict] = []
+        orig_run = quick_test.run_follower_gentle_test
+
+        def _spy(**kwargs):
+            rep = orig_run(**kwargs)
+            reports.append(rep)
+            return rep
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 0
+        assert len(reports) == 1
+        rep = reports[0]
+        assert rep["ok"] is True
+        assert rep["passed_axes"] == [0, 1, 2, 4, 5]
+        # J4 has no motion in self-test and must NEVER be reported as passed
+        assert 3 not in rep["passed_axes"]
+        assert 3 in rep["untested_axes"]
+
+    def test_b_only_j2_stuck_fails_stage1_and_aborts_before_wrist_or_pan(self):
+        bus = _SimFollowerBus(BASELINE_COM3, frozen_axes={1})
+        reports: list[dict] = []
+        orig_run = quick_test.run_follower_gentle_test
+
+        def _spy(**kwargs):
+            rep = orig_run(**kwargs)
+            reports.append(rep)
+            return rep
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 1
+        rep = reports[0]
+        assert rep["ok"] is False
+        assert rep["failed_stage"] == "1/5 预抬臂离桌"
+        assert rep["failed_axes"] == [1]
+        assert "J2" in rep["reason"]
+        # Must abort immediately after Stage 1: never send wrist roll (J5) or base pan (J1) motion
+        assert all(wp[4] == BASELINE_COM3[4] for wp in bus.writes)
+        assert all(wp[0] == BASELINE_COM3[0] for wp in bus.writes)
+
+    def test_c_all_axes_frozen_fails_stage1_no_false_pass(self):
+        bus = _SimFollowerBus(BASELINE_COM3, frozen_axes={0, 1, 2, 3, 4, 5})
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 1
+        # Must stop at Stage 1 and never proceed to wrist/pan
+        assert all(wp[4] == BASELINE_COM3[4] for wp in bus.writes)
+
+    def test_d_readback_timeout_fails_cleanly(self):
+        bus = _SimFollowerBus(BASELINE_COM3, timeout_on_read_after_writes=5)
+        reports: list[dict] = []
+        orig_run = quick_test.run_follower_gentle_test
+
+        def _spy(**kwargs):
+            rep = orig_run(**kwargs)
+            reports.append(rep)
+            return rep
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 1
+        assert reports[0]["ok"] is False
+        assert reports[0]["failed_stage"] == "1/5 预抬臂离桌"
+        assert "超时" in reports[0]["reason"]
+
+    def test_e_delayed_feedback_passes_when_settles_and_fails_when_never_reaches(self):
+        # e1: settles within timeout (2 reads lag) -> PASS
+        bus_ok = _SimFollowerBus(BASELINE_COM3, lag_reads=2)
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_ok),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc_ok = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+        assert rc_ok == 0
+
+        # e2: lags far beyond settle window -> FAIL in Stage 1
+        bus_slow = _SimFollowerBus(BASELINE_COM3, lag_reads=10_000)
+        t_clock = {"t": 0.0}
+
+        def _advancing_perf() -> float:
+            t_clock["t"] += 0.2
+            return t_clock["t"]
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_slow),
+            patch.object(quick_test.time, "sleep"),
+            patch.object(quick_test.time, "perf_counter", side_effect=_advancing_perf),
+        ):
+            rc_slow = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+        assert rc_slow == 1
+
+    def test_f_final_return_error_exceeds_tolerance_fails(self):
+        bus = _SimFollowerBus(BASELINE_COM3, return_bias={0: 150})
+        reports: list[dict] = []
+        orig_run = quick_test.run_follower_gentle_test
+
+        def _spy(**kwargs):
+            rep = orig_run(**kwargs)
+            reports.append(rep)
+            return rep
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 1
+        rep = reports[0]
+        assert rep["ok"] is False
+        assert rep["failed_stage"] == "5/5 回归起点"
+        assert rep["failed_axes"] == [0]
+
+    def test_g_j3_skipped_when_start_above_1600_reported_as_untested(self):
+        high_j3_start = [980, 3140, 1750, 2011, 2116, 2570]
+        bus = _SimFollowerBus(high_j3_start)
+        reports: list[dict] = []
+        orig_run = quick_test.run_follower_gentle_test
+
+        def _spy(**kwargs):
+            rep = orig_run(**kwargs)
+            reports.append(rep)
+            return rep
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
+            patch.object(quick_test, "run_follower_gentle_test", side_effect=_spy),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+
+        assert rc == 0
+        rep = reports[0]
+        assert rep["ok"] is True
+        assert rep["passed_axes"] == [0, 1, 4, 5]
+        assert 2 not in rep["passed_axes"]
+        assert 2 in rep["untested_axes"]
+        assert 3 in rep["untested_axes"]
+
+    def test_i_high_latency_follower_stays_ambiguous_not_leader(self):
+        """Scenario (i): reply68=None with avg_ms=25ms must stay 'ambiguous', never 'leader'."""
+        import io
+        import sys
+        import types
+        from contextlib import redirect_stdout
+
+        launcher_path = Path(__file__).resolve().parents[2] / "nexarm.py"
+        spec_l = importlib.util.spec_from_file_location("nexarm_launcher_probe_test", launcher_path)
+        assert spec_l is not None and spec_l.loader is not None
+        nexarm_mod = importlib.util.module_from_spec(spec_l)
+        sys.modules["nexarm_launcher_probe_test"] = nexarm_mod
+        spec_l.loader.exec_module(nexarm_mod)
+
+        captured_code: list[str] = []
+
+        def _fake_subproc_run(cmd, **kwargs):
+            captured_code.append(cmd[2])
+            # Execute the exact probe script in-process with a mocked high-latency Follower on COM3
+            fake_comport = types.SimpleNamespace(device="COM3", description="USB-SERIAL CH340", hwid="USB VID:PID=1A86:7523")
+
+            class _SlowFollowerBus:
+                def __init__(self, port: str):
+                    self.port = port
+
+                def connect(self) -> None:
+                    pass
+
+                def disconnect(self) -> None:
+                    pass
+
+                def read_positions(self, retries: int = 1) -> list[int]:
+                    return list(BASELINE_COM3)
+
+                def _send(self, frame: bytes, expect_reply: bool = False, **kw):
+                    return None  # Follower in bridge mode does not reply to CMD 68=1
+
+            # Mock perf_counter to yield 25.0 ms per read_positions timing measurement
+            ticks = iter([0.0, 0.025, 1.0, 1.025, 2.0, 2.025])
+            fake_time = types.SimpleNamespace(perf_counter=lambda: next(ticks, 3.0), sleep=lambda _s: None)
+            fake_serial_mod = types.ModuleType("serial")
+            fake_tools_mod = types.ModuleType("serial.tools")
+            fake_lp_mod = types.ModuleType("serial.tools.list_ports")
+            fake_lp_mod.comports = lambda: [fake_comport]  # type: ignore[attr-defined]
+            fake_tools_mod.list_ports = fake_lp_mod  # type: ignore[attr-defined]
+            fake_serial_mod.tools = fake_tools_mod  # type: ignore[attr-defined]
+
+            fake_nexarm_motor_mod = types.ModuleType("lerobot.motors.nexarm")
+            fake_nexarm_motor_mod.CMD_LEROBOT_MODE = 68  # type: ignore[attr-defined]
+            fake_nexarm_motor_mod.SYSTEM_ID = 0xFD  # type: ignore[attr-defined]
+            fake_nexarm_motor_mod.NexArmMotorsBus = _SlowFollowerBus  # type: ignore[attr-defined]
+            fake_nexarm_motor_mod.build_frame = lambda *_a, **_kw: b"\xff\xff"  # type: ignore[attr-defined]
+            fake_nexarm_motor_mod.map_leader_to_follower = lambda p: list(p)  # type: ignore[attr-defined]
+
+            buf = io.StringIO()
+            with (
+                patch.dict(
+                    sys.modules,
+                    {
+                        "serial": fake_serial_mod,
+                        "serial.tools": fake_tools_mod,
+                        "serial.tools.list_ports": fake_lp_mod,
+                        "lerobot.motors.nexarm": fake_nexarm_motor_mod,
+                    },
+                ),
+                patch("time.perf_counter", fake_time.perf_counter),
+                patch("time.sleep", fake_time.sleep),
+                redirect_stdout(buf),
+            ):
+                exec(compile(cmd[2], "<probe_code>", "exec"), {})
+
+            return types.SimpleNamespace(returncode=0, stdout=buf.getvalue(), stderr="")
+
+        probe_env = nexarm_mod.EnvProbeResult(python_exe=Path(sys.executable), env_name="nexarm", ok=True)
+        with patch.object(nexarm_mod.subprocess, "run", side_effect=_fake_subproc_run):
+            rows = nexarm_mod.auto_probe_nexarm_ports(probe_env)
+
+        assert len(captured_code) == 1
+        assert len(rows) == 1
+        assert rows[0]["port"] == "COM3"
+        assert rows[0]["avg_ms"] == 25.0
+        assert rows[0]["role"] == "ambiguous"
+        assert rows[0]["role"] != "leader"
+
+
+
 
 
 
