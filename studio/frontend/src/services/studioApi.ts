@@ -2,6 +2,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import type {
   HealthPayload,
   JobStatus,
+  LightboxConfig,
   LogEntry,
   PortProbeItem,
   TelemetrySnapshot,
@@ -129,6 +130,12 @@ export const studioApi = {
     requestJson<UrdfCalibration>('/api/urdf/calibration', {
       method: 'POST',
       body: JSON.stringify(cal),
+    }),
+  getLightboxConfig: () => requestJson<LightboxConfig>('/api/lightbox/config'),
+  saveLightboxConfig: (cfg: LightboxConfig) =>
+    requestJson<LightboxConfig>('/api/lightbox/config', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
     }),
 
   startJob: (kind: string, params: Record<string, unknown> = {}) =>

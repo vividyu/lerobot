@@ -667,6 +667,59 @@ def test_studio_jog_zero_displacement_fails_honestly_and_missing_profile_rejecte
             assert "no-store" in r_idx.headers.get("cache-control", "")
 
 
+def test_lightbox_config_defaults_and_calibration_persistence(tmp_path: Path):
+    """Lightbox config defaults to uncalibrated homography ratios and persists calibrated geometry cleanly."""
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    lb_path = tmp_path / "lightbox_config.json"
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        lightbox_path=lb_path,
+        bus_factory=lambda port, **kw: _FakeBus(port),
+    )
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
+
+    with TestClient(app) as client:
+        r0 = client.get("/api/lightbox/config")
+        assert r0.status_code == 200
+        d0 = r0.json()
+        assert d0["calibrated"] is False
+        assert abs(d0["ap_ratio"] - 0.264) < 1e-3
+        assert abs(d0["g_over_l_ratio"] - 0.632) < 1e-3
+        assert abs(d0["origin_x_mm"] - 0.424) < 1e-3
+
+        # Saving calibrated real dimensions updates ratios and persists to disk
+        payload = dict(d0)
+        payload["calibrated"] = True
+        payload["width_mm"] = 400.0
+        payload["depth_mm"] = 300.0
+        payload["g_mm"] = 189.0
+        payload["ap_mm"] = 104.0
+        payload["yaw_deg"] = 5.0
+        r1 = client.post("/api/lightbox/config", json=payload)
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["calibrated"] is True
+        assert abs(d1["ap_ratio"] - 0.26) < 1e-3
+        assert abs(d1["g_over_l_ratio"] - 0.63) < 1e-3
+        assert d1["yaw_deg"] == 5.0
+        assert lb_path.is_file()
+        assert client.get("/api/health").json()["lightbox"]["calibrated"] is True
+
+        # Attempting to mark default unmeasured preview numbers as calibrated MUST stay calibrated=False
+        fake_cal = dict(d0)
+        fake_cal["calibrated"] = True
+        fake_cal["width_mm"] = 300.0
+        fake_cal["depth_mm"] = 260.0
+        fake_cal["g_mm"] = 164.32
+        fake_cal["ap_mm"] = 79.2
+        r2 = client.post("/api/lightbox/config", json=fake_cal)
+        assert r2.status_code == 200
+        assert r2.json()["calibrated"] is False
+
+
 def test_studio_jog_plus15_and_plus14_and_playback_synchronized_slowdown(tmp_path: Path):
     """Studio jog +15->+14 passes, +14->+0 is unverified, and lagging playback slows synchronously."""
     from unittest.mock import patch

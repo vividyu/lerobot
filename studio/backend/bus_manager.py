@@ -40,6 +40,7 @@ EXAMPLES_DIR = FINSH_ROOT / "examples" / "nexarm"
 QUICK_TEST_PATH = EXAMPLES_DIR / "quick_test.py"
 URDF_DIR = STUDIO_ROOT / "assets" / "urdf"
 URDF_CALIBRATION_PATH = URDF_DIR / "urdf_calibration.json"
+LIGHTBOX_CONFIG_PATH = URDF_DIR / "lightbox_config.json"
 
 
 def _load_quick_test_module():
@@ -105,6 +106,131 @@ def save_urdf_calibration(cfg: dict[str, Any], path: Path = URDF_CALIBRATION_PAT
             clean[k] = max(0, min(4095, int(round(float(cfg[k])))))
     if "jaw_max_travel_m" in cfg:
         clean["jaw_max_travel_m"] = max(0.005, min(0.06, float(cfg["jaw_max_travel_m"])))
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return clean
+
+
+def default_lightbox_config() -> dict[str, Any]:
+    """Default open-front lightbox geometry matching camera1 homography ratios (uncalibrated preview)."""
+    return {
+        "calibrated": False,
+        "ap_ratio": 0.264,
+        "ap_ratio_ci": [0.22, 0.31],
+        "g_over_l_ratio": 0.632,
+        "g_over_l_ratio_ci": [0.59, 0.68],
+        "origin_x_mm": 0.424,
+        "origin_y_mm": 0.0,
+        "width_mm": 300.0,
+        "depth_mm": 260.0,
+        "height_mm": 260.0,
+        "floor_z_mm": 4.0,
+        "g_mm": 164.3,
+        "ap_mm": 79.2,
+        "yaw_deg": 0.0,
+        "wall_thickness_mm": 12.0,
+        "floor_thickness_mm": 8.0,
+        "threshold_height_mm": 16.0,
+        "threshold_depth_mm": 18.0,
+        "frame_left_width_mm": 22.0,
+        "frame_right_width_mm": 22.0,
+        "curtain_drop_mm": 64.0,
+        "base_plate_half_x_mm": 55.0,
+        "base_plate_half_y_mm": 55.0,
+    }
+
+
+def load_lightbox_config(path: Path = LIGHTBOX_CONFIG_PATH) -> dict[str, Any]:
+    cfg = default_lightbox_config()
+    if not path.is_file():
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if "calibrated" in raw:
+                cfg["calibrated"] = bool(raw["calibrated"])
+            for k in (
+                "ap_ratio",
+                "g_over_l_ratio",
+                "origin_x_mm",
+                "origin_y_mm",
+                "width_mm",
+                "depth_mm",
+                "height_mm",
+                "floor_z_mm",
+                "g_mm",
+                "ap_mm",
+                "yaw_deg",
+                "wall_thickness_mm",
+                "floor_thickness_mm",
+                "threshold_height_mm",
+                "threshold_depth_mm",
+                "frame_left_width_mm",
+                "frame_right_width_mm",
+                "curtain_drop_mm",
+                "base_plate_half_x_mm",
+                "base_plate_half_y_mm",
+            ):
+                if k in raw and isinstance(raw[k], (int, float)) and math.isfinite(float(raw[k])):
+                    cfg[k] = float(raw[k])
+            for k in ("ap_ratio_ci", "g_over_l_ratio_ci"):
+                if isinstance(raw.get(k), list) and len(raw[k]) == 2:
+                    cfg[k] = [float(raw[k][0]), float(raw[k][1])]
+    except Exception:
+        pass
+    return cfg
+
+
+def save_lightbox_config(cfg: dict[str, Any], path: Path = LIGHTBOX_CONFIG_PATH) -> dict[str, Any]:
+    clean = default_lightbox_config()
+    clean["calibrated"] = bool(cfg.get("calibrated", False))
+    bounds: dict[str, tuple[float, float]] = {
+        "ap_ratio": (0.05, 0.95),
+        "g_over_l_ratio": (0.05, 3.0),
+        "origin_x_mm": (-50.0, 50.0),
+        "origin_y_mm": (-50.0, 50.0),
+        "width_mm": (80.0, 1000.0),
+        "depth_mm": (80.0, 1000.0),
+        "height_mm": (80.0, 1000.0),
+        "floor_z_mm": (-50.0, 200.0),
+        "g_mm": (20.0, 800.0),
+        "ap_mm": (0.0, 1000.0),
+        "yaw_deg": (-180.0, 180.0),
+        "wall_thickness_mm": (2.0, 80.0),
+        "floor_thickness_mm": (2.0, 80.0),
+        "threshold_height_mm": (0.0, 120.0),
+        "threshold_depth_mm": (2.0, 100.0),
+        "frame_left_width_mm": (0.0, 150.0),
+        "frame_right_width_mm": (0.0, 150.0),
+        "curtain_drop_mm": (0.0, 250.0),
+        "base_plate_half_x_mm": (20.0, 150.0),
+        "base_plate_half_y_mm": (20.0, 150.0),
+    }
+    for k, (lo, hi) in bounds.items():
+        if k in cfg and isinstance(cfg[k], (int, float)) and math.isfinite(float(cfg[k])):
+            clean[k] = round(max(lo, min(hi, float(cfg[k]))), 3)
+    # Keep ap_mm strictly within [0, width_mm] and synchronize ratios when calibrated
+    clean["ap_mm"] = round(max(0.0, min(clean["width_mm"], clean["ap_mm"])), 3)
+    # 防误标定保护：若勾选 calibrated=True 但宽/深/OP/AP 仍与未标定默认示意值完全一致，强制降级为未标定示意态
+    is_unmodified_preview = (
+        abs(clean["width_mm"] - 300.0) < 0.05
+        and abs(clean["depth_mm"] - 260.0) < 0.05
+        and abs(clean["g_mm"] - 164.32) < 0.15
+        and abs(clean["ap_mm"] - 79.2) < 0.15
+    )
+    if clean["calibrated"] and is_unmodified_preview:
+        clean["calibrated"] = False
+
+    if clean["calibrated"]:
+        clean["ap_ratio"] = round(clean["ap_mm"] / max(1.0, clean["width_mm"]), 3)
+        clean["g_over_l_ratio"] = round(clean["g_mm"] / max(1.0, clean["depth_mm"]), 3)
+    else:
+        # Uncalibrated preview: derive preview g_mm / ap_mm directly from homography ratios
+        clean["ap_mm"] = round(clean["ap_ratio"] * clean["width_mm"], 2)
+        clean["g_mm"] = round(clean["g_over_l_ratio"] * clean["depth_mm"], 2)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -303,12 +429,14 @@ class NexArmBusManager:
         config_path: Path = qt.DEFAULT_SORTING_CONFIG,
         traj_dir: Path = qt.DEFAULT_TRAJ_DIR,
         cal_path: Path = URDF_CALIBRATION_PATH,
+        lightbox_path: Path = LIGHTBOX_CONFIG_PATH,
         bus_factory: Callable[..., Any] = NexArmMotorsBus,
         log_callback: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config_path = config_path
         self.traj_dir = traj_dir
         self.cal_path = cal_path
+        self.lightbox_path = lightbox_path
         self._bus_factory = bus_factory
         self._log_cb = log_callback
 
@@ -329,6 +457,7 @@ class NexArmBusManager:
         ports = qt.resolve_ports_from_yaml()
         cfg = qt.load_sorting_config(self.config_path)
         self._calibration = load_urdf_calibration(self.cal_path)
+        self._lightbox_config = load_lightbox_config(self.lightbox_path)
 
         self._baudrate: int = int(ports["baudrate"])
         self._snapshot = TelemetrySnapshot(
@@ -368,6 +497,18 @@ class NexArmBusManager:
             if self._snapshot.commanded_ticks is not None:
                 self._refresh_commanded_unlocked(self._snapshot.commanded_ticks)
         self._emit_log("已保存 URDF 数字孪生零位校准参数。", "ok")
+        return saved
+
+    def get_lightbox_config(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._lightbox_config)
+
+    def update_lightbox_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        saved = save_lightbox_config(cfg, self.lightbox_path)
+        with self._lock:
+            self._lightbox_config = saved
+        state_lbl = "已实测标定" if saved["calibrated"] else "未标定示意模式"
+        self._emit_log(f"已更新 3D 灯箱边界配置（{state_lbl}）。", "ok")
         return saved
 
     def _refresh_commanded_unlocked(self, ticks: list[int | float] | None) -> None:
