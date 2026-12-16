@@ -26,6 +26,8 @@ import {
   computeTcpThreeMeters,
   DEFAULT_LIGHTBOX_CONFIG,
   type LightboxConfig,
+  type PhotoPlan,
+  type PhotoZone,
   type TelemetrySnapshot,
   type TrajectoryDetail,
 } from '../types/studio'
@@ -41,6 +43,10 @@ import {
 
 const props = withDefaults(
   defineProps<{
+    armVisible: boolean
+    photo: boolean
+    plan?: PhotoPlan
+    zone?: PhotoZone
     telemetry: TelemetrySnapshot
     source: string
     reference: Record<string, number>
@@ -61,6 +67,7 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
+  (e: 'reviewed'): void
   (e: 'toggle-present'): void
   (e: 'show-panel'): void
   (e: 'fps', value: number): void
@@ -193,7 +200,7 @@ watch(
 )
 
 watch(
-  [() => props.telemetry.limit_status, () => props.selected, () => props.fresh, loading],
+  [() => props.telemetry.limit_status, () => props.selected, () => props.fresh, loading, () => props.plan?.collision],
   ([statuses, selected, fresh]) => {
     for (const [name, materials] of realLinkMaterials) {
       const idx =
@@ -202,7 +209,7 @@ watch(
           : ['link1', 'link2', 'link3', 'link4', 'link5'].indexOf(name)
       const status = fresh ? statuses[idx] : 'ok'
       const color =
-        status === 'limit'
+        status === 'limit' || props.plan?.collision?.includes(name)
           ? 0xef3333
           : status === 'warn'
             ? 0xf5a524
@@ -245,6 +252,21 @@ watch(
   { deep: true },
 )
 
+let previousLamp = false
+watch(
+  () => props.photo,
+  (active) => {
+    if (active) previousLamp = showLightbox.value
+    showLightbox.value = active || previousLamp
+    inspection.value = false
+    autoFit = true
+  },
+)
+watch([() => props.photo, () => props.zone, () => props.plan?.plan_id, () => props.plan?.collision], () => {
+  rebuildLightboxInScene(props.lightboxConfig)
+  if (autoFit) fitRobot()
+})
+
 const lightboxMetrics = computed(() => lightboxBuiltRef.value?.metrics ?? null)
 
 watch(showTrail, (visible) => {
@@ -258,9 +280,22 @@ watch(
     previewReverse.value = false
     previewPlaying.value = true
     previewAccum = 0
-    rebuildPlannedTrajectoryLine(traj)
+    rebuildPlannedTrajectoryLine(traj ?? (props.plan?.state === 'executing' ? (props.plan.trajectory ?? null) : null))
   },
 )
+
+watch(
+  () => props.plan?.state,
+  (state) => {
+    if (state === 'executing') rebuildPlannedTrajectoryLine(props.plan?.trajectory ?? null)
+    else if (!props.previewTrajectory) rebuildPlannedTrajectoryLine(null)
+  },
+)
+
+function togglePhoto() {
+  if (previewFrameIdx.value === (props.previewTrajectory?.sampled_urdf.length ?? 0) - 1) previewFrameIdx.value = 0
+  previewPlaying.value = !previewPlaying.value
+}
 
 function openInspection() {
   inspection.value = true
@@ -281,8 +316,12 @@ function fitRobot() {
   if (!cam || !ctrl || !robot || loading.value) return
   const box = new THREE.Box3().setFromObject(robot)
   if (ghostRobotRef.value?.visible) box.expandByObject(ghostRobotRef.value)
+  if (props.photo && lightboxBuiltRef.value) box.expandByObject(lightboxBuiltRef.value.cavityFrame)
   if (box.isEmpty()) return
-  const direction = cam.position.clone().sub(ctrl.target).normalize()
+  const direction =
+    props.photo && view.value === 'iso'
+      ? new THREE.Vector3(-0.45, 0.4, 1).normalize()
+      : cam.position.clone().sub(ctrl.target).normalize()
   const center = box.getCenter(new THREE.Vector3())
   const radius = box.getSize(new THREE.Vector3()).length() / 2
   const halfFov = THREE.MathUtils.degToRad(cam.fov / 2)
@@ -326,9 +365,58 @@ function rebuildLightboxInScene(cfg: LightboxConfig) {
   const scene = sceneRef.value
   if (!scene) return
   if (lightboxBuiltRef.value) {
-    scene.remove(lightboxBuiltRef.value.root)
+    const old = lightboxBuiltRef.value.root
+    scene.remove(old)
+    old.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Sprite) {
+        obj.geometry.dispose()
+        for (const mat of [obj.material].flat()) {
+          mat.map?.dispose()
+          mat.dispose()
+        }
+      }
+    })
   }
   const built = buildLightboxScene(cfg)
+  if (props.photo) {
+    for (const child of built.root.children) child.visible = child === built.cavityFrame
+    const zone = props.zone
+    if (zone) {
+      const stone = new THREE.Mesh(
+        new THREE.BoxGeometry(zone.depth / 1000, zone.height / 1000, zone.width / 1000),
+        new THREE.MeshBasicMaterial({
+          color: props.plan?.collision?.includes('stone') ? 0xff3848 : 0xff921d,
+          transparent: true,
+          opacity: 0.44,
+        }),
+      )
+      stone.position.set(
+        (zone.depth_start + zone.depth / 2) / 1000,
+        zone.height / 2000,
+        (zone.left + zone.width / 2) / 1000,
+      )
+      built.cavityFrame.add(stone)
+    }
+    for (const panel of built.solidPanels) {
+      if (!props.plan?.collision?.includes(panel.id)) continue
+      const block = new THREE.Mesh(
+        new THREE.BoxGeometry(...panel.max.clone().sub(panel.min).toArray()),
+        new THREE.MeshBasicMaterial({ color: 0xff3848, transparent: true, opacity: 0.72 }),
+      )
+      block.position.copy(panel.min).lerp(panel.max, 0.5)
+      built.cavityFrame.add(block)
+    }
+    if (props.plan?.target) {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(0.014, 0.002, 10, 36),
+        new THREE.MeshBasicMaterial({ color: props.plan.collision ? 0xff3848 : 0x37f899, depthTest: false }),
+      )
+      ring.renderOrder = 9
+      ring.material.transparent = true
+      ring.position.set(...computeTcpThreeMeters(props.plan.target))
+      built.root.add(ring)
+    }
+  }
   built.root.visible = showLightbox.value
   scene.add(built.root)
   lightboxBuiltRef.value = built
@@ -541,7 +629,7 @@ function initScene() {
   // Planned trajectory curve (glowing sky cyan)
   const plannedLine = new THREE.Line(
     new THREE.BufferGeometry(),
-    new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.92 }),
+    new THREE.LineBasicMaterial({ color: 0x39ebea, transparent: true, opacity: 0.96, depthTest: false }),
   )
   plannedLine.frustumCulled = false
   plannedLine.visible = false
@@ -716,7 +804,11 @@ function initScene() {
       let ghostJoints: Record<string, number> | null = null
       const traj = props.previewTrajectory
       if (traj && traj.sampled_urdf.length > 0) {
-        if (previewPlaying.value && traj.sampled_urdf.length > 1) {
+        if (
+          previewPlaying.value &&
+          (!props.photo || (props.armVisible && !document.hidden)) &&
+          traj.sampled_urdf.length > 1
+        ) {
           const stepHz = traj.sampled_urdf.length / Math.max(0.1, traj.duration_s)
           previewAccum += dt * stepHz
           if (previewAccum >= 1) {
@@ -726,7 +818,11 @@ function initScene() {
             if (previewReverse.value) {
               previewFrameIdx.value = (previewFrameIdx.value - (steps % n) + n) % n
             } else {
-              previewFrameIdx.value = (previewFrameIdx.value + steps) % n
+              if (props.photo && previewFrameIdx.value + steps >= n - 1) {
+                previewFrameIdx.value = n - 1
+                previewPlaying.value = false
+                emit('reviewed')
+              } else previewFrameIdx.value = (previewFrameIdx.value + steps) % n
             }
           }
         }
@@ -833,7 +929,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="viewport">
+  <div class="viewport" :class="{ photo }">
     <div ref="containerRef" class="scene-mount" />
     <div class="view-info">
       <div class="source-line">
@@ -989,7 +1085,17 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <div v-if="previewTrajectory" class="player">
+    <button v-if="photo && previewTrajectory" class="photo-player" @click="togglePhoto">
+      <component :is="previewPlaying ? Pause : Play" />{{
+        previewPlaying
+          ? '暂停预演'
+          : previewFrameIdx === previewTrajectory.sampled_urdf.length - 1
+            ? '重播'
+            : '继续预演'
+      }}
+      {{ Math.round((previewFrameIdx * 100) / (previewTrajectory.sampled_urdf.length - 1)) }}%
+    </button>
+    <div v-if="previewTrajectory && !photo" class="player">
       <div class="flex items-center gap-2">
         <Eye class="blue" /><b class="truncate">{{ previewTrajectory.name }}</b>
         <small>{{ previewTrajectory.frame_count }} 帧 · {{ previewTrajectory.fps }} Hz</small>
@@ -1047,3 +1153,37 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.photo .view-tools,
+.photo .axis-guide,
+.photo .orientation,
+.photo .source-line {
+  display: none;
+}
+.photo .view-info {
+  left: 8px;
+  top: 6px;
+  max-width: 72%;
+  font-size: 12px;
+}
+.photo .view-corner {
+  right: 6px;
+  top: 6px;
+  gap: 1px;
+  flex-direction: column;
+}
+.photo .view-corner button {
+  min-height: 26px;
+  width: 27px;
+  padding: 0;
+}
+.photo-player {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  color: #a6cdff;
+  background: #182432dd;
+  font-size: 12px;
+}
+</style>

@@ -19,6 +19,7 @@ export interface TcpPose {
 }
 
 export interface JobStatus {
+  uses_camera?: boolean
   running: boolean
   kind: string
   pid: number | null
@@ -192,6 +193,31 @@ export interface TrajectorySummary {
   end_pose: number[]
 }
 
+export interface PhotoZone {
+  depth_start: number
+  left: number
+  depth: number
+  width: number
+  height: number
+}
+
+export interface PhotoPlan {
+  plan_id: string
+  state: 'planning' | 'ready' | 'executing' | 'failed' | 'completed' | 'cancelled'
+  reasons: string[]
+  example_start: boolean
+  executable: boolean
+  trajectory?: TrajectoryDetail
+  collision?: string[]
+  target: Record<string, number>
+  message?: string
+  kind?: string
+  length_mm?: number
+  duration_s?: number
+  min_clearance_mm?: number
+  planning_ms?: number
+}
+
 export interface TrajectoryDetail {
   name: string
   fps: number
@@ -351,7 +377,7 @@ export type Workspace =
   | 'training'
   | 'inference'
   | 'sorting'
-  | 'cameras'
+  | 'vision'
   | 'calibration'
   | 'settings'
 

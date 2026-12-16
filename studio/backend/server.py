@@ -28,11 +28,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import cv2
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -43,6 +42,8 @@ if str(FINSH_ROOT) not in sys.path:
 if str(STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(STUDIO_ROOT))
 
+from backend.photo_pose import PhotoService  # noqa: E402
+from backend.vision import CameraPool, vision_router  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
     URDF_DIR,
@@ -215,6 +216,7 @@ class ExternalJobManager:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._starting: bool = False
+        self._uses_camera = False
         self._active_kind: str = ""
         self._needs_serial: bool = False
 
@@ -223,6 +225,7 @@ class ExternalJobManager:
             running = self._starting or (self._proc is not None and self._proc.poll() is None)
             return {
                 "running": running,
+                "uses_camera": running and self._uses_camera,
                 "kind": self._active_kind if running else "",
                 "pid": self._proc.pid if (self._proc is not None and self._proc.poll() is None) else None,
             }
@@ -251,15 +254,12 @@ class ExternalJobManager:
             self._active_kind = kind
             self._needs_serial = needs_serial
 
-        if uses_camera and self._on_release_cameras is not None:
-            try:
-                self._on_release_cameras()
-                time.sleep(0.08)
-            except Exception:
-                pass
+            self._uses_camera = uses_camera
 
         acquired_serial = False
         try:
+            if uses_camera and self._on_release_cameras is not None:
+                self._on_release_cameras()
             if needs_serial:
                 self.bus.acquire_for_external_job(f"外部任务: {kind}")
                 acquired_serial = True
@@ -409,18 +409,13 @@ def create_app(
     if bus._log_cb is None:
         bus._log_cb = log_hub.emit
     shutdown_flag = threading.Event()
-    camera_gen_lock = threading.Lock()
-    camera_state = {"gen": 0}
-
-    def _release_all_cameras() -> None:
-        with camera_gen_lock:
-            camera_state["gen"] += 1
-
+    pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
+    photos = PhotoService(bus, log_hub)
     jobs = ExternalJobManager(
         bus,
         log_hub,
         shutdown_flag=shutdown_flag,
-        on_release_cameras=_release_all_cameras,
+        on_release_cameras=pool.release,
     )
     ws_state_lock = threading.Lock()
     ws_clients = {"telemetry": 0, "had_client": False}
@@ -481,10 +476,14 @@ def create_app(
                 if t is not None:
                     t.cancel()
                     close_timer["t"] = None
+            photos.close()
             jobs.stop()
             bus.shutdown()
+            pool.release()
 
     app = FastAPI(title="NexArm Industrial Studio", version="1.0.0", lifespan=lifespan)
+    app.include_router(vision_router(pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), bus, log_hub))
+    app.include_router(photos.router)
     app.state.shutdown_flag = shutdown_flag
     app.state.uvicorn_server = None
     app.state.exit_on_window_close = exit_on_window_close
@@ -954,40 +953,6 @@ def create_app(
     def api_job_stop() -> dict[str, Any]:
         return jobs.stop()
 
-    # ---- 按需 MJPEG 实时摄像头画面流 ----
-
-    @app.get("/api/cameras/{cam_name}/stream")
-    def api_camera_stream(cam_name: str):
-        tele = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
-        idx_str = tele.wrist_cam if cam_name == "wrist" else tele.front_cam
-        if not idx_str or not str(idx_str).isdigit():
-            raise HTTPException(status_code=404, detail=f"未配置摄像头 `{cam_name}`")
-        cam_idx = int(idx_str)
-
-        with camera_gen_lock:
-            my_cam_gen = camera_state["gen"]
-
-        def _gen():
-            cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(cam_idx)
-            if not cap.isOpened():
-                cap.release()
-                return
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            try:
-                while not shutdown_flag.is_set() and camera_state["gen"] == my_cam_gen:
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
-                        time.sleep(0.05)
-                        continue
-                    ok_enc, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
-                    if ok_enc:
-                        yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + bytes(buf) + b"\r\n"
-                    time.sleep(0.04)  # ~25 FPS 流畅且低 CPU
-            finally:
-                cap.release()
-
-        return StreamingResponse(_gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
     @app.post("/api/shutdown")
     def api_shutdown() -> dict[str, Any]:
