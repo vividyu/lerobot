@@ -1,13 +1,26 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import {
   AlertOctagon,
+  Camera,
   Cpu,
+  Database,
+  Focus,
+  Gem,
   Laptop,
+  MonitorPlay,
+  PanelRightClose,
   Radio,
   RotateCw,
+  Route,
+  Settings2,
+  SlidersHorizontal,
+  ScanLine,
+  Square,
   Wifi,
   WifiOff,
+  X,
+  Video,
 } from 'lucide-vue-next'
 import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
@@ -15,6 +28,10 @@ import TelemetryDock from './components/TelemetryDock.vue'
 import BottomAnalyticsDrawer from './components/BottomAnalyticsDrawer.vue'
 import { studioApi, useLogSocket, useTelemetrySocket } from './services/studioApi'
 import {
+  axisValue,
+  JOINT_META,
+  type Workspace,
+  type SortingBin,
   cloneCalibration,
   DEFAULT_CALIBRATION,
   DEFAULT_LIGHTBOX_CONFIG,
@@ -31,6 +48,8 @@ import {
 
 const sidebarRef = ref<InstanceType<typeof ControlSidebar> | null>(null)
 
+// Illustrative pose used only while disconnected. Never submit it on reconnect.
+const referenceTicks = [1024, 1840, 2030, 2540, 2048, 1790]
 const telemetry = ref<TelemetrySnapshot>({
   ts: 0,
   state: 'DISCONNECTED',
@@ -39,11 +58,11 @@ const telemetry = ref<TelemetrySnapshot>({
   torque_enabled: true,
   follower_connected: false,
   leader_connected: false,
-  follower_port: 'COM4',
-  leader_port: 'COM6',
+  follower_port: '',
+  leader_port: '',
   poll_hz: 0,
   latency_ms: 0,
-  follower_ticks: [1024, 3120, 1024, 2048, 2048, 2600],
+  follower_ticks: [...referenceTicks],
   leader_ticks: null,
   leader_mapped: null,
   urdf_joints: {},
@@ -73,8 +92,8 @@ const lightboxConfig = ref<LightboxConfig>({
 const trajectories = ref<TrajectorySummary[]>([])
 const previewTrajectory = ref<TrajectoryDetail | null>(null)
 const yamlConfig = ref<HardwareYamlConfig>({
-  follower_port: 'COM4',
-  leader_port: 'COM6',
+  follower_port: '',
+  leader_port: '',
   front_cam: '0',
   wrist_cam: '1',
   fps: 30,
@@ -88,7 +107,7 @@ const logs = ref<LogEntry[]>([])
 
 // Ghost preview jog state
 const ghostMode = ref<'preview' | 'live'>('preview')
-const ghostTicks = ref<number[]>([1024, 3120, 1024, 2048, 2048, 2600])
+const ghostTicks = ref<number[]>([...referenceTicks])
 const ghostDirty = ref(false)
 const busy = ref(false)
 
@@ -97,6 +116,11 @@ const toast = ref<{ text: string; kind: 'ok' | 'warn' | 'err' } | null>(null)
 let toastTimer: number | null = null
 
 function notify(text: string, kind: 'ok' | 'warn' | 'err' = 'ok') {
+  if (kind !== 'ok') {
+    pushLog({ id: -Date.now(), ts: new Date().toLocaleTimeString(), level: kind, message: text })
+    if (/<[a-z!]|Failed to fetch|NetworkError/i.test(text)) text = '网关响应异常，请检查连接并查看日志'
+    else if (text.length > 64) text = text.slice(0, 60) + '…  详情见日志'
+  }
   toast.value = { text, kind }
   if (toastTimer !== null) window.clearTimeout(toastTimer)
   toastTimer = window.setTimeout(() => {
@@ -111,17 +135,21 @@ const ghostUrdfJoints = computed(() => {
 
 // Live WebSocket Streams
 const { wsConnected } = useTelemetrySocket((snap) => {
+  waiting.value = false
+  lastSeen.value = performance.now()
+  timedOut.value = false
   telemetry.value = snap
   if (snap.job) jobStatus.value = snap.job
-  if (!ghostDirty.value && snap.follower_ticks?.length === 6) {
-    ghostTicks.value = [...snap.follower_ticks]
+  if (snap.follower_connected && !snap.telemetry_stale && !ghostDirty.value && snap.follower_ticks?.length === 6) {
+    if (snap.follower_ticks.some((v, i) => ghostTicks.value[i] !== v)) ghostTicks.value = [...snap.follower_ticks]
   }
 })
 
-useLogSocket((entry) => {
+function pushLog(entry: LogEntry) {
   logs.value.push(entry)
   if (logs.value.length > 400) logs.value.shift()
-})
+}
+useLogSocket(pushLog)
 
 async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
   busy.value = true
@@ -138,8 +166,12 @@ async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
 async function refreshInitialState() {
   try {
     const [h, trajRes] = await Promise.all([studioApi.health(), studioApi.listTrajectories()])
-    telemetry.value = h.telemetry
-    jobStatus.value = h.job
+    if (!wsConnected.value || !lastSeen.value) {
+      telemetry.value = h.telemetry
+      jobStatus.value = h.job
+    }
+    bins.value = Object.values(h.sorting_config?.bins ?? {})
+    backendUrl.value = h.sorting_config?.backend_url ?? ''
     yamlConfig.value = h.yaml
     calibration.value = h.calibration
     if (h.lightbox) {
@@ -159,8 +191,8 @@ async function refreshInitialState() {
       openGripperVal.value = h.sorting_config.open_gripper
     }
     trajectories.value = trajRes.trajectories
-    if (h.telemetry.follower_ticks?.length === 6) {
-      ghostTicks.value = [...h.telemetry.follower_ticks]
+    if (!ghostDirty.value && h.telemetry.follower_connected && h.telemetry.follower_ticks?.length === 6) {
+      ghostTicks.value = [...telemetry.value.follower_ticks]
     }
   } catch (err) {
     notify(`初始化后端状态失败: ${String(err)}`, 'warn')
@@ -178,25 +210,29 @@ async function refreshTrajectories() {
 
 async function handlePreviewTrajectory(name: string) {
   await runAction(async () => {
-    previewTrajectory.value = await studioApi.getTrajectory(name)
+    const trajectory = await studioApi.getTrajectory(name)
+    if (workspace.value !== 'trajectory') return
+    if (!trajectory.sampled_urdf.length) throw new Error('该轨迹没有可用的预演帧')
+    previewTrajectory.value = trajectory
   }, `已在 3D 视口加载轨迹「${name}」虚影预演`)
 }
 
-async function handlePlayTrajectory(payload: {
-  name: string
-  reverse: boolean
-  speed: number
-  play_hz: number
-}) {
-  await runAction(async () => {
-    await studioApi.playTrajectory({
-      name: payload.name,
-      reverse: payload.reverse,
-      speed: payload.speed,
-      play_hz: payload.play_hz,
-      gripper_mode: 'recorded',
-    })
-  }, `已下发${payload.reverse ? '反向' : '正向'} 100Hz 轨迹「${payload.name}」`)
+async function handlePlayTrajectory(payload: { name: string; reverse: boolean; speed: number; play_hz: number }) {
+  if (!canMove.value || presenting.value) return
+  await runAction(
+    async () => {
+      await studioApi.playTrajectory({
+        name: payload.name,
+        reverse: payload.reverse,
+        speed: payload.speed,
+        play_hz: payload.play_hz,
+        gripper_mode: 'recorded',
+      })
+      previewTrajectory.value = null
+      ghostDirty.value = false
+    },
+    `已下发${payload.reverse ? '反向' : '正向'} ${payload.play_hz} Hz 轨迹「${payload.name}」`,
+  )
 }
 
 async function handleExecutePreview(payload: { name: string; reverse: boolean }) {
@@ -241,7 +277,7 @@ async function handleEstopToggle() {
   } else {
     try {
       await studioApi.estop()
-      notify('🛑 已触发急停 E-STOP（已停发运动指令并锁存，请确认机械臂静止后再复位）', 'err')
+      notify('已触发急停 E-STOP（已停发运动指令并锁存，请确认机械臂静止后再复位）', 'err')
     } catch (err) {
       notify(String(err), 'err')
     }
@@ -259,6 +295,7 @@ function handleSyncGhostToReal() {
 }
 
 async function handleApplyGhostToRobot() {
+  if (!canJog.value || ghostMode.value !== 'preview' || !ghostDirty.value) return
   await runAction(async () => {
     await studioApi.jogTo(ghostTicks.value, 0.8)
     ghostDirty.value = false
@@ -266,10 +303,12 @@ async function handleApplyGhostToRobot() {
 }
 
 async function handleLiveJog(ticks: number[]) {
+  if (!canJog.value || ghostMode.value !== 'live') return
   try {
     await studioApi.jogTo(ticks, 0.0)
-  } catch {
-    // throttled live jog ignores transient contention
+  } catch (err) {
+    ghostMode.value = 'preview'
+    notify(String(err), 'err')
   }
 }
 
@@ -288,209 +327,372 @@ async function handleSaveCalibration(cal: UrdfCalibration) {
 }
 
 async function handleSaveLightbox(cfg: LightboxConfig) {
-  await runAction(async () => {
-    lightboxConfig.value = await studioApi.saveLightboxConfig(cfg)
-  }, cfg.calibrated ? '已保存实测灯箱边界标定' : '已更新灯箱示意配置（未标定模式）')
+  await runAction(
+    async () => {
+      lightboxConfig.value = await studioApi.saveLightboxConfig(cfg)
+    },
+    cfg.calibrated ? '已保存实测灯箱边界标定' : '已更新灯箱示意配置（未标定模式）',
+  )
 }
 
-onMounted(refreshInitialState)
+const modules = [
+  { id: 'control', label: '控制', title: '手动控制', icon: SlidersHorizontal },
+  { id: 'trajectory', label: '轨迹', title: '轨迹示教', icon: Route },
+  { id: 'capture', label: '采集', title: '数据采集', icon: Database },
+  { id: 'training', label: '训练', title: '模型训练', icon: Cpu },
+  { id: 'inference', label: '推理', title: '模型推理', icon: ScanLine },
+  { id: 'sorting', label: '分拣', title: '原石分拣', icon: Gem },
+  { id: 'cameras', label: '相机', title: '相机监控', icon: Camera },
+  { id: 'calibration', label: '标定', title: '设备标定', icon: Focus },
+  { id: 'settings', label: '设置', title: '系统设置', icon: Settings2 },
+] as const
+const workspace = ref<Workspace>('control')
+const current = computed(() => modules.find((m) => m.id === workspace.value)!)
+const bins = ref<SortingBin[]>([])
+const backendUrl = ref('')
+const panel = ref(localStorage.getItem('studio.panel') !== 'closed')
+const presenting = ref(false)
+const pip = ref<'front' | 'wrist' | ''>('')
+const selection = ref(-1)
+const fps = ref(0)
+const scrollPanel = ref<HTMLElement>()
+const waiting = ref(true)
+const timedOut = ref(false)
+const lastSeen = ref(0)
+let watchdog = 0
+const connected = computed(
+  () => wsConnected.value && !timedOut.value && !!lastSeen.value && telemetry.value.follower_connected,
+)
+const fresh = computed(() => connected.value && !telemetry.value.telemetry_stale)
+const canMove = computed(() => fresh.value && !telemetry.value.estop && !busy.value)
+const canJog = computed(
+  () =>
+    canMove.value && panel.value && !presenting.value && workspace.value === 'control' && !previewTrajectory.value,
+)
+const inControl = computed(() => panel.value && !presenting.value && workspace.value === 'control')
+const reference = computed(() => ticksToUrdfJoints(referenceTicks, calibration.value))
+watch(fresh, (value) => {
+  ghostDirty.value = false
+  ghostTicks.value = value ? [...telemetry.value.follower_ticks] : [...referenceTicks]
+})
+const source = computed(() =>
+  fresh.value ? '实机回读' : telemetry.value.follower_connected ? '历史姿态' : '离线参考姿态',
+)
+const jobNames: Record<string, string> = {
+  teleop: '遥操作',
+  record: '数据采集',
+  train: '训练',
+  rollout: '推理',
+  jade_sorting: '原石分拣',
+  check_backend: '后端检查',
+  classify_once: '单次识别',
+}
+
+watch(panel, (open) => localStorage.setItem('studio.panel', open ? 'open' : 'closed'))
+watch(wsConnected, (online) => {
+  if (!online) {
+    lastSeen.value = 0
+    waiting.value = false
+  }
+})
+watch([inControl, fresh, () => telemetry.value.estop], () => {
+  if (!inControl.value || !fresh.value || telemetry.value.estop) ghostMode.value = 'preview'
+})
+function navigate(id: Workspace) {
+  workspace.value = id
+  panel.value = true
+  selection.value = -1
+  if (scrollPanel.value) scrollPanel.value.scrollTop = 0
+  if (id !== 'trajectory') previewTrajectory.value = null
+}
+function setMode(mode: 'preview' | 'live') {
+  if (mode === 'live') {
+    if (!canJog.value) return
+    handleSyncGhostToReal()
+  }
+  ghostMode.value = mode
+}
+async function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    await document.exitFullscreen()
+    return
+  }
+  presenting.value = true
+  try {
+    await document.documentElement.requestFullscreen()
+  } catch {
+    notify('浏览器未开启全屏，已切换为窗口演示', 'warn')
+  }
+}
+function onFullscreenChange() {
+  if (!document.fullscreenElement) presenting.value = false
+}
+function onKey(e: KeyboardEvent) {
+  if (e.key === 'Escape') presenting.value = false
+}
+watch(presenting, (show) => {
+  pip.value = ''
+  if (!show && document.fullscreenElement) void document.exitFullscreen()
+})
+onMounted(() => {
+  refreshInitialState()
+  document.addEventListener('fullscreenchange', onFullscreenChange)
+  window.addEventListener('keydown', onKey)
+  watchdog = window.setInterval(() => {
+    if (performance.now() - lastSeen.value > 2000) {
+      waiting.value = false
+      timedOut.value = true
+    }
+  }, 500)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
+  window.removeEventListener('keydown', onKey)
+  clearInterval(watchdog)
+  if (toastTimer !== null) clearTimeout(toastTimer)
+})
 </script>
 
 <template>
-  <div class="h-screen w-screen flex flex-col bg-studio-bg text-slate-100 overflow-hidden">
-    <!-- ==================== TOP INDUSTRIAL STATUS BAR ==================== -->
-    <header class="h-12 px-3.5 bg-[#0e1522] border-b border-studio-border flex items-center justify-between shrink-0 gap-3">
-      <!-- Brand & Link Telemetry -->
-      <div class="flex items-center gap-3 min-w-0">
-        <div class="flex items-center gap-2 shrink-0">
-          <div class="w-7 h-7 rounded-md bg-gradient-to-br from-sky-500 to-cyan-600 flex items-center justify-center shadow-md shadow-sky-900/50">
-            <Cpu class="w-4 h-4 text-white" />
-          </div>
-          <div>
-            <div class="text-sm font-bold tracking-tight leading-none text-white">
-              NexArm <span class="text-sky-400">Industrial Studio</span>
-            </div>
-            <div class="text-[10px] text-slate-400 font-mono leading-tight mt-0.5">
-              6-DOF Digital Twin · gem-ai Jade Automation
-            </div>
-          </div>
-        </div>
-
-        <div class="h-5 w-px bg-slate-700/80 hidden md:block" />
-
-        <!-- Hardware Pills -->
-        <div class="hidden lg:flex items-center gap-2 text-[11px] font-mono">
-          <span
-            class="px-2 py-0.5 rounded border flex items-center gap-1.5"
-            :class="wsConnected ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300' : 'bg-rose-500/15 border-rose-500/40 text-rose-300'"
-          >
-            <Wifi v-if="wsConnected" class="w-3 h-3" />
-            <WifiOff v-else class="w-3 h-3" />
-            WS {{ wsConnected ? 'ONLINE' : 'OFFLINE' }}
-          </span>
-
-          <span
-            class="px-2 py-0.5 rounded border"
-            :class="telemetry.follower_connected ? 'bg-sky-500/15 border-sky-500/40 text-sky-200' : 'bg-slate-800 border-slate-700 text-slate-400'"
-          >
-            从臂 {{ telemetry.follower_port }} · {{ telemetry.follower_connected ? `${telemetry.poll_hz.toFixed(0)}Hz / ${telemetry.latency_ms.toFixed(1)}ms` : '离线' }}
-          </span>
-
-          <span
-            class="px-2 py-0.5 rounded border"
-            :class="telemetry.torque_enabled ? 'bg-emerald-500/10 border-emerald-600/40 text-emerald-300' : 'bg-amber-500/15 border-amber-500/40 text-amber-300'"
-            title="CMD 98 无硬件应答：此处仅表示软件最近下发的力矩请求，不能证实舵机扭矩开关(40)实际状态"
-          >
-            力矩请求: {{ telemetry.torque_enabled ? 'LOCKED' : 'FREE' }}{{ telemetry.torque_verified ? '' : '(未证实)' }}
-          </span>
-        </div>
-      </div>
-
-      <!-- Critical Mode Switch & E-STOP -->
-      <div class="flex items-center gap-2.5 shrink-0">
-        <!-- Bidirectional PC <-> ESP-NOW Sync Toggle -->
-        <button
-          class="btn-industrial px-3 py-1.5 border font-semibold"
-          :class="
-            telemetry.sync_mode === 'espnow'
-              ? 'bg-amber-600/25 hover:bg-amber-600/35 border-amber-500/60 text-amber-200'
-              : 'bg-sky-600/20 hover:bg-sky-600/35 border-sky-500/50 text-sky-200'
-          "
-          :disabled="busy || telemetry.estop"
-          title="点击在 PC 纯净控制与 ESP-NOW 无线主从同步之间安全双向切换"
-          @click="handleToggleSyncMode"
+  <div class="station" :class="{ presenting }">
+    <header class="topbar">
+      <div class="brand">
+        <svg
+          viewBox="0 0 32 32"
+          width="32"
+          height="32"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
         >
-          <Radio v-if="telemetry.sync_mode === 'espnow'" class="w-3.5 h-3.5 text-amber-400" />
-          <Laptop v-else class="w-3.5 h-3.5 text-sky-400" />
-          <span>{{ telemetry.sync_mode === 'espnow' ? '📡 ESP-NOW 主从同步' : '💻 PC 纯净控制' }}</span>
-          <span class="text-[10px] opacity-70 ml-0.5">⇄ 切换</span>
-        </button>
-
+          <path d="M4 27h15M7 26l1-5h7l1 5M8 21 5 10m10 11L12 11M11 6l10 4m-10 2 9 3m4 0-1 4m-4 3 2-4 6 2 1 4" />
+          <circle cx="8" cy="9" r="4" />
+          <circle cx="23" cy="13" r="3" />
+        </svg>
+        <strong>NexArm <span>Studio</span></strong>
+      </div>
+      <div class="links">
+        <span :class="wsConnected && !timedOut ? 'ok' : 'muted'">
+          <component :is="wsConnected ? Wifi : WifiOff" />网关{{
+            waiting ? '连接中' : !wsConnected ? '离线' : timedOut ? '超时' : '在线'
+          }}
+        </span>
+        <span :class="{ warn: connected && !fresh }"
+          ><i class="led" :class="{ on: fresh }" /> 从臂 {{ telemetry.follower_port }}
+          {{ fresh ? '在线' : connected ? '数据过期' : '离线' }}
+        </span>
+        <small v-if="fresh" class="performance"
+          >{{ telemetry.poll_hz.toFixed(0) }} Hz · {{ telemetry.latency_ms.toFixed(1) }} ms</small
+        >
+        <span class="torque" :title="'仅为最近的力矩请求，未确认时无法判断舵机实际状态'"
+          >力矩
+          {{
+            !fresh
+              ? '—'
+              : (telemetry.torque_enabled ? '锁止' : '释放') + (telemetry.torque_verified ? '' : ' · 未确认')
+          }}</span
+        >
+      </div>
+      <div class="top-actions">
         <button
-          class="btn-industrial px-2.5 py-1.5 border border-slate-600/70 bg-slate-800/80 hover:bg-slate-700 text-slate-200 text-xs"
-          :disabled="busy || telemetry.estop"
-          title="即使界面显示 PC 纯净控制，若刚上电仍受 ESP-NOW 250Hz 覆盖，点击此处强制 RTS 复位关闭无线同步"
+          v-if="!presenting"
+          :disabled="busy || telemetry.estop || !wsConnected"
+          @click="handleToggleSyncMode"
+          title="切换 PC 控制与 ESP-NOW 主从同步"
+        >
+          <component :is="telemetry.sync_mode === 'espnow' ? Radio : Laptop" />{{
+            telemetry.sync_mode === 'espnow' ? 'ESP-NOW' : 'PC 控制'
+          }}
+        </button>
+        <button
+          v-if="!presenting"
+          class="force"
+          title="通过 RTS 复位关闭无线同步"
+          :disabled="busy || telemetry.estop || !wsConnected"
           @click="handleForceDisableEspNow"
         >
           强制关同步
         </button>
-
-        <!-- High-Contrast Industrial E-STOP -->
-        <button
-          class="btn-industrial px-3.5 py-1.5 font-bold tracking-wide shadow-md"
-          :class="
-            telemetry.estop
-              ? 'bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400'
-              : 'bg-red-600 hover:bg-red-500 text-white border border-red-400 shadow-red-950/60'
-          "
-          @click="handleEstopToggle"
-        >
-          <RotateCw v-if="telemetry.estop" class="w-4 h-4" />
-          <AlertOctagon v-else class="w-4 h-4" />
-          {{ telemetry.estop ? '复位急停' : '急停 E-STOP' }}
+        <button :class="{ active: presenting }" @click="presenting = !presenting">
+          <MonitorPlay />{{ presenting ? '退出演示' : '演示模式' }}
         </button>
+        <button v-if="telemetry.estop" class="reset" @click="handleEstopToggle"><RotateCw />复位急停</button>
+        <button v-else class="stop" @click="handleEstopToggle"><AlertOctagon />急停 E-STOP</button>
       </div>
     </header>
 
-    <!-- ==================== MAIN 3-COLUMN WORKBENCH ==================== -->
-    <main class="flex-1 min-h-0 flex gap-2 p-2 overflow-hidden">
-      <!-- Left Control Dock -->
-      <ControlSidebar
-        ref="sidebarRef"
-        :telemetry="telemetry"
-        :trajectories="trajectories"
-        :yaml-config="yamlConfig"
-        :id2-max-limit="id2MaxLimit"
-        :open-gripper-val="openGripperVal"
-        :datasets="datasets"
-        :policies="policies"
-        :job-status="jobStatus"
-        :lightbox-config="lightboxConfig"
-        :busy="busy"
-        @refresh-trajectories="refreshTrajectories"
-        @preview-trajectory="handlePreviewTrajectory"
-        @play-trajectory="handlePlayTrajectory"
-        @start-record="handleStartRecord"
-        @stop-record="handleStopRecord"
-        @move-pose="(p) => runAction(() => studioApi.movePose(p.pose, p.gripper_mode), `已受理点位移动请求: ${p.pose}（异步执行中）`)"
-        @save-pose="(pose) => runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
-        @set-torque="(en) => runAction(() => studioApi.setTorque(en), en ? '已下发锁止力矩指令 (CMD 98=1，无硬件应答)' : '已下发释放力矩指令 (CMD 98=0，无硬件应答)')"
-        @set-gripper="(act) => runAction(() => studioApi.setGripper(act), act === 'open' ? '已受理张开夹爪请求（异步执行中）' : '已受理合拢夹爪请求（异步执行中）')"
-        @test-arm="
-          (p) =>
-            runAction(
-              () => studioApi.testArm(p.target, p.profile, p.include_base),
-              `已受理${p.target === 'follower' ? '从臂' : '主臂'}分轴自检请求 (${p.profile === 'two_axis' ? '两轴排错' : p.include_base ? '6轴含底座' : '5轴不含底座'})`,
-            )
-        "
-        @connect="(p) => runAction(() => studioApi.connect(p), `已连接从臂 ${p.follower_port}`)"
-        @disconnect="() => runAction(() => studioApi.disconnect(), '已断开并释放串口')"
-        @probe-ports="handleProbePorts"
-        @save-hardware="(p) => runAction(async () => { await studioApi.saveHardwareConfig(p); await refreshInitialState() }, '已保存硬件配置与软限位')"
-        @save-lightbox="handleSaveLightbox"
-        @start-job="(p) => runAction(() => studioApi.startJob(p.kind, p.params), `已启动任务 ${p.kind}`)"
-        @stop-job="() => runAction(() => studioApi.stopJob(), '已发送停止信号')"
-      />
-
-      <!-- Center 3D Digital Twin + Bottom Drawer -->
-      <section class="flex-1 min-w-0 flex flex-col gap-2 overflow-hidden">
-        <div class="flex-1 min-h-0">
-          <DigitalTwinViewport
+    <main class="workspace">
+      <nav v-show="!presenting" aria-label="工作模块">
+        <button
+          v-for="m in modules"
+          :key="m.id"
+          :title="m.title"
+          :aria-current="workspace === m.id ? 'page' : undefined"
+          :class="{ active: workspace === m.id }"
+          @click="navigate(m.id)"
+        >
+          <component :is="m.icon" />{{ m.label }}
+        </button>
+      </nav>
+      <div class="stage">
+        <DigitalTwinViewport
+          :telemetry="telemetry"
+          :source="source"
+          :reference="reference"
+          :fresh="fresh"
+          :selected="inControl ? selection : -1"
+          :presenting="presenting"
+          :panel="panel"
+          :live="ghostMode === 'live'"
+          :can-execute="canMove && !presenting"
+          :ghost-urdf-joints="ghostUrdfJoints"
+          :ghost-active="ghostDirty && ghostMode === 'preview' && workspace === 'control'"
+          :preview-trajectory="previewTrajectory"
+          :lightbox-config="lightboxConfig"
+          @fps="fps = $event"
+          @close-preview="previewTrajectory = null"
+          @execute-preview="handleExecutePreview"
+          @toggle-present="toggleFullscreen"
+          @show-panel="panel = true"
+        />
+        <div v-if="jobStatus.running || telemetry.state === 'TELEOP_RECORD'" class="task-line">
+          <template v-if="jobStatus.running">
+            <Cpu />{{ jobNames[jobStatus.kind] || jobStatus.kind }} · PID {{ jobStatus.pid }}
+            <button @click="runAction(() => studioApi.stopJob(), '已发送停止信号')"><Square />停止任务</button>
+          </template>
+          <template v-if="telemetry.state === 'TELEOP_RECORD'">
+            <Video />录制中 {{ telemetry.record_frames }} 帧 · {{ telemetry.record_fps }} Hz
+            <button @click="handleStopRecord"><Square />停止录制</button>
+          </template>
+        </div>
+        <template v-if="presenting">
+          <div class="present-data">
+            <span v-for="(joint, i) in JOINT_META" :key="joint.id"
+              >{{ joint.short }}
+              <b>{{
+                fresh ? axisValue(i, telemetry.follower_ticks, calibration).toFixed(1) + (i === 5 ? '%' : '°') : '—'
+              }}</b>
+            </span>
+          </div>
+          <div class="pip">
+            <select v-model="pip" aria-label="演示画中画">
+              <option value="">画中画关闭</option>
+              <option value="front">前置相机</option>
+              <option value="wrist">腕部相机</option>
+            </select>
+            <img v-if="pip" :key="pip" :src="'/api/cameras/' + pip + '/stream'" alt="未获取到相机画面" />
+          </div>
+        </template>
+      </div>
+      <aside v-show="panel && !presenting" class="properties">
+        <div class="panel-heading">
+          <h2>{{ current.title }}</h2>
+          <small v-if="workspace === 'control'">5 轴 + 夹爪</small>
+          <button title="收起面板" @click="panel = false"><PanelRightClose /></button>
+        </div>
+        <div class="panel-scroll" ref="scrollPanel">
+          <TelemetryDock
+            :workspace="workspace"
+            :fresh="fresh"
+            :can-jog="canJog"
+            :selected="selection"
+            :visible="panel && !presenting"
+            @select="selection = $event"
             :telemetry="telemetry"
-            :ghost-urdf-joints="ghostUrdfJoints"
-            :ghost-active="ghostDirty && ghostMode === 'preview'"
-            :preview-trajectory="previewTrajectory"
+            :calibration="calibration"
+            :ghost-ticks="ghostTicks"
+            :ghost-mode="ghostMode"
+            :ghost-dirty="ghostDirty"
+            @update:ghost-ticks="handleGhostTicksChange"
+            @update:ghost-mode="setMode"
+            @sync-ghost-to-real="handleSyncGhostToReal"
+            @apply-ghost-to-robot="handleApplyGhostToRobot"
+            @live-jog="handleLiveJog"
+            @save-calibration="handleSaveCalibration"
+            @preview-calibration="
+              (c) => {
+                calibration = c
+              }
+            "
+          />
+          <ControlSidebar
+            ref="sidebarRef"
+            :workspace="workspace"
+            :fresh="fresh"
+            :bins="bins"
+            :backend-url="backendUrl"
+            :telemetry="telemetry"
+            :trajectories="trajectories"
+            :yaml-config="yamlConfig"
+            :id2-max-limit="id2MaxLimit"
+            :open-gripper-val="openGripperVal"
+            :datasets="datasets"
+            :policies="policies"
+            :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
-            @close-preview="previewTrajectory = null"
-            @execute-preview="handleExecutePreview"
+            :busy="busy"
+            @refresh-trajectories="refreshTrajectories"
+            @preview-trajectory="handlePreviewTrajectory"
+            @play-trajectory="handlePlayTrajectory"
+            @start-record="handleStartRecord"
+            @stop-record="handleStopRecord"
+            @move-pose="
+              (p) =>
+                runAction(
+                  () => studioApi.movePose(p.pose, p.gripper_mode),
+                  `已受理点位移动请求: ${p.pose}（异步执行中）`,
+                )
+            "
+            @save-pose="(pose) => runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
+            @set-torque="
+              (en) =>
+                runAction(
+                  () => studioApi.setTorque(en),
+                  en ? '已下发锁止力矩指令 (CMD 98=1，无硬件应答)' : '已下发释放力矩指令 (CMD 98=0，无硬件应答)',
+                )
+            "
+            @set-gripper="
+              (act) =>
+                runAction(
+                  () => studioApi.setGripper(act),
+                  act === 'open' ? '已受理张开夹爪请求（异步执行中）' : '已受理合拢夹爪请求（异步执行中）',
+                )
+            "
+            @test-arm="
+              (p) =>
+                runAction(
+                  () => studioApi.testArm(p.target, p.profile, p.include_base),
+                  `已受理${p.target === 'follower' ? '从臂' : '主臂'}分轴自检请求 (${p.profile === 'two_axis' ? '两轴排错' : p.include_base ? '6轴含底座' : '5轴不含底座'})`,
+                )
+            "
+            @connect="(p) => runAction(() => studioApi.connect(p), `已连接从臂 ${p.follower_port}`)"
+            @disconnect="() => runAction(() => studioApi.disconnect(), '已断开并释放串口')"
+            @probe-ports="handleProbePorts"
+            @save-hardware="
+              (p) =>
+                runAction(async () => {
+                  await studioApi.saveHardwareConfig(p)
+                  await refreshInitialState()
+                }, '已保存硬件配置与软限位')
+            "
+            @save-lightbox="handleSaveLightbox"
+            @start-job="(p) => runAction(() => studioApi.startJob(p.kind, p.params), `已启动任务 ${p.kind}`)"
           />
         </div>
-        <BottomAnalyticsDrawer
-          :telemetry="telemetry"
-          :logs="logs"
-          @clear-logs="logs = []"
-        />
-      </section>
-
-      <!-- Right Telemetry, 6-Axis Jog, Cameras & Calibration Dock -->
-      <TelemetryDock
-        :telemetry="telemetry"
-        :calibration="calibration"
-        :ghost-ticks="ghostTicks"
-        :ghost-mode="ghostMode"
-        :ghost-dirty="ghostDirty"
-        @update:ghost-ticks="handleGhostTicksChange"
-        @update:ghost-mode="(m) => { ghostMode = m }"
-        @sync-ghost-to-real="handleSyncGhostToReal"
-        @apply-ghost-to-robot="handleApplyGhostToRobot"
-        @live-jog="handleLiveJog"
-        @save-calibration="handleSaveCalibration"
-        @preview-calibration="(c) => { calibration = c }"
-      />
+      </aside>
     </main>
-
-    <!-- Toast Notification Banner -->
-    <Transition
-      enter-active-class="transition duration-150 ease-out"
-      enter-from-class="opacity-0 translate-y-2"
-      enter-to-class="opacity-100 translate-y-0"
-      leave-active-class="transition duration-150 ease-in"
-      leave-from-class="opacity-100 translate-y-0"
-      leave-to-class="opacity-0 translate-y-2"
-    >
-      <div
-        v-if="toast"
-        class="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-md border text-xs font-medium shadow-xl backdrop-blur-md"
-        :class="
-          toast.kind === 'err'
-            ? 'bg-rose-950/95 border-rose-500/70 text-rose-100'
-            : toast.kind === 'warn'
-              ? 'bg-amber-950/95 border-amber-500/70 text-amber-100'
-              : 'bg-emerald-950/95 border-emerald-500/70 text-emerald-100'
-        "
-      >
-        {{ toast.text }}
-      </div>
-    </Transition>
+    <BottomAnalyticsDrawer
+      :telemetry="telemetry"
+      :logs="logs"
+      :fresh="fresh"
+      :fps="fps"
+      :presenting="presenting"
+      @clear-logs="logs = []"
+    />
+    <button v-if="toast" role="status" class="notice" :class="toast.kind" @click="toast = null">
+      {{ toast.text }}<X />
+    </button>
   </div>
 </template>
