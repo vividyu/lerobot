@@ -2,11 +2,17 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js'
 import URDFLoader, { type URDFRobot } from 'urdf-loader'
 import {
   Box,
-  Camera,
+  Maximize,
+  Minimize,
+  PanelRightOpen,
+  Scan,
+  TriangleAlert,
+  Crosshair,
   Eraser,
   Eye,
   Pause,
@@ -36,6 +42,14 @@ import {
 const props = withDefaults(
   defineProps<{
     telemetry: TelemetrySnapshot
+    source: string
+    reference: Record<string, number>
+    fresh: boolean
+    selected: number
+    live: boolean
+    panel: boolean
+    presenting: boolean
+    canExecute: boolean
     ghostUrdfJoints: Record<string, number> | null
     ghostActive: boolean
     previewTrajectory: TrajectoryDetail | null
@@ -47,6 +61,9 @@ const props = withDefaults(
 )
 
 const emit = defineEmits<{
+  (e: 'toggle-present'): void
+  (e: 'show-panel'): void
+  (e: 'fps', value: number): void
   (e: 'close-preview'): void
   (e: 'execute-preview', payload: { name: string; reverse: boolean }): void
 }>()
@@ -55,8 +72,16 @@ const containerRef = ref<HTMLDivElement | null>(null)
 const loading = ref(true)
 const loadError = ref('')
 const loadedMeshCount = ref(0)
-const fpsDisplay = ref(60)
-const showLightbox = ref(true)
+const cube = ref<HTMLElement>()
+const axes = ref<SVGSVGElement>()
+const showLightbox = ref(false)
+const inspection = ref(false)
+const ghostMaterials = new Set<THREE.MeshStandardMaterial>()
+let environment: THREE.WebGLRenderTarget | null = null
+let autoFit = true
+const views = { iso: '透视', front: '正视', side: '侧视', top: '俯视', lightbox: '灯箱' }
+type View = keyof typeof views | 'back' | 'left'
+const view = ref<View | 'free'>('iso')
 const showTrail = ref(true)
 
 // Trajectory 3D preview player state
@@ -88,15 +113,7 @@ const realClearance = ref<ClearanceResult | null>(null)
 const previewClearance = ref<ClearanceResult | null>(null)
 let lastClearanceUiAt = 0
 
-const JOINT_KEYS = [
-  'joint1',
-  'joint2',
-  'joint3',
-  'joint4',
-  'joint5',
-  'left_jaw_joint',
-  'right_jaw_joint',
-] as const
+const JOINT_KEYS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'left_jaw_joint', 'right_jaw_joint'] as const
 
 const currentJointValues: Record<string, number> = {
   joint1: 0,
@@ -113,6 +130,14 @@ const realLinkMaterials = new Map<string, THREE.MeshStandardMaterial[]>()
 
 // Live TCP trail ring buffer
 const MAX_TRAIL_POINTS = 260
+function setPolyline(line: THREE.Line, points: THREE.Vector3[]) {
+  // setFromPoints cannot grow an existing position attribute.
+  if (line.geometry.getAttribute('position')?.count !== points.length) {
+    line.geometry.dispose()
+    line.geometry = new THREE.BufferGeometry()
+  }
+  line.geometry.setFromPoints(points)
+}
 const trailPoints: THREE.Vector3[] = []
 
 let animId = 0
@@ -121,42 +146,43 @@ let lastFrameTime = performance.now()
 let fpsFrames = 0
 let fpsLastSample = performance.now()
 
-const anyLimitWarning = computed(() =>
-  props.telemetry.limit_status.some((s) => s === 'warn' || s === 'limit'),
-)
+const anyLimitWarning = computed(() => props.telemetry.limit_status.some((s) => s === 'warn' || s === 'limit'))
 
 const liveCommandedGhostActive = computed(
   () =>
     !props.previewTrajectory &&
     !(props.ghostActive && props.ghostUrdfJoints) &&
+    props.fresh &&
     Boolean(props.telemetry.commanded_urdf_joints),
 )
 
 const stateBadge = computed(() => {
+  if (!props.fresh) return props.source
   const s = props.telemetry.state
   switch (s) {
     case 'IDLE_MONITOR':
-      return { text: '实时孪生追踪', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' }
+      return '实机回读'
     case 'JOG_CONTROL':
-      return { text: '点动控制中', cls: 'bg-sky-500/20 text-sky-300 border-sky-500/40' }
+      return '点动控制中'
     case 'TELEOP_RECORD':
-      return { text: '轨迹录制中', cls: 'bg-rose-500/25 text-rose-300 border-rose-500/50 animate-pulse' }
+      return '轨迹录制中'
     case 'TRAJ_PLAYBACK':
-      return { text: '100Hz 轨迹执行中', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' }
+      return '轨迹执行中'
     case 'EXTERNAL_TASK':
-      return { text: '外部任务占用串口', cls: 'bg-violet-500/20 text-violet-300 border-violet-500/40' }
+      return '外部任务占用串口'
     case 'ESTOP':
-      return { text: '已触发急停 E-STOP', cls: 'bg-red-600/35 text-red-200 border-red-500 animate-pulse' }
+      return '已触发急停 E-STOP'
     default:
-      return { text: '未连接硬件', cls: 'bg-slate-600/30 text-slate-300 border-slate-500/40' }
+      return '未连接硬件'
   }
 })
 
 // Sync incoming WebSocket telemetry to target joint angles & link limit highlights
 watch(
-  () => props.telemetry.urdf_joints,
+  () => (props.telemetry.follower_connected ? props.telemetry.urdf_joints : props.reference),
   (joints) => {
     if (!joints) return
+    if (loading.value) Object.assign(currentJointValues, joints)
     for (const key of JOINT_KEYS) {
       if (typeof joints[key] === 'number' && Number.isFinite(joints[key])) {
         targetJointValues[key] = joints[key]
@@ -167,29 +193,39 @@ watch(
 )
 
 watch(
-  () => props.telemetry.limit_status,
-  (statuses) => {
-    const mapLinks = ['link1', 'link2', 'link3', 'link4', 'link5', 'gripper_link']
-    mapLinks.forEach((linkName, idx) => {
-      const mats = realLinkMaterials.get(linkName)
-      if (!mats) return
-      const st = statuses?.[idx] ?? 'ok'
-      for (const m of mats) {
-        if (st === 'limit') {
-          m.emissive.setHex(0xdc2626)
-          m.emissiveIntensity = 0.55
-        } else if (st === 'warn') {
-          m.emissive.setHex(0xd97706)
-          m.emissiveIntensity = 0.35
-        } else {
-          m.emissive.setHex(0x000000)
-          m.emissiveIntensity = 0
-        }
+  [() => props.telemetry.limit_status, () => props.selected, () => props.fresh, loading],
+  ([statuses, selected, fresh]) => {
+    for (const [name, materials] of realLinkMaterials) {
+      const idx =
+        name.includes('jaw') || name.includes('gripper')
+          ? 5
+          : ['link1', 'link2', 'link3', 'link4', 'link5'].indexOf(name)
+      const status = fresh ? statuses[idx] : 'ok'
+      const color =
+        status === 'limit'
+          ? 0xef3333
+          : status === 'warn'
+            ? 0xf5a524
+            : selected >= 0 && idx === selected
+              ? 0x237bff
+              : 0
+      for (const m of materials) {
+        m.emissive.setHex(color)
+        m.emissiveIntensity = color ? 0.6 : 0
       }
-    })
+    }
   },
-  { deep: true },
 )
+
+watch([liveCommandedGhostActive, loading], ([commanded]) => {
+  const hex = commanded ? 0xffa323 : 0x438bff
+  for (const m of ghostMaterials) {
+    m.color.setHex(hex)
+    m.emissive.setHex(hex)
+  }
+  const marker = ghostTcpMarkerRef.value
+  if (marker) (marker.material as THREE.MeshBasicMaterial).color.setHex(hex)
+})
 
 watch(showLightbox, (visible) => {
   if (lightboxBuiltRef.value) lightboxBuiltRef.value.root.visible = visible
@@ -226,51 +262,64 @@ watch(
   },
 )
 
+function openInspection() {
+  inspection.value = true
+  showLightbox.value = true
+}
+
 function clearTrail() {
   trailPoints.length = 0
   if (trailLineRef.value) {
-    trailLineRef.value.geometry.setFromPoints([])
+    setPolyline(trailLineRef.value, [])
   }
 }
 
-function setCameraPreset(preset: 'iso' | 'front' | 'side' | 'top' | 'lightbox') {
-  const cam = cameraRef.value
-  const ctrl = controlsRef.value
-  if (!cam || !ctrl) return
-
-  const built = lightboxBuiltRef.value
-  if (built) {
-    if (preset === 'lightbox') {
-      cam.position.copy(built.cameraPreset.pos)
-      ctrl.target.copy(built.cameraPreset.target)
-      ctrl.update()
-      return
-    }
-    if (preset === 'side') {
-      cam.position.copy(built.sideCameraPreset.pos)
-      ctrl.target.copy(built.sideCameraPreset.target)
-      ctrl.update()
-      return
-    }
-    if (preset === 'top') {
-      cam.position.copy(built.topCameraPreset.pos)
-      ctrl.target.copy(built.topCameraPreset.target)
-      ctrl.update()
-      return
-    }
-  }
-
-  const presets: Record<string, { pos: [number, number, number]; target: [number, number, number] }> = {
-    iso: { pos: [0.48, 0.38, 0.48], target: [0.14, 0.14, 0.04] },
-    front: { pos: [0.66, 0.18, 0.04], target: [0.08, 0.15, 0.04] },
-    side: { pos: [0.16, 0.16, 0.62], target: [0.16, 0.14, 0.04] },
-    top: { pos: [0.16, 0.74, 0.04], target: [0.16, 0.04, 0.04] },
-    lightbox: { pos: [0.36, 0.28, 0.42], target: [0.24, 0.12, 0.06] },
-  }
-  const p = presets[preset]
-  cam.position.set(...p.pos)
-  ctrl.target.set(...p.target)
+function fitRobot() {
+  const cam = cameraRef.value,
+    ctrl = controlsRef.value,
+    robot = realRobotRef.value
+  if (!cam || !ctrl || !robot || loading.value) return
+  const box = new THREE.Box3().setFromObject(robot)
+  if (ghostRobotRef.value?.visible) box.expandByObject(ghostRobotRef.value)
+  if (box.isEmpty()) return
+  const direction = cam.position.clone().sub(ctrl.target).normalize()
+  const center = box.getCenter(new THREE.Vector3())
+  const radius = box.getSize(new THREE.Vector3()).length() / 2
+  const halfFov = THREE.MathUtils.degToRad(cam.fov / 2)
+  const fov = Math.min(halfFov, Math.atan(Math.tan(halfFov) * cam.aspect))
+  ctrl.target.copy(center)
+  cam.position
+    .copy(center)
+    .addScaledVector(direction, (radius * (view.value === 'iso' && cam.aspect > 1.3 ? 0.94 : 1.06)) / Math.sin(fov))
   ctrl.update()
+  autoFit = true
+}
+
+function setCameraPreset(preset: View) {
+  const cam = cameraRef.value,
+    ctrl = controlsRef.value
+  if (!cam || !ctrl) return
+  view.value = preset
+  if (preset === 'lightbox' && lightboxBuiltRef.value) {
+    showLightbox.value = true
+    inspection.value = true
+    autoFit = false
+    const p = lightboxBuiltRef.value.cameraPreset
+    ctrl.target.copy(p.target)
+    cam.position.copy(p.pos)
+    ctrl.update()
+    return
+  }
+  const directions: Record<string, [number, number, number]> = {
+    iso: [0.54, 0.39, 1],
+    front: [1, 0, 0],
+    side: [0, 0, 1],
+    top: [0, 1, 0.001],
+    back: [-1, 0, 0],
+    left: [0, 0, -1],
+  }
+  cam.position.copy(ctrl.target).add(new THREE.Vector3(...directions[preset]))
+  fitRobot()
 }
 
 function rebuildLightboxInScene(cfg: LightboxConfig) {
@@ -289,7 +338,7 @@ function rebuildPlannedTrajectoryLine(traj: TrajectoryDetail | null) {
   const line = plannedLineRef.value
   if (!line) return
   if (!traj || !traj.sampled_urdf.length) {
-    line.geometry.setFromPoints([])
+    setPolyline(line, [])
     line.visible = false
     return
   }
@@ -297,31 +346,19 @@ function rebuildPlannedTrajectoryLine(traj: TrajectoryDetail | null) {
     const [x, y, z] = computeTcpThreeMeters(u)
     return new THREE.Vector3(x, y, z)
   })
-  line.geometry.setFromPoints(pts)
+  setPolyline(line, pts)
   line.visible = true
 }
 
-function materialForLink(linkName: string): THREE.MeshStandardMaterial {
-  const darkLinks = new Set(['base_link', 'camera_link', 'gripper_base_link'])
-  const accentLinks = new Set(['gripper_link', 'left_jaw_link', 'right_jaw_link'])
-  if (darkLinks.has(linkName)) {
-    return new THREE.MeshStandardMaterial({
-      color: 0x263143,
-      metalness: 0.58,
-      roughness: 0.42,
-    })
-  }
-  if (accentLinks.has(linkName)) {
-    return new THREE.MeshStandardMaterial({
-      color: 0x475569,
-      metalness: 0.45,
-      roughness: 0.36,
-    })
-  }
+function materialForLink(name: string) {
+  const rubber = name.includes('jaw')
+  const polymer = name === 'camera_link' || name === 'gripper_link'
+  const steel = ['base_link', 'link1', 'link4', 'gripper_base_link'].includes(name)
   return new THREE.MeshStandardMaterial({
-    color: 0xdbe4ef,
-    metalness: 0.42,
-    roughness: 0.34,
+    color: rubber ? 0x252b32 : polymer ? 0x394452 : steel ? 0x778391 : 0xc1cdda,
+    roughness: rubber ? 0.86 : polymer ? 0.57 : steel ? 0.3 : 0.36,
+    metalness: rubber ? 0 : polymer ? 0.08 : steel ? 0.78 : 0.38,
+    envMapIntensity: 0.85,
   })
 }
 
@@ -346,22 +383,32 @@ function initScene() {
   const height = Math.max(el.clientHeight, 240)
 
   const scene = new THREE.Scene()
-  scene.background = new THREE.Color(0x0c1320)
-  scene.fog = new THREE.FogExp2(0x0c1320, 0.45)
+  scene.background = new THREE.Color(0x20262e)
+  scene.fog = new THREE.FogExp2(0x20262e, 0.36)
 
   const camera = new THREE.PerspectiveCamera(42, width / height, 0.01, 15)
-  camera.position.set(0.46, 0.36, 0.44)
+  camera.position.set(0.37, 0.335, 0.5)
 
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5))
   renderer.setSize(width, height)
   renderer.shadowMap.enabled = true
   renderer.shadowMap.type = THREE.PCFSoftShadowMap
   renderer.toneMapping = THREE.ACESFilmicToneMapping
-  renderer.toneMappingExposure = 1.15
+  renderer.toneMappingExposure = 1.02
+  const studio = new RoomEnvironment()
+  const pmrem = new THREE.PMREMGenerator(renderer)
+  environment = pmrem.fromScene(studio, 0.04)
+  scene.environment = environment.texture
+  studio.dispose()
+  pmrem.dispose()
   el.appendChild(renderer.domElement)
 
   const controls = new OrbitControls(camera, renderer.domElement)
+  controls.addEventListener('start', () => {
+    autoFit = false
+    view.value = 'free'
+  })
   controls.enableDamping = true
   controls.dampingFactor = 0.08
   controls.target.set(0.1, 0.14, 0.0)
@@ -374,7 +421,7 @@ function initScene() {
   const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.95)
   scene.add(hemiLight)
 
-  const keyLight = new THREE.DirectionalLight(0xffffff, 1.55)
+  const keyLight = new THREE.DirectionalLight(0xfff6e8, 2.15)
   keyLight.position.set(0.7, 1.25, 0.85)
   keyLight.castShadow = true
   keyLight.shadow.mapSize.set(2048, 2048)
@@ -388,29 +435,45 @@ function initScene() {
   keyLight.shadow.bias = -0.0005
   scene.add(keyLight)
 
-  const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.65)
+  const rimLight = new THREE.DirectionalLight(0xb7d7ff, 1.35)
   rimLight.position.set(-0.8, 0.65, -0.7)
   scene.add(rimLight)
 
   // Workshop bench floor + precision 50mm / 10mm grids
-  const benchGeo = new THREE.CircleGeometry(1.1, 64)
+  const benchGeo = new THREE.CircleGeometry(6, 96)
   const benchMat = new THREE.MeshStandardMaterial({
-    color: 0x101929,
+    color: 0x14191f,
     roughness: 0.85,
     metalness: 0.1,
+    envMapIntensity: 0.17,
   })
   const bench = new THREE.Mesh(benchGeo, benchMat)
   bench.rotation.x = -Math.PI / 2
   bench.receiveShadow = true
   scene.add(bench)
 
-  const gridMajor = new THREE.GridHelper(1.2, 24, 0x334155, 0x1e293b)
+  const gridMajor = new THREE.GridHelper(4, 80, 0x8c9db3, 0x697c92)
+  gridMajor.material.transparent = true
+  gridMajor.material.opacity = 0.23
   gridMajor.position.y = 0.001
   scene.add(gridMajor)
 
-  const baseAxes = new THREE.AxesHelper(0.11)
-  baseAxes.position.y = 0.002
-  scene.add(baseAxes)
+  // A soft footprint grounds the base without altering the manufacturer's mesh.
+  const shade = document.createElement('canvas')
+  shade.width = shade.height = 128
+  const ctx = shade.getContext('2d')!
+  const gradient = ctx.createRadialGradient(64, 64, 8, 64, 64, 64)
+  gradient.addColorStop(0, 'rgba(2,4,8,0.8)')
+  gradient.addColorStop(1, 'rgba(2,4,8,0)')
+  ctx.fillStyle = gradient
+  ctx.fillRect(0, 0, 128, 128)
+  const footprint = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.23, 0.21),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shade), transparent: true, depthWrite: false }),
+  )
+  footprint.rotation.x = -Math.PI / 2
+  footprint.position.y = 0.0015
+  scene.add(footprint)
 
   // Real-time 3D minimum mesh-to-panel clearance connectors (separate Real vs Preview layers)
   const realClrLine = new THREE.Line(
@@ -433,7 +496,13 @@ function initScene() {
 
   const previewClrLine = new THREE.Line(
     new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
-    new THREE.LineDashedMaterial({ color: 0x38bdf8, dashSize: 0.007, gapSize: 0.005, transparent: true, opacity: 0.85 }),
+    new THREE.LineDashedMaterial({
+      color: 0x38bdf8,
+      dashSize: 0.007,
+      gapSize: 0.005,
+      transparent: true,
+      opacity: 0.85,
+    }),
   )
   previewClrLine.frustumCulled = false
   previewClrLine.visible = false
@@ -521,6 +590,7 @@ function initScene() {
             const fileName = cleanUrl.split('/').pop() ?? ''
             const linkGuess = fileName.replace(/\.stl$/i, '')
             const mat = isGhost ? createGhostMaterial() : materialForLink(linkGuess)
+            if (isGhost) ghostMaterials.add(mat)
             const mesh = new THREE.Mesh(geo, mat)
             const samplePts = linkGuess !== 'base_link' ? sampleLinkVertices(mesh) : []
             if (!isGhost) {
@@ -545,7 +615,8 @@ function initScene() {
                 localPoints: samplePts,
               })
             }
-            onComplete(mesh)
+            // URDFLoader replaces a bare mesh's material with its URDF color.
+            onComplete(new THREE.Group().add(mesh))
           })
           .catch((err) => onComplete(null, err))
       }
@@ -578,7 +649,12 @@ function initScene() {
       ghostRobot.visible = false
       scene.add(ghostRobot)
       ghostRobotRef.value = ghostRobot
+      return Promise.all(geometryCache.values())
+    })
+    .then(() => {
+      for (const key of JOINT_KEYS) realRobotRef.value?.setJointValue(key, targetJointValues[key])
       loading.value = false
+      setCameraPreset('iso')
     })
     .catch((err) => {
       loadError.value = `URDF 模型加载失败: ${String(err)}`
@@ -593,10 +669,12 @@ function initScene() {
       camera.aspect = w / h
       camera.updateProjectionMatrix()
       renderer.setSize(w, h)
+      if (autoFit) fitRobot()
     }
   })
   resizeObserver.observe(el)
 
+  const lastCamera = new THREE.Matrix4()
   // 60 FPS Render & Digital Twin Interpolation Loop
   const animate = (now: number) => {
     animId = requestAnimationFrame(animate)
@@ -605,7 +683,7 @@ function initScene() {
 
     fpsFrames += 1
     if (now - fpsLastSample >= 500) {
-      fpsDisplay.value = Math.round((fpsFrames * 1000) / (now - fpsLastSample))
+      emit('fps', Math.round((fpsFrames * 1000) / (now - fpsLastSample)))
       fpsFrames = 0
       fpsLastSample = now
     }
@@ -613,7 +691,7 @@ function initScene() {
     // 1. Smoothly drive Real Robot towards live WebSocket joint targets
     const realRobot = realRobotRef.value
     if (realRobot) {
-      const alpha = Math.min(1, dt * 22)
+      const alpha = loading.value ? 1 : Math.min(1, dt * 22)
       for (const key of JOINT_KEYS) {
         currentJointValues[key] += (targetJointValues[key] - currentJointValues[key]) * alpha
         realRobot.setJointValue(key, currentJointValues[key])
@@ -622,12 +700,12 @@ function initScene() {
       if (tcpMarkerRef.value) {
         tcpMarkerRef.value.position.set(tx, ty, tz)
       }
-      if (showTrail.value && props.telemetry.follower_connected) {
+      if (showTrail.value && props.fresh) {
         const lastPt = trailPoints[trailPoints.length - 1]
         if (!lastPt || lastPt.distanceToSquared(new THREE.Vector3(tx, ty, tz)) > 0.000016) {
           trailPoints.push(new THREE.Vector3(tx, ty, tz))
           if (trailPoints.length > MAX_TRAIL_POINTS) trailPoints.shift()
-          trailLineRef.value?.geometry.setFromPoints(trailPoints)
+          if (trailLineRef.value) setPolyline(trailLineRef.value, trailPoints)
         }
       }
     }
@@ -639,14 +717,14 @@ function initScene() {
       const traj = props.previewTrajectory
       if (traj && traj.sampled_urdf.length > 0) {
         if (previewPlaying.value && traj.sampled_urdf.length > 1) {
-          const stepHz = Math.max(8, traj.sampled_urdf.length / Math.max(0.8, traj.duration_s))
+          const stepHz = traj.sampled_urdf.length / Math.max(0.1, traj.duration_s)
           previewAccum += dt * stepHz
           if (previewAccum >= 1) {
             const steps = Math.floor(previewAccum)
             previewAccum -= steps
             const n = traj.sampled_urdf.length
             if (previewReverse.value) {
-              previewFrameIdx.value = (previewFrameIdx.value - steps + n) % n
+              previewFrameIdx.value = (previewFrameIdx.value - (steps % n) + n) % n
             } else {
               previewFrameIdx.value = (previewFrameIdx.value + steps) % n
             }
@@ -656,8 +734,8 @@ function initScene() {
         ghostJoints = traj.sampled_urdf[safeIdx]
       } else if (props.ghostActive && props.ghostUrdfJoints) {
         ghostJoints = props.ghostUrdfJoints
-      } else if (props.telemetry.commanded_urdf_joints) {
-        // 运动执行时单独用青色虚影渲染指令目标，实体模型始终仅由真实回读驱动
+      } else if (liveCommandedGhostActive.value && props.telemetry.commanded_urdf_joints) {
+        // 运动执行时单独用琥珀色虚影渲染指令目标，实体模型始终仅由真实回读驱动
         ghostJoints = props.telemetry.commanded_urdf_joints
       }
 
@@ -681,7 +759,9 @@ function initScene() {
 
     // 3. Real-time 3D minimum mesh-to-panel clearance (Measured Actual vs Trajectory/Ghost Preview layered separately)
     const builtLb = lightboxBuiltRef.value
-    if (showLightbox.value && builtLb) {
+    if (builtLb && now - lastClearanceUiAt >= 80) {
+      realRobot?.updateMatrixWorld(true)
+      ghostRobot?.updateMatrixWorld(true)
       const rClr = realRobot ? computeRobotLightboxClearance(realLinkSamples, builtLb) : null
       const rLine = realClearanceLineRef.value
       const rDotA = realClearanceStartDotRef.value
@@ -693,9 +773,9 @@ function initScene() {
         ;(rDotA.material as THREE.MeshBasicMaterial).color.setHex(clrHex)
         rDotA.position.copy(rClr.robotPointWorld)
         rDotB.position.copy(rClr.panelPointWorld)
-        rLine.visible = true
-        rDotA.visible = true
-        rDotB.visible = true
+        rLine.visible = showLightbox.value
+        rDotA.visible = showLightbox.value
+        rDotB.visible = showLightbox.value
       } else if (rLine && rDotA && rDotB) {
         rLine.visible = false
         rDotA.visible = false
@@ -708,19 +788,33 @@ function initScene() {
         pLine.geometry.setFromPoints([pClr.robotPointWorld, pClr.panelPointWorld])
         pLine.computeLineDistances()
         ;(pLine.material as THREE.LineDashedMaterial).color.setHex(pClr.colliding ? 0xf43f5e : 0x38bdf8)
-        pLine.visible = true
+        pLine.visible = showLightbox.value
       } else if (pLine) {
         pLine.visible = false
       }
 
-      if (now - lastClearanceUiAt >= 80) {
-        realClearance.value = rClr
-        previewClearance.value = pClr
-        lastClearanceUiAt = now
-      }
+      realClearance.value = rClr
+      previewClearance.value = pClr
+      lastClearanceUiAt = now
     }
 
     controls.update()
+    if (cube.value && !camera.matrixWorld.equals(lastCamera)) {
+      lastCamera.copy(camera.matrixWorld)
+      const m = camera.matrixWorldInverse.elements
+      axes.value?.querySelectorAll('g').forEach((axis, i) => {
+        const offset = [0, 8, 4][i]
+        const x = m[offset] * (i === 1 ? -1 : 1)
+        const y = m[offset + 1] * (i === 1 ? 1 : -1)
+        const len = Math.max(0.25, Math.hypot(x, y))
+        axis.children[0].setAttribute('x2', String(x * 25))
+        axis.children[0].setAttribute('y2', String(y * 25))
+        axis.children[1].setAttribute('x', String(x * (25 + 9 / len)))
+        axis.children[1].setAttribute('y', String(y * (25 + 9 / len)))
+      })
+      cube.value.style.transform =
+        'matrix3d(' + [m[0], -m[1], m[2], 0, -m[4], m[5], -m[6], 0, m[8], -m[9], m[10], 0, 0, 0, 0, 1].join(',') + ')'
+    }
     renderer.render(scene, camera)
   }
 
@@ -733,83 +827,92 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(animId)
   resizeObserver?.disconnect()
   controlsRef.value?.dispose()
+  environment?.dispose()
   rendererRef.value?.dispose()
 })
 </script>
 
 <template>
-  <div class="relative w-full h-full overflow-hidden bg-[#0c1320] rounded-lg border border-studio-border">
-    <!-- Three.js Mount -->
-    <div ref="containerRef" class="w-full h-full cursor-grab active:cursor-grabbing" />
-
-    <!-- Top-left HUD: State + TCP Coordinates -->
-    <div class="pointer-events-none absolute top-3 left-3 flex flex-col gap-2">
-      <div class="flex items-center gap-2">
-        <span class="px-2.5 py-1 rounded-md border text-xs font-semibold tracking-wide" :class="stateBadge.cls">
-          {{ stateBadge.text }}
-        </span>
-        <span
-          v-if="telemetry.motion_label"
-          class="hud-pill px-2.5 py-1 text-xs text-sky-300 font-mono"
-        >
-          {{ telemetry.motion_label }}
-          <span v-if="telemetry.motion_progress > 0">
-            ({{ Math.round(telemetry.motion_progress * 100) }}%)
-          </span>
-        </span>
-        <span
-          v-if="telemetry.telemetry_stale"
-          class="px-2 py-1 rounded-md border border-rose-500/60 bg-rose-500/20 text-rose-200 text-xs font-semibold animate-pulse"
-        >
-          ⚠ 串口遥测超时/过期
-        </span>
-        <span
-          v-if="anyLimitWarning"
-          class="px-2 py-1 rounded-md border border-amber-500/60 bg-amber-500/20 text-amber-200 text-xs font-semibold"
-        >
-          ⚠ 关节接近软限位
-        </span>
-        <span
-          v-if="telemetry.last_test_report && !telemetry.last_test_report.ok && !telemetry.last_test_report.aborted"
-          class="px-2 py-1 rounded-md border border-rose-500/70 bg-rose-600/25 text-rose-100 text-xs font-semibold max-w-md truncate"
-          :title="telemetry.last_test_report.reason"
-        >
-          ✕ 自检失败 [{{ telemetry.last_test_report.failed_stage }}]: {{ telemetry.last_test_report.failed_axis_labels.join(', ') || telemetry.last_test_report.reason }}
-        </span>
-        <span
-          v-else-if="telemetry.last_motion_report && !telemetry.last_motion_report.ok"
-          class="px-2 py-1 rounded-md border border-rose-500/70 bg-rose-600/25 text-rose-100 text-xs font-semibold max-w-md truncate"
-          :title="telemetry.last_motion_report.reason"
-        >
-          ✕ {{ telemetry.last_motion_report.label }}未到位: {{ telemetry.last_motion_report.reason }}
-        </span>
+  <div class="viewport">
+    <div ref="containerRef" class="scene-mount" />
+    <div class="view-info">
+      <div class="source-line">
+        <i class="led" :class="{ on: fresh }" />{{ stateBadge }}
+        <span v-if="live" class="warn">实机联动 · {{ telemetry.follower_port }}</span>
+        <span v-if="liveCommandedGhostActive" class="warn">指令目标</span>
+        <span v-if="ghostActive || previewTrajectory" class="blue">虚影预演</span>
       </div>
-
-      <!-- Live TCP Coordinate Readout -->
-      <div class="hud-pill px-3 py-2 text-[11px] font-mono leading-relaxed text-slate-300">
-        <div class="text-[10px] uppercase tracking-wider text-slate-400 mb-0.5 flex items-center justify-between gap-4">
-          <span>末端 TCP 实时空间坐标 (URDF Base)</span>
-          <span class="text-emerald-400">{{ fpsDisplay }} FPS</span>
-        </div>
-        <div class="grid grid-cols-3 gap-x-3 gap-y-0.5">
-          <div><span class="text-rose-400">X</span> {{ telemetry.tcp.x_mm.toFixed(1) }} mm</div>
-          <div><span class="text-emerald-400">Y</span> {{ telemetry.tcp.y_mm.toFixed(1) }} mm</div>
-          <div><span class="text-sky-400">Z</span> {{ telemetry.tcp.z_mm.toFixed(1) }} mm</div>
-          <div><span class="text-slate-400">R</span> {{ telemetry.tcp.roll_deg.toFixed(1) }}°</div>
-          <div><span class="text-slate-400">P</span> {{ telemetry.tcp.pitch_deg.toFixed(1) }}°</div>
-          <div><span class="text-slate-400">Y</span> {{ telemetry.tcp.yaw_deg.toFixed(1) }}°</div>
+      <span v-if="telemetry.motion_label && fresh"
+        >{{ telemetry.motion_label }} {{ Math.round(telemetry.motion_progress * 100) }}%</span
+      >
+      <span v-if="telemetry.error && fresh" class="err" :title="telemetry.error">{{ telemetry.error }}</span>
+      <span v-if="telemetry.estop" class="err">已急停 · 确认机械臂静止后再复位</span>
+      <span v-if="telemetry.follower_connected && !fresh" class="warn">遥测过期，当前姿态非实时</span>
+      <span v-if="fresh && anyLimitWarning" class="warn">关节接近或达到软限位</span>
+      <span
+        v-if="telemetry.last_test_report && !telemetry.last_test_report.ok && !telemetry.last_test_report.aborted"
+        class="err"
+        >自检失败 · {{ telemetry.last_test_report.failed_stage }}
+        {{ telemetry.last_test_report.failed_axis_labels.join(', ') || telemetry.last_test_report.reason }}</span
+      >
+      <span v-if="telemetry.last_motion_report && !telemetry.last_motion_report.ok" class="err"
+        >{{ telemetry.last_motion_report.label }}未到位 · {{ telemetry.last_motion_report.reason }}</span
+      >
+      <button
+        v-if="(fresh && realClearance?.colliding) || previewClearance?.colliding"
+        class="warn"
+        @click="openInspection"
+      >
+        <TriangleAlert /> {{ fresh && realClearance?.colliding ? '实机' : '预演 / 目标' }} ·
+        {{ lightboxMetrics?.calibrated ? '灯箱干涉' : '示意干涉（未标定）' }}
+      </button>
+    </div>
+    <svg ref="axes" class="axis-guide" viewBox="-42 -42 84 84" aria-label="基座坐标轴">
+      <g v-for="(color, axis) in { X: '#ff858b', Y: '#5ad69b', Z: '#74aaff' }" :key="axis" :color="color">
+        <line stroke="currentColor" stroke-width="1.6" />
+        <text fill="currentColor" text-anchor="middle" dominant-baseline="central">{{ axis }}</text>
+      </g>
+      <circle r="3" fill="#e7edf7" />
+    </svg>
+    <div class="view-corner">
+      <button v-if="!panel && !presenting" title="打开面板" @click="emit('show-panel')"><PanelRightOpen /></button>
+      <div class="orientation">
+        <div ref="cube" class="cube">
+          <button class="cube-front" @click="setCameraPreset('side')">侧</button>
+          <button class="cube-right" @click="setCameraPreset('front')">正</button>
+          <button class="cube-left" @click="setCameraPreset('back')">后</button>
+          <button class="cube-back" @click="setCameraPreset('left')">左</button>
+          <button class="cube-top" @click="setCameraPreset('top')">上</button>
         </div>
       </div>
-
-      <!-- Lightbox Boundary, Fixed Reference Distances & Real-Time Mesh-to-Panel Clearance -->
+      <button title="适应视窗" @click="fitRobot"><Scan /></button>
+      <button title="复位镜头" @click="setCameraPreset('iso')"><RotateCcw /></button>
+      <button title="切换全屏观察" @click="emit('toggle-present')">
+        <component :is="presenting ? Minimize : Maximize" />
+      </button>
+    </div>
+    <div v-if="!previewTrajectory && !presenting" class="view-tools">
+      <button v-for="(name, id) in views" :key="id" :class="{ active: view === id }" @click="setCameraPreset(id)">
+        {{ name }}
+      </button>
+      <i />
+      <button title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
+        <Box />边界
+      </button>
+      <button :class="{ active: inspection }" @click="inspection = !inspection"><Crosshair />净距</button>
+      <button :class="{ active: showTrail }" @click="showTrail = !showTrail"><Route />轨迹</button>
+      <button title="清除轨迹残影" @click="clearTrail"><Eraser /></button>
+    </div>
+    <div v-if="inspection && !presenting" class="inspection">
+      <button title="关闭检测面板" @click="inspection = false"><X /></button>
       <div
-        v-if="showLightbox && lightboxMetrics"
+        v-if="lightboxMetrics"
         class="hud-pill px-3 py-2 text-[11px] font-mono leading-relaxed text-slate-300 max-w-[330px] space-y-1"
       >
-        <div class="flex items-center justify-between gap-2 text-[10px]">
+        <div class="flex items-center justify-between gap-2 text-xs">
           <span class="uppercase tracking-wider text-slate-400">灯箱开口与实体净距</span>
           <span
-            class="px-1.5 py-0.5 rounded border text-[10px] font-semibold"
+            class="px-1.5 py-0.5 rounded border text-xs font-semibold"
             :class="
               lightboxMetrics.calibrated
                 ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
@@ -821,10 +924,12 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Fixed Desktop Distances: strictly ratio-only when uncalibrated -->
-        <div v-if="!lightboxMetrics.calibrated" class="text-[10px] text-slate-300 space-y-0.5">
+        <div v-if="!lightboxMetrics.calibrated" class="text-xs text-slate-300 space-y-0.5">
           <div>
             <span class="text-amber-300">O→P</span> 轴心至入口 ≈ {{ lightboxMetrics.gOverLRatio.toFixed(2) }}L
-            <span class="text-slate-500">({{ lightboxMetrics.gOverLRatioCi[0] }}–{{ lightboxMetrics.gOverLRatioCi[1] }}L)</span>
+            <span class="text-slate-500"
+              >({{ lightboxMetrics.gOverLRatioCi[0] }}–{{ lightboxMetrics.gOverLRatioCi[1] }}L)</span
+            >
           </div>
           <div>
             <span class="text-violet-300">P→M</span> 入口偏B ≈ {{ lightboxMetrics.pmRatio.toFixed(2) }}W
@@ -832,26 +937,29 @@ onBeforeUnmount(() => {
           </div>
           <div class="text-amber-300/90">仅预览示意，未确认 W/L 前不显示推测毫米，不用于避障放行</div>
         </div>
-        <div v-else class="text-[10px] text-slate-300 space-y-0.5">
+        <div v-else class="text-xs text-slate-300 space-y-0.5">
           <div>
             <span class="text-amber-300">O→P</span> {{ lightboxMetrics.gMm.toFixed(1) }}mm ·
             <span class="text-violet-300">P→M</span> {{ lightboxMetrics.pmMm.toFixed(1) }}mm→B
           </div>
           <div>
-            底座外沿→门槛 {{ lightboxMetrics.baseEdgeToThresholdMm.toFixed(1) }}mm ·
-            净开口 {{ lightboxMetrics.openingWidthMm.toFixed(0) }}×{{ lightboxMetrics.openingHeightMm.toFixed(0) }}mm
+            底座外沿→门槛 {{ lightboxMetrics.baseEdgeToThresholdMm.toFixed(1) }}mm · 净开口
+            {{ lightboxMetrics.openingWidthMm.toFixed(0) }}×{{ lightboxMetrics.openingHeightMm.toFixed(0) }}mm
           </div>
         </div>
 
         <!-- Real Measured Layer Clearance (Robot Mesh -> Solid Panels, hollow entrance excluded) -->
         <div
           v-if="realClearance"
-          class="pt-1 border-t border-slate-700/70 text-[10px]"
+          class="pt-1 border-t border-slate-700/70 text-xs"
           :class="realClearance.colliding ? 'text-rose-300 font-semibold' : 'text-emerald-300'"
         >
-          <span>实测最近: {{ realClearance.linkLabel }} ↔ {{ realClearance.panelLabel }}</span>
+          <span
+            >{{ fresh ? '实测最近' : '参考姿态' }} · {{ realClearance.linkLabel }} ↔
+            {{ realClearance.panelLabel }}</span
+          >
           <span v-if="realClearance.colliding" class="ml-1.5 text-rose-400">
-            {{ lightboxMetrics.calibrated ? '⚠ 实体干涉!' : '⚠ 示意干涉(未标定)' }}
+            {{ lightboxMetrics.calibrated ? '实体干涉!' : '示意干涉(未标定)' }}
           </span>
           <span v-else-if="lightboxMetrics.calibrated" class="ml-1.5 font-semibold">
             {{ realClearance.distanceMm.toFixed(1) }} mm
@@ -862,12 +970,12 @@ onBeforeUnmount(() => {
         <!-- Preview / Ghost Layer Clearance (strictly separated from Real Measured) -->
         <div
           v-if="previewClearance"
-          class="text-[10px]"
+          class="text-xs"
           :class="previewClearance.colliding ? 'text-rose-300' : 'text-sky-300'"
         >
           <span>预演/目标: {{ previewClearance.linkLabel }} ↔ {{ previewClearance.panelLabel }}</span>
           <span v-if="previewClearance.colliding" class="ml-1.5 text-rose-400">
-            {{ lightboxMetrics.calibrated ? '⚠ 预演干涉' : '⚠ 示意干涉' }}
+            {{ lightboxMetrics.calibrated ? '预演干涉' : '示意干涉' }}
           </span>
           <span v-else-if="lightboxMetrics.calibrated" class="ml-1.5">
             {{ previewClearance.distanceMm.toFixed(1) }} mm
@@ -876,120 +984,52 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Unmodeled cables / accessories warning -->
-        <div class="text-[10px] text-slate-400 pt-0.5 border-t border-slate-800/80">
-          ⚠ 线缆、右侧外壳与前方收纳盒未建模，请现场核实净空
+        <div class="text-xs text-slate-400 pt-0.5 border-t border-slate-800/80">
+          线缆、右侧外壳与前方收纳盒未建模，请现场核实净空
         </div>
       </div>
     </div>
-
-    <!-- Top-right Camera & Scene Controls -->
-    <div class="absolute top-3 right-3 flex flex-col items-end gap-1.5">
-      <div class="hud-pill p-1 flex items-center gap-1">
-        <Camera class="w-3.5 h-3.5 text-slate-400 mx-1" />
-        <button class="btn-industrial px-2 py-1 bg-slate-800/80 hover:bg-slate-700 text-slate-200" @click="setCameraPreset('iso')">透视</button>
-        <button class="btn-industrial px-2 py-1 bg-slate-800/80 hover:bg-slate-700 text-slate-200" @click="setCameraPreset('front')">正视</button>
-        <button class="btn-industrial px-2 py-1 bg-slate-800/80 hover:bg-slate-700 text-slate-200" @click="setCameraPreset('side')">侧视</button>
-        <button class="btn-industrial px-2 py-1 bg-slate-800/80 hover:bg-slate-700 text-slate-200" @click="setCameraPreset('top')">俯视</button>
-        <button class="btn-industrial px-2 py-1 bg-sky-900/60 hover:bg-sky-800/80 text-sky-200" @click="setCameraPreset('lightbox')">灯箱</button>
+    <div v-if="previewTrajectory" class="player">
+      <div class="flex items-center gap-2">
+        <Eye class="blue" /><b class="truncate">{{ previewTrajectory.name }}</b>
+        <small>{{ previewTrajectory.frame_count }} 帧 · {{ previewTrajectory.fps }} Hz</small>
+        <span class="ml-auto"
+          >{{
+            (
+              (previewFrameIdx / Math.max(1, previewTrajectory.sampled_urdf.length - 1)) *
+              previewTrajectory.duration_s
+            ).toFixed(2)
+          }}
+          / {{ previewTrajectory.duration_s.toFixed(2) }} s</span
+        >
+        <button title="关闭预演" @click="emit('close-preview')"><X /></button>
       </div>
-      <div class="hud-pill p-1 flex items-center gap-1">
-        <button
-          class="btn-industrial px-2 py-1"
-          :class="showLightbox ? 'bg-sky-600/30 text-sky-200 border border-sky-500/40' : 'bg-slate-800/70 text-slate-400'"
-          @click="showLightbox = !showLightbox"
-        >
-          <Box class="w-3.5 h-3.5" /> 灯箱框
+      <div class="flex gap-2 items-center">
+        <button @click="previewPlaying = !previewPlaying">
+          <component :is="previewPlaying ? Pause : Play" />{{ previewPlaying ? '暂停' : '播放' }}
         </button>
-        <button
-          class="btn-industrial px-2 py-1"
-          :class="showTrail ? 'bg-emerald-600/30 text-emerald-200 border border-emerald-500/40' : 'bg-slate-800/70 text-slate-400'"
-          @click="showTrail = !showTrail"
-        >
-          <Route class="w-3.5 h-3.5" /> 轨迹线
+        <button @click="previewReverse = !previewReverse">
+          <RotateCcw />{{ previewReverse ? '反向预演' : '正向预演' }}
         </button>
+        <input
+          type="range"
+          aria-label="轨迹时间轴"
+          min="0"
+          :max="Math.max(0, previewTrajectory.sampled_urdf.length - 1)"
+          class="flex-1 min-w-0"
+          v-model.number="previewFrameIdx"
+          @input="previewPlaying = false"
+        />
         <button
-          class="btn-industrial px-2 py-1 bg-slate-800/70 hover:bg-slate-700 text-slate-300"
-          title="清除实时轨迹残影"
-          @click="clearTrail"
-        >
-          <Eraser class="w-3.5 h-3.5" /> 清除
-        </button>
-      </div>
-    </div>
-
-    <!-- Ghost Preview Indicator Badge (when jogging in ghost mode or live commanded target active) -->
-    <div
-      v-if="ghostActive && !previewTrajectory"
-      class="pointer-events-none absolute bottom-3 left-3 hud-pill px-3 py-1.5 flex items-center gap-2 border-sky-500/50 text-sky-200 text-xs"
-    >
-      <Eye class="w-4 h-4 text-sky-400" />
-      <span>3D 虚影预演模式已激活 — 确认无碰撞后可在右侧一键下发真机</span>
-    </div>
-    <div
-      v-else-if="liveCommandedGhostActive"
-      class="pointer-events-none absolute bottom-3 left-3 hud-pill px-3 py-1.5 flex items-center gap-2 border-sky-500/40 text-sky-200 text-xs"
-    >
-      <Eye class="w-4 h-4 text-sky-400" />
-      <span>目标虚影（下发指令）vs 实体（实测回读）已分离显示</span>
-    </div>
-
-    <!-- Trajectory 3D Ghost Preview Scrubber Overlay -->
-    <div
-      v-if="previewTrajectory"
-      class="absolute bottom-3 left-3 right-3 hud-pill px-3.5 py-2.5 border-sky-500/50 flex flex-wrap items-center gap-3"
-    >
-      <div class="flex items-center gap-2 min-w-0">
-        <Eye class="w-4 h-4 text-sky-400 shrink-0" />
-        <div class="text-xs">
-          <span class="font-semibold text-sky-200">3D 轨迹虚影预演：{{ previewTrajectory.name }}</span>
-          <span class="text-slate-400 ml-2 font-mono">
-            {{ previewTrajectory.frame_count }} 帧 · {{ previewTrajectory.duration_s.toFixed(1) }}s
-          </span>
-        </div>
-      </div>
-
-      <div class="flex items-center gap-1.5">
-        <button
-          class="btn-industrial bg-slate-800 hover:bg-slate-700 text-slate-100"
-          @click="previewPlaying = !previewPlaying"
-        >
-          <Pause v-if="previewPlaying" class="w-3.5 h-3.5" />
-          <Play v-else class="w-3.5 h-3.5" />
-          {{ previewPlaying ? '暂停' : '播放' }}
-        </button>
-        <button
-          class="btn-industrial"
-          :class="previewReverse ? 'bg-amber-600/35 text-amber-200 border border-amber-500/50' : 'bg-slate-800 text-slate-300'"
-          @click="previewReverse = !previewReverse"
-        >
-          <RotateCcw class="w-3.5 h-3.5" /> {{ previewReverse ? '反向退回' : '正向预览' }}
-        </button>
-      </div>
-
-      <input
-        v-model.number="previewFrameIdx"
-        type="range"
-        class="studio-slider flex-1 min-w-[120px]"
-        :min="0"
-        :max="Math.max(0, previewTrajectory.sampled_urdf.length - 1)"
-      />
-
-      <div class="flex items-center gap-1.5">
-        <button
-          class="btn-industrial bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+          v-if="!presenting"
+          class="caution"
+          :disabled="!canExecute"
           @click="emit('execute-preview', { name: previewTrajectory.name, reverse: previewReverse })"
         >
-          <Send class="w-3.5 h-3.5" /> 下发真机执行 ({{ previewReverse ? '反向' : '正向' }})
-        </button>
-        <button
-          class="btn-industrial bg-slate-800 hover:bg-slate-700 text-slate-300"
-          @click="emit('close-preview')"
-        >
-          <X class="w-3.5 h-3.5" />
+          <Send />实机{{ previewReverse ? '反向' : '正向' }}执行
         </button>
       </div>
     </div>
-
     <!-- Loading / Error Overlay -->
     <div
       v-if="loading || loadError"

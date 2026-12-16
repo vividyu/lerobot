@@ -167,6 +167,8 @@ export interface HealthPayload {
   job: JobStatus
   yaml: HardwareYamlConfig
   sorting_config: {
+    bins?: Record<string, SortingBin>
+    backend_url?: string
     joint_limits?: [number, number][]
     open_gripper?: number
     home_pose?: number[]
@@ -249,9 +251,7 @@ const TICKS_TO_RAD = (2.0 * Math.PI) / 4096.0
 export function ticksToUrdfJoints(ticks: number[], cal: UrdfCalibration): Record<string, number> {
   const out: Record<string, number> = {}
   for (let i = 0; i < 5; i++) {
-    const rad =
-      cal.sign[i] * (ticks[i] - cal.zero_ticks[i]) * TICKS_TO_RAD +
-      (cal.offset_deg[i] * Math.PI) / 180.0
+    const rad = cal.sign[i] * (ticks[i] - cal.zero_ticks[i]) * TICKS_TO_RAD + (cal.offset_deg[i] * Math.PI) / 180.0
     out[`joint${i + 1}`] = rad
   }
   const gOpen = cal.gripper_open_ticks ?? 1195
@@ -337,4 +337,30 @@ export function computeTcpThreeMeters(urdfJoints: Record<string, number>): [numb
   T = mul4(T, trans4(GRIPPER_TIP_OFFSET[0], GRIPPER_TIP_OFFSET[1], GRIPPER_TIP_OFFSET[2]))
   // ROS Z-up (x, y, z) -> Three.js Y-up via rotation.x = -PI/2: (x, z, -y)
   return [T[3], T[11], -T[7]]
+}
+
+export interface SortingBin {
+  number: string
+  label: string
+  drop_pose: number[] | null
+}
+export type Workspace =
+  | 'control'
+  | 'trajectory'
+  | 'capture'
+  | 'training'
+  | 'inference'
+  | 'sorting'
+  | 'cameras'
+  | 'calibration'
+  | 'settings'
+
+export function axisValue(idx: number, ticks: number[], cal: UrdfCalibration): number {
+  if (idx === 5) return ticksToUrdfJoints(ticks, cal).gripper_open_pct
+  return (cal.sign[idx] * (ticks[idx] - cal.zero_ticks[idx]) * 360) / 4096 + cal.offset_deg[idx]
+}
+
+export function axisTicks(idx: number, value: number, cal: UrdfCalibration): number {
+  if (idx === 5) return cal.gripper_closed_ticks + ((cal.gripper_open_ticks - cal.gripper_closed_ticks) * value) / 100
+  return cal.zero_ticks[idx] + ((value - cal.offset_deg[idx]) * 4096) / (360 * cal.sign[idx])
 }

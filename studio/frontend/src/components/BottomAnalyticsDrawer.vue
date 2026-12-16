@@ -1,19 +1,54 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import * as echarts from 'echarts'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import * as echarts from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import { Activity, ChevronDown, ChevronUp, Terminal, Trash2 } from 'lucide-vue-next'
 import { JOINT_META, type LogEntry, type TelemetrySnapshot } from '../types/studio'
+
+echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
 const props = defineProps<{
   telemetry: TelemetrySnapshot
   logs: LogEntry[]
+  fresh: boolean
+  fps: number
+  presenting: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'clear-logs'): void
 }>()
 
-const expanded = ref(true)
+const open = ref(false)
+const expanded = computed(() => open.value && !props.presenting)
+const height = ref(Number(localStorage.getItem('studio.drawer')) || 210)
+const filter = ref('all')
+const visibleLogs = computed(() =>
+  props.logs.filter(
+    (l) =>
+      filter.value === 'all' ||
+      (filter.value === 'info' ? ['info', 'ok', 'cmd'].includes(l.level) : l.level === filter.value),
+  ),
+)
+const errors = computed(() => props.logs.filter((l) => l.level === 'err' || l.level === 'warn').length)
+function toggle(tab: 'chart' | 'logs') {
+  open.value = tab !== activeTab.value || !open.value
+  activeTab.value = tab
+}
+function drag(e: PointerEvent) {
+  const handle = e.currentTarget as HTMLElement
+  const start = handle.parentElement!.clientHeight
+  handle.setPointerCapture(e.pointerId)
+  handle.onpointermove = (ev) => {
+    height.value = Math.max(150, Math.min(window.innerHeight * 0.5, start + e.clientY - ev.clientY))
+  }
+  handle.onlostpointercapture = () => {
+    handle.onpointermove = null
+    localStorage.setItem('studio.drawer', String(height.value))
+  }
+}
 const activeTab = ref<'chart' | 'logs'>('logs')
 const chartContainerRef = ref<HTMLDivElement | null>(null)
 const logBoxRef = ref<HTMLDivElement | null>(null)
@@ -77,6 +112,7 @@ function initChart() {
 watch(
   () => props.telemetry.ts,
   () => {
+    if (!props.fresh) return
     const now = performance.now()
     if (now - lastChartPush < 80) return // ~12.5 Hz smooth update
     lastChartPush = now
@@ -121,7 +157,7 @@ watch([expanded, activeTab], async ([isExp, tab]) => {
 })
 
 watch(
-  () => props.logs.length,
+  () => visibleLogs.value.at(-1),
   async () => {
     if (!expanded.value || activeTab.value !== 'logs') return
     await nextTick()
@@ -157,65 +193,49 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div
-    class="panel-card flex flex-col transition-all duration-200 shrink-0"
-    :class="expanded ? 'h-48' : 'h-9'"
-  >
-    <!-- Header Bar -->
-    <div class="h-9 px-3 flex items-center justify-between border-b border-studio-border/80 shrink-0">
-      <div class="flex items-center gap-1.5">
-        <button
-          class="btn-industrial px-2.5 py-1"
-          :class="activeTab === 'logs' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'"
-          @click="activeTab = 'logs'; expanded = true"
-        >
-          <Terminal class="w-3.5 h-3.5" /> 实时工控日志
-          <span class="text-[10px] font-mono opacity-75">({{ logs.length }})</span>
-        </button>
-        <button
-          class="btn-industrial px-2.5 py-1"
-          :class="activeTab === 'chart' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200'"
-          @click="activeTab = 'chart'; expanded = true"
-        >
-          <Activity class="w-3.5 h-3.5" /> 6 轴实时示波器 (Ticks)
-        </button>
+  <footer class="analytics" :style="{ height: expanded ? height + 'px' : '' }">
+    <div v-if="expanded" class="resize-grip" @pointerdown="drag" title="拖动调整高度" />
+    <div class="statusbar">
+      <div class="readout">
+        <b>TCP</b>
+        <span v-for="k in ['x_mm', 'y_mm', 'z_mm'] as const" :key="k">
+          <i>{{ k[0].toUpperCase() }}</i> {{ fresh ? telemetry.tcp[k].toFixed(1) : '—' }} </span
+        >mm
+        <span class="angles" v-for="k in ['roll_deg', 'pitch_deg', 'yaw_deg'] as const" :key="k">
+          <i>{{ k[0].toUpperCase() }}</i> {{ fresh ? telemetry.tcp[k].toFixed(1) + '°' : '—' }}
+        </span>
       </div>
-
-      <div class="flex items-center gap-1.5">
-        <button
-          v-if="activeTab === 'logs' && expanded"
-          class="btn-industrial px-2 py-1 text-slate-400 hover:text-slate-200"
-          @click="emit('clear-logs')"
-        >
-          <Trash2 class="w-3.5 h-3.5" /> 清空
+      <template v-if="!presenting">
+        <button :class="{ active: expanded && activeTab === 'logs' }" @click="toggle('logs')">
+          <Terminal />日志 {{ logs.length }}<span v-if="errors" class="warn">{{ errors }} 条异常</span>
         </button>
-        <button
-          class="btn-industrial px-2 py-1 text-slate-400 hover:text-slate-100"
-          @click="expanded = !expanded"
-        >
-          <ChevronDown v-if="expanded" class="w-4 h-4" />
-          <ChevronUp v-else class="w-4 h-4" />
+        <button :class="{ active: expanded && activeTab === 'chart' }" @click="toggle('chart')">
+          <Activity />六轴示波器
         </button>
-      </div>
+        <template v-if="expanded && activeTab === 'logs'">
+          <select v-model="filter" aria-label="日志级别">
+            <option value="all">全部</option>
+            <option value="info">信息</option>
+            <option value="warn">警告</option>
+            <option value="err">错误</option>
+          </select>
+          <button title="清空日志" @click="emit('clear-logs')"><Trash2 /></button>
+        </template>
+        <button title="展开或收起" @click="open = !open">
+          <component :is="expanded ? ChevronDown : ChevronUp" />
+        </button>
+      </template>
+      <small>{{ fps || '—' }} FPS</small>
     </div>
-
-    <!-- Body -->
-    <div v-show="expanded" class="flex-1 min-h-0 overflow-hidden">
-      <!-- Logs Stream -->
-      <div
-        v-show="activeTab === 'logs'"
-        ref="logBoxRef"
-        class="h-full overflow-y-auto px-3 py-1.5 font-mono text-[11.5px] leading-5 select-text"
-      >
-        <div v-if="!logs.length" class="text-slate-500 py-4 text-center">暂无工控日志输出...</div>
-        <div v-for="entry in logs" :key="entry.id" class="flex gap-2.5 hover:bg-slate-800/40 px-1 rounded">
-          <span class="text-slate-500 shrink-0">{{ entry.ts }}</span>
-          <span :class="logColor(entry.level)" class="break-all">{{ entry.message }}</span>
-        </div>
-      </div>
-
-      <!-- ECharts 6-Axis Real-time Waveform -->
-      <div v-show="activeTab === 'chart'" ref="chartContainerRef" class="w-full h-full" />
+    <div v-show="expanded && activeTab === 'logs'" ref="logBoxRef" class="log-body">
+      <p v-if="!visibleLogs.length">暂无匹配的日志</p>
+      <p v-for="(l, i) in visibleLogs" :key="l.id + '-' + i" :class="logColor(l.level)">
+        <time>{{ l.ts }}</time> {{ l.message }}
+      </p>
     </div>
-  </div>
+    <div v-show="expanded && activeTab === 'chart'" ref="chartContainerRef" class="chart-body"></div>
+    <small v-if="!fresh && expanded && activeTab === 'chart'" class="absolute top-12 left-3"
+      >实时采样已暂停 · 历史数据</small
+    >
+  </footer>
 </template>
