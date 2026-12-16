@@ -1,0 +1,260 @@
+"""Shared camera acquisition and one-shot classification for Studio."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Any, Literal
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import cv2
+import numpy as np
+import requests
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel
+
+from examples.nexarm import jade_sorting as jade
+
+Camera = Literal["wrist", "front"]
+
+
+class Capture:
+    """A single reader owns the device. Consumers never queue stale frames."""
+
+    def __init__(self, index: int) -> None:
+        """Start the sole reader for an open device."""
+        self.index = index
+        self.cv = threading.Condition()
+        self.stopped = threading.Event()
+        self.users = 0
+        self.error = ""
+        self.frame: np.ndarray | None = None
+        self.timestamp = 0.0
+        self.thread = threading.Thread(target=self._read, name=f"camera-{index}", daemon=True)
+        self.thread.start()
+
+    def _read(self) -> None:
+        cap = None
+        try:
+            cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
+            if not cap.isOpened():
+                raise RuntimeError(f"相机 {self.index} 不可用或已被占用")
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            while not self.stopped.is_set():
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    self.stopped.wait(0.05)
+                    continue
+                with self.cv:
+                    self.frame = frame
+                    self.timestamp = time.monotonic()
+                    self.cv.notify_all()
+                self.stopped.wait(0.01)
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            if cap is not None:
+                cap.release()
+            self.stop()
+
+    def stop(self) -> None:
+        """Wake all consumers and request device release."""
+        self.stopped.set()
+        with self.cv:
+            self.cv.notify_all()
+
+    def next_frame(self, after: float) -> tuple[float, np.ndarray]:
+        """Wait for a frame captured after the requested time."""
+        with self.cv:
+            ready = self.cv.wait_for(lambda: self.timestamp > after or self.stopped.is_set(), timeout=4)
+            if not ready or self.stopped.is_set() or self.frame is None:
+                raise HTTPException(503, self.error or "相机已释放或获取新画面超时")
+            return self.timestamp, self.frame
+
+
+class CameraPool:
+    """Coordinate preview and snapshot ownership by physical device index."""
+
+    def __init__(self, reserved: Callable[[], bool]) -> None:
+        """Use a reservation predicate shared with exclusive external jobs."""
+        self.devices: dict[int, Capture] = {}
+        self.lock = threading.Lock()
+        self.reserved = reserved
+
+    @contextmanager
+    def acquire(self, index: int) -> Iterator[Capture]:
+        """Share the reader until the last consumer leaves."""
+        with self.lock:
+            if self.reserved():
+                raise HTTPException(409, "采集或推理任务正在独占相机")
+            cap = self.devices.get(index)
+            if cap and cap.stopped.is_set():
+                if cap.thread.is_alive():
+                    raise HTTPException(409, "相机正在释放，请稍后重试")
+                cap = None
+            if cap is None:
+                cap = self.devices[index] = Capture(index)
+            cap.users += 1
+        try:
+            yield cap
+        finally:
+            with self.lock:
+                cap.users -= 1
+                if not cap.users:
+                    cap.stop()
+                    cap.thread.join(1)
+
+    def release(self) -> None:
+        """Drain all readers before a job may take exclusive ownership."""
+        with self.lock:
+            for cap in self.devices.values():
+                cap.stop()
+            for cap in self.devices.values():
+                cap.thread.join(2)
+                if cap.thread.is_alive():
+                    raise RuntimeError("相机尚未释放，已取消独占任务启动")
+            self.devices.clear()
+
+
+class ClassifyRequest(BaseModel):
+    """Camera selection and optional gem-ai service override."""
+
+    camera: Camera = "wrist"
+    backend_url: str = ""
+
+
+def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any) -> APIRouter:
+    """Create the gateway camera and stateless classification endpoints."""
+    router = APIRouter()
+    snapshots: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+    lock = threading.Lock()
+
+    def device(camera: Camera) -> int:
+        idx = getattr(read_hardware(), f"{camera}_cam", None)
+        if not str(idx).isdigit():
+            raise HTTPException(404, "未配置该相机")
+        return int(idx)
+
+    @router.get("/api/cameras/{cam_name}/stream")
+    def stream(cam_name: Camera) -> StreamingResponse:
+        index = device(cam_name)
+        if pool.reserved():
+            raise HTTPException(409, "相机正被独占")
+
+        def images() -> Iterator[bytes]:
+            try:
+                with pool.acquire(index) as cap:
+                    stamp = time.monotonic()
+                    while not cap.stopped.is_set():
+                        stamp, frame = cap.next_frame(stamp)
+                        yield (
+                            b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                            + jade.encode_jpeg_bgr(frame, 78)
+                            + b"\r\n"
+                        )
+            except HTTPException as exc:
+                logs.emit(str(exc.detail), "warn")
+
+        return StreamingResponse(images(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+    def endpoint(value: str, cfg: dict) -> str:
+        url = (value or cfg["backend_url"]).strip().rstrip("/")
+        parts = urlsplit(url)
+        if (
+            parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username
+            or parts.query
+            or parts.fragment
+        ):
+            raise HTTPException(422, "请填写有效的分类服务地址")
+        return url
+
+    @router.get("/api/vision/health")
+    def health(backend_url: str = "") -> dict:
+        try:
+            result = jade.check_backend_health(
+                endpoint(backend_url, jade.load_sorting_config(bus.config_path))
+            )
+            h = result["health"]
+            loaded = bool((h.get("models_loaded") or {}).get("classification"))
+            logs.emit("判类后端已连接，模型" + ("已加载" if loaded else "待加载"), "info")
+            return {
+                "available": True,
+                "loaded": loaded,
+                "device": h.get("device"),
+                "errors": h.get("model_errors"),
+            }
+        except (requests.RequestException, ValueError, AttributeError) as exc:
+            raise HTTPException(502, "分类服务连接失败或响应异常") from exc
+
+    @router.get("/api/vision/snapshots/{key}")
+    def snapshot(key: str) -> Response:
+        with lock:
+            item = snapshots.get(key)
+            if not item or time.monotonic() - item[0] > 300:
+                raise HTTPException(404, "送检快照已过期")
+            return Response(item[1], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/vision/classify")
+    def classify(req: ClassifyRequest) -> dict:
+        cfg = jade.load_sorting_config(bus.config_path)
+        url = endpoint(req.backend_url, cfg)
+        try:
+            with pool.acquire(device(req.camera)) as cap:
+                _, frame = cap.next_frame(time.monotonic())
+                stamp = datetime.now().isoformat(timespec="seconds")
+                roi = cfg.get("classify_roi") if req.camera == cfg.get("classify_camera", "wrist") else None
+                jpeg = jade.encode_jpeg_bgr(jade.crop_roi(frame, jade.parse_roi(roi)))
+            result = jade.classify_image_bytes(url, jpeg)
+            cls = result["classification"]
+            name, score = cls["top1_class_name"], float(cls["top1_confidence"])
+            model_name, elapsed = str(result["model_name"]), int(result["inspection_ms"])
+            predictions = [
+                {"name": n, "confidence": float(v)}
+                for n, v in zip(cls["top5_classes"][:5], cls["top5_confidences"][:5], strict=True)
+            ]
+            if not 0 <= score <= 1 or any(not 0 <= row["confidence"] <= 1 for row in predictions):
+                raise ValueError("invalid confidence")
+            bin_id, meta, reason = jade.resolve_target_bin(name, score, cfg)
+        except requests.Timeout as exc:
+            raise HTTPException(504, "判类超时，请检查模型及网络") from exc
+        except requests.HTTPError as exc:
+            raise HTTPException(
+                502,
+                "分类模型未加载"
+                if exc.response is not None and exc.response.status_code == 503
+                else "分类请求失败",
+            ) from exc
+        except (requests.RequestException, ValueError, TypeError, KeyError, cv2.error, RuntimeError) as exc:
+            raise HTTPException(502, f"送检失败：{exc}") from exc
+        key = uuid4().hex
+        with lock:
+            snapshots[key] = (time.monotonic(), jpeg)
+            while len(snapshots) > 12 or time.monotonic() - next(iter(snapshots.values()))[0] > 300:
+                snapshots.popitem(last=False)
+        logs.emit(f"判类 {name} · {score:.1%} · 推荐 {meta['number']} 号筐", "ok")
+        return {
+            "camera": req.camera,
+            "captured_at": stamp,
+            "snapshot_url": f"/api/vision/snapshots/{key}",
+            "model_name": model_name,
+            "top1_class": name,
+            "confidence": score,
+            "top5": predictions,
+            "inspection_ms": elapsed,
+            "recommended_bin": {"number": meta["number"], "label": meta["label"]},
+            "review_required": bin_id == "review",
+            "reason": reason,
+            "threshold": cfg.get("confidence_threshold", 0.5),
+        }
+
+    return router

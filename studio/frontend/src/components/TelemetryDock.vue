@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { Camera, CameraOff, Eye, RotateCcw, Save, Send, Minus, Plus, Zap } from 'lucide-vue-next'
+import { Eye, RotateCcw, Save, Send, Minus, Plus, Zap } from 'lucide-vue-next'
 import {
   axisTicks,
   axisValue,
@@ -37,11 +37,6 @@ const emit = defineEmits<{
 }>()
 
 const raw = ref(false)
-
-// On-demand MJPEG camera toggles (off by default to keep USB bandwidth & handles free)
-const showWristCam = ref(false)
-const showFrontCam = ref(false)
-const camCacheBust = ref(Date.now())
 
 // Local calibration editor draft (avoid structuredClone on Vue reactive Proxy!)
 const calDraft = ref<UrdfCalibration>(cloneCalibration(props.calibration))
@@ -103,11 +98,7 @@ function fill(idx: number) {
   return Math.max(0, Math.min(1, reverse(idx) ? 1 - t : t)) * 100 + '%'
 }
 
-function toggleCam(which: 'wrist' | 'front') {
-  camCacheBust.value = Date.now()
-  if (which === 'wrist') showWristCam.value = !showWristCam.value
-  else showFrontCam.value = !showFrontCam.value
-}
+
 
 function flipSign(idx: number) {
   calDraft.value.sign[idx] = calDraft.value.sign[idx] >= 0 ? -1 : 1
@@ -206,65 +197,6 @@ function saveCalDraft() {
       >
         <Send />执行预演姿态
       </button>
-    </div>
-  </div>
-  <div v-if="workspace === 'cameras' && visible" class="tool-forms space-y-3">
-    <div class="text-xs text-slate-400 bg-[#0e1624] border border-studio-border rounded p-2">
-      摄像头流采用按需拉流机制：关闭开关后后端立即释放 USB 摄像头句柄，不与 LeRobot 采集/推理解码冲突。
-    </div>
-
-    <!-- Wrist Camera -->
-    <div class="rounded-md bg-[#0e1624] border border-studio-border overflow-hidden">
-      <div class="px-2.5 py-2 flex items-center justify-between border-b border-studio-border/70">
-        <span class="text-xs font-semibold text-sky-300">腕部相机</span>
-        <button
-          class="btn-industrial px-2 py-1"
-          :class="showWristCam ? 'bg-rose-600/80 text-white' : 'bg-sky-600/25 text-sky-200 border border-sky-500/40'"
-          @click="toggleCam('wrist')"
-        >
-          <CameraOff v-if="showWristCam" class="w-3.5 h-3.5" />
-          <Camera v-else class="w-3.5 h-3.5" />
-          {{ showWristCam ? '关闭释放' : '开启画面' }}
-        </button>
-      </div>
-      <div class="aspect-[4/3] bg-slate-950 flex items-center justify-center relative">
-        <img
-          v-if="showWristCam"
-          :src="`/api/cameras/wrist/stream?t=${camCacheBust}`"
-          alt="Wrist camera stream"
-          class="w-full h-full object-contain"
-        />
-        <span v-else class="text-xs text-slate-500">未开启（句柄已释放）</span>
-      </div>
-    </div>
-
-    <!-- Front Camera -->
-    <div class="rounded-md bg-[#0e1624] border border-studio-border overflow-hidden">
-      <div class="px-2.5 py-2 flex items-center justify-between border-b border-studio-border/70">
-        <span class="text-xs font-semibold text-emerald-300">前置相机</span>
-        <button
-          class="btn-industrial px-2 py-1"
-          :class="
-            showFrontCam
-              ? 'bg-rose-600/80 text-white'
-              : 'bg-emerald-600/25 text-emerald-200 border border-emerald-500/40'
-          "
-          @click="toggleCam('front')"
-        >
-          <CameraOff v-if="showFrontCam" class="w-3.5 h-3.5" />
-          <Camera v-else class="w-3.5 h-3.5" />
-          {{ showFrontCam ? '关闭释放' : '开启画面' }}
-        </button>
-      </div>
-      <div class="aspect-[4/3] bg-slate-950 flex items-center justify-center relative">
-        <img
-          v-if="showFrontCam"
-          :src="`/api/cameras/front/stream?t=${camCacheBust}`"
-          alt="Front camera stream"
-          class="w-full h-full object-contain"
-        />
-        <span v-else class="text-xs text-slate-500">未开启（句柄已释放）</span>
-      </div>
     </div>
   </div>
   <div v-if="workspace === 'calibration'" class="tool-forms">

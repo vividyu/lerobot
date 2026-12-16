@@ -1,0 +1,345 @@
+"""Kinematic collision queries and joint-space planning. No hardware I/O."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+import xml.etree.ElementTree as ET
+from functools import lru_cache
+from itertools import combinations
+from typing import Any
+
+import numpy as np
+
+from .bus_manager import TICKS_TO_RAD, URDF_DIR, ticks_to_urdf_joints
+
+try:
+    import mujoco as mj
+except (ImportError, OSError, RuntimeError):
+    mj = None
+
+
+def obstacles(c: dict, zone: dict | None) -> list[tuple]:
+    """Local mm: depth along n, lateral along A→B, height above the internal floor."""
+    w, d, h = c["width_mm"], c["depth_mm"], c["height_mm"]
+    half = w / 2
+    side, base = c["wall_thickness_mm"], c["floor_thickness_mm"]
+    step, lip = c["threshold_depth_mm"], c["threshold_height_mm"]
+    left = -half + c["frame_left_width_mm"]
+    right = half - c["frame_right_width_mm"]
+    top = h - c["curtain_drop_mm"]
+    outer = half + side
+    if left >= right or top <= lip or (c["calibrated"] and not 0 <= c["ap_mm"] <= w):
+        raise ValueError("灯箱开口或偏移参数无效")
+    parts = [
+        ("floor", 0, d + side, -outer, outer, -base, 0),
+        ("left_wall", 0, d + side, -outer, -half, 0, h),
+        ("right_wall", 0, d + side, half, outer, 0, h),
+        ("back_wall", d, d + side, -half, half, 0, h),
+        ("top_plate", -step, d + side, -outer, outer, h, h + side),
+        ("threshold", -step, 0, -outer, outer, -base, lip),
+        ("left_frame", -step, 0, -outer, left, lip, h),
+        ("right_frame", -step, 0, right, outer, lip, h),
+    ]
+    if top < h:
+        parts.append(("top_curtain", -step, 0, left, right, top, h))
+    if zone:
+        x, y, length, width, height = (zone[k] for k in ("depth_start", "left", "depth", "width", "height"))
+        if (
+            x < 0
+            or y < -half
+            or x + length > d
+            or y + width > half
+            or height > h
+            or min(length, width, height) <= 0
+        ):
+            raise ValueError("原石禁入区须位于灯箱内，尺寸须大于零")
+        parts.append(("stone", x, x + length, y, y + width, 0, height))
+    return parts
+
+
+def vec(values: Any) -> str:
+    """Format a numeric MJCF attribute."""
+    return " ".join(map(str, values))
+
+
+@lru_cache(maxsize=1)
+def robot_xml() -> tuple[str, dict[str, bytes]]:
+    """Build the joint tree and collision meshes from the supplied URDF."""
+    # Split long parts into conservative convex pieces. Assign complete triangles
+    # to each piece so no surface can be lost across the split.
+    urdf = ET.parse(URDF_DIR / "nexarm.urdf")
+    root = ET.Element("mujoco")
+    ET.SubElement(root, "compiler", angle="radian", inertiafromgeom="false")
+    asset = ET.SubElement(root, "asset")
+    world = ET.SubElement(root, "worldbody")
+    bodies = {"base_link": ET.SubElement(world, "body", name="base_link")}
+    for joint in urdf.findall("joint"):
+        name = joint.find("child").attrib["link"]
+        parent = bodies[joint.find("parent").attrib["link"]]
+        origin = joint.find("origin").attrib
+        body = ET.SubElement(parent, "body", name=name, pos=origin["xyz"], euler=origin["rpy"])
+        bodies[name] = body
+        # Only forward kinematics is used. gripper_base_joint is passive in Studio.
+        if joint.get("type") != "fixed" and joint.get("name") != "gripper_base_joint":
+            ET.SubElement(body, "inertial", pos="0 0 0", mass="1", diaginertia="1 1 1")
+            ET.SubElement(
+                body,
+                "joint",
+                name=joint.get("name"),
+                type="slide" if joint.get("type") == "prismatic" else "hinge",
+                axis=joint.find("axis").get("xyz"),
+            )
+    files = {}
+    for link in urdf.findall("link"):
+        name = link.get("name")
+        path = URDF_DIR / link.find("collision/geometry/mesh").attrib["filename"]
+        data = path.read_bytes()
+        records = np.frombuffer(
+            data, dtype=[("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")], offset=84
+        )
+        n = 4 if name in ("link2", "link3") else 2 if name in ("link4", "gripper_link", "camera_link") else 1
+        centers = records["v"].mean(1)
+        axis = np.ptp(centers, axis=0).argmax()
+        groups = np.array_split(np.argsort(centers[:, axis]), n)
+        for i, ids in enumerate(groups):
+            key = f"{name}_{i}"
+            files[key + ".stl"] = data[:80] + len(ids).to_bytes(4, "little") + records[ids].tobytes()
+            ET.SubElement(asset, "mesh", name=key, file=key + ".stl", inertia="shell")
+            ET.SubElement(bodies[name], "geom", type="mesh", name=key, mesh=key)
+    return ET.tostring(root, encoding="unicode"), files
+
+
+@lru_cache(maxsize=3)
+def compile_model(xml: str) -> Any:
+    """Reuse immutable compiled geometry across plans."""
+    return mj.MjModel.from_xml_string(xml, assets=robot_xml()[1])
+
+
+class CollisionWorld:
+    """MuJoCo distance queries in metres; all API geometry is in mm."""
+
+    def __init__(self, cal: dict, cfg: dict, zone: dict | None):
+        """Place independent panels around the open front of the lamp."""
+        if mj is None:
+            raise RuntimeError("请先运行 python nexarm.py --setup-planner")
+        root = ET.fromstring(robot_xml()[0])
+        world = root.find("worldbody")
+        ET.SubElement(world, "geom", type="box", name="table", pos="0 0 -0.05", size="1 1 0.05")
+        yaw = math.radians(cfg["yaw_deg"])
+        n = np.array([math.cos(yaw), math.sin(yaw)])
+        t = np.array([n[1], -n[0]])
+        g = cfg["g_mm"] if cfg["calibrated"] else cfg["depth_mm"] * cfg["g_over_l_ratio"]
+        ap = cfg["ap_mm"] if cfg["calibrated"] else cfg["width_mm"] * cfg["ap_ratio"]
+        origin = [cfg["origin_x_mm"], cfg["origin_y_mm"]] + g * n + (cfg["width_mm"] / 2 - ap) * t
+        for name, x0, x1, y0, y1, z0, z1 in obstacles(cfg, zone):
+            xy = origin + n * (x0 + x1) / 2 + t * (y0 + y1) / 2
+            center = np.array([*xy, cfg["floor_z_mm"] + (z0 + z1) / 2]) / 1000
+            size = np.array([x1 - x0, y1 - y0, z1 - z0]) / 2000
+            ET.SubElement(
+                world, "geom", type="box", name=name, pos=vec(center), size=vec(size), euler=f"0 0 {yaw}"
+            )
+        self.model = m = compile_model(ET.tostring(root, encoding="unicode"))
+        self.data = mj.MjData(m)
+        self.cal = cal
+        self.keys = [m.joint(i).name for i in range(m.njnt)]
+        # Fixed attachments and the jaws belong to the same tool assembly.
+        groups = {"base_link": 0, "link1": 1, "link2": 2, "link3": 3, "link4": 4, "camera_link": 4}
+        names = [m.body(int(v)).name if v else m.geom(i).name for i, v in enumerate(m.geom_bodyid)]
+        self.names = names
+        pairs = []
+        for i, j in combinations(range(m.ngeom), 2):
+            if not m.geom_bodyid[i]:
+                if not m.geom_bodyid[j] or (names[i] == "table" and names[j] == "base_link"):
+                    continue
+            elif abs(groups.get(names[i], 5) - groups.get(names[j], 5)) <= 1:
+                continue
+            pairs.append((i, j))
+        self.a, self.b = np.array(pairs).T
+        self.cache = {}
+
+    def clearance(self, ticks: Any) -> tuple[float, str, str]:
+        """Return the minimum separation bound and its body pair."""
+        key = tuple(ticks)
+        if key in self.cache:
+            return self.cache[key]
+        angles = ticks_to_urdf_joints(ticks, self.cal)
+        self.data.qpos[:] = [angles[k] for k in self.keys]
+        mj.mj_fwdPosition(self.model, self.data)
+        rot = self.data.geom_xmat.reshape(-1, 3, 3)
+        boxes = self.model.geom_aabb
+        xyz = self.data.geom_xpos + np.einsum("ijk,ik->ij", rot, boxes[:, :3])
+        extent = np.einsum("ijk,ik->ij", np.abs(rot), boxes[:, 3:])
+        gaps = np.abs(xyz[self.a] - xyz[self.b]) - extent[self.a] - extent[self.b]
+        bounds = np.linalg.norm(np.maximum(gaps, 0), axis=1)
+        best = (2.0, "", "")
+        for pair in bounds.argsort():
+            if bounds[pair] >= best[0]:
+                break
+            i, j = int(self.a[pair]), int(self.b[pair])
+            dist = mj.mj_geomDistance(self.model, self.data, i, j, best[0], None)
+            if not math.isfinite(dist):
+                raise RuntimeError("碰撞距离计算失败")
+            # Degenerate coplanar supports may return 0 for a wide query even
+            # when a smaller cutoff proves separation. Keep only certified lower bounds.
+            if dist == 0:
+                hi = best[0]
+                for _ in range(10):
+                    cutoff = (dist + hi) / 2
+                    if mj.mj_geomDistance(self.model, self.data, i, j, cutoff, None) >= cutoff:
+                        dist = cutoff
+                    else:
+                        hi = cutoff
+            if dist < best[0]:
+                best = dist, self.names[j], self.names[i]
+                if dist <= 0:
+                    break
+        if len(self.cache) < 40000:
+            self.cache[key] = best
+        return best
+
+
+class PlanningError(ValueError):
+    """Describe a failed plan and any pair responsible for it."""
+
+    def __init__(self, message: str, collision: tuple | None = None):
+        """Keep collision metadata separate from the operator message."""
+        super().__init__(message)
+        self.collision = collision
+
+
+def rrt_connect(
+    start: np.ndarray, goal: np.ndarray, limits: np.ndarray, clear: Any, check: Any
+) -> list[np.ndarray]:
+    """Bidirectional search. A direct path needs no intermediate states."""
+    if clear(start, goal):
+        return [start, goal]
+    rng = np.random.default_rng(53)
+    trees = [([start], [-1]), ([goal], [-1])]
+
+    def extend(tree: tuple, target: np.ndarray) -> int | None:
+        points, parents = tree
+        index = int(np.argmin(np.linalg.norm(np.asarray(points) - target, axis=1)))
+        delta = target - points[index]
+        length = np.linalg.norm(delta)
+        new = target if length <= 120 else points[index] + np.rint(delta * 120 / length)
+        if not length:
+            return index
+        if not clear(points[index], new):
+            return None
+        parents.append(index)
+        points.append(new)
+        return len(points) - 1
+
+    def trace(tree: tuple, index: int) -> list:
+        path = []
+        while index >= 0:
+            path.append(tree[0][index])
+            index = tree[1][index]
+        return path
+
+    for k in range(1200):
+        check()
+        first, second = trees[k % 2], trees[1 - k % 2]
+        q = rng.integers(limits[:, 0], limits[:, 1] + 1)
+        if k % 3:
+            q = np.clip(np.rint(rng.normal((start + goal) / 2, 360)), limits[:, 0], limits[:, 1]).astype(int)
+        i = extend(first, q)
+        if i is None:
+            continue
+        target = first[0][i]
+        while (j := extend(second, target)) is not None:
+            if np.array_equal(second[0][j], target):
+                path = trace(first, i)[::-1] + trace(second, j)[1:]
+                if k % 2:
+                    path.reverse()
+                simple = [path[0]]
+                index = 0
+                while index < len(path) - 1:
+                    end = len(path) - 1
+                    while end > index + 1 and not clear(path[index], path[end]):
+                        end -= 1
+                    simple.append(path[end])
+                    index = end
+                return simple
+    raise PlanningError("搜索预算内未找到可行路径，请调整起姿或拍照位")
+
+
+def plan_motion(
+    world: CollisionWorld,
+    start: list[int],
+    target: list[int],
+    limits: list,
+    settings: dict,
+    cancel: threading.Event,
+) -> dict:
+    """Search, time-parameterize and revalidate rounded servo commands."""
+    begin = time.monotonic()
+    grip = start[5]
+    margin = settings["margin_mm"] / 1000
+    bounds = np.array(limits, dtype=int)
+    q0, q1 = np.array(start[:5]), np.array(target[:5])
+    minimum = math.inf
+
+    def check() -> None:
+        if cancel.is_set():
+            raise InterruptedError("规划已取消")
+        if time.monotonic() - begin > 12:
+            raise PlanningError("规划超时，请调整起姿或目标")
+
+    def distance(q: np.ndarray) -> tuple:
+        check()
+        return world.clearance([*q, grip])
+
+    for label, q in (("起点", q0), ("拍照位", q1)):
+        if not np.all((bounds[:, 0] <= [*q, grip]) & ([*q, grip] <= bounds[:, 1])):
+            raise PlanningError(f"{label}超出关节限位")
+        hit = distance(q)
+        if hit[0] <= margin:
+            raise PlanningError(f"{label}净距不足：{hit[1]} / {hit[2]}", hit)
+
+    def clear(a: np.ndarray, b: np.ndarray, final: bool = False) -> bool:
+        # The longest chain from any rotating joint to a mesh vertex is <0.75m.
+        # A relative self-distance cancels common ancestor rotations. Subdivide
+        # until the midpoint's clearance covers the entire swept interval.
+        nonlocal minimum
+        mid = (a + b) * 0.5
+        d = distance(mid)[0]
+        if d <= margin:
+            return False
+        sweep = 0.75 * TICKS_TO_RAD * np.abs(a - b).sum() / 2
+        if d > margin + sweep + 0.00005:
+            if final:
+                minimum = min(minimum, d - sweep - 0.00005)
+            return True
+        if sweep < 0.00005:
+            return False
+        return clear(a, mid, final) and clear(mid, b, final)
+
+    path = rrt_connect(q0, q1, bounds[:5], clear, check)
+    frames = [start.copy()]
+    hz = 60
+    for a, b in zip(path, path[1:], strict=False):
+        span = float(np.max(np.abs(b - a)))
+        # Analytic maxima of the first and second derivatives of quintic smoothstep.
+        seconds = max(
+            0.3, 1.875 * span / settings["speed"], math.sqrt(5.774 * span / settings["acceleration"])
+        )
+        count = math.ceil(hz * seconds)
+        if len(frames) + count > 18000:
+            raise PlanningError("轨迹过长，请调整速度或起姿")
+        for i in range(1, count + 1):
+            t = i / count
+            q = np.rint(a + (b - a) * t**3 * (10 + t * (-15 + 6 * t))).astype(int)
+            last = np.array(frames[-1][:5])
+            if not clear(last, q, True):
+                raise PlanningError(f"离散轨迹净距不足，已阻止执行：{distance(q)[1:]}", distance(q))
+            frames.append([*q.tolist(), grip])
+    return {
+        "frames": frames,
+        "fps": hz,
+        "kind": "direct" if len(path) == 2 else "rrt",
+        "duration_s": (len(frames) - 1) / hz,
+        "min_clearance_mm": math.floor(minimum * 10000) / 10,
+    }

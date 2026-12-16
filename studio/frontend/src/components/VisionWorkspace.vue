@@ -1,0 +1,800 @@
+<script setup lang="ts">
+import { computed, ref, reactive, watch, onBeforeUnmount, onMounted } from 'vue'
+import {
+  Camera,
+  CameraOff,
+  Maximize2,
+  Minimize2,
+  ScanSearch,
+  Route,
+  Crosshair,
+  Square,
+  Power,
+  ShieldCheck,
+  MoveRight,
+  CircleCheck,
+} from 'lucide-vue-next'
+import { requestJson } from '../services/studioApi'
+import {
+  axisValue,
+  type Workspace,
+  type PhotoPlan,
+  type PhotoZone,
+  type JobStatus,
+  type TcpPose,
+  type UrdfCalibration,
+  type TelemetrySnapshot,
+  type LightboxConfig,
+} from '../types/studio'
+
+type CameraName = 'wrist' | 'front'
+type Result = {
+  camera: CameraName
+  captured_at: string
+  snapshot_url: string
+  model_name: string
+  top1_class: string
+  confidence: number
+  top5: { name: string; confidence: number }[]
+  inspection_ms: number
+  recommended_bin: { number: string; label: string }
+  review_required: boolean
+  reason: string
+  threshold: number
+}
+type PhotoInfo = {
+  active?: PhotoPlan | null
+  reference: Record<string, number>
+  available: boolean
+  pose: null | { ticks: number[]; tcp: TcpPose; saved_at: string; calibration: string }
+  settings: null | { zone: PhotoZone; speed: number; acceleration: number; margin_mm: number; tracking_ticks: number }
+}
+const props = defineProps<{
+  workspace: Workspace
+  presenting: boolean
+  fresh: boolean
+  telemetry: TelemetrySnapshot
+  job: JobStatus
+  calibration: UrdfCalibration
+  lamp: LightboxConfig
+}>()
+const backendUrl = defineModel<string>('backendUrl', { required: true })
+const active = computed(() => props.workspace === 'vision' && !props.presenting)
+const zoom = ref(0)
+const cameras = [
+  { id: 'wrist', name: '夹爪相机' },
+  { id: 'front', name: '前置相机' },
+] as const
+const streams = reactive({ wrist: false, front: false })
+const faults = reactive({ wrist: false, front: false })
+const sizes = reactive({ wrist: '', front: '' })
+const source = ref<CameraName>('wrist')
+const locked = computed(() => props.job.running && props.job.uses_camera)
+const idle = computed(
+  () =>
+    props.fresh &&
+    !props.telemetry.estop &&
+    props.telemetry.state === 'IDLE_MONITOR' &&
+    props.telemetry.sync_mode === 'pc',
+)
+const result = ref<Result>()
+const health = ref<{ available: boolean; loaded: boolean; device: string }>()
+const info = ref<PhotoInfo>()
+const plan = ref<PhotoPlan>()
+const reviewedId = ref('')
+const armVisible = computed(() => active.value && zoom.value <= 1)
+const working = computed(() => ['planning', 'executing'].includes(plan.value?.state ?? ''))
+const pending = ref('')
+const message = ref('')
+const danger = ref('')
+const form = reactive<Record<string, number | string>>({})
+const dimensions = {
+  depth_start: '前缘深度',
+  left: '左缘偏移',
+  depth: '占用深度',
+  width: '占用宽度',
+  height: '最大高度',
+}
+const limits = {
+  speed: '速度 · tick/s',
+  acceleration: '加速度 · tick/s²',
+  tracking_ticks: '跟踪偏差 · tick',
+  margin_mm: '净距 · mm',
+}
+const percent = (v: number) => (v * 100).toFixed(2) + '%'
+const xyz = ['x_mm', 'y_mm', 'z_mm'] as const
+let timer: number | undefined
+function enlarge(i: number) {
+  zoom.value = zoom.value === i ? 0 : i
+}
+function escape(e: KeyboardEvent) {
+  if (e.key === 'Escape') zoom.value = 0
+}
+onMounted(() => window.addEventListener('keydown', escape))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', escape)
+  window.clearTimeout(timer)
+})
+function toggle(id: CameraName) {
+  faults[id] = false
+  sizes[id] = ''
+  streams[id] = !streams[id]
+}
+function failed(id: CameraName) {
+  faults[id] = true
+  streams[id] = false
+}
+function dimensionsOf(id: CameraName, e: Event) {
+  const img = e.target as HTMLImageElement
+  sizes[id] = img.naturalWidth + ' × ' + img.naturalHeight
+}
+function reviewed() {
+  if (active.value && plan.value?.state === 'ready' && zoom.value <= 1) reviewedId.value = plan.value.plan_id
+}
+const executable = computed(
+  () =>
+    idle.value &&
+    plan.value?.executable &&
+    reviewedId.value === plan.value.plan_id &&
+    !pending.value &&
+    props.lamp.calibrated,
+)
+function post<T>(url: string, body?: unknown) {
+  return requestJson<T>(url, { method: 'POST', body: JSON.stringify(body) })
+}
+async function action(name: string, fn: () => Promise<void>) {
+  if (pending.value) return
+  pending.value = name
+  message.value = danger.value = ''
+  try {
+    await fn()
+  } catch (e) {
+    danger.value = e instanceof Error ? e.message : '网关请求失败'
+  } finally {
+    pending.value = ''
+  }
+}
+watch(backendUrl, () => {
+  health.value = undefined
+})
+function check() {
+  health.value = undefined
+  action('health', async () => {
+    health.value = await requestJson('/api/vision/health?backend_url=' + encodeURIComponent(backendUrl.value))
+  })
+}
+function classify() {
+  result.value = undefined
+  action('capture', async () => {
+    result.value = await post<Result>('/api/vision/classify', { camera: source.value, backend_url: backendUrl.value })
+    if (zoom.value) zoom.value = 4
+  })
+}
+async function refresh() {
+  try {
+    const data = await requestJson<PhotoInfo>('/api/photo-pose')
+    info.value = data
+    if (data.active && data.active.plan_id !== plan.value?.plan_id) track(data.active)
+    if (data.settings) {
+      const { zone, ...rest } = data.settings
+      Object.assign(form, zone, rest)
+    }
+  } catch {
+    danger.value = '无法读取拍照位配置'
+  }
+}
+watch([active, locked], ([show, exclusive]) => {
+  if (!show || exclusive) streams.wrist = streams.front = false
+  if (!show) zoom.value = 0
+})
+watch(
+  () => props.workspace,
+  (w) => {
+    if (['vision', 'calibration'].includes(w)) refresh()
+  },
+)
+watch([() => props.calibration, () => props.lamp], () => {
+  if (!working.value) plan.value = undefined
+})
+function configure() {
+  const zone = Object.fromEntries(Object.keys(dimensions).map((k) => [k, form[k]]))
+  const settings = Object.fromEntries(Object.keys(limits).map((k) => [k, form[k]]))
+  action('settings', async () => {
+    info.value = await post<PhotoInfo>('/api/photo-pose/config', { zone, ...settings })
+    plan.value = undefined
+    message.value = '已保存禁入区和运动参数'
+  })
+}
+function save() {
+  if (info.value?.pose && !window.confirm('用当前从臂实测姿态覆盖独立拍照位？')) return
+  action('save', async () => {
+    info.value = await post<PhotoInfo>('/api/photo-pose/save')
+    plan.value = undefined
+    message.value = '已保存实测姿态'
+  })
+}
+function track(p: PhotoPlan) {
+  window.clearTimeout(timer)
+  plan.value = p
+  if (!working.value) return
+  timer = window.setTimeout(async () => {
+    try {
+      const data = await requestJson<PhotoPlan>('/api/photo-pose/plan/' + p.plan_id)
+      if (plan.value === p || (plan.value?.plan_id === p.plan_id && plan.value.state === p.state)) track(data)
+    } catch (error) {
+      if (plan.value?.plan_id === p.plan_id && plan.value.state === p.state) {
+        if (error instanceof Error && error.message === '规划已失效') {
+          danger.value = '规划已失效，请重新计算'
+          plan.value = undefined
+          await refresh()
+          return
+        }
+        danger.value = '规划状态读取失败，请核实从臂状态'
+        track(p)
+      }
+    }
+  }, 500)
+}
+function calculate() {
+  action('plan', async () => {
+    reviewedId.value = ''
+    zoom.value = 0
+    plan.value = undefined
+    track(await post('/api/photo-pose/plan'))
+  })
+}
+function cancel() {
+  action('cancel', async () => track(await post('/api/photo-pose/cancel', { plan_id: plan.value?.plan_id })))
+}
+function execute() {
+  if (
+    !executable.value ||
+    !window.confirm('确认空爪、工作区无人、实测禁入区覆盖原石，已核对预演路径？确认后从臂将保持当前开度移动。')
+  )
+    return
+  action('execute', async () => {
+    const id = plan.value!.plan_id
+    reviewedId.value = ''
+    try {
+      track(await post('/api/photo-pose/execute', { plan_id: id }))
+    } catch (e) {
+      plan.value = undefined
+      await refresh()
+      throw e
+    }
+  })
+}
+</script>
+<template>
+  <div class="vision-stage" :class="{ split: active, focused: zoom }">
+    <div class="tile" :class="{ chosen: zoom === 1 }" @dblclick="active && enlarge(1)">
+      <div v-if="active" class="tile-head">
+        <em>01</em>从臂实时状态
+        <small class="push" :class="fresh ? 'ok' : 'warn'"
+          >{{ fresh ? '实时回读' : telemetry.follower_connected ? '历史姿态' : '示例起姿' }} ·
+          {{ lamp.calibrated ? '灯箱已标定' : '灯箱示意' }}</small
+        >
+        <button @click="enlarge(1)" @dblclick.stop title="缩放从臂">
+          <component :is="zoom ? Minimize2 : Maximize2" />
+        </button>
+      </div>
+      <div class="arm-cell">
+        <slot
+          :arm-visible="armVisible"
+          :photo="active"
+          :reference="info?.reference"
+          :plan="active ? plan : undefined"
+          :zone="active ? info?.settings?.zone : undefined"
+          :reviewed="reviewed"
+        />
+      </div>
+    </div>
+    <template v-if="active">
+      <div
+        v-for="(cam, i) in cameras"
+        :key="cam.id"
+        class="tile"
+        :class="{ chosen: zoom === i + 2 }"
+        @dblclick="enlarge(i + 2)"
+      >
+        <div class="tile-head">
+          <em>0{{ i + 2 }}</em
+          >{{ cam.name }}
+          <small v-if="source === cam.id" class="tag">拍照源</small>
+          <button
+            class="push"
+            :class="{ ok: streams[cam.id] }"
+            :disabled="!!locked"
+            :aria-label="cam.name + '开关'"
+            :aria-pressed="streams[cam.id]"
+            @click="toggle(cam.id)"
+            @dblclick.stop
+          >
+            <Power />{{ streams[cam.id] ? '关闭' : '开启' }}
+          </button>
+          <button @click="enlarge(i + 2)" @dblclick.stop :title="'缩放' + cam.name">
+            <component :is="zoom ? Minimize2 : Maximize2" />
+          </button>
+        </div>
+        <div class="feed">
+          <template v-if="streams[cam.id]"
+            ><img
+              :src="'/api/cameras/' + cam.id + '/stream'"
+              :alt="cam.name"
+              @error="failed(cam.id)"
+              @load="dimensionsOf(cam.id, $event)"
+            /><small>{{ sizes[cam.id] || '正在连接相机…' }}</small></template
+          >
+          <div v-else class="empty">
+            <CameraOff /><span :class="{ warn: faults[cam.id] }">{{
+              locked ? '任务独占相机' : faults[cam.id] ? '未获取到画面，请检查设备或占用状态' : '预览已关闭'
+            }}</span>
+          </div>
+        </div>
+      </div>
+      <div class="tile" :class="{ chosen: zoom === 4 }" @dblclick="enlarge(4)">
+        <div class="tile-head">
+          <em>04</em>AI 推理结果 <small v-if="result" class="tag">Top-5</small>
+          <small class="push" :class="{ ok: result }">{{
+            pending === 'capture' ? '正在送检' : result ? '识别完成' : '等待拍照'
+          }}</small>
+          <button @click="enlarge(4)" @dblclick.stop title="缩放结果">
+            <component :is="zoom ? Minimize2 : Maximize2" />
+          </button>
+        </div>
+        <div v-if="result" class="result">
+          <div class="summary">
+            <img :src="result.snapshot_url" alt="本次送检快照" />
+            <div>
+              <b>{{ result.top1_class }}</b
+              ><strong>{{ percent(result.confidence) }}</strong
+              ><small :class="result.review_required ? 'warn' : 'ok'"
+                >{{ result.review_required ? '需人工判读' : '达到阈值' }} ·
+                {{ Math.round(result.threshold * 100) }}%</small
+              >
+            </div>
+            <div class="bin" :class="result.review_required ? 'warn' : 'ok'">
+              推荐料筐 <b>{{ result.recommended_bin.number }}</b
+              ><small>{{ result.recommended_bin.label }}</small>
+            </div>
+          </div>
+          <div class="ranks" aria-label="Top-5 候选结果">
+            <div v-for="(r, i) in result.top5" :key="i">
+              <span>{{ r.name }}</span
+              ><i><i :style="{ width: percent(r.confidence) }"></i></i><span>{{ percent(r.confidence) }}</span>
+            </div>
+          </div>
+          <small
+            >{{ result.camera === 'wrist' ? '夹爪' : '前置' }} · {{ result.captured_at.slice(11) }}　{{
+              result.model_name
+            }}
+            · {{ result.inspection_ms }} ms</small
+          >
+        </div>
+        <div v-else class="empty">
+          <ScanSearch /><span>{{
+            pending === 'capture' ? '正在分析送检快照…' : '拍照后显示候选类别与推荐料筐'
+          }}</span>
+        </div>
+      </div>
+    </template>
+  </div>
+  <Teleport v-if="active || workspace === 'calibration'" to="#vision-tools">
+    <div class="vision-tools">
+      <template v-if="active">
+        <section>
+          <h3>
+            判类服务
+            <small v-if="health" :class="health.loaded ? 'ok' : 'warn'"
+              >{{ health.loaded ? '模型已加载' : '模型未加载' }} {{ health.device }}</small
+            >
+          </h3>
+          <div class="pair">
+            <input
+              aria-label="判类服务地址"
+              :disabled="!!pending"
+              v-model.trim="backendUrl"
+              placeholder="http://127.0.0.1:8000"
+            /><button :disabled="!!pending" @click="check">{{ pending === 'health' ? '检测中' : '检测后端' }}</button>
+          </div>
+        </section>
+        <section>
+          <h3>
+            拍照位管理<small>{{
+              info?.pose ? '已保存 · ' + info.pose.saved_at.slice(0, 16).replace('T', ' ') : '未示教'
+            }}</small>
+          </h3>
+          <div class="coordinates">
+            <span v-for="k in xyz" :key="k"
+              >{{ k[0].toUpperCase() }} <b>{{ info?.pose?.tcp[k].toFixed(1) ?? '—' }}</b></span
+            ><small>mm</small>
+          </div>
+          <details v-if="info?.pose">
+            <summary>关节姿态与标定版本</summary>
+            <div class="fields">
+              <small v-for="(t, i) in info.pose.ticks" :key="i"
+                >{{ i === 5 ? '夹爪' : 'J' + (i + 1) }} {{ axisValue(i, info.pose.ticks, calibration).toFixed(1)
+                }}{{ i === 5 ? '%' : '°' }} · {{ t }}</small
+              >
+            </div>
+            <small
+              >RPY
+              {{
+                [info.pose.tcp.roll_deg, info.pose.tcp.pitch_deg, info.pose.tcp.yaw_deg]
+                  .map((x) => x.toFixed(1) + '°')
+                  .join(' / ')
+              }}
+              · {{ info.pose.calibration.slice(0, 8) }}</small
+            >
+          </details>
+          <button :disabled="!idle || !!pending || working" @click="save"><Crosshair />保存当前姿态为拍照位</button>
+          <button class="path" :disabled="!info?.available || !!pending || working" @click="calculate">
+            <Route />{{ plan?.state === 'planning' ? '正在计算…' : '计算避障轨迹' }}
+          </button>
+          <small v-if="info && !info.available" class="warn">请补装引擎 · python nexarm.py --setup-planner</small>
+          <template v-else-if="plan">
+            <div class="stats" v-if="plan.trajectory">
+              {{ plan.kind === 'direct' ? '直达' : '绕行' }} · {{ plan.length_mm }} mm ·
+              {{ plan.duration_s?.toFixed(2) }} s<br />净距 ≥ {{ plan.min_clearance_mm }} mm · 规划
+              {{ plan.planning_ms }} ms
+            </div>
+            <small v-if="plan.state === 'executing'" class="warn"
+              >实机移动中 · {{ Math.round(telemetry.motion_progress * 100) }}%</small
+            >
+            <small v-else-if="plan.message" :class="plan.state === 'completed' ? 'ok' : 'warn'">{{
+              plan.message
+            }}</small>
+            <small v-else-if="plan.reasons.length" class="warn"
+              >仅预演{{ plan.example_start ? ' · 示例起姿' : '' }} · {{ plan.reasons.join(' · ') }}</small
+            >
+            <small v-else-if="plan.state === 'ready'" class="ok">{{
+              executable ? '预演完成，等待确认' : '请完整查看预演并确认从臂就绪'
+            }}</small>
+          </template>
+          <small v-else-if="!idle || !info?.pose || !lamp.calibrated || !info?.settings" class="warn"
+            >{{ !idle ? '从臂未就绪 · ' : !info?.pose ? '未示教 · ' : '' }}{{ !lamp.calibrated ? '灯箱未标定 · ' : ''
+            }}{{ !info?.settings ? '禁入区未配置 · ' : '' }}仅可预演</small
+          >
+          <button v-if="working" class="stop" @click="cancel" :disabled="!!pending">
+            <Square />{{ plan?.state === 'executing' ? '停止拍照位运动' : '取消规划' }}
+          </button>
+          <button v-else :disabled="!executable" @click="execute" class="move"><MoveRight />移动到拍照位</button>
+        </section>
+        <section>
+          <h3>
+            拍照来源<select v-model="source" :disabled="!!pending">
+              <option v-for="cam in cameras" :key="cam.id" :value="cam.id">{{ cam.name }}</option>
+            </select>
+          </h3>
+          <button class="capture" :disabled="!!pending || !!locked || working" @click="classify">
+            <Camera />{{ pending === 'capture' ? '判类中…' : '单次拍照判类' }}
+          </button>
+          <small>独立抓拍，不触发抓放或计入分拣统计</small>
+        </section>
+      </template>
+      <details v-else>
+        <summary><ShieldCheck /> 拍照位禁入区与运动参数</summary>
+        <form @submit.prevent="configure">
+          <p>请先保存灯箱实测标定，按原石最大占用范围填写。以开口中心为原点，向内为深度，向 B 为正偏移，单位 mm。</p>
+          <div class="fields">
+            <label v-for="(label, k) in dimensions" :key="k"
+              >{{ label }}<input type="number" step="any" required v-model.number="form[k]"
+            /></label>
+          </div>
+          <p>依据厂家资料及现场验证填写，速度上限 350 tick/s。修改标定后须重新核对保存。</p>
+          <div class="fields">
+            <label v-for="(label, k) in limits" :key="k"
+              >{{ label
+              }}<input
+                type="number"
+                required
+                :step="k === 'tracking_ticks' ? 1 : 'any'"
+                :min="k === 'tracking_ticks' ? 1 : 0.001"
+                v-model.number="form[k]"
+            /></label>
+          </div>
+          <button :disabled="!!pending || working" class="path"><CircleCheck />保存拍照位参数</button>
+        </form>
+      </details>
+      <p role="alert" v-if="danger" class="err">{{ danger }}</p>
+      <p v-if="message" class="ok">{{ message }}</p>
+    </div>
+  </Teleport>
+</template>
+<style scoped>
+.vision-stage,
+.vision-stage:not(.split) .tile,
+.arm-cell {
+  position: absolute;
+  inset: 0;
+}
+.split {
+  display: grid;
+  grid-template: repeat(2, minmax(0, 1fr)) / repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+}
+.tile {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #12161b;
+}
+.split .arm-cell,
+.feed {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+}
+.focused .tile:not(.chosen) {
+  display: none;
+}
+.chosen {
+  grid-area: 1/1/3/3;
+}
+.tile-head,
+.pair,
+.coordinates,
+.summary,
+.vision-tools h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tile-head {
+  background: #1b2027;
+  border-bottom: 1px solid #2a3038;
+  padding: 0 9px 0 15px;
+  height: 38px;
+  flex: none;
+  font-weight: 600;
+}
+.tile-head em {
+  font: 12px monospace;
+  color: #87b4ff;
+}
+.tile-head small {
+  font-weight: 400;
+}
+.push {
+  margin-left: auto;
+}
+.tile-head button {
+  padding: 0 6px;
+  min-height: 26px;
+  font-size: 12px;
+}
+.tag {
+  color: #9abfff;
+  background: #273c58;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+.feed {
+  background: #101317;
+}
+.feed img {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.feed > small {
+  position: absolute;
+  bottom: 8px;
+  left: 12px;
+  background: #12161cba;
+  padding: 3px 5px;
+}
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  color: #8895a6;
+  font-size: 13px;
+}
+.empty svg.lucide {
+  width: 33px;
+  height: 33px;
+  stroke-width: 1.35;
+  color: #667586;
+}
+.feed .empty:before,
+.feed .empty:after {
+  position: absolute;
+  content: '';
+  inset: 16% 22%;
+  pointer-events: none;
+  background:
+    linear-gradient(#354252, #354252) left top/18px 1px no-repeat,
+    linear-gradient(#354252, #354252) left top/1px 18px no-repeat,
+    linear-gradient(#354252, #354252) right top/18px 1px no-repeat,
+    linear-gradient(#354252, #354252) right top/1px 18px no-repeat;
+}
+.feed .empty:after {
+  transform: rotate(180deg);
+}
+.result {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-evenly;
+  gap: 4px;
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  padding: 8px 18px;
+  max-width: 800px;
+  width: 100%;
+  margin: auto;
+}
+.summary {
+  gap: 14px;
+}
+.summary img {
+  height: clamp(62px, 9vh, 125px);
+  aspect-ratio: 4/3;
+  object-fit: contain;
+  background: black;
+  border-radius: 5px;
+}
+.summary b,
+.summary strong {
+  display: block;
+  font-size: 16px;
+}
+.summary strong {
+  font-size: 20px;
+  color: #83b3ff;
+  font-family: monospace;
+}
+.bin {
+  margin-left: auto;
+  text-align: right;
+}
+.bin b {
+  font: 24px monospace;
+}
+.ranks > div {
+  display: grid;
+  grid-template-columns: 22% 1fr 16%;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.5;
+  font-size: 12px;
+}
+.ranks span:last-child {
+  text-align: right;
+  font-family: monospace;
+}
+.ranks i {
+  height: 5px;
+  border-radius: 5px;
+  display: block;
+  background: #28313d;
+}
+.ranks i i {
+  background: #588ce2;
+}
+.chosen .ranks > div {
+  font-size: 16px;
+  line-height: 2.2;
+}
+.chosen .summary img {
+  height: clamp(120px, 24vh, 320px);
+}
+.vision-tools section,
+.vision-tools form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+}
+.vision-tools h3 {
+  justify-content: space-between;
+  font-size: 14px;
+  font-weight: 600;
+}
+.vision-tools h3 small {
+  font-weight: 400;
+}
+.vision-tools button,
+.vision-tools select,
+.vision-tools input {
+  background: #2b323d;
+  min-height: 32px;
+  border-radius: 5px;
+  padding: 0 9px;
+}
+.vision-tools button:hover:enabled {
+  filter: brightness(1.18);
+}
+.vision-tools button.path {
+  background: #233955;
+  color: #9fc4ff;
+}
+.vision-tools button.move:enabled {
+  background: #594020;
+  color: #ffc568;
+}
+.vision-tools button.capture {
+  background: #3679e5;
+  color: white;
+  font-weight: 600;
+  min-height: 36px;
+}
+.vision-tools button.stop {
+  background: #9d3838;
+  color: white;
+}
+.vision-tools input {
+  min-width: 0;
+  flex: 1;
+  background: #11161c;
+  width: 100%;
+}
+.coordinates {
+  justify-content: space-between;
+  color: #91a3b9;
+  font: 13px monospace;
+}
+.coordinates b {
+  font-size: 16px;
+  color: #e2e8f0;
+}
+.vision-tools summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: #b1c4df;
+}
+.vision-tools summary svg {
+  display: inline;
+}
+.vision-tools > details {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.vision-tools p {
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+}
+.fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  font-size: 12px;
+  color: #a8b6c7;
+}
+.stats {
+  color: #9cded6;
+  font-variant-numeric: tabular-nums;
+}
+.vision-tools [role='alert'] {
+  position: sticky;
+  bottom: 0;
+  background: #342429;
+  padding: 8px;
+}
+@media (max-height: 820px) {
+  .vision-tools section {
+    gap: 6px;
+    padding: 10px 0;
+  }
+  .tile-head {
+    height: 33px;
+  }
+  .result {
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .split:not(.focused) .ranks > div {
+    line-height: 1.37;
+  }
+}
+</style>

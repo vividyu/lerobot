@@ -22,6 +22,7 @@ import {
   X,
   Video,
 } from 'lucide-vue-next'
+import VisionWorkspace from './components/VisionWorkspace.vue'
 import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
 import TelemetryDock from './components/TelemetryDock.vue'
@@ -341,8 +342,8 @@ const modules = [
   { id: 'capture', label: '采集', title: '数据采集', icon: Database },
   { id: 'training', label: '训练', title: '模型训练', icon: Cpu },
   { id: 'inference', label: '推理', title: '模型推理', icon: ScanLine },
+  { id: 'vision', label: '判类', title: '原石视觉判类', icon: Camera },
   { id: 'sorting', label: '分拣', title: '原石分拣', icon: Gem },
-  { id: 'cameras', label: '相机', title: '相机监控', icon: Camera },
   { id: 'calibration', label: '标定', title: '设备标定', icon: Focus },
   { id: 'settings', label: '设置', title: '系统设置', icon: Settings2 },
 ] as const
@@ -537,26 +538,43 @@ onBeforeUnmount(() => {
         </button>
       </nav>
       <div class="stage">
-        <DigitalTwinViewport
-          :telemetry="telemetry"
-          :source="source"
-          :reference="reference"
-          :fresh="fresh"
-          :selected="inControl ? selection : -1"
+        <VisionWorkspace
+          v-slot="{ photo, plan, zone, reviewed, reference: sample, armVisible }"
+          :workspace="workspace"
           :presenting="presenting"
-          :panel="panel"
-          :live="ghostMode === 'live'"
-          :can-execute="canMove && !presenting"
-          :ghost-urdf-joints="ghostUrdfJoints"
-          :ghost-active="ghostDirty && ghostMode === 'preview' && workspace === 'control'"
-          :preview-trajectory="previewTrajectory"
-          :lightbox-config="lightboxConfig"
-          @fps="fps = $event"
-          @close-preview="previewTrajectory = null"
-          @execute-preview="handleExecutePreview"
-          @toggle-present="toggleFullscreen"
-          @show-panel="panel = true"
-        />
+          :fresh="fresh"
+          :telemetry="telemetry"
+          :job="jobStatus"
+          :calibration="calibration"
+          :lamp="lightboxConfig"
+          v-model:backend-url="backendUrl"
+        >
+          <DigitalTwinViewport
+            :photo="photo"
+            :plan="plan"
+            :zone="zone"
+            @reviewed="reviewed"
+            :telemetry="telemetry"
+            :source="source"
+            :reference="photo && sample ? sample : reference"
+            :arm-visible="armVisible"
+            :fresh="fresh"
+            :selected="inControl ? selection : -1"
+            :presenting="presenting"
+            :panel="panel"
+            :live="ghostMode === 'live'"
+            :can-execute="canMove && !presenting && !photo"
+            :ghost-urdf-joints="ghostUrdfJoints"
+            :ghost-active="ghostDirty && ghostMode === 'preview' && workspace === 'control'"
+            :preview-trajectory="photo && plan?.state === 'ready' ? (plan.trajectory ?? null) : previewTrajectory"
+            :lightbox-config="lightboxConfig"
+            @fps="fps = $event"
+            @close-preview="previewTrajectory = null"
+            @execute-preview="handleExecutePreview"
+            @toggle-present="toggleFullscreen"
+            @show-panel="panel = true"
+          />
+        </VisionWorkspace>
         <div v-if="jobStatus.running || telemetry.state === 'TELEOP_RECORD'" class="task-line">
           <template v-if="jobStatus.running">
             <Cpu />{{ jobNames[jobStatus.kind] || jobStatus.kind }} · PID {{ jobStatus.pid }}
@@ -593,6 +611,7 @@ onBeforeUnmount(() => {
           <button title="收起面板" @click="panel = false"><PanelRightClose /></button>
         </div>
         <div class="panel-scroll" ref="scrollPanel">
+          <div id="vision-tools"></div>
           <TelemetryDock
             :workspace="workspace"
             :fresh="fresh"

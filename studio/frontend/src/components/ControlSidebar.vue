@@ -104,13 +104,6 @@ const trainBatch = ref(16)
 const trainOutput = ref('outputs/train/nexarm_act')
 const duration = ref(30)
 const rolloutPolicyPath = ref('outputs/train/nexarm_act/checkpoints/last/pretrained_model')
-const gemBackendUrl = ref('http://127.0.0.1:8000')
-watch(
-  () => props.backendUrl,
-  (url) => {
-    if (url) gemBackendUrl.value = url
-  },
-)
 const jadeDryRun = ref(false)
 
 // Hardware config local draft
@@ -123,6 +116,15 @@ const hwId2Limit = ref(props.id2MaxLimit || 4095)
 const hwOpenGripper = ref(props.openGripperVal || 1550)
 const connectLeaderAlso = ref(false)
 const probedPorts = ref<PortProbeItem[]>([])
+const enclosureFields = {
+  frame_left_width_mm: '左门框宽度',
+  frame_right_width_mm: '右门框宽度',
+  threshold_depth_mm: '门槛深度',
+  wall_thickness_mm: '壁板厚度',
+  floor_thickness_mm: '底板厚度',
+  origin_x_mm: '基准点 X',
+  origin_y_mm: '基准点 Y',
+} as const
 const lbDraft = ref<LightboxConfig>({
   ...DEFAULT_LIGHTBOX_CONFIG,
   ...props.lightboxConfig,
@@ -493,32 +495,9 @@ defineExpose({ setProbedPorts })
     <template v-if="workspace === 'sorting'">
       <section>
         <div class="text-xs font-semibold text-cyan-300 flex items-center gap-1.5">
-          <Sparkles class="w-3.5 h-3.5" /> gem-ai 原石视觉判类联动
+          <Sparkles class="w-3.5 h-3.5" /> 连续分拣任务
         </div>
-        <input
-          aria-label="分拣后端地址"
-          v-model="gemBackendUrl"
-          type="text"
-          class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200"
-        />
-        <div class="grid grid-cols-2 gap-1.5">
-          <button
-            class="btn-industrial"
-            :disabled="jobStatus.running || busy || telemetry.estop"
-            @click="emit('start-job', { kind: 'check_backend', params: { backend_url: gemBackendUrl } })"
-          >
-            检测后端
-          </button>
-          <button
-            class="btn-industrial"
-            :disabled="jobStatus.running || busy || telemetry.estop"
-            @click="
-              emit('start-job', { kind: 'classify_once', params: { backend_url: gemBackendUrl, camera: 'wrist' } })
-            "
-          >
-            单次拍照判类
-          </button>
-        </div>
+        <p class="text-xs text-slate-400">判类服务 · {{ backendUrl }}</p>
         <label class="flex items-center gap-2 text-xs text-slate-400">
           <input v-model="jadeDryRun" type="checkbox" class="rounded border-slate-600 bg-slate-900" />
           仅视觉演练 (--vision-only，不动臂、不写台账)
@@ -529,7 +508,7 @@ defineExpose({ setProbedPorts })
           @click="
             emit('start-job', {
               kind: 'jade_sorting',
-              params: { backend_url: gemBackendUrl, policy_path: rolloutPolicyPath, vision_only: jadeDryRun },
+              params: { backend_url: backendUrl, policy_path: rolloutPolicyPath, vision_only: jadeDryRun },
             })
           "
         >
@@ -826,6 +805,20 @@ defineExpose({ setProbedPorts })
             </div>
           </label>
         </div>
+        <details>
+          <summary class="cursor-pointer text-slate-300">门框、板厚与基准点 (mm)</summary>
+          <div class="grid grid-cols-2 gap-2 mt-2">
+            <label v-for="(label, key) in enclosureFields" :key="key" class="text-xs text-slate-400">
+              {{ label }}
+              <input
+                v-model.number="lbDraft[key]"
+                type="number"
+                step="any"
+                class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200"
+              />
+            </label>
+          </div>
+        </details>
         <button class="btn-industrial w-full" :disabled="busy" @click="emit('save-lightbox', { ...lbDraft })">
           <Save class="w-3.5 h-3.5" /> 应用并保存灯箱边界
         </button>

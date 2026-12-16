@@ -75,6 +75,7 @@ MIN_CU128_DRIVER = 570.0
 STUDIO_PACKAGES = {
     "fastapi": "fastapi>=0.110,<1",
     "pydantic": "pydantic>=2,<3",
+    "requests": "requests>=2.28,<3",
     "uvicorn": "uvicorn>=0.27",
     "websockets": "websockets>=12",
     "yaml": "PyYAML>=6",
@@ -591,6 +592,24 @@ print(json.dumps(errors))
         check=True,
     )
     return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def check_planner(probe: EnvProbeResult, install: bool) -> bool:
+    """Optional: a missing physics engine must not disable camera or control."""
+    exe = str(probe.python_exe)
+    env = build_conda_subproc_env(probe)
+    def available() -> bool:
+        check = "import mujoco; assert mujoco.__version__ == '3.3.7'"
+        return subprocess.run([exe, "-c", check], env=env, capture_output=True).returncode == 0
+
+    if not available():
+        if install:
+            subprocess.run([exe, "-m", "pip", "install", "mujoco==3.3.7"], env=env, check=False)
+        if not install or not available():
+            print("拍照位规划不可用，其他功能可用。补装命令 python nexarm.py --setup-planner")
+            return False
+    print("拍照位规划引擎 MuJoCo 3.3.7 已就绪。")
+    return True
 
 
 def ensure_studio_dependencies(probe: EnvProbeResult, *, install: bool, check_only: bool) -> bool:
@@ -2735,6 +2754,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=f"一键创建或复用 {DEFAULT_CONDA_ENV} 环境，安装 LeRobot、训练和 Studio 依赖。配合 --check-only 可在配置后退出",
     )
+    setup.add_argument("--setup-planner", action="store_true", help="安装并检查拍照位规划引擎后退出")
     setup.add_argument(
         "--setup-studio",
         action="store_true",
@@ -3025,9 +3045,9 @@ def main(argv: list[str] | None = None) -> int:
     print(bold("  NexArm 模仿学习机械臂（LeRobot / finsh）环境自检"))
     print(cyan("═" * 64))
 
-    interactive = bool(sys.stdin and sys.stdin.isatty()) and not (args.check_only or args.setup_studio or args.setup)
+    interactive = bool(sys.stdin and sys.stdin.isatty()) and not (args.check_only or args.setup_planner or args.setup_studio or args.setup)
     env_probe = resolve_target_env(
-        requested_env=args.conda_env or (DEFAULT_CONDA_ENV if args.setup_studio else None),
+        requested_env=args.conda_env or (DEFAULT_CONDA_ENV if args.setup_studio or args.setup_planner else None),
         setup_flag=args.setup,
         conda_exe=conda_exe,
         non_interactive=not interactive,
@@ -3044,11 +3064,15 @@ def main(argv: list[str] | None = None) -> int:
         if not args.check_only:
             return 1
 
+    if args.setup_planner:
+        return 0 if env_probe.ok and check_planner(env_probe, True) else 1
+
     studio_ok = False
     if env_probe.ok and (studio_mode or args.setup_studio or args.check_only):
         studio_ok = ensure_studio_dependencies(
             env_probe, install=args.setup_studio or args.setup, check_only=args.check_only
         )
+        check_planner(env_probe, args.setup_studio or args.setup)
         if not args.check_only and (args.setup_studio or not studio_ok):
             return 0 if studio_ok else 1
 

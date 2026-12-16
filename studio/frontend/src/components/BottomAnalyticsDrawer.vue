@@ -21,9 +21,9 @@ const emit = defineEmits<{
   (e: 'clear-logs'): void
 }>()
 
-const open = ref(false)
+const open = ref(true)
 const expanded = computed(() => open.value && !props.presenting)
-const height = ref(Number(localStorage.getItem('studio.drawer')) || 210)
+const height = ref(Number(localStorage.getItem('studio.drawer')) || 180)
 const filter = ref('all')
 const visibleLogs = computed(() =>
   props.logs.filter(
