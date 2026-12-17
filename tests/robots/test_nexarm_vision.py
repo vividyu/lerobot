@@ -410,6 +410,10 @@ def test_return_rejects_invalid_inputs(arm):
     set_home(bus, HOME_TICKS)
     bus._snapshot.telemetry_stale = True
     assert api.post(RETURN, json={"destination": "home"}).status_code == 409
+    bus._snapshot.telemetry_stale = False
+    bus._snapshot.ts = time.time()
+    bus.estop()
+    assert api.post(RETURN, json={"destination": "home"}).status_code == 409
     assert not dev.writes
 
 

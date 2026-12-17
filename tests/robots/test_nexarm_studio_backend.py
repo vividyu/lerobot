@@ -111,6 +111,137 @@ def _make_manager(tmp_path: Path) -> tuple[NexArmBusManager, dict[str, _FakeBus]
     return mgr, buses
 
 
+def test_servo_controls_single_request_and_read_only_feedback(tmp_path, monkeypatch):
+    mgr, buses = _make_manager(tmp_path)
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
+    with TestClient(app) as client:
+        read = "/api/motion/read-position"
+        torque = "/api/motion/torque"
+        assert client.post(read).status_code == 409
+        mgr.connect("COM4")
+        bus = buses["COM4"]
+        calls = []
+        monkeypatch.setattr(bus, "set_torque", lambda enable: calls.append(("torque", enable)))
+        monkeypatch.setattr(bus, "enter_lerobot_mode", lambda: pytest.fail("unexpected mode change"))
+
+        def sample(retries):
+            calls.append(("read", retries))
+            return bus.positions.copy()
+
+        monkeypatch.setattr(bus, "read_positions", sample)
+        for enable in (True, False):
+            snap = client.post(torque, json={"enable": enable}).json()
+            assert snap["torque_requested"] is enable and snap["torque_verified"] is False
+        bus.positions[1] += 100
+        snap = client.post(read).json()
+        assert calls == [("torque", True), ("torque", False), ("read", 1)]
+        assert snap["follower_ticks"] == bus.positions and snap["ts"] > 0
+        assert len(snap["angles_deg"]) == 5 and snap["tcp"] and 0 <= snap["gripper_open_pct"] <= 100
+        assert snap["torque_requested"] is False
+        bus.positions[2] = 4095
+        failed = client.post(read)
+        assert failed.status_code == 409 and "CMD 96" in failed.json()["detail"]
+        assert client.get("/api/telemetry").json()["follower_ticks"] == snap["follower_ticks"]
+        client.post("/api/motion/estop")
+        assert client.post(torque, json={"enable": True}).status_code == 409
+        assert client.post("/api/calibration/midpoint", json={"action": "begin"}).status_code == 409
+        assert client.post(torque, json={"enable": False}).json()["estop"]
+        assert mgr.get_snapshot()["estop"] and not bus.written_goals
+        assert calls[3:] == [("read", 1), ("torque", False)]
+
+
+def test_midpoint_exclusive_handoff_and_reconnect(tmp_path, monkeypatch):
+    mgr, buses = _make_manager(tmp_path)
+    original = mgr.config_path.read_bytes()
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
+    endpoint = "/api/calibration/midpoint"
+    with TestClient(app) as client:
+        mgr.connect("COM4")
+        first = buses["COM4"]
+        session = client.post(endpoint, json={"action": "begin"}).json()["midpoint"]
+        assert session["phase"] == "prepared" and session["before"] == first.positions
+        key = {"session_id": session["session_id"]}
+        assert client.post(endpoint, json=dict(key, action="release")).status_code == 409
+        assert first.connected
+        for route in ("motion/torque", "motion/jog", "motion/test-arm", "jobs/start", "connect", "ports/probe"):
+            assert client.post("/api/" + route, json={}).status_code == 409
+        key["confirmed"] = True
+        assert client.post(endpoint, json=dict(key, action="release")).json()["midpoint"]["phase"] == "released"
+        assert not first.connected and not first.written_goals
+        assert client.post("/api/motion/estop").json()["estop"]
+        assert client.post(endpoint, json=dict(key, action="reconnect")).status_code == 409
+        assert client.post("/api/motion/reset-estop").status_code == 200
+        assert client.post("/api/connect", json={"follower_port": "COM5"}).status_code == 409
+        assert client.post(endpoint, json={"action": "reconnect", "confirmed": True}).status_code == 409
+        attempts = []
+
+        def connect(device):
+            attempts.append(device.port)
+            if len(attempts) == 1:
+                raise PermissionError("port busy")
+            device.connected = True
+            device.positions[0] += 21
+
+        monkeypatch.setattr(_FakeBus, "connect", connect)
+        retry = dict(key, action="reconnect")
+        failed = client.post(endpoint, json=retry)
+        assert failed.status_code == 409 and "串口占用" in failed.json()["detail"]
+        assert attempts == ["COM4"] and not mgr.get_snapshot()["follower_connected"]
+        result = client.post(endpoint, json=retry).json()["midpoint"]
+        assert attempts == ["COM4", "COM4"] and result["phase"] == "verified"
+        assert result["after"][0] - result["before"][0] == 21
+        assert not buses["COM4"].written_goals
+        assert client.post(endpoint, json=dict(key, action="finish")).json()["midpoint"] is None
+        assert mgr.config_path.read_bytes() == original
+        assert not (tmp_path / ".midpoint-session.json").exists()
+
+
+def test_midpoint_restart_requires_explicit_reconnect(tmp_path, monkeypatch):
+    mgr, _ = _make_manager(tmp_path)
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
+    endpoint = "/api/calibration/midpoint"
+    with TestClient(create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "a")) as client:
+        mgr.connect("COM4")
+        session = client.post(endpoint, json={"action": "begin"}).json()["midpoint"]
+    mgr, buses = _make_manager(tmp_path)
+    with TestClient(create_app(bus_manager=mgr, auto_connect_on_startup=True, audit_log_path=tmp_path / "b")) as client:
+        saved = client.get("/api/telemetry").json()["midpoint"]
+        assert saved["phase"] == "released" and saved["before"] == session["before"]
+        cancel = {"action": "cancel", "session_id": saved["session_id"]}
+        assert client.post(endpoint, json=cancel).status_code == 409
+        assert client.post(endpoint, json=dict(cancel, confirmed=True)).status_code == 200
+        assert not buses
+
+
+def test_midpoint_rejects_overlapping_serial_request(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    mgr, buses = _make_manager(tmp_path)
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        mgr.connect("COM4")
+        reading, resume = Event(), Event()
+
+        def hold_read(retries):
+            reading.set()
+            assert resume.wait(3)
+            return buses["COM4"].positions
+
+        monkeypatch.setattr(buses["COM4"], "read_positions", hold_read)
+        begin = pool.submit(client.post, "/api/calibration/midpoint", json={"action": "begin"})
+        try:
+            assert reading.wait(3)
+            assert client.post("/api/motion/torque", json={"enable": False}).status_code == 409
+            assert buses["COM4"].torque
+        finally:
+            resume.set()
+        assert begin.result().status_code == 200
+
+
 # ============================================================================
 # 1. Kinematics, Calibration & Limit Helpers
 # ============================================================================
