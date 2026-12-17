@@ -14,13 +14,16 @@ import numpy as np
 
 from .bus_manager import TICKS_TO_RAD, URDF_DIR, ticks_to_urdf_joints
 
+PLAN_HZ = 60
+RETURN_SLEW_FRACTION = 0.25
+
 try:
     import mujoco as mj
 except (ImportError, OSError, RuntimeError):
     mj = None
 
 
-def obstacles(c: dict, zone: dict | None) -> list[tuple]:
+def obstacles(c: dict) -> list[tuple]:
     """Local mm: depth along n, lateral along A→B, height above the internal floor."""
     w, d, h = c["width_mm"], c["depth_mm"], c["height_mm"]
     half = w / 2
@@ -44,18 +47,6 @@ def obstacles(c: dict, zone: dict | None) -> list[tuple]:
     ]
     if top < h:
         parts.append(("top_curtain", -step, 0, left, right, top, h))
-    if zone:
-        x, y, length, width, height = (zone[k] for k in ("depth_start", "left", "depth", "width", "height"))
-        if (
-            x < 0
-            or y < -half
-            or x + length > d
-            or y + width > half
-            or height > h
-            or min(length, width, height) <= 0
-        ):
-            raise ValueError("原石禁入区须位于灯箱内，尺寸须大于零")
-        parts.append(("stone", x, x + length, y, y + width, 0, height))
     return parts
 
 
@@ -120,7 +111,7 @@ def compile_model(xml: str) -> Any:
 class CollisionWorld:
     """MuJoCo distance queries in metres; all API geometry is in mm."""
 
-    def __init__(self, cal: dict, cfg: dict, zone: dict | None):
+    def __init__(self, cal: dict, cfg: dict):
         """Place independent panels around the open front of the lamp."""
         if mj is None:
             raise RuntimeError("请先运行 python nexarm.py --setup-planner")
@@ -133,7 +124,7 @@ class CollisionWorld:
         g = cfg["g_mm"] if cfg["calibrated"] else cfg["depth_mm"] * cfg["g_over_l_ratio"]
         ap = cfg["ap_mm"] if cfg["calibrated"] else cfg["width_mm"] * cfg["ap_ratio"]
         origin = [cfg["origin_x_mm"], cfg["origin_y_mm"]] + g * n + (cfg["width_mm"] / 2 - ap) * t
-        for name, x0, x1, y0, y1, z0, z1 in obstacles(cfg, zone):
+        for name, x0, x1, y0, y1, z0, z1 in obstacles(cfg):
             xy = origin + n * (x0 + x1) / 2 + t * (y0 + y1) / 2
             center = np.array([*xy, cfg["floor_z_mm"] + (z0 + z1) / 2]) / 1000
             size = np.array([x1 - x0, y1 - y0, z1 - z0]) / 2000
@@ -157,11 +148,13 @@ class CollisionWorld:
                 continue
             pairs.append((i, j))
         self.a, self.b = np.array(pairs).T
+        env_mask = (m.geom_bodyid[self.a] == 0) | (m.geom_bodyid[self.b] == 0)
+        self.env_a, self.env_b = self.a[env_mask], self.b[env_mask]
         self.cache = {}
 
-    def clearance(self, ticks: Any) -> tuple[float, str, str]:
+    def clearance(self, ticks: Any, *, env_only: bool = False) -> tuple[float, str, str]:
         """Return the minimum separation bound and its body pair."""
-        key = tuple(ticks)
+        key = (env_only, *ticks)
         if key in self.cache:
             return self.cache[key]
         angles = ticks_to_urdf_joints(ticks, self.cal)
@@ -171,13 +164,14 @@ class CollisionWorld:
         boxes = self.model.geom_aabb
         xyz = self.data.geom_xpos + np.einsum("ijk,ik->ij", rot, boxes[:, :3])
         extent = np.einsum("ijk,ik->ij", np.abs(rot), boxes[:, 3:])
-        gaps = np.abs(xyz[self.a] - xyz[self.b]) - extent[self.a] - extent[self.b]
+        pair_a, pair_b = (self.env_a, self.env_b) if env_only else (self.a, self.b)
+        gaps = np.abs(xyz[pair_a] - xyz[pair_b]) - extent[pair_a] - extent[pair_b]
         bounds = np.linalg.norm(np.maximum(gaps, 0), axis=1)
         best = (2.0, "", "")
         for pair in bounds.argsort():
             if bounds[pair] >= best[0]:
                 break
-            i, j = int(self.a[pair]), int(self.b[pair])
+            i, j = int(pair_a[pair]), int(pair_b[pair])
             dist = mj.mj_geomDistance(self.model, self.data, i, j, best[0], None)
             if not math.isfinite(dist):
                 raise RuntimeError("碰撞距离计算失败")
@@ -263,7 +257,30 @@ def rrt_connect(
                     simple.append(path[end])
                     index = end
                 return simple
-    raise PlanningError("搜索预算内未找到可行路径，请调整起姿或拍照位")
+    raise PlanningError("搜索预算内未找到可行路径，请复核起姿或目标位")
+
+
+def return_timing(span: float, speed: float, acceleration: float) -> tuple[int, float]:
+    """Frame count and fraction of a segment spent accelerating at each end."""
+    if not span:
+        return math.ceil(0.3 * PLAN_HZ), 0.5
+    # Integral of quintic smoothstep velocity. Peak slope is 1.875 and the
+    # average ramp speed is half the peak. Reserve acceleration for feedback.
+    accel = (1 - RETURN_SLEW_FRACTION) * acceleration
+    peak = min(speed, math.sqrt(span * accel / 1.875))
+    ramp = 1.875 * peak / accel
+    seconds = span / peak + ramp
+    return math.ceil(max(0.3, seconds) * PLAN_HZ), min(0.5, ramp / seconds)
+
+
+def return_progress(t: float, ramp: float) -> float:
+    """Smoothly accelerate to cruise speed, then mirror the ramp to stop."""
+    edge = min(t, 1 - t)
+    if edge >= ramp:
+        return (t - 0.5 * ramp) / (1 - ramp)
+    u = edge / ramp
+    distance = ramp * u**4 * (2.5 + u * (u - 3)) / (1 - ramp)
+    return distance if t <= 0.5 else 1 - distance
 
 
 def plan_motion(
@@ -288,24 +305,52 @@ def plan_motion(
         if time.monotonic() - begin > 12:
             raise PlanningError("规划超时，请调整起姿或目标")
 
-    def distance(q: np.ndarray) -> tuple:
+    def distance(q: np.ndarray, *, env_only: bool = False) -> tuple:
         check()
-        return world.clearance([*q, grip])
+        return world.clearance([*q, grip], env_only=env_only)
 
-    for label, q in (("起点", q0), ("拍照位", q1)):
-        if not np.all((bounds[:, 0] <= [*q, grip]) & ([*q, grip] <= bounds[:, 1])):
-            raise PlanningError(f"{label}超出关节限位")
-        hit = distance(q)
-        if hit[0] <= margin:
-            raise PlanningError(f"{label}净距不足：{hit[1]} / {hit[2]}", hit)
+    if not np.all((bounds[:, 0] <= [*q0, grip]) & ([*q0, grip] <= bounds[:, 1])):
+        raise PlanningError("起点超出关节限位")
+    unfolded = False
+    q_plan_start = q0
+    hit0 = distance(q0)
+    if hit0[0] <= margin:
+        # 起点若与桌面/灯箱净距充足、仅因完全折叠导致连杆自身贴近（如 link4/link2），
+        # 自动先单轴抬起 J3 脱离折叠态，再衔接后续避障路径。
+        env_hit0 = distance(q0, env_only=True)
+        if env_hit0[0] <= margin:
+            raise PlanningError(f"起点净距不足：{env_hit0[1]} / {env_hit0[2]}", env_hit0)
+        best_clear = None
+        for dz in range(10, 261, 10):
+            if q0[2] + dz > bounds[2, 1]:
+                break
+            cand = q0.copy()
+            cand[2] = q0[2] + dz
+            if distance(cand, env_only=True)[0] <= margin:
+                break
+            d_cand = distance(cand)[0]
+            if d_cand > margin:
+                best_clear = cand
+                if d_cand >= margin + 0.002:
+                    break
+        if best_clear is None:
+            raise PlanningError(f"起点净距不足：{hit0[1]} / {hit0[2]}", hit0)
+        q_plan_start = best_clear
+        unfolded = True
 
-    def clear(a: np.ndarray, b: np.ndarray, final: bool = False) -> bool:
+    if not np.all((bounds[:, 0] <= [*q1, grip]) & ([*q1, grip] <= bounds[:, 1])):
+        raise PlanningError("目标位超出关节限位")
+    hit1 = distance(q1)
+    if hit1[0] <= margin:
+        raise PlanningError(f"目标位净距不足：{hit1[1]} / {hit1[2]}", hit1)
+
+    def clear(a: np.ndarray, b: np.ndarray, final: bool = False, *, env_only: bool = False) -> bool:
         # The longest chain from any rotating joint to a mesh vertex is <0.75m.
         # A relative self-distance cancels common ancestor rotations. Subdivide
         # until the midpoint's clearance covers the entire swept interval.
         nonlocal minimum
         mid = (a + b) * 0.5
-        d = distance(mid)[0]
+        d = distance(mid, env_only=env_only)[0]
         if d <= margin:
             return False
         sweep = 0.75 * TICKS_TO_RAD * np.abs(a - b).sum() / 2
@@ -315,31 +360,30 @@ def plan_motion(
             return True
         if sweep < 0.00005:
             return False
-        return clear(a, mid, final) and clear(mid, b, final)
+        return clear(a, mid, final, env_only=env_only) and clear(mid, b, final, env_only=env_only)
 
-    path = rrt_connect(q0, q1, bounds[:5], clear, check)
+    path = rrt_connect(q_plan_start, q1, bounds[:5], clear, check)
+    segments = [*( [(q0, q_plan_start, True)] if unfolded else [] ), *((a, b, False) for a, b in zip(path, path[1:], strict=False))]
     frames = [start.copy()]
-    hz = 60
-    for a, b in zip(path, path[1:], strict=False):
+    hz = PLAN_HZ
+    for a, b, env_only_seg in segments:
         span = float(np.max(np.abs(b - a)))
-        # Analytic maxima of the first and second derivatives of quintic smoothstep.
-        seconds = max(
-            0.3, 1.875 * span / settings["speed"], math.sqrt(5.774 * span / settings["acceleration"])
-        )
-        count = math.ceil(hz * seconds)
+        count, ramp = return_timing(span, settings["speed"], settings["acceleration"])
         if len(frames) + count > 18000:
             raise PlanningError("轨迹过长，请调整速度或起姿")
         for i in range(1, count + 1):
             t = i / count
-            q = np.rint(a + (b - a) * t**3 * (10 + t * (-15 + 6 * t))).astype(int)
+            fraction = return_progress(t, ramp)
+            q = np.rint(a + (b - a) * fraction).astype(int)
             last = np.array(frames[-1][:5])
-            if not clear(last, q, True):
-                raise PlanningError(f"离散轨迹净距不足，已阻止执行：{distance(q)[1:]}", distance(q))
+            if not clear(last, q, True, env_only=env_only_seg):
+                hit = distance(q, env_only=env_only_seg)
+                raise PlanningError(f"离散轨迹净距不足，已阻止执行：{hit[1:]}", hit)
             frames.append([*q.tolist(), grip])
     return {
         "frames": frames,
         "fps": hz,
-        "kind": "direct" if len(path) == 2 else "rrt",
+        "kind": "direct" if (len(path) == 2 and not unfolded) else "rrt",
         "duration_s": (len(frames) - 1) / hz,
         "min_clearance_mm": math.floor(minimum * 10000) / 10,
     }

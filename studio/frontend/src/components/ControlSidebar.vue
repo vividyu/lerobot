@@ -56,7 +56,7 @@ const emit = defineEmits<{
   (e: 'play-trajectory', payload: { name: string; reverse: boolean; speed: number; play_hz: number }): void
   (e: 'start-record', payload: { name: string; mode: 'teleop' | 'follower' | 'leader'; fps: number }): void
   (e: 'stop-record'): void
-  (e: 'move-pose', payload: { pose: string; gripper_mode: 'keep' | 'open' | 'target' }): void
+  (e: 'plan-return', destination: 'home' | 'high_home'): void
   (e: 'save-pose', pose: string): void
   (e: 'set-torque', enable: boolean): void
   (e: 'set-gripper', action: 'open' | 'close'): void
@@ -213,11 +213,20 @@ defineExpose({ setProbedPorts })
           <button
             class="btn-industrial"
             :disabled="!canCommandMotion"
-            @click="emit('move-pose', { pose: 'home', gripper_mode: 'keep' })"
+            title="用 MuJoCo 计算并预演返程，确认后执行"
+            @click="emit('plan-return', 'home')"
           >
             <Home class="w-3.5 h-3.5 text-sky-400" /> 回待命位
           </button>
-          <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('save-pose', 'home')">
+          <button
+            class="btn-industrial"
+            :disabled="!canCommandMotion"
+            title="待命位 J3 增加 160 ticks，先规划并预演"
+            @click="emit('plan-return', 'high_home')"
+          >
+            <Home class="w-3.5 h-3.5 text-teal-400" /> 高位待命
+          </button>
+          <button class="btn-industrial col-span-2" :disabled="!canCommandMotion" @click="emit('save-pose', 'home')">
             <BookmarkCheck class="w-3.5 h-3.5 text-emerald-400" /> 记为待命位
           </button>
           <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('set-gripper', 'open')">
