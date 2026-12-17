@@ -817,4 +817,57 @@ def test_studio_jog_plus15_and_plus14_and_playback_synchronized_slowdown(tmp_pat
         mgr.shutdown()
 
 
+def test_studio_follower_self_test_uses_mujoco_physics_and_completes_smoothly(tmp_path: Path):
+    """Follower self-test plans collision-free trajectories via MuJoCo and streams 20Hz macro-steps smoothly."""
+    from unittest.mock import patch
+    from backend import photo_planner as physics
+
+    if physics.mj is None:
+        pytest.skip("MuJoCo not installed")
+
+    baseline = [980, 3140, 1006, 2011, 2116, 2570]
+    logs_seen: list[tuple[str, str]] = []
+    buses: dict[str, _FakeBus] = {}
+
+    class _IdealFollowerBus(_FakeBus):
+        def __init__(self, port: str):
+            super().__init__(port)
+            self.positions = list(baseline)
+
+        def write_positions(self, positions: list[float]) -> None:
+            super().write_positions(positions)
+            self.positions = [int(round(v)) for v in positions]
+
+    def _factory(port: str, **kwargs: Any) -> _IdealFollowerBus:
+        b = _IdealFollowerBus(port)
+        buses[port] = b
+        return b
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        lightbox_path=tmp_path / "lb.json",
+        bus_factory=_factory,
+        log_callback=lambda msg, lvl="info": logs_seen.append((lvl, msg)),
+    )
+    try:
+        mgr.connect("COM3")
+        with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
+            mgr.test_follower_gentle(profile="full", include_base=False)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=15.0)
+        snap = mgr.get_snapshot()
+        rep = snap["last_test_report"]
+        assert rep is not None and rep["ok"] is True, rep
+        assert rep["passed_axes"] == [1, 2, 3, 4, 5]
+        assert any("MuJoCo" in msg for _, msg in logs_seen)
+        assert buses["COM3"].positions == baseline
+    finally:
+        mgr.shutdown()
+
+
+
 

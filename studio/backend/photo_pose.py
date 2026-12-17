@@ -24,7 +24,7 @@ DEMO_GOAL = [1100, 1828, 1241, 1511, 2048, 1790]
 DEMO_PROFILE = {"speed": 130, "acceleration": 180, "margin_mm": 5}
 HIGH_HOME_J3_OFFSET = 160
 DESTINATIONS = {"photo": "拍照位", "home": "待命位", "high_home": "高位待命"}
-MOTION_LIMITS = {"speed": 100, "acceleration": 120, "margin_mm": 5}
+MOTION_LIMITS = {"speed": 240, "acceleration": 300, "margin_mm": 5}
 
 
 class StrictModel(BaseModel):
@@ -164,6 +164,59 @@ class PhotoService:
         """Plan a return from the current arm, independently of the taught photo pose."""
         return self._begin(request.destination)
 
+    def _resolve_nearby_home(self, target: list[int], env: dict) -> list[int]:
+        """If saved folded home has <margin clearance, autonomously pick the closest safe pose nearby."""
+        world = physics.CollisionWorld(env["cal"], env["lamp"])
+        margin = MOTION_LIMITS["margin_mm"] / 1000
+        if world.clearance(target)[0] > margin:
+            return target
+        limits = env["limits"]
+
+        def _in_limits(q: list[int]) -> bool:
+            return all(lo <= v <= hi for v, (lo, hi) in zip(q, limits, strict=True))
+
+        # 优先仅微抬 J3（肘部），以最小改动脱离折叠贴近（如 link4/link2 净距不足）
+        fallback: list[int] | None = None
+        for dz in range(10, 261, 10):
+            cand = [*target[:2], target[2] + dz, *target[3:]]
+            if not _in_limits(cand):
+                break
+            d = world.clearance(cand)[0]
+            if d > margin:
+                if fallback is None:
+                    fallback = cand
+                if d >= margin + 0.002:
+                    return cand
+        if fallback is not None:
+            return fallback
+
+        # 若仅抬 J3 仍不足（例如腕部或肩部偏折），在待命位小邻域内按距离由近及远搜索最近安全点
+        candidates: list[tuple[int, list[int]]] = []
+        for dj3 in (0, 30, 60, 100, 140, 180, 220):
+            for dj2 in (0, -40, 40, -80, 80, -120, 120):
+                for dj4 in (0, -60, 60, -120, 120):
+                    if dj3 == 0 and dj2 == 0 and dj4 == 0:
+                        continue
+                    cand = [
+                        target[0],
+                        target[1] + dj2,
+                        target[2] + dj3,
+                        target[3] + dj4,
+                        target[4],
+                        target[5],
+                    ]
+                    if _in_limits(cand):
+                        candidates.append((abs(dj3) + abs(dj2) + abs(dj4), cand))
+        candidates.sort(key=lambda item: item[0])
+        for _cost, cand in candidates:
+            d = world.clearance(cand)[0]
+            if d > margin:
+                if fallback is None:
+                    fallback = cand
+                if d >= margin + 0.002:
+                    return cand
+        return fallback if fallback is not None else target
+
     def _return_target(self, destination: str, grip: int, env: dict) -> list[int]:
         home = qt.load_sorting_config(self.bus.config_path)["poses"].get("home")
         if not isinstance(home, list) or len(home) != 6 or any(type(x) is not int for x in home):
@@ -179,6 +232,12 @@ class PhotoService:
             raised = compute_tcp_pose(ticks_to_urdf_joints(target, env["cal"]))
             if raised["z_mm"] <= original["z_mm"]:
                 raise HTTPException(409, "当前待命位不适用抬高方案，请重新示教")
+        elif destination == "home":
+            adjusted = self._resolve_nearby_home(target, env)
+            if adjusted != target:
+                delta = [adjusted[i] - target[i] for i in range(6)]
+                self.logs.emit(f"待命位原姿态净距不足，已自动微调至附近安全位（Δ={delta} ticks）", "info")
+                target = adjusted
         return target
 
     def _begin(self, destination: str) -> dict:
