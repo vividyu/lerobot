@@ -50,6 +50,8 @@ const props = defineProps<{
   workspace: Workspace
   presenting: boolean
   fresh: boolean
+  hasLastRealPose: boolean
+  poseDisabledReason: string
   telemetry: TelemetrySnapshot
   job: JobStatus
   calibration: UrdfCalibration
@@ -178,6 +180,15 @@ watch(
     else if (!working.value) plan.value = undefined
   },
 )
+watch(
+  () => props.fresh,
+  (isFresh) => {
+    if (!isFresh && !working.value) {
+      plan.value = undefined
+      reviewedId.value = ''
+    }
+  },
+)
 watch([() => props.calibration, () => props.lamp], () => {
   if (!working.value) plan.value = undefined
 })
@@ -257,11 +268,11 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
 </script>
 <template>
   <div class="vision-stage" :class="{ split: active, focused: zoom }">
-    <div class="tile" :class="{ chosen: zoom === 1 }" @dblclick="active && enlarge(1)">
+    <div class="tile" :class="{ chosen: zoom === 1, 'pose-section-disabled': active && !fresh }" @dblclick="active && enlarge(1)">
       <div v-if="active" class="tile-head">
         <em>01</em>从臂实时状态
-        <small class="push" :class="fresh ? 'ok' : 'warn'"
-          >{{ fresh ? '实时回读' : telemetry.follower_connected ? '历史姿态' : '示例起姿' }} ·
+        <small class="push" :class="fresh ? 'ok' : 'muted'"
+          >{{ fresh ? '实时回读' : hasLastRealPose ? '姿态已冻结 · 禁用' : '未连接 · 禁用' }} ·
           {{ lamp.calibrated ? '灯箱已标定' : '灯箱示意' }}</small
         >
         <button @click="enlarge(1)" @dblclick.stop title="缩放从臂">
@@ -387,7 +398,8 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
             /><button :disabled="!!pending" @click="check">{{ pending === 'health' ? '检测中' : '检测后端' }}</button>
           </div>
         </section>
-        <section>
+        <section :class="{ 'pose-section-disabled': !fresh }">
+          <div v-if="!fresh" class="pose-disabled-banner">{{ poseDisabledReason }} · 姿态与轨迹操作已禁用</div>
           <h3>
             拍照位管理<small>{{
               info?.pose ? '已保存 · ' + info.pose.saved_at.slice(0, 16).replace('T', ' ') : '未示教'
@@ -417,7 +429,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
             >
           </details>
           <button :disabled="!idle || !!pending || working" @click="save"><Crosshair />保存当前姿态为拍照位</button>
-          <button class="path" :disabled="!info?.available || !!pending || working" @click="calculate('photo')">
+          <button class="path" :disabled="!idle || !info?.available || !!pending || working" @click="calculate('photo')">
             <Route />计算拍照轨迹
           </button>
           <h3>从臂返程<small>MuJoCo · 保持夹爪开度</small></h3>

@@ -17,6 +17,9 @@ const props = defineProps<{
   visible: boolean
   selected: number
   fresh: boolean
+  hasLastRealPose: boolean
+  frozenTicks: number[]
+  poseDisabledReason: string
   canJog: boolean
   telemetry: TelemetrySnapshot
   calibration: UrdfCalibration
@@ -62,7 +65,7 @@ watch([() => props.ghostMode, () => props.canJog], cancelJog)
 onBeforeUnmount(cancelJog)
 
 function updateAxisTick(idx: number, rawVal: number) {
-  if (!Number.isFinite(rawVal) || (props.ghostMode === 'live' && !props.canJog)) return
+  if (!props.fresh || !Number.isFinite(rawVal) || (props.ghostMode === 'live' && !props.canJog)) return
   const [min, max] = props.telemetry.joint_limits[idx]
   const ticks = [...props.ghostTicks]
   ticks[idx] = Math.max(min, Math.min(max, Math.round(rawVal)))
@@ -116,9 +119,12 @@ function saveCalDraft() {
 </script>
 
 <template>
-  <div v-if="workspace === 'control'" class="joint-editor" :class="{ live: ghostMode === 'live' }">
+  <div v-if="workspace === 'control'" class="joint-editor" :class="{ live: ghostMode === 'live', 'pose-disabled': !fresh }">
+    <div v-if="!fresh" class="pose-disabled-banner">
+      {{ poseDisabledReason }} · 关节读取与点动已禁用
+    </div>
     <div class="segmented">
-      <button :class="{ active: ghostMode === 'preview' }" @click="emit('update:ghostMode', 'preview')">
+      <button :disabled="!fresh" :class="{ active: ghostMode === 'preview' }" @click="emit('update:ghostMode', 'preview')">
         <Eye />3D 预演
       </button>
       <button :disabled="!canJog" :class="{ active: ghostMode === 'live' }" @click="emit('update:ghostMode', 'live')">
@@ -126,35 +132,40 @@ function saveCalDraft() {
       </button>
     </div>
     <div class="mode-info">
-      <span v-if="ghostMode === 'live'" class="warn">实时下发至 {{ telemetry.follower_port }}</span>
+      <span v-if="!fresh" class="muted">{{ hasLastRealPose ? '已冻结断开前姿态' : '从臂未连接' }}</span>
+      <span v-else-if="ghostMode === 'live'" class="warn">实时下发至 {{ telemetry.follower_port }}</span>
       <span v-else>仅调整虚影，实机不动</span>
-      <button :class="{ active: raw }" @click="raw = !raw" :aria-pressed="raw">Ticks</button>
+      <button :disabled="!fresh" :class="{ active: raw }" @click="raw = !raw" :aria-pressed="raw">Ticks</button>
     </div>
     <div class="axis-list">
       <div
         v-for="(joint, idx) in JOINT_META"
         :key="joint.id"
         class="axis"
-        :class="{ selected: selected === idx }"
-        @click="emit('select', idx)"
+        :class="{ selected: fresh && selected === idx }"
+        @click="fresh && emit('select', idx)"
       >
         <div class="axis-top">
           <b>J{{ joint.id }}</b
           ><strong>{{ joint.label }}</strong>
           <span v-if="fresh && telemetry.limit_status[idx] !== 'ok'" class="warn">限位</span>
           <small v-else
-            >实测
+            >{{ fresh ? '实测' : hasLastRealPose ? '冻结' : '实测' }}
             {{
-              fresh ? axisValue(idx, telemetry.follower_ticks, calibration).toFixed(1) + (idx === 5 ? '%' : '°') : '—'
+              fresh || hasLastRealPose
+                ? axisValue(idx, fresh ? telemetry.follower_ticks : frozenTicks, calibration).toFixed(1) +
+                  (idx === 5 ? '%' : '°')
+                : '—'
             }}</small
           >
           <label title="目标值，按回车键确认">
             <input
               type="number"
               step="0.1"
+              :disabled="!fresh"
               :aria-label="joint.label + '目标'"
               :value="target(idx).toFixed(1)"
-              @focus="emit('select', idx)"
+              @focus="fresh && emit('select', idx)"
               @keydown.enter.prevent="commit(idx, $event)"
               @change="ghostMode === 'preview' && commit(idx, $event)"
               @blur="($event.target as HTMLInputElement).value = target(idx).toFixed(1)"
@@ -163,10 +174,13 @@ function saveCalDraft() {
           </label>
         </div>
         <div class="axis-slider">
-          <button :aria-label="joint.label + '减少'" @click="setValue(idx, target(idx) - 1)"><Minus /></button>
+          <button :disabled="!fresh" :aria-label="joint.label + '减少'" @click="setValue(idx, target(idx) - 1)">
+            <Minus />
+          </button>
           <input
             class="studio-slider"
             type="range"
+            :disabled="!fresh"
             :aria-label="joint.label"
             :dir="reverse(idx) ? 'rtl' : 'ltr'"
             :min="telemetry.joint_limits[idx][0]"
@@ -175,11 +189,14 @@ function saveCalDraft() {
             :style="{ '--fill': fill(idx) }"
             @input="updateAxisTick(idx, ($event.target as HTMLInputElement).valueAsNumber)"
           />
-          <button :aria-label="joint.label + '增加'" @click="setValue(idx, target(idx) + 1)"><Plus /></button>
+          <button :disabled="!fresh" :aria-label="joint.label + '增加'" @click="setValue(idx, target(idx) + 1)">
+            <Plus />
+          </button>
         </div>
         <div v-if="raw" class="raw">
-          实测 {{ fresh ? telemetry.follower_ticks[idx] : '—' }} · 目标 {{ ghostTicks[idx] }} · 范围
-          {{ telemetry.joint_limits[idx].join(' – ') }}
+          {{ fresh ? '实测' : hasLastRealPose ? '冻结' : '实测' }}
+          {{ fresh ? telemetry.follower_ticks[idx] : hasLastRealPose ? frozenTicks[idx] : '—' }} · 目标
+          {{ ghostTicks[idx] }} · 范围 {{ telemetry.joint_limits[idx].join(' – ') }}
         </div>
       </div>
     </div>

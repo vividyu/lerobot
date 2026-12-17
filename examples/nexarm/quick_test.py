@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 import time
 from datetime import datetime
@@ -45,6 +46,7 @@ from lerobot.motors.nexarm.nexarm import (
 
 CMD_ESPNOW_SYNC_CTRL = 33
 CMD_SET_MOVE_ACC = 56
+CMD_PC_SYNC_TEACH = 69
 CMD_SYNC_TEACH_ENTER = 128
 CMD_SYNC_TEACH_EXIT = 129
 
@@ -2584,9 +2586,7 @@ def _update_saved_sync_mode(cfg_path: Path, mode: str) -> None:
 
 
 def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
-    """通过 USB 串口平稳切换从臂进入 ESP-NOW 无线主从同步模式（预对齐 + 取消固件复位大摆动）。"""
-    cfg = load_sorting_config(args.config)
-    joint_limits = get_joint_limits(cfg)
+    """通过 USB 串口平稳切换从臂进入 ESP-NOW 无线主从同步模式（避免 AT32 复位与 ESP-NOW 250Hz 抢总线）。"""
     ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
     port = args.port or ports["follower_port"]
     leader_port = getattr(args, "leader_port", None) or ports["leader_port"]
@@ -2597,43 +2597,33 @@ def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
     print(f"  平稳切换从臂 -> ESP-NOW 无线主从同步模式  |  从臂串口: {port}")
     print("═" * 74)
 
-    # 1. 检测桥接状态；若仍在桥接模式且主臂在线，先在桥接模式下 60Hz 平滑预对齐主臂姿态（避免切入瞬间猛甩）
+    # 1. 仅只读探测是否仍在 LeRobot 桥接模式（不在重启前做无效预对齐，统一在 CMD 129 复位结束后再低速对准主臂）
     in_bridge = False
     bus = NexArmMotorsBus(port=port, baudrate=baud)
     bus.connect()
     try:
-        f_cur: list[int] | None = None
         try:
-            f_cur = [int(v) for v in bus.read_positions(retries=1)]
+            _ = bus.read_positions(retries=1)
             in_bridge = True
         except Exception:
             in_bridge = False
-
-        if in_bridge and f_cur is not None and is_pose_sane(f_cur) and not getattr(args, "no_prealign", False):
-            l_raw, _ = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
-            if l_raw is not None and is_pose_sane(l_raw):
-                l_target = clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=joint_limits)
-                diff = max(abs(a - b) for a, b in zip(f_cur, l_target, strict=False))
-                if diff > 35:
-                    dur = compute_safe_duration(f_cur, l_target, min_s=0.9, max_s=4.0)
-                    print(f"  [0/3] 先平滑预对齐主臂当前姿态（最大跨度 {diff} ticks，耗时 {dur:.1f}s，防切换瞬间猛甩）...")
-                    bus.set_torque(True)
-                    move_smooth(bus, f_cur, l_target, duration_s=dur, is_follower=True, joint_limits=joint_limits)
-                    time.sleep(0.15)
     finally:
         bus.disconnect()
 
     if in_bridge:
-        print("  [1/3] 从臂当前处于 LeRobot 桥接模式 -> 通过 USB RTS 脉冲复位退出桥接...")
+        print("  [1/4] 从臂当前处于 LeRobot 桥接模式 -> 通过 USB RTS 脉冲复位退出桥接...")
         _pulse_esp32_rts_reset(port, baud)
         initial_wait = min(3.5, wait_s)
-        print(f"  [2/3] 等待从臂重启进入常规固件（约 5~6s，最长等待 {wait_s:.1f}s）...")
+        print(f"  [2/4] 等待从臂重启进入常规固件（约 5~6s，最长等待 {wait_s:.1f}s）...")
         time.sleep(initial_wait)
     else:
-        print("  [1/3] 从臂当前未在桥接模式，准备直接切换 ESP-NOW 无线同步...")
+        print("  [1/4] 从臂当前未在桥接模式，准备直接切换 ESP-NOW 无线同步...")
 
-    # 2. 轮询发送 CMD 128 启动 ESP-NOW -> 降加速度 -> CMD 129 退出录教态 -> 30ms 内立刻发 CMD 33=1 抢断固件复位摆动
-    print("  [3/3] 激活 ESP-NOW 并抢断复位动作（CMD 128 -> 降加速度 -> 129 -> 立即 33=1）...")
+    # 2. 激活 ESP-NOW：
+    #    - 必须先恢复 AT32 默认加速度 (CMD 56=0)，且绝对不在 CMD 33=1 之后发 CMD 56（固件 CMD 56 未锁 servo_uart_busy，会与 250Hz ESP-NOW 撞包）
+    #    - 固件 CMD 129 (exit_sync_teach_mode) 会硬编码触发 AT32 执行 arm.move(200,0,200,1000)，
+    #      必须等这 1.0s 运动彻底结束后再开启同步，彻底杜绝 AT32 复位轨迹与 ESP32 250Hz ESP-NOW 抢舵机总线导致的疯狂乱动！
+    print("  [3/4] 启动 ESP-NOW 并等待固件退出录教复位完成（杜绝 AT32/ESP32 抢总线）...")
     bus2 = NexArmMotorsBus(port=port, baudrate=baud)
     bus2.connect()
     try:
@@ -2679,29 +2669,45 @@ def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
             return 1
 
         # 等待主循环完成 espnow_ctrl.begin(global_channel)
-        time.sleep(0.30)
+        time.sleep(0.35)
 
-        # 临时将运动加速度降至最低，防止 CMD 129 内部的 arm.move(200,0,200,1000) 在 30ms 窗口内起跳
-        bus2._send(build_frame(SYSTEM_ID, CMD_SET_MOVE_ACC, bytes([5])), expect_reply=False)
-        time.sleep(0.02)
+        # 在 sync_enabled=false 时先确保 AT32 运动加速度为默认 0（防止历史残留 ACC=5 拖长复位时间），严禁在 CMD 33=1 后再发
+        bus2._send(build_frame(SYSTEM_ID, CMD_SET_MOVE_ACC, bytes([0])), expect_reply=False)
+        time.sleep(0.03)
 
-        # 退出 SyncTeach 录教态（回复发出后 1ms 内固件即执行 exit_sync_teach_mode() 清空 sync_teach_mode）
+        # 退出 SyncTeach 录教态：固件会自动执行 arm.move(200,0,200,0,0,0,1000)
         bus2._send(
             build_frame(SYSTEM_ID, CMD_SYNC_TEACH_EXIT),
             expect_reply=True,
             reply_timeout=0.3,
             expected_cmd=CMD_SYNC_TEACH_EXIT,
         )
-        # 仅等待 35ms（而不是 350ms！），在 arm.move 几乎未动时立刻发 CMD 33=1 接管并恢复正常加速度
-        time.sleep(0.035)
+        # 必须等待 AT32 的 1000ms 复位运动彻底结束，再进行限速对准主臂与开启 ESP-NOW，绝不抢总线
+        time.sleep(1.35)
+
+        # 3. 若主臂 USB 在线，在开启 250Hz 无限速 ESP-NOW 前，先用固件 CMD 69 (CMD_PC_SYNC_TEACH) 以温和限速滑向主臂当前姿态
+        if not getattr(args, "no_prealign", False) and leader_port:
+            l_raw, _ = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
+            if l_raw is not None and is_pose_sane(l_raw):
+                print("  [4/4] 使用限速预对齐 (CMD 69, speed=450) 平滑贴合主臂姿态后再激活 ESP-NOW...")
+                payload69 = struct.pack("<6hh", *[int(v) for v in l_raw[:6]], 450)
+                bus2._send(build_frame(SYSTEM_ID, CMD_PC_SYNC_TEACH, payload69), expect_reply=False)
+                time.sleep(1.40)
+                # 临开启前再复读一次主臂，微调贴合
+                l_raw2, _ = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
+                if l_raw2 is not None and is_pose_sane(l_raw2):
+                    payload69_2 = struct.pack("<6hh", *[int(v) for v in l_raw2[:6]], 450)
+                    bus2._send(build_frame(SYSTEM_ID, CMD_PC_SYNC_TEACH, payload69_2), expect_reply=False)
+                    time.sleep(0.35)
+        else:
+            print("  [4/4] AT32 复位已完成，激活 ESP-NOW 无线主从同步 (CMD 33=1)...")
+
+        # 最后一步仅发 CMD 33=1 开启 ESP-NOW 同步，发送后立即释放串口不再发任何总线指令
         bus2._send(build_frame(SYSTEM_ID, CMD_ESPNOW_SYNC_CTRL, bytes([1])), expect_reply=False)
-        time.sleep(0.05)
-        # 恢复默认运动加速度 (0=最大默认)，避免残留 ACC=5 造成后续动作发粘卡顿
-        bus2._send(build_frame(SYSTEM_ID, CMD_SET_MOVE_ACC, bytes([0])), expect_reply=False)
         time.sleep(0.08)
 
         _update_saved_sync_mode(args.config, "espnow")
-        print("  ✓ 从臂已平稳切换为【ESP-NOW 无线主从同步模式】（已抑制复位大摆动，蜂鸣器嘀嘀两声确认）！")
+        print("  ✓ 从臂已平稳切换为【ESP-NOW 无线主从同步模式】（AT32 已净空 + 平滑贴合主臂，蜂鸣器嘀嘀两声确认）！")
         return 0
     finally:
         bus2.disconnect()

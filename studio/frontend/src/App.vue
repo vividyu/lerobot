@@ -41,6 +41,7 @@ import {
   type JobStatus,
   type LightboxConfig,
   type LogEntry,
+  type TcpPose,
   type TelemetrySnapshot,
   type TrajectoryDetail,
   type TrajectorySummary,
@@ -113,6 +114,24 @@ const ghostTicks = ref<number[]>([...referenceTicks])
 const ghostDirty = ref(false)
 const busy = ref(false)
 
+// 断开串口（ESP-NOW / 外部遥操 / 手动断开 / 遥测超时）时严格冻结并保留断开前最后实机姿态
+const hasLastRealPose = ref(false)
+const lastRealTicks = ref<number[]>([...referenceTicks])
+const lastRealUrdfJoints = ref<Record<string, number>>({})
+const lastRealTcp = ref<TcpPose>({ x_mm: 0, y_mm: 0, z_mm: 0, roll_deg: 0, pitch_deg: 0, yaw_deg: 0 })
+
+function captureRealPose(snap: TelemetrySnapshot, allowHistorical = false) {
+  const hasJoints = snap.urdf_joints && Object.keys(snap.urdf_joints).length > 0
+  const hasTicks = snap.follower_ticks?.length === 6
+  if (!hasJoints || !hasTicks) return
+  if ((snap.follower_connected && !snap.telemetry_stale) || (allowHistorical && snap.ts > 0)) {
+    hasLastRealPose.value = true
+    lastRealTicks.value = [...snap.follower_ticks]
+    lastRealUrdfJoints.value = { ...snap.urdf_joints }
+    if (snap.tcp) lastRealTcp.value = { ...snap.tcp }
+  }
+}
+
 // Floating Toast Feedback
 const toast = ref<{ text: string; kind: 'ok' | 'warn' | 'err' } | null>(null)
 let toastTimer: number | null = null
@@ -142,6 +161,7 @@ const { wsConnected } = useTelemetrySocket((snap) => {
   timedOut.value = false
   telemetry.value = snap
   if (snap.job) jobStatus.value = snap.job
+  captureRealPose(snap, !hasLastRealPose.value)
   if (snap.follower_connected && !snap.telemetry_stale && !ghostDirty.value && snap.follower_ticks?.length === 6) {
     if (snap.follower_ticks.some((v, i) => ghostTicks.value[i] !== v)) ghostTicks.value = [...snap.follower_ticks]
   }
@@ -193,8 +213,13 @@ async function refreshInitialState() {
       openGripperVal.value = h.sorting_config.open_gripper
     }
     trajectories.value = trajRes.trajectories
-    if (!ghostDirty.value && h.telemetry.follower_connected && h.telemetry.follower_ticks?.length === 6) {
-      ghostTicks.value = [...telemetry.value.follower_ticks]
+    captureRealPose(h.telemetry, true)
+    if (!ghostDirty.value) {
+      if (h.telemetry.follower_connected && h.telemetry.follower_ticks?.length === 6) {
+        ghostTicks.value = [...telemetry.value.follower_ticks]
+      } else if (hasLastRealPose.value) {
+        ghostTicks.value = [...lastRealTicks.value]
+      }
     }
   } catch (err) {
     notify(`初始化后端状态失败: ${String(err)}`, 'warn')
@@ -373,13 +398,47 @@ const canJog = computed(
 )
 const inControl = computed(() => panel.value && !presenting.value && workspace.value === 'control')
 const reference = computed(() => ticksToUrdfJoints(referenceTicks, calibration.value))
+const displayUrdfJoints = computed(() => {
+  if (fresh.value && telemetry.value.urdf_joints && Object.keys(telemetry.value.urdf_joints).length > 0) {
+    return telemetry.value.urdf_joints
+  }
+  if (hasLastRealPose.value && Object.keys(lastRealUrdfJoints.value).length > 0) {
+    return lastRealUrdfJoints.value
+  }
+  return reference.value
+})
+const displayTicks = computed(() => {
+  if (fresh.value && telemetry.value.follower_ticks?.length === 6) return telemetry.value.follower_ticks
+  if (hasLastRealPose.value) return lastRealTicks.value
+  return referenceTicks
+})
+const displayTcp = computed(() => (fresh.value ? telemetry.value.tcp : lastRealTcp.value))
+const poseDisabledReason = computed(() => {
+  if (!wsConnected.value || timedOut.value) return '网关离线 · 实机姿态已禁用'
+  if (telemetry.value.sync_mode === 'espnow') return 'ESP-NOW 无线同步中 · 从臂串口已断开'
+  if (telemetry.value.state === 'EXTERNAL_TASK' || jobStatus.value.running) return '外部任务/遥操占用串口 · 实机姿态已冻结'
+  if (telemetry.value.follower_connected && telemetry.value.telemetry_stale) return '从臂遥测超时 · 实机姿态已冻结'
+  return '从臂串口已断开 · 实机姿态已冻结'
+})
 watch(fresh, (value) => {
   ghostDirty.value = false
-  ghostTicks.value = value ? [...telemetry.value.follower_ticks] : [...referenceTicks]
+  if (!value) {
+    previewTrajectory.value = null
+    ghostTicks.value = hasLastRealPose.value ? [...lastRealTicks.value] : [...referenceTicks]
+  } else {
+    ghostTicks.value = [...telemetry.value.follower_ticks]
+  }
 })
-const source = computed(() =>
-  fresh.value ? '实机回读' : telemetry.value.follower_connected ? '历史姿态' : '离线参考姿态',
-)
+const source = computed(() => {
+  if (fresh.value) return '实机回读'
+  if (hasLastRealPose.value) {
+    if (telemetry.value.sync_mode === 'espnow') return 'ESP-NOW 中 · 姿态已冻结'
+    if (telemetry.value.state === 'EXTERNAL_TASK' || jobStatus.value.running) return '遥操/外部占用 · 姿态已冻结'
+    if (telemetry.value.follower_connected) return '遥测超时 · 姿态已冻结'
+    return '串口断开 · 姿态已冻结'
+  }
+  return '未连接 · 示例参考姿态'
+})
 const jobNames: Record<string, string> = {
   teleop: '遥操作',
   record: '数据采集',
@@ -558,6 +617,8 @@ onBeforeUnmount(() => {
           :workspace="workspace"
           :presenting="presenting"
           :fresh="fresh"
+          :has-last-real-pose="hasLastRealPose"
+          :pose-disabled-reason="poseDisabledReason"
           :telemetry="telemetry"
           :job="jobStatus"
           :calibration="calibration"
@@ -570,18 +631,25 @@ onBeforeUnmount(() => {
             @reviewed="reviewed"
             :telemetry="telemetry"
             :source="source"
-            :reference="photo && sample ? sample : reference"
+            :real-joints="displayUrdfJoints"
+            :has-last-real-pose="hasLastRealPose"
+            :pose-disabled-reason="poseDisabledReason"
+            :reference="photo && sample && !hasLastRealPose ? sample : reference"
             :arm-visible="armVisible"
             :fresh="fresh"
-            :selected="inControl ? selection : -1"
+            :selected="inControl && fresh ? selection : -1"
             :presenting="presenting"
             :panel="panel"
-            :live="ghostMode === 'live'"
+            :live="fresh && ghostMode === 'live'"
             :can-execute="canMove && !presenting && !photo && !(plan?.state === 'ready' && workspace === 'control')"
-            :ghost-urdf-joints="ghostUrdfJoints"
-            :ghost-active="ghostDirty && ghostMode === 'preview' && workspace === 'control'"
+            :ghost-urdf-joints="fresh ? ghostUrdfJoints : null"
+            :ghost-active="fresh && ghostDirty && ghostMode === 'preview' && workspace === 'control'"
             :preview-trajectory="
-              plan?.state === 'ready' && (photo || workspace === 'control') ? (plan.trajectory ?? null) : previewTrajectory
+              fresh
+                ? plan?.state === 'ready' && (photo || workspace === 'control')
+                  ? (plan.trajectory ?? null)
+                  : previewTrajectory
+                : null
             "
             :lightbox-config="lightboxConfig"
             @fps="fps = $event"
@@ -602,11 +670,14 @@ onBeforeUnmount(() => {
           </template>
         </div>
         <template v-if="presenting">
-          <div class="present-data">
+          <div class="present-data" :class="{ 'opacity-55': !fresh }">
+            <span v-if="!fresh" class="warn">{{ hasLastRealPose ? '姿态已冻结' : '未连接' }}</span>
             <span v-for="(joint, i) in JOINT_META" :key="joint.id"
               >{{ joint.short }}
               <b>{{
-                fresh ? axisValue(i, telemetry.follower_ticks, calibration).toFixed(1) + (i === 5 ? '%' : '°') : '—'
+                fresh || hasLastRealPose
+                  ? axisValue(i, displayTicks, calibration).toFixed(1) + (i === 5 ? '%' : '°')
+                  : '—'
               }}</b>
             </span>
           </div>
@@ -631,6 +702,9 @@ onBeforeUnmount(() => {
           <TelemetryDock
             :workspace="workspace"
             :fresh="fresh"
+            :has-last-real-pose="hasLastRealPose"
+            :frozen-ticks="displayTicks"
+            :pose-disabled-reason="poseDisabledReason"
             :can-jog="canJog"
             :selected="selection"
             :visible="panel && !presenting"
@@ -656,6 +730,7 @@ onBeforeUnmount(() => {
             ref="sidebarRef"
             :workspace="workspace"
             :fresh="fresh"
+            :pose-disabled-reason="poseDisabledReason"
             :bins="bins"
             :backend-url="backendUrl"
             :telemetry="telemetry"
@@ -724,6 +799,9 @@ onBeforeUnmount(() => {
       :telemetry="telemetry"
       :logs="logs"
       :fresh="fresh"
+      :has-last-real-pose="hasLastRealPose"
+      :frozen-tcp="displayTcp"
+      :pose-disabled-reason="poseDisabledReason"
       :fps="fps"
       :presenting="presenting"
       @clear-logs="logs = []"

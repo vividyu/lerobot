@@ -701,6 +701,8 @@ class NexArmBusManager:
         with self._lock:
             self._snapshot.follower_connected = False
             self._snapshot.last_motion_report = None
+            self._snapshot.commanded_ticks = None
+            self._snapshot.commanded_urdf_joints = None
             self._snapshot.leader_connected = False
             self._snapshot.leader_ticks = None
             self._snapshot.leader_mapped = None

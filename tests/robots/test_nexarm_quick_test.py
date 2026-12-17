@@ -606,9 +606,70 @@ class TestTrajectoryRecordAndReplay:
 
         assert rc == 0
         mock_rts.assert_called_once()
-        assert sent_cmds == [(128, b""), (56, b"\x05"), (129, b""), (33, b"\x01"), (56, b"\x00")]
+        # 必须先恢复默认加速度 (56=0)，再 CMD 129 等 AT32 复位彻底完成，最后仅发 CMD 33=1（严禁在 33=1 后发 56 撞包）
+        assert sent_cmds == [(128, b""), (56, b"\x00"), (129, b""), (33, b"\x01")]
         saved = quick_test.load_sorting_config(cfg_path)
         assert saved["sync_mode"] == "espnow"
+
+    def test_sync_mode_espnow_gentle_prealign_uses_cmd69_before_cmd33(self, tmp_path):
+        """When leader USB is online, must glide follower to leader via CMD 69 (speed=450) AFTER CMD 129 and BEFORE CMD 33=1."""
+        import struct
+
+        cfg_path = tmp_path / "sorting.json"
+        bus1 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
+        bus2 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
+        sent_cmds: list[tuple[int, bytes]] = []
+        sleeps: list[float] = []
+
+        def _bus2_read(retries: int = 3) -> list[int]:
+            raise TimeoutError("not in bridge mode")
+
+        def _bus2_send(frame: bytes, expect_reply: bool = True, reply_timeout: float = 0.15, expected_cmd: int | None = None):
+            cmd = frame[4]
+            args = frame[5:-1]
+            sent_cmds.append((cmd, args))
+            if expect_reply:
+                return (cmd, b"\x01")
+            return None
+
+        bus2.read_positions = _bus2_read  # type: ignore[method-assign]
+        bus2._send = _bus2_send  # type: ignore[attr-defined]
+        leader_pose = [1000, 950, 1100, 2040, 2048, 2000]
+
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", side_effect=[bus1, bus2]),
+            patch.object(quick_test, "_read_arm_snapshot", return_value=(leader_pose, "在线")),
+            patch.object(quick_test, "_pulse_esp32_rts_reset"),
+            patch.object(quick_test.time, "sleep", side_effect=lambda s: sleeps.append(float(s))),
+        ):
+            rc = quick_test.main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "sync-mode",
+                    "--mode",
+                    "espnow",
+                    "--port",
+                    "COM10",
+                    "--leader-port",
+                    "COM11",
+                    "--wait-seconds",
+                    "1.0",
+                ]
+            )
+
+        assert rc == 0
+        expected_p69 = struct.pack("<6hh", *leader_pose, 450)
+        assert sent_cmds == [
+            (128, b""),
+            (56, b"\x00"),
+            (129, b""),
+            (69, expected_p69),
+            (69, expected_p69),
+            (33, b"\x01"),
+        ]
+        # Must wait >= 1.2s after CMD 129 so AT32 finishes arm.move(200,0,200,1000) before any servo/ESP-NOW traffic
+        assert any(s >= 1.2 for s in sleeps)
 
     def test_sync_mode_espnow_aborts_when_cmd128_rejected(self, tmp_path):
         """A5: if firmware rejects CMD 128 with payload 0x00, must abort and NOT write sync_mode=espnow."""
