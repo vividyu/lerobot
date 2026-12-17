@@ -47,6 +47,9 @@ const props = withDefaults(
     plan?: PhotoPlan
     telemetry: TelemetrySnapshot
     source: string
+    realJoints: Record<string, number>
+    hasLastRealPose: boolean
+    poseDisabledReason: string
     reference: Record<string, number>
     fresh: boolean
     selected: number
@@ -182,9 +185,9 @@ const stateBadge = computed(() => {
   }
 })
 
-// Sync incoming WebSocket telemetry to target joint angles & link limit highlights
+// Sync incoming WebSocket telemetry (or frozen pre-disconnect pose) to target joint angles
 watch(
-  () => (props.telemetry.follower_connected ? props.telemetry.urdf_joints : props.reference),
+  () => (props.fresh || props.hasLastRealPose ? props.realJoints : props.reference),
   (joints) => {
     if (!joints) return
     if (loading.value) Object.assign(currentJointValues, joints)
@@ -248,6 +251,13 @@ watch(
     rebuildLightboxInScene(cfg)
   },
   { deep: true },
+)
+
+watch(
+  () => props.fresh,
+  (ok) => {
+    if (!ok) inspection.value = false
+  },
 )
 
 let previousLamp = false
@@ -914,8 +924,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="viewport" :class="{ photo }">
+  <div class="viewport" :class="{ photo, 'pose-disabled': !fresh }">
     <div ref="containerRef" class="scene-mount" />
+    <div v-if="!fresh && !loading && !loadError" class="pose-frozen-overlay" aria-live="polite">
+      <div class="pose-frozen-card">
+        <span class="pose-frozen-title">实机姿态界面已禁用 · {{ hasLastRealPose ? '已冻结断开前姿态' : '未连接从臂' }}</span>
+        <span class="pose-frozen-sub">{{ poseDisabledReason }}</span>
+      </div>
+    </div>
     <div class="view-info">
       <div class="source-line">
         <i class="led" :class="{ on: fresh }" />{{ stateBadge }}
@@ -950,33 +966,43 @@ onBeforeUnmount(() => {
       <circle r="3" fill="#e7edf7" />
     </svg>
     <div class="view-corner">
-      <button v-if="!panel && !presenting" title="打开面板" @click="emit('show-panel')"><PanelRightOpen /></button>
+      <button v-if="!panel && !presenting" class="keep-enabled" title="打开面板" @click="emit('show-panel')">
+        <PanelRightOpen />
+      </button>
       <div class="orientation">
         <div ref="cube" class="cube">
-          <button class="cube-front" @click="setCameraPreset('side')">侧</button>
-          <button class="cube-right" @click="setCameraPreset('front')">正</button>
-          <button class="cube-left" @click="setCameraPreset('back')">后</button>
-          <button class="cube-back" @click="setCameraPreset('left')">左</button>
-          <button class="cube-top" @click="setCameraPreset('top')">上</button>
+          <button class="cube-front" :disabled="!fresh" @click="setCameraPreset('side')">侧</button>
+          <button class="cube-right" :disabled="!fresh" @click="setCameraPreset('front')">正</button>
+          <button class="cube-left" :disabled="!fresh" @click="setCameraPreset('back')">后</button>
+          <button class="cube-back" :disabled="!fresh" @click="setCameraPreset('left')">左</button>
+          <button class="cube-top" :disabled="!fresh" @click="setCameraPreset('top')">上</button>
         </div>
       </div>
-      <button title="适应视窗" @click="fitRobot"><Scan /></button>
-      <button title="复位镜头" @click="setCameraPreset('iso')"><RotateCcw /></button>
-      <button title="切换全屏观察" @click="emit('toggle-present')">
+      <button title="适应视窗" :disabled="!fresh" @click="fitRobot"><Scan /></button>
+      <button title="复位镜头" :disabled="!fresh" @click="setCameraPreset('iso')"><RotateCcw /></button>
+      <button title="切换全屏观察" :disabled="!fresh" @click="emit('toggle-present')">
         <component :is="presenting ? Minimize : Maximize" />
       </button>
     </div>
     <div v-if="!previewTrajectory && !presenting" class="view-tools">
-      <button v-for="(name, id) in views" :key="id" :class="{ active: view === id }" @click="setCameraPreset(id)">
+      <button
+        v-for="(name, id) in views"
+        :key="id"
+        :disabled="!fresh"
+        :class="{ active: view === id }"
+        @click="setCameraPreset(id)"
+      >
         {{ name }}
       </button>
       <i />
-      <button title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
+      <button title="显示灯箱边界" :disabled="!fresh" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
         <Box />边界
       </button>
-      <button :class="{ active: inspection }" @click="inspection = !inspection"><Crosshair />净距</button>
-      <button :class="{ active: showTrail }" @click="showTrail = !showTrail"><Route />轨迹</button>
-      <button title="清除轨迹残影" @click="clearTrail"><Eraser /></button>
+      <button :disabled="!fresh" :class="{ active: inspection }" @click="inspection = !inspection">
+        <Crosshair />净距
+      </button>
+      <button :disabled="!fresh" :class="{ active: showTrail }" @click="showTrail = !showTrail"><Route />轨迹</button>
+      <button title="清除轨迹残影" :disabled="!fresh" @click="clearTrail"><Eraser /></button>
     </div>
     <div v-if="inspection && !presenting" class="inspection">
       <button title="关闭检测面板" @click="inspection = false"><X /></button>
@@ -1166,5 +1192,55 @@ onBeforeUnmount(() => {
   color: #a6cdff;
   background: #182432dd;
   font-size: 12px;
+}
+.viewport.pose-disabled .scene-mount {
+  filter: grayscale(0.75) brightness(0.66);
+  opacity: 0.78;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+.viewport.pose-disabled .view-tools,
+.viewport.pose-disabled .orientation,
+.viewport.pose-disabled .axis-guide {
+  opacity: 0.42;
+  pointer-events: none;
+}
+.viewport.pose-disabled .view-corner > button:not(.keep-enabled) {
+  opacity: 0.42;
+  pointer-events: none;
+}
+.pose-frozen-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: 64px;
+  pointer-events: none;
+  z-index: 12;
+}
+.photo .pose-frozen-overlay {
+  padding-bottom: 12px;
+}
+.pose-frozen-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  text-align: center;
+}
+.pose-frozen-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+.pose-frozen-sub {
+  font-size: 11px;
+  color: #94a3b8;
 }
 </style>

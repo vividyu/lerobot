@@ -309,6 +309,38 @@ svg.lucide {
 .joint-editor.live {
   --axis: var(--amber);
 }
+.joint-editor.pose-disabled .segmented,
+.joint-editor.pose-disabled .mode-info,
+.joint-editor.pose-disabled .axis-list,
+.joint-editor.pose-disabled .jog-actions {
+  opacity: 0.46;
+  filter: grayscale(0.5);
+  pointer-events: none;
+}
+.pose-section-disabled {
+  opacity: 0.62;
+}
+.pose-disabled-banner {
+  margin-bottom: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px dashed rgba(148, 163, 184, 0.4);
+}
+.readout.frozen {
+  opacity: 0.56;
+}
+.readout .frozen-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: #cbd5e1;
+  background: rgba(51, 65, 85, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
 .segmented,
 .jog-actions {
   display: grid;

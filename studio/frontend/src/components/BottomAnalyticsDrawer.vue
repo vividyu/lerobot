@@ -5,7 +5,7 @@ import { LineChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { Activity, ChevronDown, ChevronUp, Terminal, Trash2 } from 'lucide-vue-next'
-import { JOINT_META, type LogEntry, type TelemetrySnapshot } from '../types/studio'
+import { JOINT_META, type LogEntry, type TcpPose, type TelemetrySnapshot } from '../types/studio'
 
 echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
@@ -13,6 +13,9 @@ const props = defineProps<{
   telemetry: TelemetrySnapshot
   logs: LogEntry[]
   fresh: boolean
+  hasLastRealPose: boolean
+  frozenTcp: TcpPose
+  poseDisabledReason: string
   fps: number
   presenting: boolean
 }>()
@@ -196,13 +199,20 @@ onBeforeUnmount(() => {
   <footer class="analytics" :style="{ height: expanded ? height + 'px' : '' }">
     <div v-if="expanded" class="resize-grip" @pointerdown="drag" title="拖动调整高度" />
     <div class="statusbar">
-      <div class="readout" title="统一坐标原点 (0, 0, 0) = 从臂底座右侧中点（桌面 Z=0），+X 向右，+Y 向后，+Z 向上">
+      <div
+        class="readout"
+        :class="{ frozen: !fresh }"
+        title="统一坐标原点 (0, 0, 0) = 从臂底座右侧中点（桌面 Z=0），+X 向右，+Y 向后，+Z 向上"
+      >
         <b>TCP(底座右侧中点)</b>
+        <span v-if="!fresh" class="frozen-tag">{{ hasLastRealPose ? '已冻结' : '离线' }}</span>
         <span v-for="k in ['x_mm', 'y_mm', 'z_mm'] as const" :key="k">
-          <i>{{ k[0].toUpperCase() }}</i> {{ fresh ? telemetry.tcp[k].toFixed(1) : '—' }} </span
+          <i>{{ k[0].toUpperCase() }}</i>
+          {{ fresh ? telemetry.tcp[k].toFixed(1) : hasLastRealPose ? frozenTcp[k].toFixed(1) : '—' }} </span
         >mm
         <span class="angles" v-for="k in ['roll_deg', 'pitch_deg', 'yaw_deg'] as const" :key="k">
-          <i>{{ k[0].toUpperCase() }}</i> {{ fresh ? telemetry.tcp[k].toFixed(1) + '°' : '—' }}
+          <i>{{ k[0].toUpperCase() }}</i>
+          {{ fresh ? telemetry.tcp[k].toFixed(1) + '°' : hasLastRealPose ? frozenTcp[k].toFixed(1) + '°' : '—' }}
         </span>
       </div>
       <template v-if="!presenting">
@@ -233,9 +243,14 @@ onBeforeUnmount(() => {
         <time>{{ l.ts }}</time> {{ l.message }}
       </p>
     </div>
-    <div v-show="expanded && activeTab === 'chart'" ref="chartContainerRef" class="chart-body"></div>
-    <small v-if="!fresh && expanded && activeTab === 'chart'" class="absolute top-12 left-3"
-      >实时采样已暂停 · 历史数据</small
+    <div
+      v-show="expanded && activeTab === 'chart'"
+      ref="chartContainerRef"
+      class="chart-body"
+      :class="{ 'opacity-45 pointer-events-none': !fresh }"
+    ></div>
+    <small v-if="!fresh && expanded && activeTab === 'chart'" class="absolute top-12 left-3 text-slate-400"
+      >{{ poseDisabledReason }} · 六轴示波器已冻结暂停</small
     >
   </footer>
 </template>

@@ -37,6 +37,7 @@ import {
 const props = defineProps<{
   workspace: Workspace
   fresh: boolean
+  poseDisabledReason: string
   bins: SortingBin[]
   backendUrl: string
   telemetry: TelemetrySnapshot
@@ -212,9 +213,10 @@ defineExpose({ setProbedPorts })
 
 <template>
   <div class="tool-forms">
-    <details v-if="workspace === 'control'" class="quick" open>
+    <details v-if="workspace === 'control'" class="quick" :class="{ 'pose-section-disabled': !fresh }" open>
       <summary>实机快捷操作 · 姿态 / 夹爪 / 力矩</summary>
       <section>
+        <div v-if="!fresh" class="pose-disabled-banner">{{ poseDisabledReason }} · 快捷操作已禁用</div>
         <div class="text-xs font-semibold text-slate-300">快捷姿态 / 力矩 / 夹爪</div>
         <div class="grid grid-cols-2 gap-1.5">
           <button
@@ -304,7 +306,8 @@ defineExpose({ setProbedPorts })
       </section>
     </details>
     <template v-if="workspace === 'trajectory'">
-      <section>
+      <section :class="{ 'pose-section-disabled': !fresh }">
+        <div v-if="!fresh" class="pose-disabled-banner">{{ poseDisabledReason }} · 轨迹预演与执行已禁用</div>
         <div class="flex items-center justify-between">
           <span class="text-xs font-semibold text-sky-300">轨迹库</span>
           <button
@@ -318,7 +321,8 @@ defineExpose({ setProbedPorts })
         <div class="flex gap-1.5">
           <select
             v-model="selectedTraj"
-            class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500"
+            :disabled="!fresh"
+            class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500 disabled:opacity-50"
           >
             <option v-if="!trajectories.length" value="lightbox">lightbox (未录制)</option>
             <option v-for="t in trajectories" :key="t.name" :value="t.name">
@@ -328,7 +332,7 @@ defineExpose({ setProbedPorts })
           <button
             class="btn-industrial primary"
             title="仅在 3D 场景播放虚影，真机不动"
-            :disabled="!selectedTrajMeta"
+            :disabled="!fresh || !selectedTrajMeta"
             @click="emit('preview-trajectory', selectedTraj)"
           >
             <Eye class="w-3.5 h-3.5" /> 预演
@@ -341,7 +345,7 @@ defineExpose({ setProbedPorts })
         <div class="grid grid-cols-2 gap-1.5 text-xs text-slate-400">
           <label class="field">
             <span>倍速</span>
-            <select v-model.number="playSpeed" class="bg-transparent text-slate-200 outline-none font-mono">
+            <select v-model.number="playSpeed" :disabled="!fresh" class="bg-transparent text-slate-200 outline-none font-mono">
               <option :value="0.5">0.5x</option>
               <option :value="0.75">0.75x</option>
               <option :value="1.0">1.0x</option>
@@ -351,7 +355,7 @@ defineExpose({ setProbedPorts })
           </label>
           <label class="field">
             <span>执行频率</span>
-            <select v-model.number="playHz" class="bg-transparent text-slate-200 outline-none font-mono">
+            <select v-model.number="playHz" :disabled="!fresh" class="bg-transparent text-slate-200 outline-none font-mono">
               <option :value="60">60 Hz</option>
               <option :value="100">100 Hz</option>
               <option :value="120">120 Hz</option>
@@ -378,7 +382,7 @@ defineExpose({ setProbedPorts })
         </div>
       </section>
       <!-- 60Hz Parallel Trajectory Recorder -->
-      <section>
+      <section :class="{ 'pose-section-disabled': !fresh && !isRecording }">
         <div class="flex items-center justify-between">
           <span class="text-xs font-semibold text-rose-300">高频轨迹示教录制</span>
           <span v-if="isRecording" class="text-xs font-mono text-rose-400 animate-pulse">
@@ -390,13 +394,15 @@ defineExpose({ setProbedPorts })
             aria-label="轨迹名称"
             v-model="recName"
             type="text"
+            :disabled="!fresh"
             placeholder="轨迹名 (lightbox)"
-            class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500"
+            class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500 disabled:opacity-50"
           />
           <select
             aria-label="示教来源"
             v-model="recMode"
-            class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none"
+            :disabled="!fresh"
+            class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none disabled:opacity-50"
           >
             <option value="teleop">主从同步</option>
             <option value="follower">手掰从臂</option>
@@ -407,7 +413,8 @@ defineExpose({ setProbedPorts })
           <select
             aria-label="录制频率"
             v-model.number="recFps"
-            class="w-24 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 font-mono outline-none"
+            :disabled="!fresh"
+            class="w-24 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 font-mono outline-none disabled:opacity-50"
           >
             <option :value="30">30 Hz</option>
             <option :value="50">50 Hz</option>
