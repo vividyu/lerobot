@@ -28,6 +28,7 @@ import {
   type SortingBin,
   type JobStatus,
   type LightboxConfig,
+  type PhotoPlan,
   type PortProbeItem,
   type TelemetrySnapshot,
   type TrajectorySummary,
@@ -48,6 +49,12 @@ const props = defineProps<{
   jobStatus: JobStatus
   lightboxConfig: LightboxConfig
   busy: boolean
+  returnPlan?: PhotoPlan
+  returnExecutable?: boolean
+  returnWorking?: boolean
+  returnPending?: string
+  returnDanger?: string
+  returnMessage?: string
 }>()
 
 const emit = defineEmits<{
@@ -57,6 +64,8 @@ const emit = defineEmits<{
   (e: 'start-record', payload: { name: string; mode: 'teleop' | 'follower' | 'leader'; fps: number }): void
   (e: 'stop-record'): void
   (e: 'plan-return', destination: 'home' | 'high_home'): void
+  (e: 'execute-return'): void
+  (e: 'cancel-return'): void
   (e: 'save-pose', pose: string): void
   (e: 'set-torque', enable: boolean): void
   (e: 'set-gripper', action: 'open' | 'close'): void
@@ -122,8 +131,6 @@ const enclosureFields = {
   threshold_depth_mm: '门槛深度',
   wall_thickness_mm: '壁板厚度',
   floor_thickness_mm: '底板厚度',
-  origin_x_mm: '基准点 X',
-  origin_y_mm: '基准点 Y',
 } as const
 const lbDraft = ref<LightboxConfig>({
   ...DEFAULT_LIGHTBOX_CONFIG,
@@ -205,27 +212,74 @@ defineExpose({ setProbedPorts })
 
 <template>
   <div class="tool-forms">
-    <details v-if="workspace === 'control'" class="quick">
+    <details v-if="workspace === 'control'" class="quick" open>
       <summary>实机快捷操作 · 姿态 / 夹爪 / 力矩</summary>
       <section>
         <div class="text-xs font-semibold text-slate-300">快捷姿态 / 力矩 / 夹爪</div>
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial"
-            :disabled="!canCommandMotion"
-            title="用 MuJoCo 计算并预演返程，确认后执行"
+            :disabled="!canCommandMotion || returnWorking"
+            title="在当前控制页用 MuJoCo 计算并预演返程，确认后执行"
             @click="emit('plan-return', 'home')"
           >
             <Home class="w-3.5 h-3.5 text-sky-400" /> 回待命位
           </button>
           <button
             class="btn-industrial"
-            :disabled="!canCommandMotion"
-            title="待命位 J3 增加 160 ticks，先规划并预演"
+            :disabled="!canCommandMotion || returnWorking"
+            title="待命位 J3 增加 160 ticks，在当前控制页规划并预演"
             @click="emit('plan-return', 'high_home')"
           >
             <Home class="w-3.5 h-3.5 text-teal-400" /> 高位待命
           </button>
+          <div
+            v-if="returnPlan || returnDanger"
+            class="col-span-2 rounded border border-slate-700/70 bg-slate-900/70 p-2 space-y-1.5 text-xs"
+          >
+            <template v-if="returnPlan">
+              <div class="flex items-center justify-between text-slate-200 font-medium">
+                <span>{{ returnPlan.state === 'planning' ? '正在规划' : '返程目标' }} · {{ returnPlan.destination_label }}</span>
+                <span v-if="returnPlan.state === 'executing'" class="text-amber-300 font-mono">
+                  {{ Math.round(telemetry.motion_progress * 100) }}%
+                </span>
+              </div>
+              <div v-if="returnPlan.trajectory" class="text-[11px] text-slate-400 font-mono">
+                {{ returnPlan.kind === 'direct' ? '直达' : '绕行' }} · {{ returnPlan.length_mm }} mm ·
+                {{ returnPlan.duration_s?.toFixed(2) }} s · 净距 ≥ {{ returnPlan.min_clearance_mm }} mm
+              </div>
+              <div
+                v-if="returnPlan.message"
+                :class="returnPlan.state === 'completed' ? 'text-emerald-300' : 'text-amber-300'"
+              >
+                {{ returnPlan.message }}
+              </div>
+              <div v-else-if="returnPlan.reasons.length" class="text-amber-300">
+                仅预演 · {{ returnPlan.reasons.join(' · ') }}
+              </div>
+              <div v-else-if="returnPlan.state === 'ready'" class="text-emerald-300">
+                {{ returnExecutable ? '预演完成，点击下方按钮执行返程' : '正在 3D 预演轨迹，请查看路径…' }}
+              </div>
+              <button
+                v-if="returnWorking"
+                class="btn-industrial w-full !bg-rose-950/80 !text-rose-300 !border-rose-700/70"
+                :disabled="!!returnPending"
+                @click="emit('cancel-return')"
+              >
+                <Square class="w-3.5 h-3.5" /> {{ returnPlan.state === 'executing' ? '停止返程运动' : '取消规划' }}
+              </button>
+              <button
+                v-else-if="returnPlan.state === 'ready'"
+                class="btn-industrial w-full caution"
+                :disabled="!returnExecutable"
+                @click="emit('execute-return')"
+              >
+                <Play class="w-3.5 h-3.5" /> 执行返程 · {{ returnPlan.destination_label }}
+              </button>
+            </template>
+            <div v-if="returnDanger" class="text-rose-400">{{ returnDanger }}</div>
+            <div v-else-if="returnMessage && !returnPlan" class="text-emerald-300">{{ returnMessage }}</div>
+          </div>
           <button class="btn-industrial col-span-2" :disabled="!canCommandMotion" @click="emit('save-pose', 'home')">
             <BookmarkCheck class="w-3.5 h-3.5 text-emerald-400" /> 记为待命位
           </button>
@@ -734,11 +788,34 @@ defineExpose({ setProbedPorts })
             {{ lbDraft.calibrated ? '已标定' : '未标定·示意' }}
           </span>
         </div>
+        <div class="rounded border border-emerald-500/35 bg-emerald-950/30 px-2 py-1.5 text-[11px] leading-relaxed text-emerald-200/90">
+          统一原点 <b>(0, 0, 0)</b> = <b>从臂底座右侧中点</b>（桌面 Z=0）<br />
+          <span class="text-emerald-100/95">灯箱横轴中点 <b>M</b> 默认对齐底座中点 (Y=0)，X/Y 偏移均以此为准</span><br />
+          <span class="text-slate-300">+X 向右(朝灯箱) · +Y 向后(屏幕内) · +Z 向上</span>
+        </div>
         <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
           <input v-model="lbDraft.calibrated" type="checkbox" class="rounded bg-slate-900 border-slate-600" />
           <span>已现场卷尺实测（未勾选时不显示推测毫米）</span>
         </label>
         <div class="grid grid-cols-2 gap-1.5 text-xs">
+          <label class="space-y-0.5">
+            <span class="text-xs text-emerald-300">中点偏移 X (mm)</span>
+            <input
+              v-model.number="lbDraft.origin_x_mm"
+              type="number"
+              step="any"
+              class="w-full bg-slate-900 border border-emerald-700/60 rounded px-2 py-1 font-mono text-emerald-200"
+            />
+          </label>
+          <label class="space-y-0.5">
+            <span class="text-xs text-emerald-300">中点偏移 Y (mm)</span>
+            <input
+              v-model.number="lbDraft.origin_y_mm"
+              type="number"
+              step="any"
+              class="w-full bg-slate-900 border border-emerald-700/60 rounded px-2 py-1 font-mono text-emerald-200"
+            />
+          </label>
           <label class="space-y-0.5">
             <span class="text-xs text-slate-400">内宽 W (AB, mm)</span>
             <input
@@ -772,18 +849,9 @@ defineExpose({ setProbedPorts })
             />
           </label>
           <label class="space-y-0.5">
-            <span class="text-xs text-amber-300">轴心→入口 OP (mm)</span>
+            <span class="text-xs text-amber-300">右侧中点→入口M (mm)</span>
             <input
               v-model.number="lbDraft.g_mm"
-              type="number"
-              :disabled="!lbDraft.calibrated"
-              class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200 disabled:opacity-50"
-            />
-          </label>
-          <label class="space-y-0.5">
-            <span class="text-xs text-violet-300">A→垂足 AP (mm)</span>
-            <input
-              v-model.number="lbDraft.ap_mm"
               type="number"
               :disabled="!lbDraft.calibrated"
               class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200 disabled:opacity-50"
@@ -798,7 +866,7 @@ defineExpose({ setProbedPorts })
               class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200"
             />
           </label>
-          <label class="space-y-0.5">
+          <label class="col-span-2 space-y-0.5">
             <span class="text-xs text-slate-400">门槛高 / 上帘降 (mm)</span>
             <div class="grid grid-cols-2 gap-1">
               <input
@@ -814,8 +882,8 @@ defineExpose({ setProbedPorts })
             </div>
           </label>
         </div>
-        <details>
-          <summary class="cursor-pointer text-slate-300">门框、板厚与基准点 (mm)</summary>
+        <details open>
+          <summary class="cursor-pointer text-slate-300">门框与板厚 (mm)</summary>
           <div class="grid grid-cols-2 gap-2 mt-2">
             <label v-for="(label, key) in enclosureFields" :key="key" class="text-xs text-slate-400">
               {{ label }}
@@ -828,7 +896,17 @@ defineExpose({ setProbedPorts })
             </label>
           </div>
         </details>
-        <button class="btn-industrial w-full" :disabled="busy" @click="emit('save-lightbox', { ...lbDraft })">
+        <button
+          class="btn-industrial w-full"
+          :disabled="busy"
+          @click="
+            emit('save-lightbox', {
+              ...lbDraft,
+              ap_ratio: 0.5,
+              ap_mm: Math.round(Math.max(80, lbDraft.width_mm) * 0.5 * 100) / 100,
+            })
+          "
+        >
           <Save class="w-3.5 h-3.5" /> 应用并保存灯箱边界
         </button>
       </section>

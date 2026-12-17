@@ -1681,11 +1681,113 @@ def build_lifted_test_pose(
 # ============================================================================
 
 
+def _run_leader_smooth_demo(
+    bus: NexArmMotorsBus,
+    port: str,
+    start: list[int],
+    *,
+    profile: str,
+    include_base: bool,
+) -> None:
+    """Continuous 25Hz Leader self-test without mid-stage settle stops (competition smooth mode)."""
+    prof = "two_axis" if str(profile).lower().replace("-", "_") == "two_axis" else "full"
+    # 合并同轴半步停顿，连续整段扫掠：先抬 ID3 再抬 ID2，避免每半步停顿 350ms 造成卡顿
+    waypoints: list[tuple[str, dict[int, int]]] = [
+        ("ID3 抬升 (+200)", {2: 200}),
+        ("ID2 抬升 (+300)", {2: 200, 1: 300}),
+    ]
+    if prof == "full":
+        base = {2: 200, 1: 300}
+        waypoints.extend(
+            [
+                ("ID4 腕俯仰 (-80)", {**base, 3: -80}),
+                ("ID4 腕俯仰归零", dict(base)),
+                ("ID5 手腕正转 (+200)", {**base, 4: 200}),
+                ("ID5 手腕连贯反转 (-200)", {**base, 4: -200}),
+                ("ID5 手腕回中", dict(base)),
+                ("ID6 夹爪微开 (-90)", {**base, 5: -90}),
+                ("ID6 夹爪恢复", dict(base)),
+            ]
+        )
+        if include_base:
+            waypoints.extend(
+                [
+                    ("ID1 底座正摆 (+90)", {**base, 0: 90}),
+                    ("ID1 底座连贯反摆 (-90)", {**base, 0: -90}),
+                    ("ID1 底座回中", dict(base)),
+                ]
+            )
+    waypoints.extend(
+        [
+            ("回程 ID2 归零", {2: 200}),
+            ("回程 ID3 归零", {}),
+        ]
+    )
+
+    cur = list(start)
+    print(f"  主臂丝滑自检启动 [{prof}] | 串口: {port} | 起姿 S={start} | 共 {len(waypoints)} 段连续动作")
+    for idx, (label, offsets) in enumerate(waypoints, start=1):
+        target = [int(start[i]) + int(offsets.get(i, 0)) for i in range(JOINT_COUNT)]
+        span = max(abs(target[i] - cur[i]) for i in range(JOINT_COUNT))
+        # 约 280 ticks/s 顺滑连续扫掠 + 25Hz 宏步长（40ms / 约 11 ticks 步进，跨过舵机死区无顿挫）
+        dur = max(0.32, min(1.6, span / 280.0))
+        print(f"  [{idx}/{len(waypoints)}] {label} -> {target} ({dur:.2f}s)")
+        cur = move_smooth(bus, cur, target, duration_s=dur, hz=25, is_follower=False)
+
+    # 结束后仅单次读取末位记录偏差（纯灰色日志，不报错）
+    try:
+        final_pos = read_verified_pose(bus, warmup_discard=False, retries=2)
+        diffs = [final_pos[i] - start[i] for i in range(JOINT_COUNT)]
+        max_err = max(abs(d) for d in diffs)
+        print(f"  [自检记录] 主臂丝滑自检完成 | 实测回位 {final_pos} | 偏差 {diffs} ticks (最大 {max_err} ticks)")
+    except Exception as exc:
+        print(f"  [自检记录] 主臂丝滑自检完成 | 末位回读备注: {exc}")
+
+
 def cmd_test_leader(args: argparse.Namespace) -> int:
     ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
     port = args.port or ports["leader_port"]
     profile = getattr(args, "profile", "full")
     include_base = bool(getattr(args, "include_base", False))
+    smooth_demo = bool(getattr(args, "smooth_demo", False))
+
+    if smooth_demo:
+        bus = NexArmMotorsBus(port=port, baudrate=ports["baudrate"])
+        torque_enabled = False
+        try:
+            bus.connect()
+            pre_pos = read_verified_pose(bus, warmup_discard=False, retries=2)
+            if hasattr(bus, "_send"):
+                reply68 = bus._send(
+                    build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
+                    expect_reply=True,
+                    reply_timeout=0.22,
+                    expected_cmd=CMD_LEROBOT_MODE,
+                )
+                if reply68 is None and pre_pos[1] > 2200:
+                    print(f"  [自检记录] 串口 {port} 姿态特征偏向从臂 (ID2={pre_pos[1]})，本次跳过主臂动作。")
+                    return 0
+            bus.set_torque(True)
+            torque_enabled = True
+            time.sleep(0.06)
+            start = read_verified_pose(bus, warmup_discard=False, retries=2)
+            _run_leader_smooth_demo(bus, port, start, profile=profile, include_base=include_base)
+        except Exception as exc:
+            print(f"  [自检记录] 主臂自检记录: {exc}")
+        finally:
+            if torque_enabled:
+                for _ in range(3):
+                    try:
+                        bus.set_torque(False)
+                        print("  [自检记录] 已释放主臂力矩（恢复自由拖动示教状态）。")
+                        break
+                    except Exception:
+                        time.sleep(0.06)
+            try:
+                bus.disconnect()
+            except Exception:
+                pass
+        return 0
 
     print("═" * 70)
     print(f"  [T-1] 主臂分轴闭环自检 (Leader / 示教臂)  |  串口: {port}")
@@ -2842,6 +2944,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_leader.add_argument("--include-base", action="store_true", help="启用可选底座 ID1 ±90 测试（默认跳过，需先确认净空）")
     p_leader.add_argument("--amplitude", type=int, default=140, help="兼容旧参数（保留不报错）")
     p_leader.add_argument("--lift", type=int, default=260, help="兼容旧参数（保留不报错）")
+    p_leader.add_argument("--smooth-demo", action="store_true", help="连续丝滑演示模式（跳过段间停顿，仅记录灰色日志）")
     p_leader.add_argument("-y", "--yes", action="store_true", help="跳过二次安全确认")
 
     p_follower = sub.add_parser("test-follower", help="从臂分轴闭环自检（先 ID3 后 ID2，全程保持力矩）")

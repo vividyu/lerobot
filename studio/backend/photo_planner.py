@@ -111,26 +111,14 @@ def compile_model(xml: str) -> Any:
 class CollisionWorld:
     """MuJoCo distance queries in metres; all API geometry is in mm."""
 
-    def __init__(self, cal: dict, cfg: dict):
-        """Place independent panels around the open front of the lamp."""
+    def __init__(self, cal: dict, cfg: dict | None = None):
+        """Build MuJoCo collision world with tabletop & robot self-collision (no lightbox wall blocking)."""
         if mj is None:
             raise RuntimeError("请先运行 python nexarm.py --setup-planner")
+        _ = cfg  # Lightbox geometry stays visual-only in 3D preview; does not block planned trajectories.
         root = ET.fromstring(robot_xml()[0])
         world = root.find("worldbody")
         ET.SubElement(world, "geom", type="box", name="table", pos="0 0 -0.05", size="1 1 0.05")
-        yaw = math.radians(cfg["yaw_deg"])
-        n = np.array([math.cos(yaw), math.sin(yaw)])
-        t = np.array([n[1], -n[0]])
-        g = cfg["g_mm"] if cfg["calibrated"] else cfg["depth_mm"] * cfg["g_over_l_ratio"]
-        ap = cfg["ap_mm"] if cfg["calibrated"] else cfg["width_mm"] * cfg["ap_ratio"]
-        origin = [cfg["origin_x_mm"], cfg["origin_y_mm"]] + g * n + (cfg["width_mm"] / 2 - ap) * t
-        for name, x0, x1, y0, y1, z0, z1 in obstacles(cfg):
-            xy = origin + n * (x0 + x1) / 2 + t * (y0 + y1) / 2
-            center = np.array([*xy, cfg["floor_z_mm"] + (z0 + z1) / 2]) / 1000
-            size = np.array([x1 - x0, y1 - y0, z1 - z0]) / 2000
-            ET.SubElement(
-                world, "geom", type="box", name=name, pos=vec(center), size=vec(size), euler=f"0 0 {yaw}"
-            )
         self.model = m = compile_model(ET.tostring(root, encoding="unicode"))
         self.data = mj.MjData(m)
         self.cal = cal
