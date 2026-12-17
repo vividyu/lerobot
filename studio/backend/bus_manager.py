@@ -360,6 +360,7 @@ class TelemetrySnapshot:
     estop: bool = False
     torque_enabled: bool = True
     torque_verified: bool = False
+    torque_requested: bool | None = None
     follower_connected: bool = False
     leader_connected: bool = False
     follower_port: str = "COM4"
@@ -393,6 +394,7 @@ class TelemetrySnapshot:
             "estop": self.estop,
             "torque_enabled": self.torque_enabled,
             "torque_verified": self.torque_verified,
+            "torque_requested": self.torque_requested,
             "follower_connected": self.follower_connected,
             "leader_connected": self.leader_connected,
             "follower_port": self.follower_port,
@@ -700,6 +702,8 @@ class NexArmBusManager:
 
         with self._lock:
             self._snapshot.follower_connected = False
+            self._snapshot.torque_requested = None
+            self._snapshot.torque_verified = False
             self._snapshot.last_motion_report = None
             self._snapshot.commanded_ticks = None
             self._snapshot.commanded_urdf_joints = None
@@ -755,7 +759,9 @@ class NexArmBusManager:
             try:
                 with self._serial_lock:
                     if self._follower_bus is not None and self._snapshot.state == "IDLE_MONITOR":
-                        f_pos = self._follower_bus.read_positions(retries=1)
+                        device = self._follower_bus
+                        f_pos = device.read_positions(retries=1)
+                        sampled_at = time.time()
                     if self._leader_bus is not None and self._snapshot.state == "IDLE_MONITOR":
                         try:
                             l_pos = self._leader_bus.read_positions(retries=1)
@@ -778,7 +784,10 @@ class NexArmBusManager:
                 ema_hz = inst_hz if ema_hz == 0.0 else (0.85 * ema_hz + 0.15 * inst_hz)
                 last_ok_t = now
                 with self._lock:
-                    self._snapshot.ts = time.time()
+                    # A manual CMD 96 may have completed while the poll was reading the leader.
+                    if device is not self._follower_bus or self._snapshot.ts > sampled_at:
+                        continue
+                    self._snapshot.ts = sampled_at
                     self._snapshot.poll_hz = ema_hz
                     self._snapshot.latency_ms = latency_ms
                     self._snapshot.consecutive_errors = 0
@@ -832,14 +841,55 @@ class NexArmBusManager:
         self._emit_log("✓ 急停状态已复位，恢复实时监控。", "ok")
         return self.get_snapshot()
 
-    def set_torque(self, enable: bool) -> dict[str, Any]:
-        self._ensure_ready_for_motion(allow_estop=True)
+    def read_position(self) -> dict[str, Any]:
+        """Read one CMD 96 sample without sending a mode, torque or position command."""
         with self._serial_lock:
-            assert self._follower_bus is not None
-            self._follower_bus.set_torque(enable)
+            with self._lock:
+                self._ensure_ready_for_motion(allow_estop=True)
+                device, gen = self._follower_bus, self._motion_gen
+                if self._snapshot.sync_mode != "pc":
+                    raise RuntimeError("请先切换至 PC 控制")
+            started = time.perf_counter()
+            try:
+                positions = device.read_positions(retries=1)
+                if not qt.is_pose_sane(positions) or not all(math.isfinite(v) for v in positions):
+                    raise ValueError("六轴位置数据异常")
+            except Exception as exc:
+                raise RuntimeError(f"读取位置失败（CMD 96） · {exc}") from exc
+            with self._lock:
+                self._ensure_ready_for_motion(allow_estop=True)
+                if device is not self._follower_bus or gen != self._motion_gen:
+                    raise RuntimeError("读取期间从臂状态已改变，请重新读取")
+                self._refresh_kinematics_unlocked(positions)
+                snap = self._snapshot
+                snap.ts = time.time()
+                snap.latency_ms = (time.perf_counter() - started) * 1000
+                snap.telemetry_stale = False
+                snap.consecutive_errors = 0
+                if not snap.estop:
+                    snap.error = ""
+                return {
+                    **snap.to_dict(),
+                    "angles_deg": [round(math.degrees(snap.urdf_joints[f"joint{i}"]), 2) for i in range(1, 6)],
+                    "gripper_open_pct": snap.urdf_joints["gripper_open_pct"],
+                }
+
+    def _request_follower_torque(self, enable: bool) -> None:
+        # Caller owns _serial_lock. CMD 98 has no acknowledgement.
+        self._follower_bus.set_torque(enable)
         with self._lock:
-            self._snapshot.torque_enabled = bool(enable)
-            self._snapshot.torque_verified = False  # CMD 98 无硬件回包，不能证实舵机扭矩开关(40)实际状态
+            self._snapshot.torque_enabled = enable
+            self._snapshot.torque_requested = enable
+            self._snapshot.torque_verified = False
+
+    def set_torque(self, enable: bool) -> dict[str, Any]:
+        with self._serial_lock, self._lock:
+            self._ensure_ready_for_motion(allow_estop=not enable)
+            if self._snapshot.sync_mode != "pc":
+                raise RuntimeError("请先切换至 PC 控制")
+            if enable and self._snapshot.telemetry_stale:
+                raise RuntimeError("遥测已过期，请先读取位置")
+            self._request_follower_torque(enable)
         self._emit_log(
             f"已下发从臂 6 轴力矩{'锁止 (CMD 98=1)' if enable else '释放 (CMD 98=0)'}指令（硬件无应答，实际扭矩状态未证实）。",
             "info" if enable else "warn",
@@ -1282,11 +1332,9 @@ class NexArmBusManager:
                 port = self._snapshot.follower_port
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._follower_bus.set_torque(True)
+                self._request_follower_torque(True)
                 cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             with self._lock:
-                self._snapshot.torque_enabled = True
-                self._snapshot.torque_verified = False
                 self._refresh_kinematics_unlocked(cur)
             dur = qt.compute_safe_duration(cur, goal, requested_s=duration_s, min_s=0.35, max_s=4.5)
             self._emit_log(f"点动开始 ({port})：起点 {cur} -> 目标 {goal} (耗时 {dur:.2f}s)...", "info")
@@ -1343,11 +1391,9 @@ class NexArmBusManager:
                 port = self._snapshot.follower_port
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._follower_bus.set_torque(True)
+                self._request_follower_torque(True)
                 cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             with self._lock:
-                self._snapshot.torque_enabled = True
-                self._snapshot.torque_verified = False
                 self._refresh_kinematics_unlocked(cur)
             start_pose = list(cur)
             samples: list[dict[str, Any]] = []
@@ -1411,7 +1457,7 @@ class NexArmBusManager:
                 port = self._snapshot.follower_port
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._follower_bus.set_torque(True)
+                self._request_follower_torque(True)
                 start = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             with self._lock:
                 self._refresh_kinematics_unlocked(start)
@@ -1651,7 +1697,7 @@ class NexArmBusManager:
         def _work() -> None:
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._follower_bus.set_torque(True)
+                self._request_follower_torque(True)
                 cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             keep_grip = cur[5]
 
@@ -1858,7 +1904,7 @@ class NexArmBusManager:
                 if mode == "teleop":
                     assert self._follower_bus is not None and l_bus is not None
                     with self._serial_lock:
-                        self._follower_bus.set_torque(True)
+                        self._request_follower_torque(True)
                         f_cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
                         l_raw = qt.read_verified_pose(l_bus, warmup_discard=False)
                     l_start = qt.clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=limits)
@@ -1868,10 +1914,8 @@ class NexArmBusManager:
                 elif mode == "follower":
                     assert self._follower_bus is not None
                     with self._serial_lock:
-                        self._follower_bus.set_torque(False)
+                        self._request_follower_torque(False)
                         cur_cmd = qt.clamp_follower_pose(qt.read_verified_pose(self._follower_bus, warmup_discard=False), joint_limits=limits)
-                    with self._lock:
-                        self._snapshot.torque_enabled = False
                 else:
                     assert l_bus is not None
                     cur_cmd = qt.clamp_follower_pose(map_leader_to_follower(qt.read_verified_pose(l_bus, warmup_discard=False)), joint_limits=limits)
@@ -1992,11 +2036,9 @@ class NexArmBusManager:
                 if mode == "follower" and self._follower_bus is not None and not self._snapshot.estop and not self._shutdown_event.is_set():
                     with self._serial_lock:
                         try:
-                            self._follower_bus.set_torque(True)
+                            self._request_follower_torque(True)
                         except Exception:
                             pass
-                    with self._lock:
-                        self._snapshot.torque_enabled = True
                 if own_leader and l_bus is not None:
                     try:
                         l_bus.disconnect()

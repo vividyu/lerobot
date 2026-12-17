@@ -26,7 +26,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -43,6 +43,7 @@ if str(STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(STUDIO_ROOT))
 
 from backend.photo_pose import PhotoService  # noqa: E402
+from backend.midpoint import MidpointRequest, MidpointWizard  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
@@ -208,11 +209,13 @@ class ExternalJobManager:
         *,
         shutdown_flag: threading.Event | None = None,
         on_release_cameras: Any | None = None,
+        reconnect_blocked: Callable[[], bool] | None = None,
     ) -> None:
         self.bus = bus_manager
         self.logs = log_hub
         self._shutdown_flag = shutdown_flag
         self._on_release_cameras = on_release_cameras
+        self._reconnect_blocked = reconnect_blocked
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._starting: bool = False
@@ -231,6 +234,8 @@ class ExternalJobManager:
             }
 
     def _should_auto_reconnect(self) -> bool:
+        if self._reconnect_blocked and self._reconnect_blocked():
+            return False
         if self._shutdown_flag is not None and self._shutdown_flag.is_set():
             return False
         snap = self.bus.get_snapshot()
@@ -422,11 +427,13 @@ def create_app(
     shutdown_flag = threading.Event()
     pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
     photos = PhotoService(bus, log_hub)
+    midpoint = MidpointWizard(bus)
     jobs = ExternalJobManager(
         bus,
         log_hub,
         shutdown_flag=shutdown_flag,
         on_release_cameras=pool.release,
+        reconnect_blocked=lambda: midpoint.session is not None,
     )
     ws_state_lock = threading.Lock()
     ws_clients = {"telemetry": 0, "had_client": False}
@@ -475,7 +482,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
-        if auto_connect_on_startup:
+        if auto_connect_on_startup and midpoint.session is None:
             # 后台非阻塞自动连接从臂，进入 40Hz 实时数字孪生监控
             threading.Thread(target=lambda: bus.connect(), name="nexarm-autoconnect", daemon=True).start()
         try:
@@ -495,6 +502,35 @@ def create_app(
     app = FastAPI(title="NexArm Industrial Studio", version="1.0.0", lifespan=lifespan)
     app.include_router(vision_router(pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), bus, log_hub))
     app.include_router(photos.router)
+    # The event loop admits normal writes concurrently, but the wizard must have
+    # exclusive access. Do not queue a stale motion behind a port handoff.
+    writes = 0
+    transitioning = False
+    wizard_path = "/api/calibration/midpoint"
+
+    @app.middleware("http")
+    async def guard_midpoint(request, call_next):
+        nonlocal writes, transitioning
+        path = request.url.path.rstrip("/")
+        if request.method in ("GET", "OPTIONS", "HEAD") or path in (
+            "/api/motion/estop", "/api/motion/reset-estop", "/api/jobs/stop", "/api/shutdown",
+        ):
+            return await call_next(request)
+        wizard = path == wizard_path
+        if transitioning or (wizard and writes) or (not wizard and midpoint.session is not None):
+            return JSONResponse({"detail": "串口正在使用中，请先完成当前操作或退出中位校准"}, status_code=409)
+        writes += 1
+        transitioning = wizard
+        try:
+            return await call_next(request)
+        finally:
+            writes -= 1
+            if wizard:
+                transitioning = False
+
+    def telemetry() -> dict[str, Any]:
+        return {**bus.get_snapshot(), "midpoint": midpoint.session}
+
     app.state.shutdown_flag = shutdown_flag
     app.state.uvicorn_server = None
     app.state.exit_on_window_close = exit_on_window_close
@@ -521,7 +557,7 @@ def create_app(
         return {
             "status": "ok",
             "python": sys.executable,
-            "telemetry": bus.get_snapshot(),
+            "telemetry": telemetry(),
             "job": jobs.status(),
             "yaml": {
                 "follower_port": tele.follower_port,
@@ -539,7 +575,34 @@ def create_app(
 
     @app.get("/api/telemetry")
     def api_telemetry() -> dict[str, Any]:
-        return bus.get_snapshot()
+        return telemetry()
+
+    @app.post(wizard_path)
+    def api_midpoint(req: MidpointRequest) -> dict[str, Any]:
+        try:
+            if req.action == "begin":
+                if midpoint.session:
+                    raise RuntimeError("已有中位校准会话")
+                if jobs.status()["running"] or bus.get_snapshot()["state"] != "IDLE_MONITOR":
+                    raise RuntimeError("请先停止运动或外部任务并连接从臂")
+                with photos.lock:
+                    photos.invalidate()
+            midpoint.apply(req)
+            _record_audit(wizard_path, "accepted", {"action": req.action}, "中位校准向导状态已更新")
+            return telemetry()
+        except (RuntimeError, OSError) as exc:
+            _record_audit(wizard_path, "rejected", {"action": req.action}, str(exc))
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/motion/read-position")
+    def api_read_position() -> dict[str, Any]:
+        try:
+            result = bus.read_position()
+            _record_audit("/api/motion/read-position", "accepted", {}, "已读取从臂六轴位置（CMD 96）")
+            return result
+        except RuntimeError as exc:
+            _record_audit("/api/motion/read-position", "rejected", {}, str(exc))
+            raise HTTPException(409, str(exc)) from exc
 
     # ---- 串口连接与智能识别 ----
 
@@ -987,7 +1050,7 @@ def create_app(
         _on_telemetry_ws_open()
         try:
             while not shutdown_flag.is_set():
-                payload = bus.get_snapshot()
+                payload = telemetry()
                 payload["job"] = jobs.status()
                 await ws.send_json(payload)
                 await asyncio.sleep(0.025)  # 40 Hz 稳定推送

@@ -180,3 +180,4 @@ outputs/
 # Local Studio teaching and measured workcell limits
 /examples/nexarm/photo_pose.json
 /examples/nexarm/photo_limits.json
+/examples/nexarm/.midpoint-session.json*

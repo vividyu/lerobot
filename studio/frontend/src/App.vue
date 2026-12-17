@@ -26,6 +26,8 @@ import VisionWorkspace from './components/VisionWorkspace.vue'
 import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
 import TelemetryDock from './components/TelemetryDock.vue'
+import ServoControls from './components/ServoControls.vue'
+import MidpointWizard from './components/MidpointWizard.vue'
 import BottomAnalyticsDrawer from './components/BottomAnalyticsDrawer.vue'
 import { studioApi, useLogSocket, useTelemetrySocket } from './services/studioApi'
 import {
@@ -41,6 +43,7 @@ import {
   type JobStatus,
   type LightboxConfig,
   type LogEntry,
+  type MidpointAction,
   type TcpPose,
   type TelemetrySnapshot,
   type TrajectoryDetail,
@@ -321,6 +324,47 @@ function handleSyncGhostToReal() {
   ghostDirty.value = false
 }
 
+function syncSample(snap: TelemetrySnapshot) {
+  telemetry.value = snap
+  captureRealPose(snap)
+  previewTrajectory.value = null
+  ghostMode.value = 'preview'
+  handleSyncGhostToReal()
+}
+
+function handleReadPosition() {
+  if (!canRead.value) return
+  runAction(async () => {
+    const sample = await studioApi.readPosition()
+    if (telemetry.value.follower_port !== sample.follower_port || !connected.value || telemetry.value.midpoint) {
+      throw new Error('连接已变化，请重新读取位置')
+    }
+    syncSample({ ...telemetry.value, ...sample, estop: telemetry.value.estop || sample.estop })
+  }, '已读取从臂六轴位置并同步预演')
+}
+
+function handleTorque(enable: boolean) {
+  if (enable ? !canOperate.value : !canRead.value || !fresh.value) return
+  ghostMode.value = 'preview'
+  runAction(async () => {
+    const snap = await studioApi.setTorque(enable)
+    if (connected.value && telemetry.value.follower_port === snap.follower_port) {
+      telemetry.value.torque_enabled = snap.torque_enabled
+      telemetry.value.torque_requested = snap.torque_requested
+      telemetry.value.torque_verified = snap.torque_verified
+    }
+  }, enable ? '已请求全部上电 · 硬件未确认' : '已请求全部掉电 · 硬件未确认')
+}
+
+function handleMidpoint(action: MidpointAction, confirmed = false) {
+  if (busy.value || (action === 'begin' && !canOperate.value)) return
+  runAction(async () => {
+    const snap = await studioApi.midpoint(action, telemetry.value.midpoint?.session_id, confirmed)
+    if (action === 'begin' || action === 'reconnect') syncSample(snap)
+    else telemetry.value = snap
+  })
+}
+
 async function handleApplyGhostToRobot() {
   if (!canJog.value || ghostMode.value !== 'preview' || !ghostDirty.value) return
   await runAction(async () => {
@@ -391,7 +435,7 @@ const connected = computed(
   () => wsConnected.value && !timedOut.value && !!lastSeen.value && telemetry.value.follower_connected,
 )
 const fresh = computed(() => connected.value && !telemetry.value.telemetry_stale)
-const canMove = computed(() => fresh.value && !telemetry.value.estop && !busy.value)
+const canMove = computed(() => fresh.value && !telemetry.value.estop && !busy.value && !telemetry.value.midpoint)
 const canJog = computed(
   () =>
     canMove.value && panel.value && !presenting.value && workspace.value === 'control' && !previewTrajectory.value,
@@ -467,6 +511,9 @@ function navigate(id: Workspace) {
   if (id !== 'trajectory') previewTrajectory.value = null
 }
 function planReturn(destination: 'home' | 'high_home') {
+  if (!canOperate.value) return
+  ghostMode.value = 'preview'
+  if (scrollPanel.value) scrollPanel.value.scrollTop = 0
   previewTrajectory.value = null
   visionRef.value?.calculate(destination)
 }
@@ -477,6 +524,12 @@ const returnPlan = computed(() => {
 const returnExecutable = computed(() => Boolean(visionRef.value?.executable))
 const returnWorking = computed(() => Boolean(visionRef.value?.working))
 const returnPending = computed(() => String(visionRef.value?.pending ?? ''))
+const canRead = computed(() =>
+  connected.value && !busy.value && !telemetry.value.midpoint && !jobStatus.value.running &&
+  !returnWorking.value && !returnPending.value && telemetry.value.sync_mode === 'pc' &&
+  ['IDLE_MONITOR', 'ESTOP'].includes(telemetry.value.state),
+)
+const canOperate = computed(() => canRead.value && canMove.value && telemetry.value.state === 'IDLE_MONITOR')
 const returnDanger = computed(() => String(visionRef.value?.danger ?? ''))
 const returnMessage = computed(() => String(visionRef.value?.message ?? ''))
 function setMode(mode: 'preview' | 'live') {
@@ -565,14 +618,15 @@ onBeforeUnmount(() => {
           {{
             !fresh
               ? '—'
-              : (telemetry.torque_enabled ? '锁止' : '释放') + (telemetry.torque_verified ? '' : ' · 未确认')
+              : telemetry.torque_requested == null ? '未知'
+              : (telemetry.torque_requested ? '请求上电' : '请求掉电') + (telemetry.torque_verified ? '' : ' · 未确认')
           }}</span
         >
       </div>
       <div class="top-actions">
         <button
           v-if="!presenting"
-          :disabled="busy || telemetry.estop || !wsConnected"
+          :disabled="busy || !!telemetry.midpoint || telemetry.estop || !wsConnected"
           @click="handleToggleSyncMode"
           title="切换 PC 控制与 ESP-NOW 主从同步"
         >
@@ -584,7 +638,7 @@ onBeforeUnmount(() => {
           v-if="!presenting"
           class="force"
           title="通过 RTS 复位关闭无线同步"
-          :disabled="busy || telemetry.estop || !wsConnected"
+          :disabled="busy || !!telemetry.midpoint || telemetry.estop || !wsConnected"
           @click="handleForceDisableEspNow"
         >
           强制关同步
@@ -699,6 +753,40 @@ onBeforeUnmount(() => {
         </div>
         <div class="panel-scroll" ref="scrollPanel">
           <div id="vision-tools"></div>
+          <button
+            v-if="telemetry.midpoint && workspace !== 'calibration'"
+            class="w-full p-3 text-xs text-amber-300"
+            @click="navigate('calibration')"
+          >
+            中位校准进行中 · 返回向导
+          </button>
+          <MidpointWizard
+            v-if="workspace === 'calibration'"
+            :session="telemetry.midpoint"
+            :can-begin="canOperate"
+            :busy="busy || !wsConnected || timedOut"
+            :estop="telemetry.estop"
+            @step="handleMidpoint"
+          />
+          <ServoControls
+            v-if="workspace === 'control'"
+            :telemetry="telemetry"
+            :fresh="fresh"
+            :can-read="canRead"
+            :can-operate="canOperate"
+            :can-release="canRead && fresh"
+            @read="handleReadPosition"
+            @torque="handleTorque"
+            @home="planReturn('home')"
+            :return-plan="returnPlan"
+            :return-executable="returnExecutable"
+            :return-working="returnWorking"
+            :return-pending="returnPending"
+            :return-danger="returnDanger"
+            :return-message="returnMessage"
+            @execute-return="visionRef?.execute()"
+            @cancel-return="visionRef?.cancel()"
+          />
           <TelemetryDock
             :workspace="workspace"
             :fresh="fresh"
@@ -716,7 +804,6 @@ onBeforeUnmount(() => {
             :ghost-dirty="ghostDirty"
             @update:ghost-ticks="handleGhostTicksChange"
             @update:ghost-mode="setMode"
-            @sync-ghost-to-real="handleSyncGhostToReal"
             @apply-ghost-to-robot="handleApplyGhostToRobot"
             @live-jog="handleLiveJog"
             @save-calibration="handleSaveCalibration"
@@ -742,29 +829,15 @@ onBeforeUnmount(() => {
             :policies="policies"
             :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
-            :busy="busy"
-            :return-plan="returnPlan"
-            :return-executable="returnExecutable"
-            :return-working="returnWorking"
-            :return-pending="returnPending"
-            :return-danger="returnDanger"
-            :return-message="returnMessage"
+            :busy="busy || !!telemetry.midpoint"
             @refresh-trajectories="refreshTrajectories"
             @preview-trajectory="handlePreviewTrajectory"
             @play-trajectory="handlePlayTrajectory"
             @start-record="handleStartRecord"
             @stop-record="handleStopRecord"
+            :return-working="returnWorking"
             @plan-return="planReturn"
-            @execute-return="visionRef?.execute()"
-            @cancel-return="visionRef?.cancel()"
             @save-pose="(pose) => runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
-            @set-torque="
-              (en) =>
-                runAction(
-                  () => studioApi.setTorque(en),
-                  en ? '已下发锁止力矩指令 (CMD 98=1，无硬件应答)' : '已下发释放力矩指令 (CMD 98=0，无硬件应答)',
-                )
-            "
             @set-gripper="
               (act) =>
                 runAction(

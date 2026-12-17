@@ -72,6 +72,7 @@ const locked = computed(() => props.job.running && props.job.uses_camera)
 const idle = computed(
   () =>
     props.fresh &&
+    !props.telemetry.midpoint &&
     !props.telemetry.estop &&
     props.telemetry.state === 'IDLE_MONITOR' &&
     props.telemetry.sync_mode === 'pc',
@@ -264,6 +265,14 @@ function execute() {
     }
   })
 }
+watch(() => props.telemetry.midpoint?.session_id, (id) => {
+  if (!id) return
+  window.clearTimeout(timer)
+  plan.value = undefined
+  reviewedId.value = ''
+  danger.value = ''
+  message.value = ''
+})
 defineExpose({ calculate, execute, cancel, plan, executable, working, pending, danger, message })
 </script>
 <template>
