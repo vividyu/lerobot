@@ -744,7 +744,7 @@ class NexArmBusManager:
             with self._lock:
                 st = self._snapshot.state
             if st != "IDLE_MONITOR" or self._follower_bus is None:
-                time.sleep(0.05)
+                self._shutdown_event.wait(0.05)
                 continue
 
             t0 = time.perf_counter()
@@ -963,24 +963,37 @@ class NexArmBusManager:
                             return
                         time.sleep(min(remaining, 0.004))
 
-                actual = list(frames[0])
-                for i, target in enumerate(frames[1:], 1):
+                # 合并为 20Hz 宏步长下发（每步 50ms / 约 10~12 ticks），避免 60Hz 逐帧微步抖动与逐帧串口回读阻塞
+                stride = max(1, int(round(fps / 20))) if fps > 20 else 1
+                exec_frames = frames[::stride]
+                if exec_frames[-1] != frames[-1]:
+                    exec_frames.append(frames[-1])
+                step_dt = stride / fps
+                read_every = 6  # 每 ~0.3s 回读一次刷新 3D 数字孪生，隐藏在 50ms 周期内不卡顿
+
+                total_steps = max(1, len(exec_frames) - 1)
+                for i, target in enumerate(exec_frames[1:], 1):
                     guard()
                     tick = time.perf_counter()
                     if not self._safe_write_positions(device, target, gen, cancelled):
                         raise RuntimeError(f"{destination}运动已停止")
-                    with self._serial_lock:
-                        sample = device.read_positions(retries=1)
-                    if time.perf_counter() - tick > 0.3 or not qt.is_pose_sane(sample):
-                        raise RuntimeError("回读超时或异常，已停止发送指令")
-                    actual = [int(round(v)) for v in sample[:JOINT_COUNT]]
                     with self._lock:
                         self._snapshot.ts = time.time()
                         self._refresh_commanded_unlocked(target)
-                        self._refresh_kinematics_unlocked(actual)
-                        self._snapshot.motion_progress = i / (len(frames) - 1)
-                    wait_until(tick + 1 / fps)
+                        self._snapshot.motion_progress = i / total_steps
+                    if i == 1 or i % read_every == 0:
+                        with self._serial_lock:
+                            sample = device.read_positions(retries=1)
+                        if time.perf_counter() - tick > 0.3 or not qt.is_pose_sane(sample):
+                            raise RuntimeError("回读超时或异常，已停止发送指令")
+                        actual = [int(round(v)) for v in sample[:JOINT_COUNT]]
+                        with self._lock:
+                            self._snapshot.ts = time.time()
+                            self._refresh_kinematics_unlocked(actual)
+                    wait_until(tick + step_dt)
 
+                guard()
+                wait_until(time.perf_counter() + 0.12)
                 guard()
                 with self._serial_lock:
                     settled = qt.read_verified_pose(device, warmup_discard=False)
@@ -1079,6 +1092,63 @@ class NexArmBusManager:
             rem = next_t - time.perf_counter()
             if rem > 0:
                 time.sleep(rem)
+        return last
+
+    def _stream_planned_frames(
+        self,
+        bus: Any,
+        frames: list[list[int]],
+        fps: int,
+        *,
+        progress_range: tuple[float, float] = (0.0, 1.0),
+        exec_hz: int = 20,
+        read_every: int = 6,
+    ) -> list[int]:
+        """Stream MuJoCo-planned frames at silky 20Hz macro-steps without per-frame readback blocking."""
+        if len(frames) <= 1:
+            return list(frames[-1]) if frames else list(self._snapshot.follower_ticks)
+        with self._lock:
+            gen = self._motion_gen
+            cancel_ev = self._active_cancel_event
+        stride = max(1, int(round(fps / exec_hz))) if fps > exec_hz else 1
+        exec_frames = frames[::stride]
+        if exec_frames[-1] != frames[-1]:
+            exec_frames.append(frames[-1])
+        step_dt = stride / max(1, fps)
+        p0, p1 = progress_range
+        total = max(1, len(exec_frames) - 1)
+        last = list(exec_frames[0])
+        next_t = time.perf_counter()
+
+        for i, wp in enumerate(exec_frames[1:], 1):
+            if self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop:
+                return last
+            if not self._safe_write_positions(bus, wp, gen, cancel_ev):
+                return last
+            last = list(wp)
+            with self._lock:
+                self._snapshot.ts = time.time()
+                self._snapshot.motion_progress = p0 + (p1 - p0) * (i / total)
+                self._refresh_commanded_unlocked(wp)
+            if i == 1 or i % read_every == 0 or i == total:
+                act = None
+                try:
+                    with self._serial_lock:
+                        if self._can_write_motion(gen, cancel_ev):
+                            act = bus.read_positions(retries=1)
+                except Exception:
+                    act = None
+                if act is not None and qt.is_pose_sane(act):
+                    act_int = [int(round(v)) for v in act[:JOINT_COUNT]]
+                    with self._lock:
+                        self._snapshot.ts = time.time()
+                        self._refresh_kinematics_unlocked(act_int)
+            next_t += step_dt
+            rem = next_t - time.perf_counter()
+            if rem > 0:
+                time.sleep(rem)
+            elif rem < -step_dt * 2:
+                next_t = time.perf_counter()
         return last
 
     def _verify_point_move(
@@ -1337,9 +1407,51 @@ class NexArmBusManager:
             def _should_abort() -> bool:
                 return self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop
 
+            physics_mod = None
+            world = None
+            try:
+                from . import photo_planner as _pp
+
+                if _pp.mj is not None:
+                    physics_mod = _pp
+                    world = _pp.CollisionWorld(self.get_calibration(), self.get_lightbox_config())
+                    self._emit_log("已启用 MuJoCo 物理引擎规划从臂自检轨迹（避障校验 + 20Hz 宏步长丝滑演示）", "info")
+            except Exception as exc:
+                self._emit_log(f"物理引擎初始化跳过（回退平滑插值）: {exc}", "warn")
+                physics_mod = None
+                world = None
+
             def _move(cur_p: list[int], tgt_p: list[int], dur_s: float, p_range: tuple[float, float]) -> list[int]:
+                if world is not None and physics_mod is not None:
+                    with self._lock:
+                        cancel_ev = self._active_cancel_event or self._stop_motion_event
+                    allow_fold = (
+                        cur_p[:2] == tgt_p[:2]
+                        and cur_p[3:] == tgt_p[3:]
+                        and tgt_p[2] < cur_p[2]
+                    )
+                    planned = physics_mod.plan_self_test_segment(
+                        world,
+                        cur_p,
+                        tgt_p,
+                        limits,
+                        cancel_ev,
+                        speed=260.0,
+                        acceleration=320.0,
+                        margin_mm=5.0,
+                        fps=20,
+                        allow_fold_return=allow_fold,
+                    )
+                    return self._stream_planned_frames(
+                        self._follower_bus,
+                        planned["frames"],
+                        planned["fps"],
+                        progress_range=p_range,
+                        exec_hz=20,
+                        read_every=6,
+                    )
                 return self._stream_waypoints(
-                    self._follower_bus, cur_p, tgt_p, dur_s, joint_limits=limits, progress_range=p_range
+                    self._follower_bus, cur_p, tgt_p, max(0.4, dur_s * 0.7), joint_limits=limits, hz=20, progress_range=p_range
                 )
 
             def _read_settled(tgt_p: list[int], **kw: Any) -> tuple[list[int], list[int]]:
@@ -1348,7 +1460,7 @@ class NexArmBusManager:
                     return qt.wait_and_read_settled_pose(
                         self._follower_bus,
                         tgt_p,
-                        settle_timeout_s=0.5,
+                        settle_timeout_s=0.35,
                         reassert_goal=False,
                         should_abort_fn=_should_abort,
                         **kw,

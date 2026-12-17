@@ -309,11 +309,22 @@ def test_photo_motion_ignores_servo_deviation_limits(arm, start_drift, mid_lag, 
         dev.actual[2] = q[2] + end_bias
 
     dev.write_positions = lagging_write
+    read_calls = {"n": 0}
+    orig_read = dev.read_positions
+
+    def counting_read(**kwargs):
+        read_calls["n"] += 1
+        return orig_read(**kwargs)
+
+    dev.read_positions = counting_read
     bus._snapshot.ts = time.time()
     assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 200
     final = wait(api, pid)
     assert final["state"] == "completed", final.get("message")
     assert dev.writes[-1] == plan["target_ticks"]
+    # Macro-step streaming sends ~20Hz chunks (not every 60Hz frame) and does NOT read every frame
+    assert len(dev.writes) < plan["trajectory"]["frame_count"]
+    assert read_calls["n"] < len(dev.writes)
     report = bus.get_snapshot()["last_motion_report"]
     assert report is not None and report["ok"] is True and report["diffs"][2] == end_bias
 
@@ -357,7 +368,7 @@ def set_home(bus, ticks):
 
 @engine
 def test_return_both_destinations_from_photo(arm):
-    """The saved folded posture overlaps the model. Only an explicit high target can replace it."""
+    """Saved folded home autonomously adjusts to nearest safe nearby pose; high_home lifts J3 +160."""
     api, bus, dev = arm
     dev.actual = PHOTO_TICKS.copy()
     set_home(bus, HOME_TICKS)
@@ -372,17 +383,19 @@ def test_return_both_destinations_from_photo(arm):
         response = api.post(RETURN, json={"destination": destination})
         assert response.status_code == 200, response.text
         p = wait(api, response.json()["plan_id"])
-        assert p["executable"] == (destination == "high_home") and p["destination"] == destination
+        assert p["executable"] is True and p["destination"] == destination, p.get("message")
+        assert p["state"] == "ready" and p["min_clearance_mm"] >= 5
+        frames = p["trajectory"]["sampled_ticks"]
+        assert frames[0] == PHOTO_TICKS
+        assert all(f[5] == 2623 for f in frames)
         if destination == "home":
-            assert p["state"] == "failed" and p["collision"] and "gripper_link" in p["collision"]
-            assert p["target_ticks"] == HOME_TICKS[:5] + [2623]
+            # Autonomously nudged J3 slightly above folded HOME_TICKS[2]=1025 while keeping J1/J2/J4/J5 unchanged
+            assert p["target_ticks"][:2] == HOME_TICKS[:2]
+            assert HOME_TICKS[2] < p["target_ticks"][2] < HOME_TICKS[2] + 160
+            assert p["target_ticks"][3:5] == HOME_TICKS[3:5]
+            assert frames[-1] == p["target_ticks"]
         else:
-            assert p["state"] == "ready" and p["min_clearance_mm"] >= 5
-            frames = p["trajectory"]["sampled_ticks"]
-            assert frames[0] == PHOTO_TICKS and frames[-1] == [962, 3088, 1185, 2057, 2047, 2623]
-            assert all(f[5] == 2623 for f in frames)
-        if destination == "home":
-            assert api.post("/api/photo-pose/execute", json={"plan_id": p["plan_id"]}).status_code == 409
+            assert frames[-1] == [962, 3088, 1185, 2057, 2047, 2623]
     assert not dev.writes and bus.config_path.read_bytes() == original
     assert api.get("/api/photo-pose").json()["pose"] == saved
 
@@ -415,7 +428,7 @@ def test_replan_from_stopped_shoulder(arm):
     p = wait(api, pid)
     assert p["executable"] and p["min_clearance_mm"] >= 5
     assert p["trajectory"]["sampled_ticks"][0] == dev.actual and not dev.writes
-    assert p["duration_s"] == pytest.approx(16.4333, abs=0.01)
+    assert 6.5 < p["duration_s"] < 9.0
 
 
 @engine

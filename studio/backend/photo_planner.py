@@ -320,19 +320,36 @@ def plan_motion(
         env_hit0 = distance(q0, env_only=True)
         if env_hit0[0] <= margin:
             raise PlanningError(f"起点净距不足：{env_hit0[1]} / {env_hit0[2]}", env_hit0)
+        pure_j3_lift = (
+            q1[2] > q0[2]
+            and np.array_equal(q1[[0, 1, 3, 4]], q0[[0, 1, 3, 4]])
+            and distance(q1)[0] > margin
+        )
         best_clear = None
-        for dz in range(10, 261, 10):
-            if q0[2] + dz > bounds[2, 1]:
-                break
-            cand = q0.copy()
-            cand[2] = q0[2] + dz
-            if distance(cand, env_only=True)[0] <= margin:
-                break
-            d_cand = distance(cand)[0]
-            if d_cand > margin:
-                best_clear = cand
-                if d_cand >= margin + 0.002:
+        if pure_j3_lift:
+            # 目标本身即纯单轴 J3 向上抬起且已安全脱困：直接单段抬升至目标，避免先过冲再回拉
+            env_ok = True
+            for step_j3 in range(int(q0[2]) + 10, int(q1[2]) + 1, 10):
+                cand = q0.copy()
+                cand[2] = step_j3
+                if distance(cand, env_only=True)[0] <= margin:
+                    env_ok = False
                     break
+            if env_ok and distance(q1, env_only=True)[0] > margin:
+                best_clear = q1.copy()
+        if best_clear is None:
+            for dz in range(10, 261, 10):
+                if q0[2] + dz > bounds[2, 1]:
+                    break
+                cand = q0.copy()
+                cand[2] = q0[2] + dz
+                if distance(cand, env_only=True)[0] <= margin:
+                    break
+                d_cand = distance(cand)[0]
+                if d_cand > margin:
+                    best_clear = cand
+                    if d_cand >= margin + 0.002:
+                        break
         if best_clear is None:
             raise PlanningError(f"起点净距不足：{hit0[1]} / {hit0[2]}", hit0)
         q_plan_start = best_clear
@@ -362,13 +379,21 @@ def plan_motion(
             return False
         return clear(a, mid, final, env_only=env_only) and clear(mid, b, final, env_only=env_only)
 
-    path = rrt_connect(q_plan_start, q1, bounds[:5], clear, check)
-    segments = [*( [(q0, q_plan_start, True)] if unfolded else [] ), *((a, b, False) for a, b in zip(path, path[1:], strict=False))]
+    if unfolded and np.array_equal(q_plan_start, q1):
+        path = [q_plan_start]
+        segments = [(q0, q_plan_start, True)]
+    else:
+        path = rrt_connect(q_plan_start, q1, bounds[:5], clear, check)
+        segments = [
+            *([(q0, q_plan_start, True)] if unfolded else []),
+            *((a, b, False) for a, b in zip(path, path[1:], strict=False)),
+        ]
     frames = [start.copy()]
-    hz = PLAN_HZ
+    hz = int(settings.get("fps", PLAN_HZ))
     for a, b, env_only_seg in segments:
         span = float(np.max(np.abs(b - a)))
-        count, ramp = return_timing(span, settings["speed"], settings["acceleration"])
+        count60, ramp = return_timing(span, settings["speed"], settings["acceleration"])
+        count = max(1, int(math.ceil(count60 * hz / PLAN_HZ)))
         if len(frames) + count > 18000:
             raise PlanningError("轨迹过长，请调整速度或起姿")
         for i in range(1, count + 1):
@@ -383,7 +408,86 @@ def plan_motion(
     return {
         "frames": frames,
         "fps": hz,
-        "kind": "direct" if (len(path) == 2 and not unfolded) else "rrt",
+        "kind": "direct" if (len(path) <= 2 and not unfolded) else "rrt",
         "duration_s": (len(frames) - 1) / hz,
         "min_clearance_mm": math.floor(minimum * 10000) / 10,
     }
+
+
+def plan_self_test_segment(
+    world: CollisionWorld,
+    start: list[int],
+    target: list[int],
+    limits: list,
+    cancel: threading.Event,
+    *,
+    speed: float = 260.0,
+    acceleration: float = 320.0,
+    margin_mm: float = 5.0,
+    fps: int = 20,
+    allow_fold_return: bool = False,
+) -> dict:
+    """Plan one Follower self-test segment in MuJoCo at execution Hz (handles gripper-only and folded J3 return)."""
+    margin = margin_mm / 1000.0
+    hz = max(10, int(fps))
+    a = np.array(start, dtype=int)
+    b = np.array(target, dtype=int)
+    span = float(np.max(np.abs(b - a)))
+    if span == 0:
+        return {"frames": [list(start)], "fps": hz, "kind": "direct", "duration_s": 0.0, "min_clearance_mm": 0.0}
+
+    # Pure gripper open/close (J1..J5 unchanged)
+    if np.array_equal(a[:5], b[:5]):
+        hit = world.clearance(target)
+        if hit[0] <= margin:
+            raise PlanningError(f"夹爪目标净距不足：{hit[1]} / {hit[2]}", hit)
+        count60, ramp = return_timing(span, speed, acceleration)
+        count = max(1, int(math.ceil(count60 * hz / PLAN_HZ)))
+        frames = [list(start)]
+        for i in range(1, count + 1):
+            if cancel.is_set():
+                raise InterruptedError("规划已取消")
+            q = np.rint(a + (b - a) * return_progress(i / count, ramp)).astype(int).tolist()
+            frames.append(q)
+        return {
+            "frames": frames,
+            "fps": hz,
+            "kind": "direct",
+            "duration_s": (len(frames) - 1) / hz,
+            "min_clearance_mm": math.floor(hit[0] * 10000) / 10,
+        }
+
+    # Pure J3- fold-back return into folded start posture (keep strict external obstacle clearance)
+    if allow_fold_return and world.clearance(target)[0] <= margin:
+        env_hit = world.clearance(target, env_only=True)
+        if env_hit[0] <= margin:
+            raise PlanningError(f"回程外部净距不足：{env_hit[1]} / {env_hit[2]}", env_hit)
+        count60, ramp = return_timing(span, speed, acceleration)
+        count = max(1, int(math.ceil(count60 * hz / PLAN_HZ)))
+        frames = [list(start)]
+        min_env = env_hit[0]
+        for i in range(1, count + 1):
+            if cancel.is_set():
+                raise InterruptedError("规划已取消")
+            q = np.rint(a + (b - a) * return_progress(i / count, ramp)).astype(int).tolist()
+            eh = world.clearance(q, env_only=True)
+            if eh[0] <= margin:
+                raise PlanningError(f"回程外部净距不足：{eh[1]} / {eh[2]}", eh)
+            min_env = min(min_env, eh[0])
+            frames.append(q)
+        return {
+            "frames": frames,
+            "fps": hz,
+            "kind": "direct",
+            "duration_s": (len(frames) - 1) / hz,
+            "min_clearance_mm": math.floor(min_env * 10000) / 10,
+        }
+
+    settings = {"speed": speed, "acceleration": acceleration, "margin_mm": margin_mm, "fps": hz}
+    result = plan_motion(world, start, target, limits, settings, cancel)
+    # Keep gripper aligned if caller ever passes a combined delta
+    if start[5] != target[5] and len(result["frames"]) > 1:
+        total = len(result["frames"]) - 1
+        for idx, frame in enumerate(result["frames"]):
+            frame[5] = int(round(start[5] + (target[5] - start[5]) * (idx / total)))
+    return result
