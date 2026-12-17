@@ -4,6 +4,8 @@ import type {
   JobStatus,
   LightboxConfig,
   LogEntry,
+  MidpointAction,
+  PositionSample,
   PortProbeItem,
   TelemetrySnapshot,
   TrajectoryDetail,
@@ -64,6 +66,12 @@ export const studioApi = {
     requestJson<TelemetrySnapshot>('/api/sync-mode', {
       method: 'POST',
       body: JSON.stringify({ mode }),
+    }),
+  readPosition: () => requestJson<PositionSample>('/api/motion/read-position', { method: 'POST' }),
+  midpoint: (action: MidpointAction, session_id?: string, confirmed = false) =>
+    requestJson<TelemetrySnapshot>('/api/calibration/midpoint', {
+      method: 'POST',
+      body: JSON.stringify({ action, session_id, confirmed }),
     }),
   setTorque: (enable: boolean) =>
     requestJson<TelemetrySnapshot>('/api/motion/torque', {

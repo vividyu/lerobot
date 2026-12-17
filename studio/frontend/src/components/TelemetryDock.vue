@@ -32,7 +32,6 @@ const emit = defineEmits<{
   (e: 'select', idx: number): void
   (e: 'update:ghostTicks', ticks: number[]): void
   (e: 'update:ghostMode', mode: 'preview' | 'live'): void
-  (e: 'sync-ghost-to-real'): void
   (e: 'apply-ghost-to-robot'): void
   (e: 'live-jog', ticks: number[]): void
   (e: 'save-calibration', cal: UrdfCalibration): void
@@ -52,11 +51,6 @@ watch(
 )
 
 let timer: number | undefined
-function syncPose() {
-  cancelJog()
-  emit('sync-ghost-to-real')
-}
-
 function cancelJog() {
   clearTimeout(timer)
   timer = undefined
@@ -202,13 +196,7 @@ function saveCalDraft() {
     </div>
     <div class="jog-actions">
       <button
-        :disabled="!fresh"
-        @click="syncPose"
-      >
-        <RotateCcw />读取实机姿态
-      </button>
-      <button
-        class="primary"
+        class="primary col-span-2"
         :disabled="!canJog || !ghostDirty || ghostMode !== 'preview'"
         @click="emit('apply-ghost-to-robot')"
       >
@@ -216,7 +204,7 @@ function saveCalDraft() {
       </button>
     </div>
   </div>
-  <div v-if="workspace === 'calibration'" class="tool-forms">
+  <div v-if="workspace === 'calibration'" class="tool-forms" :inert="!!telemetry.midpoint">
     <section>
       <h3>URDF 零位校准</h3>
       <div class="text-xs text-slate-400 bg-[#0e1624] border border-studio-border rounded p-2 leading-relaxed">

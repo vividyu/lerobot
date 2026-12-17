@@ -7,7 +7,6 @@ import {
   FlaskConical,
   Grip,
   Home,
-  Lock,
   Play,
   Plug,
   Radio,
@@ -17,7 +16,6 @@ import {
   Search,
   Sparkles,
   Square,
-  Unlock,
   Unplug,
   Video,
 } from 'lucide-vue-next'
@@ -28,7 +26,6 @@ import {
   type SortingBin,
   type JobStatus,
   type LightboxConfig,
-  type PhotoPlan,
   type PortProbeItem,
   type TelemetrySnapshot,
   type TrajectorySummary,
@@ -50,12 +47,7 @@ const props = defineProps<{
   jobStatus: JobStatus
   lightboxConfig: LightboxConfig
   busy: boolean
-  returnPlan?: PhotoPlan
-  returnExecutable?: boolean
   returnWorking?: boolean
-  returnPending?: string
-  returnDanger?: string
-  returnMessage?: string
 }>()
 
 const emit = defineEmits<{
@@ -65,10 +57,7 @@ const emit = defineEmits<{
   (e: 'start-record', payload: { name: string; mode: 'teleop' | 'follower' | 'leader'; fps: number }): void
   (e: 'stop-record'): void
   (e: 'plan-return', destination: 'home' | 'high_home'): void
-  (e: 'execute-return'): void
-  (e: 'cancel-return'): void
   (e: 'save-pose', pose: string): void
-  (e: 'set-torque', enable: boolean): void
   (e: 'set-gripper', action: 'open' | 'close'): void
   (
     e: 'test-arm',
@@ -196,7 +185,10 @@ watch(
 )
 
 const isRecording = computed(() => props.telemetry.state === 'TELEOP_RECORD')
-const canCommandMotion = computed(() => props.fresh && !props.telemetry.estop && !props.busy)
+const canCommandMotion = computed(() =>
+  props.fresh && !props.telemetry.estop && !props.busy && !props.telemetry.midpoint &&
+  props.telemetry.state === 'IDLE_MONITOR' && props.telemetry.sync_mode === 'pc' && !props.jobStatus.running,
+)
 
 const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name === selectedTraj.value) ?? null)
 
@@ -214,19 +206,10 @@ defineExpose({ setProbedPorts })
 <template>
   <div class="tool-forms">
     <details v-if="workspace === 'control'" class="quick" :class="{ 'pose-section-disabled': !fresh }" open>
-      <summary>实机快捷操作 · 姿态 / 夹爪 / 力矩</summary>
+      <summary>快捷姿态与夹爪</summary>
       <section>
         <div v-if="!fresh" class="pose-disabled-banner">{{ poseDisabledReason }} · 快捷操作已禁用</div>
-        <div class="text-xs font-semibold text-slate-300">快捷姿态 / 力矩 / 夹爪</div>
         <div class="grid grid-cols-2 gap-1.5">
-          <button
-            class="btn-industrial"
-            :disabled="!canCommandMotion || returnWorking"
-            title="在当前控制页用 MuJoCo 计算并预演返程，确认后执行"
-            @click="emit('plan-return', 'home')"
-          >
-            <Home class="w-3.5 h-3.5 text-sky-400" /> 回待命位
-          </button>
           <button
             class="btn-industrial"
             :disabled="!canCommandMotion || returnWorking"
@@ -235,54 +218,7 @@ defineExpose({ setProbedPorts })
           >
             <Home class="w-3.5 h-3.5 text-teal-400" /> 高位待命
           </button>
-          <div
-            v-if="returnPlan || returnDanger"
-            class="col-span-2 rounded border border-slate-700/70 bg-slate-900/70 p-2 space-y-1.5 text-xs"
-          >
-            <template v-if="returnPlan">
-              <div class="flex items-center justify-between text-slate-200 font-medium">
-                <span>{{ returnPlan.state === 'planning' ? '正在规划' : '返程目标' }} · {{ returnPlan.destination_label }}</span>
-                <span v-if="returnPlan.state === 'executing'" class="text-amber-300 font-mono">
-                  {{ Math.round(telemetry.motion_progress * 100) }}%
-                </span>
-              </div>
-              <div v-if="returnPlan.trajectory" class="text-[11px] text-slate-400 font-mono">
-                {{ returnPlan.kind === 'direct' ? '直达' : '绕行' }} · {{ returnPlan.length_mm }} mm ·
-                {{ returnPlan.duration_s?.toFixed(2) }} s · 净距 ≥ {{ returnPlan.min_clearance_mm }} mm
-              </div>
-              <div
-                v-if="returnPlan.message"
-                :class="returnPlan.state === 'completed' ? 'text-emerald-300' : 'text-amber-300'"
-              >
-                {{ returnPlan.message }}
-              </div>
-              <div v-else-if="returnPlan.reasons.length" class="text-amber-300">
-                仅预演 · {{ returnPlan.reasons.join(' · ') }}
-              </div>
-              <div v-else-if="returnPlan.state === 'ready'" class="text-emerald-300">
-                {{ returnExecutable ? '预演完成，点击下方按钮执行返程' : '正在 3D 预演轨迹，请查看路径…' }}
-              </div>
-              <button
-                v-if="returnWorking"
-                class="btn-industrial w-full !bg-rose-950/80 !text-rose-300 !border-rose-700/70"
-                :disabled="!!returnPending"
-                @click="emit('cancel-return')"
-              >
-                <Square class="w-3.5 h-3.5" /> {{ returnPlan.state === 'executing' ? '停止返程运动' : '取消规划' }}
-              </button>
-              <button
-                v-else-if="returnPlan.state === 'ready'"
-                class="btn-industrial w-full caution"
-                :disabled="!returnExecutable"
-                @click="emit('execute-return')"
-              >
-                <Play class="w-3.5 h-3.5" /> 执行返程 · {{ returnPlan.destination_label }}
-              </button>
-            </template>
-            <div v-if="returnDanger" class="text-rose-400">{{ returnDanger }}</div>
-            <div v-else-if="returnMessage && !returnPlan" class="text-emerald-300">{{ returnMessage }}</div>
-          </div>
-          <button class="btn-industrial col-span-2" :disabled="!canCommandMotion" @click="emit('save-pose', 'home')">
+          <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('save-pose', 'home')">
             <BookmarkCheck class="w-3.5 h-3.5 text-emerald-400" /> 记为待命位
           </button>
           <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('set-gripper', 'open')">
@@ -290,17 +226,6 @@ defineExpose({ setProbedPorts })
           </button>
           <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('set-gripper', 'close')">
             <Grip class="w-3.5 h-3.5 text-amber-400" /> 合拢夹爪
-          </button>
-          <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('set-torque', true)">
-            <Lock class="w-3.5 h-3.5" /> 锁定力矩
-          </button>
-          <button
-            class="btn-industrial"
-            :disabled="!canCommandMotion"
-            title="卸力前请先托住机械臂"
-            @click="emit('set-torque', false)"
-          >
-            <Unlock class="w-3.5 h-3.5" /> 卸力示教
           </button>
         </div>
       </section>
@@ -639,7 +564,7 @@ defineExpose({ setProbedPorts })
           >
             <Plug class="w-3.5 h-3.5" /> 连接机械臂
           </button>
-          <button class="btn-industrial" :disabled="!telemetry.follower_connected" @click="emit('disconnect')">
+          <button class="btn-industrial" :disabled="busy || !telemetry.follower_connected" @click="emit('disconnect')">
             <Unplug class="w-3.5 h-3.5" /> 断开释放
           </button>
         </div>

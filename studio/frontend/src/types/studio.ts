@@ -58,7 +58,24 @@ export interface MotionReport {
   reason: string
 }
 
+export type MidpointAction = 'begin' | 'release' | 'reconnect' | 'finish' | 'cancel'
+
+export interface MidpointSession {
+  session_id: string
+  phase: 'prepared' | 'released' | 'verified' | 'invalid'
+  port: string
+  before: number[]
+  after: number[] | null
+}
+
+export interface PositionSample extends TelemetrySnapshot {
+  angles_deg: number[]
+  gripper_open_pct: number
+}
+
 export interface TelemetrySnapshot {
+  midpoint?: MidpointSession | null
+  torque_requested?: boolean | null
   ts: number
   state: RobotState
   sync_mode: 'pc' | 'espnow'
