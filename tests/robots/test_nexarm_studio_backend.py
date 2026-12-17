@@ -226,10 +226,17 @@ def test_bus_manager_external_job_handoff_and_recording(tmp_path: Path):
         mgr.connect("COM4")
         assert buses["COM4"].connected is True
 
-        # Hand off serial port to external LeRobot job
+        # Hand off serial port to external LeRobot job -> must preserve exact pre-disconnect pose
+        before_handoff = mgr.get_snapshot()
         mgr.acquire_for_external_job("unit-test-job")
         assert buses["COM4"].connected is False
-        assert mgr.get_snapshot()["state"] == "EXTERNAL_TASK"
+        after_handoff = mgr.get_snapshot()
+        assert after_handoff["state"] == "EXTERNAL_TASK"
+        assert after_handoff["follower_connected"] is False
+        assert after_handoff["follower_ticks"] == before_handoff["follower_ticks"]
+        assert after_handoff["urdf_joints"] == before_handoff["urdf_joints"]
+        assert after_handoff["tcp"] == before_handoff["tcp"]
+        assert after_handoff["commanded_urdf_joints"] is None
 
         # Release & auto-reconnect
         mgr.release_from_external_job(auto_reconnect=True)
