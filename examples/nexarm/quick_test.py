@@ -1601,16 +1601,20 @@ def move_smooth(
     is_follower: bool = True,
     joint_limits: list[tuple[int, int]] | None = None,
 ) -> list[int]:
-    """Stream cosine-interpolated waypoints to the motor bus at `hz` Hz."""
-    steps = max(1, int(round(max(0.05, duration_s) * hz)))
+    """Stream cosine-interpolated waypoints to the motor bus with drift-free timing."""
+    dur = max(0.05, float(duration_s))
+    steps = max(1, int(round(dur * hz)))
     waypoints = interpolate_poses(start, target, steps, is_follower=is_follower, joint_limits=joint_limits)
-    dt = max(0.05, duration_s) / steps
+    dt = dur / steps
+    next_t = time.perf_counter()
     for wp in waypoints:
-        t0 = time.perf_counter()
         bus.write_positions(wp)
-        rem = dt - (time.perf_counter() - t0)
+        next_t += dt
+        rem = next_t - time.perf_counter()
         if rem > 0:
             time.sleep(rem)
+        elif rem < -dt * 2:
+            next_t = time.perf_counter()
     return waypoints[-1]
 
 
@@ -1730,7 +1734,8 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
         def _move(c: list[int], t: list[int], dur: float, _pr: tuple[float, float]) -> list[int]:
             nonlocal motion_started
             motion_started = True
-            return move_smooth(bus, c, t, duration_s=dur, is_follower=False)
+            # 主臂轻载示教臂：20Hz 宏步长（每步 50ms，跨过舵机死区）+ 轻快节拍，无物理引擎依赖
+            return move_smooth(bus, c, t, duration_s=max(0.35, dur * 0.65), hz=20, is_follower=False)
 
         report = run_leader_gentle_test(
             port=port,
@@ -1741,7 +1746,7 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
             read_settled_fn=lambda tgt, **kw: wait_and_read_settled_pose(
                 bus,
                 tgt,
-                settle_timeout_s=0.5,
+                settle_timeout_s=0.35,
                 reassert_goal=False,
                 **kw,
             ),
