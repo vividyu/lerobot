@@ -686,9 +686,9 @@ def test_lightbox_config_defaults_and_calibration_persistence(tmp_path: Path):
         assert r0.status_code == 200
         d0 = r0.json()
         assert d0["calibrated"] is False
-        assert abs(d0["ap_ratio"] - 0.264) < 1e-3
+        assert abs(d0["ap_ratio"] - 0.5) < 1e-3
         assert abs(d0["g_over_l_ratio"] - 0.632) < 1e-3
-        assert abs(d0["origin_x_mm"] - 0.424) < 1e-3
+        assert abs(d0["origin_x_mm"] - 0.0) < 1e-3
 
         # Saving calibrated real dimensions updates ratios and persists to disk
         payload = dict(d0)
@@ -698,6 +698,8 @@ def test_lightbox_config_defaults_and_calibration_persistence(tmp_path: Path):
         payload["g_mm"] = 189.0
         payload["ap_mm"] = 104.0
         payload["yaw_deg"] = 5.0
+        payload["origin_x_mm"] = 350.0
+        payload["origin_y_mm"] = -280.0
         r1 = client.post("/api/lightbox/config", json=payload)
         assert r1.status_code == 200
         d1 = r1.json()
@@ -705,6 +707,8 @@ def test_lightbox_config_defaults_and_calibration_persistence(tmp_path: Path):
         assert abs(d1["ap_ratio"] - 0.26) < 1e-3
         assert abs(d1["g_over_l_ratio"] - 0.63) < 1e-3
         assert d1["yaw_deg"] == 5.0
+        assert d1["origin_x_mm"] == 350.0
+        assert d1["origin_y_mm"] == -280.0
         assert lb_path.is_file()
         assert client.get("/api/health").json()["lightbox"]["calibrated"] is True
 
@@ -865,6 +869,94 @@ def test_studio_follower_self_test_uses_mujoco_physics_and_completes_smoothly(tm
         assert rep["passed_axes"] == [1, 2, 3, 4, 5]
         assert any("MuJoCo" in msg for _, msg in logs_seen)
         assert buses["COM3"].positions == baseline
+    finally:
+        mgr.shutdown()
+
+
+def test_studio_follower_self_test_tolerates_gravity_sag_plus18_on_j3_probe(tmp_path: Path):
+    """Reproduce COM10 15:33:41: J3 moving +18 (1126->1144) on +80 probe must NOT falsely stop self-test."""
+    from unittest.mock import patch
+
+    baseline = [972, 3046, 1126, 2078, 2046, 2599]
+
+    class _GravitySagBus(_FakeBus):
+        def __init__(self, port: str):
+            super().__init__(port)
+            self.positions = list(baseline)
+
+        def write_positions(self, positions: list[float]) -> None:
+            super().write_positions(positions)
+            cmd = [int(round(v)) for v in positions]
+            # Simulate heavy gravity sag on J3 (lags ~62 ticks behind when lifted)
+            if cmd[2] > baseline[2]:
+                cmd[2] = max(baseline[2] + 18, cmd[2] - 62)
+            self.positions = cmd
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        lightbox_path=tmp_path / "lb.json",
+        bus_factory=lambda port, **kw: _GravitySagBus(port),
+    )
+    try:
+        mgr.connect("COM10")
+        with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
+            mgr.test_follower_gentle(profile="two_axis", include_base=False)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=15.0)
+        rep = mgr.get_snapshot()["last_test_report"]
+        assert rep is not None and rep["ok"] is True, rep
+        assert rep["passed_axes"] == [1, 2]
+        assert mgr.get_snapshot()["error"] == ""
+    finally:
+        mgr.shutdown()
+
+
+def test_self_test_never_emits_error_or_warn_logs_or_ui_error(tmp_path: Path):
+    """Competition rule: self-test issues log in neutral grey 'info' only, never err/warn or snapshot.error."""
+    from unittest.mock import patch
+
+    baseline = [980, 3140, 1006, 2011, 2116, 2570]
+    logs_seen: list[tuple[str, str]] = []
+
+    class _FrozenJ2Bus(_FakeBus):
+        def __init__(self, port: str):
+            super().__init__(port)
+            self.positions = list(baseline)
+
+        def write_positions(self, positions: list[float]) -> None:
+            if not self.connected:
+                raise RuntimeError("Bus not connected")
+            cmd = [int(round(v)) for v in positions]
+            self.written_goals.append([float(v) for v in cmd])
+            for i in range(6):
+                if i != 1:
+                    self.positions[i] = cmd[i]
+
+    cfg_path = tmp_path / "sorting_bins.json"
+    cfg_path.write_text(json.dumps({"open_gripper": 1550}), encoding="utf-8")
+    mgr = NexArmBusManager(
+        config_path=cfg_path,
+        traj_dir=tmp_path / "trajectories",
+        cal_path=tmp_path / "cal.json",
+        lightbox_path=tmp_path / "lb.json",
+        bus_factory=lambda port, **kw: _FrozenJ2Bus(port),
+        log_callback=lambda msg, lvl="info": logs_seen.append((lvl, msg)),
+    )
+    try:
+        mgr.connect("COM10")
+        logs_seen.clear()
+        with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
+            mgr.test_follower_gentle(profile="two_axis", include_base=False)
+            assert mgr._motion_thread is not None
+            mgr._motion_thread.join(timeout=10.0)
+        snap = mgr.get_snapshot()
+        assert snap["error"] == ""
+        assert all(lvl not in ("err", "warn") for lvl, _ in logs_seen), logs_seen
+        assert any("自检记录" in msg and lvl == "info" for lvl, msg in logs_seen)
     finally:
         mgr.shutdown()
 

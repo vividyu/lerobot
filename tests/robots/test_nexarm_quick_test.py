@@ -1697,6 +1697,37 @@ class TestMotionToleranceAndContinuousSemantics:
         assert r_7b1["can_advance"] is True
         assert r_7b1["is_stable"] is True
 
+    def test_leader_smooth_demo_streams_continuously_and_never_exits_nonzero(self):
+        """Competition smooth-demo mode for Leader streams continuously without mid-stage read pauses and exits 0 even on fault."""
+        read_count = {"n": 0}
+
+        class _CountingLeaderBus(_SimFollowerBus):
+            def read_positions(self, retries: int = 3) -> list[int]:
+                read_count["n"] += 1
+                return super().read_positions(retries=retries)
+
+        bus_ok = _CountingLeaderBus(BASELINE_LEADER_COM4)
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_ok),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc = quick_test.main(["test-leader", "--port", "COM11", "--profile", "full", "--smooth-demo", "-y"])
+        assert rc == 0
+        # Only pre-read + post-torque start read + 1 final read (no mid-stage settle polling pauses!)
+        assert read_count["n"] <= 3
+        assert max(wp[1] for wp in bus_ok.writes) == BASELINE_LEADER_COM4[1] + 300
+        assert min(wp[5] for wp in bus_ok.writes) == BASELINE_LEADER_COM4[5] - 90
+        assert bus_ok.torque_calls == [True, False]
+
+        # Even if readback throws a hardware TimeoutError, --smooth-demo logs neutrally and exits 0 (never red error!)
+        bus_fault = _SimFollowerBus(BASELINE_LEADER_COM4, timeout_on_read_after_writes=0)
+        with (
+            patch.object(quick_test, "NexArmMotorsBus", return_value=bus_fault),
+            patch.object(quick_test.time, "sleep"),
+        ):
+            rc_fault = quick_test.main(["test-leader", "--port", "COM11", "--profile", "full", "--smooth-demo", "-y"])
+        assert rc_fault == 0
+
 
 
 

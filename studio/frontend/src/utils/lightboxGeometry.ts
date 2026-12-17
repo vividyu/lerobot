@@ -25,6 +25,8 @@ export interface LightboxMetrics {
   openingHeightMm: number
   baseEdgeToThresholdMm: number
   yawDeg: number
+  originXMm: number
+  originYMm: number
 }
 
 export interface BuiltLightboxScene {
@@ -76,6 +78,9 @@ export const LINK_LABELS: Record<string, string> = {
   left_jaw_link: '左指尖',
   right_jaw_link: '右指尖',
 }
+
+/** Robot base outer right-edge midpoint in URDF mm (base_link.STL X_max = +55.69 mm, Y = 0, Z = 0). */
+export const BASE_RIGHT_MID_X_MM = 55.7
 
 /** Convert URDF millimeter coordinates (x, y, z) into Three.js meters (x, z, -y) / 1000. */
 export function urdfMmToThree(xMm: number, yMm: number, zMm: number): THREE.Vector3 {
@@ -207,15 +212,19 @@ export function buildLightboxScene(cfg: LightboxConfig): BuiltLightboxScene {
   const H = Math.max(80, cfg.height_mm)
   const z0 = cfg.floor_z_mm
   const g = cfg.calibrated ? cfg.g_mm : cfg.g_over_l_ratio * L
-  const ap = cfg.calibrated ? cfg.ap_mm : cfg.ap_ratio * W
-  const pm = 0.5 * W - ap
+  // 灯箱横轴中点 M 默认对齐底座中点 (Y = 0)，X/Y 偏移直接以 origin_x_mm / origin_y_mm 为准
+  const ap = 0.5 * W
+  const pm = 0
 
-  const Ox = cfg.origin_x_mm
-  const Oy = cfg.origin_y_mm
+  // 统一原点 R0 = 底座右侧中点 (URDF X=+55.7mm, Y=0, Z=0)，其 Y=0 轴即底座中点连线
+  const baseRightX = BASE_RIGHT_MID_X_MM
+  const baseRightY = 0
+  const Ox = baseRightX + cfg.origin_x_mm
+  const Oy = baseRightY + cfg.origin_y_mm
   const Px = Ox + g * nx
   const Py = Oy + g * ny
-  const Mx = Px + pm * tx
-  const My = Py + pm * ty
+  const Mx = Px
+  const My = Py
 
   const Ax = Mx - 0.5 * W * tx
   const Ay = My - 0.5 * W * ty
@@ -401,8 +410,9 @@ export function buildLightboxScene(cfg: LightboxConfig): BuiltLightboxScene {
   outerWire.position.set((lM + wt - thD) / 2, (hM + wt - ft) / 2, 0)
   cavityFrame.add(outerWire)
 
-  // 4. Desktop fixed distance arrows & corner markers (O, P, M, A, B, C, D)
+  // 4. Desktop fixed distance arrows & corner markers (R0=底座右侧中点, O, P, M, A, B, C, D)
   const deskZ = 3.0 // 3mm above workshop floor for crisp rendering
+  const r0Pos = urdfMmToThree(baseRightX, baseRightY, deskZ)
   const oPos = urdfMmToThree(Ox, Oy, deskZ)
   const pPos = urdfMmToThree(Px, Py, deskZ)
   const mPos = urdfMmToThree(Mx, My, deskZ)
@@ -411,53 +421,69 @@ export function buildLightboxScene(cfg: LightboxConfig): BuiltLightboxScene {
   const cPos = urdfMmToThree(Cx, Cy, z0 + 4)
   const dPos = urdfMmToThree(Dx, Dy, z0 + 4)
 
-  // Joint1 origin marker O
-  const oRing = new THREE.Mesh(
-    new THREE.RingGeometry(0.006, 0.01, 24),
-    new THREE.MeshBasicMaterial({ color: 0xf59e0b, side: THREE.DoubleSide }),
+  // Visible unified origin marker on base right-edge midpoint (0, 0, 0)
+  const r0Ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.007, 0.012, 24),
+    new THREE.MeshBasicMaterial({ color: 0x34d399, side: THREE.DoubleSide }),
   )
-  oRing.rotation.x = -Math.PI / 2
-  oRing.position.copy(oPos)
-  root.add(oRing)
+  r0Ring.rotation.x = -Math.PI / 2
+  r0Ring.position.copy(r0Pos)
+  root.add(r0Ring)
+  const r0Label = makeTextSprite('原点(0,0) 底座右侧中点', '#6ee7b7', 'rgba(6, 78, 59, 0.82)')
+  r0Label.scale.set(0.095, 0.022, 1)
+  r0Label.position.copy(r0Pos).add(new THREE.Vector3(0, 0.022, 0.018))
+  root.add(r0Label)
 
-  // O -> P double arrow ("轴心至入口")
-  root.add(buildDoubleArrow(oPos, pPos, 0xf59e0b))
-  const opLabel = makeTextSprite(
-    cfg.calibrated ? `OP ${g.toFixed(0)}mm` : `OP≈${cfg.g_over_l_ratio.toFixed(2)}L(未标定)`,
-    '#fcd34d',
-  )
-  opLabel.position.copy(oPos).lerp(pPos, 0.5).add(new THREE.Vector3(0, 0.014, -0.016))
-  root.add(opLabel)
-
-  // P -> M double arrow ("横向偏移 -> B")
-  if (Math.abs(pm) > 1.0) {
-    root.add(buildDoubleArrow(pPos, mPos, 0xa78bfa))
-    const pmLabel = makeTextSprite(
-      cfg.calibrated ? `PM ${Math.abs(pm).toFixed(0)}mm→B` : `PM≈${(0.5 - cfg.ap_ratio).toFixed(2)}W→B`,
-      '#ddd6fe',
+  // If user shifted origin_x_mm / origin_y_mm away from R0, draw dashed offset guide from R0 -> O
+  const hasOriginOffset = Math.hypot(cfg.origin_x_mm, cfg.origin_y_mm) > 1.0
+  if (hasOriginOffset) {
+    const offsetLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([r0Pos.clone(), oPos.clone()]),
+      new THREE.LineDashedMaterial({ color: 0x34d399, dashSize: 0.008, gapSize: 0.005, transparent: true, opacity: 0.85 }),
     )
-    pmLabel.position.copy(pPos).lerp(mPos, 0.5).add(new THREE.Vector3(-0.025, 0.014, 0))
-    root.add(pmLabel)
+    offsetLine.computeLineDistances()
+    root.add(offsetLine)
+    const fmt = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}`
+    const offLabel = makeTextSprite(`偏移(${fmt(cfg.origin_x_mm)},${fmt(cfg.origin_y_mm)})`, '#6ee7b7', 'rgba(6, 78, 59, 0.82)')
+    offLabel.scale.set(0.088, 0.019, 1)
+    offLabel.position.copy(r0Pos).lerp(oPos, 0.5).add(new THREE.Vector3(0, 0.015, 0))
+    root.add(offLabel)
+
+    // Lightbox shifted reference marker O
+    const oRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.006, 0.01, 24),
+      new THREE.MeshBasicMaterial({ color: 0xf59e0b, side: THREE.DoubleSide }),
+    )
+    oRing.rotation.x = -Math.PI / 2
+    oRing.position.copy(oPos)
+    root.add(oRing)
   }
 
-  // Subtle base-plate outer edge -> threshold front distance line (separate from O->P!)
-  const hx = Math.max(20, cfg.base_plate_half_x_mm)
-  const hy = Math.max(20, cfg.base_plate_half_y_mm)
-  const thresholdFrontMm = g - cfg.threshold_depth_mm
-  // Project base plate corner furthest along n
-  const plateExtentAlongN = Math.abs(nx) * hx + Math.abs(ny) * hy
-  const baseEdgeToThresholdMm = Math.max(0, thresholdFrontMm - plateExtentAlongN)
+  // O -> M double arrow ("底座右侧中点 -> 灯箱入口横轴中点 M")
+  root.add(buildDoubleArrow(oPos, mPos, 0xf59e0b))
+  const opLabel = makeTextSprite(
+    cfg.calibrated ? `OM ${g.toFixed(0)}mm` : `OM≈${cfg.g_over_l_ratio.toFixed(2)}L(未标定)`,
+    '#fcd34d',
+  )
+  opLabel.position.copy(oPos).lerp(mPos, 0.5).add(new THREE.Vector3(0, 0.014, -0.016))
+  root.add(opLabel)
 
-  // Corner sprites A, B, C, D, O, P, M
-  for (const [txt, pt, col] of [
+  // Base right-edge -> threshold front distance (since O starts at base right-edge midpoint!)
+  const thresholdFrontMm = cfg.origin_x_mm + g * nx - cfg.threshold_depth_mm
+  const baseEdgeToThresholdMm = Math.max(0, thresholdFrontMm)
+
+  // Corner sprites A, B, C, D, M (and O only when offset from R0)
+  const cornerMarkers: [string, THREE.Vector3, string][] = [
     ['A', aPos, '#7dd3fc'],
     ['B', bPos, '#7dd3fc'],
     ['C', cPos, '#94a3b8'],
     ['D', dPos, '#94a3b8'],
-    ['O', oPos, '#fcd34d'],
-    ['P', pPos, '#fde68a'],
     ['M', mPos, '#c4b5fd'],
-  ] as const) {
+  ]
+  if (hasOriginOffset) {
+    cornerMarkers.push(['O', oPos, '#fcd34d'])
+  }
+  for (const [txt, pt, col] of cornerMarkers) {
     const sp = makeTextSprite(txt, col, 'rgba(15, 23, 42, 0.72)')
     sp.scale.set(0.024, 0.014, 1)
     sp.position.copy(pt).add(new THREE.Vector3(0, 0.016, 0))
@@ -494,8 +520,8 @@ export function buildLightboxScene(cfg: LightboxConfig): BuiltLightboxScene {
     solidPanels,
     metrics: {
       calibrated: cfg.calibrated,
-      apRatio: cfg.calibrated ? ap / W : cfg.ap_ratio,
-      pmRatio: cfg.calibrated ? pm / W : 0.5 - cfg.ap_ratio,
+      apRatio: 0.5,
+      pmRatio: 0,
       gOverLRatio: cfg.calibrated ? g / L : cfg.g_over_l_ratio,
       apRatioCi: cfg.ap_ratio_ci,
       gOverLRatioCi: cfg.g_over_l_ratio_ci,
@@ -509,6 +535,8 @@ export function buildLightboxScene(cfg: LightboxConfig): BuiltLightboxScene {
       openingHeightMm: Math.max(0, (openTopY - thH) * 1000),
       baseEdgeToThresholdMm,
       yawDeg: cfg.yaw_deg,
+      originXMm: cfg.origin_x_mm,
+      originYMm: cfg.origin_y_mm,
     },
     cameraPreset,
     sideCameraPreset,
