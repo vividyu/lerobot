@@ -1,31 +1,31 @@
 {
   "calibrated": true,
-  "ap_ratio": 0.132,
+  "ap_ratio": 0.5,
   "ap_ratio_ci": [
-    0.22,
-    0.31
+    0.45,
+    0.55
   ],
-  "g_over_l_ratio": 1.0,
+  "g_over_l_ratio": 0.523,
   "g_over_l_ratio_ci": [
     0.59,
     0.68
   ],
   "origin_x_mm": 0.0,
   "origin_y_mm": 0.0,
-  "width_mm": 600.0,
-  "depth_mm": 500.0,
-  "height_mm": 600.0,
+  "width_mm": 480.0,
+  "depth_mm": 430.0,
+  "height_mm": 360.0,
   "floor_z_mm": 4.0,
-  "g_mm": 500.0,
-  "ap_mm": 79.2,
+  "g_mm": 225.0,
+  "ap_mm": 240.0,
   "yaw_deg": 0.0,
   "wall_thickness_mm": 12.0,
   "floor_thickness_mm": 8.0,
-  "threshold_height_mm": 12.0,
+  "threshold_height_mm": 10.0,
   "threshold_depth_mm": 18.0,
   "frame_left_width_mm": 22.0,
   "frame_right_width_mm": 22.0,
-  "curtain_drop_mm": 48.0,
+  "curtain_drop_mm": 85.0,
   "base_plate_half_x_mm": 55.0,
   "base_plate_half_y_mm": 55.0
 }

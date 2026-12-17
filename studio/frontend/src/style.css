@@ -31,6 +31,12 @@ body,
 * {
   scrollbar-width: thin;
   scrollbar-color: #414852 transparent;
+  -webkit-user-drag: none;
+}
+input,
+textarea {
+  -webkit-user-drag: none;
+  user-select: text;
 }
 button,
 select,

@@ -352,7 +352,7 @@ const workspace = ref<Workspace>('control')
 const current = computed(() => modules.find((m) => m.id === workspace.value)!)
 const bins = ref<SortingBin[]>([])
 const backendUrl = ref('')
-const panel = ref(localStorage.getItem('studio.panel') !== 'closed')
+const panel = ref(true)
 const presenting = ref(false)
 const pip = ref<'front' | 'wrist' | ''>('')
 const selection = ref(-1)
@@ -408,9 +408,18 @@ function navigate(id: Workspace) {
   if (id !== 'trajectory') previewTrajectory.value = null
 }
 function planReturn(destination: 'home' | 'high_home') {
-  navigate('vision')
+  previewTrajectory.value = null
   visionRef.value?.calculate(destination)
 }
+const returnPlan = computed(() => {
+  const p = visionRef.value?.plan
+  return p && p.destination !== 'photo' ? p : undefined
+})
+const returnExecutable = computed(() => Boolean(visionRef.value?.executable))
+const returnWorking = computed(() => Boolean(visionRef.value?.working))
+const returnPending = computed(() => String(visionRef.value?.pending ?? ''))
+const returnDanger = computed(() => String(visionRef.value?.danger ?? ''))
+const returnMessage = computed(() => String(visionRef.value?.message ?? ''))
 function setMode(mode: 'preview' | 'live') {
   if (mode === 'live') {
     if (!canJog.value) return
@@ -568,10 +577,12 @@ onBeforeUnmount(() => {
             :presenting="presenting"
             :panel="panel"
             :live="ghostMode === 'live'"
-            :can-execute="canMove && !presenting && !photo"
+            :can-execute="canMove && !presenting && !photo && !(plan?.state === 'ready' && workspace === 'control')"
             :ghost-urdf-joints="ghostUrdfJoints"
             :ghost-active="ghostDirty && ghostMode === 'preview' && workspace === 'control'"
-            :preview-trajectory="photo && plan?.state === 'ready' ? (plan.trajectory ?? null) : previewTrajectory"
+            :preview-trajectory="
+              plan?.state === 'ready' && (photo || workspace === 'control') ? (plan.trajectory ?? null) : previewTrajectory
+            "
             :lightbox-config="lightboxConfig"
             @fps="fps = $event"
             @close-preview="previewTrajectory = null"
@@ -657,12 +668,20 @@ onBeforeUnmount(() => {
             :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
             :busy="busy"
+            :return-plan="returnPlan"
+            :return-executable="returnExecutable"
+            :return-working="returnWorking"
+            :return-pending="returnPending"
+            :return-danger="returnDanger"
+            :return-message="returnMessage"
             @refresh-trajectories="refreshTrajectories"
             @preview-trajectory="handlePreviewTrajectory"
             @play-trajectory="handlePlayTrajectory"
             @start-record="handleStartRecord"
             @stop-record="handleStopRecord"
             @plan-return="planReturn"
+            @execute-return="visionRef?.execute()"
+            @cancel-return="visionRef?.cancel()"
             @save-pose="(pose) => runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
             @set-torque="
               (en) =>

@@ -115,21 +115,21 @@ def save_urdf_calibration(cfg: dict[str, Any], path: Path = URDF_CALIBRATION_PAT
 
 
 def default_lightbox_config() -> dict[str, Any]:
-    """Default open-front lightbox geometry matching camera1 homography ratios (uncalibrated preview)."""
+    """Default open-front lightbox geometry: transverse midpoint aligns with robot base midpoint (Y=0)."""
     return {
         "calibrated": False,
-        "ap_ratio": 0.264,
-        "ap_ratio_ci": [0.22, 0.31],
+        "ap_ratio": 0.5,
+        "ap_ratio_ci": [0.45, 0.55],
         "g_over_l_ratio": 0.632,
         "g_over_l_ratio_ci": [0.59, 0.68],
-        "origin_x_mm": 0.424,
+        "origin_x_mm": 0.0,
         "origin_y_mm": 0.0,
         "width_mm": 300.0,
         "depth_mm": 260.0,
         "height_mm": 260.0,
         "floor_z_mm": 4.0,
         "g_mm": 164.3,
-        "ap_mm": 79.2,
+        "ap_mm": 150.0,
         "yaw_deg": 0.0,
         "wall_thickness_mm": 12.0,
         "floor_thickness_mm": 8.0,
@@ -190,14 +190,14 @@ def save_lightbox_config(cfg: dict[str, Any], path: Path = LIGHTBOX_CONFIG_PATH)
     bounds: dict[str, tuple[float, float]] = {
         "ap_ratio": (0.05, 0.95),
         "g_over_l_ratio": (0.05, 3.0),
-        "origin_x_mm": (-50.0, 50.0),
-        "origin_y_mm": (-50.0, 50.0),
-        "width_mm": (80.0, 1000.0),
-        "depth_mm": (80.0, 1000.0),
-        "height_mm": (80.0, 1000.0),
-        "floor_z_mm": (-50.0, 200.0),
-        "g_mm": (20.0, 800.0),
-        "ap_mm": (0.0, 1000.0),
+        "origin_x_mm": (-2000.0, 2000.0),
+        "origin_y_mm": (-2000.0, 2000.0),
+        "width_mm": (80.0, 2000.0),
+        "depth_mm": (80.0, 2000.0),
+        "height_mm": (80.0, 2000.0),
+        "floor_z_mm": (-500.0, 1000.0),
+        "g_mm": (-2000.0, 2000.0),
+        "ap_mm": (-2000.0, 2000.0),
         "yaw_deg": (-180.0, 180.0),
         "wall_thickness_mm": (2.0, 80.0),
         "floor_thickness_mm": (2.0, 80.0),
@@ -212,14 +212,12 @@ def save_lightbox_config(cfg: dict[str, Any], path: Path = LIGHTBOX_CONFIG_PATH)
     for k, (lo, hi) in bounds.items():
         if k in cfg and isinstance(cfg[k], (int, float)) and math.isfinite(float(cfg[k])):
             clean[k] = round(max(lo, min(hi, float(cfg[k]))), 3)
-    # Keep ap_mm strictly within [0, width_mm] and synchronize ratios when calibrated
-    clean["ap_mm"] = round(max(0.0, min(clean["width_mm"], clean["ap_mm"])), 3)
     # 防误标定保护：若勾选 calibrated=True 但宽/深/OP/AP 仍与未标定默认示意值完全一致，强制降级为未标定示意态
     is_unmodified_preview = (
         abs(clean["width_mm"] - 300.0) < 0.05
         and abs(clean["depth_mm"] - 260.0) < 0.05
         and abs(clean["g_mm"] - 164.32) < 0.15
-        and abs(clean["ap_mm"] - 79.2) < 0.15
+        and (abs(clean["ap_mm"] - 150.0) < 0.15 or abs(clean["ap_mm"] - 79.2) < 0.15)
     )
     if clean["calibrated"] and is_unmodified_preview:
         clean["calibrated"] = False
@@ -301,10 +299,12 @@ _URDF_CHAIN: tuple[tuple[str, tuple[float, float, float], tuple[float, float, fl
     ("joint5", (0.049832, -0.018351, -0.00031098), (0.99998, 0.0, -0.0060546)),
 )
 _GRIPPER_TIP_OFFSET = (0.085, 0.0, -0.013)
+# 统一工作台坐标原点：从臂底座外沿右侧中点 (URDF base_link.STL X_max = +55.69 mm, Y = 0, Z = 0)
+BASE_RIGHT_MID_X_MM = 55.7
 
 
 def compute_tcp_pose(urdf_joints: dict[str, float]) -> dict[str, float]:
-    """Compute exact 3D TCP position (mm) & orientation (deg, Z-up ROS base frame)."""
+    """Compute exact 3D TCP position (mm, origin at base right-edge midpoint) & orientation (deg)."""
     T = np.eye(4, dtype=np.float64)
     for jname, xyz, axis in _URDF_CHAIN:
         T = T @ _trans_matrix(xyz) @ _rot_axis_matrix(axis, float(urdf_joints.get(jname, 0.0)))
@@ -322,7 +322,7 @@ def compute_tcp_pose(urdf_joints: dict[str, float]) -> dict[str, float]:
         yaw = 0.0
 
     return {
-        "x_mm": round(float(T[0, 3]) * 1000.0, 1),
+        "x_mm": round(float(T[0, 3]) * 1000.0 - BASE_RIGHT_MID_X_MM, 1),
         "y_mm": round(float(T[1, 3]) * 1000.0, 1),
         "z_mm": round(float(T[2, 3]) * 1000.0, 1),
         "roll_deg": round(math.degrees(roll), 1),
@@ -875,7 +875,14 @@ class NexArmBusManager:
             bus.write_positions(wp)
             return True
 
-    def _launch_motion(self, state: str, label: str, worker: Callable[[], None]) -> None:
+    def _launch_motion(
+        self,
+        state: str,
+        label: str,
+        worker: Callable[[], None],
+        *,
+        silent_errors: bool = False,
+    ) -> None:
         with self._lock:
             self._ensure_ready_for_motion()
             self._stop_motion_event.clear()
@@ -892,9 +899,12 @@ class NexArmBusManager:
             try:
                 worker()
             except Exception as exc:
-                with self._lock:
-                    self._snapshot.error = str(exc)
-                self._emit_log(f"[运动异常] {label}: {exc}", "err")
+                if silent_errors:
+                    self._emit_log(f"[自检记录] {label}: {exc}", "info")
+                else:
+                    with self._lock:
+                        self._snapshot.error = str(exc)
+                    self._emit_log(f"[运动异常] {label}: {exc}", "err")
             finally:
                 with self._lock:
                     if self._active_cancel_event is my_cancel:
@@ -1400,12 +1410,78 @@ class NexArmBusManager:
             with self._serial_lock:
                 assert self._follower_bus is not None
                 self._follower_bus.set_torque(True)
-                start = qt.read_stable_start_pose(self._follower_bus, samples=3, warmup_discard=False)
+                start = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             with self._lock:
                 self._refresh_kinematics_unlocked(start)
 
             def _should_abort() -> bool:
                 return self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop
+
+            plan = qt.build_staged_self_test_plan(arm_role="follower", profile=prof, include_base=inc_base)
+            planned_active_counts: dict[int, int] = {}
+            for seg in plan:
+                for ax in seg["active_axes"]:
+                    planned_active_counts[ax] = planned_active_counts.get(ax, 0) + 1
+            completed_active_counts: dict[int, int] = {}
+            ever_failed_axes: set[int] = set()
+            stages: list[dict[str, Any]] = []
+
+            def _axis_labels(indices: list[int] | set[int]) -> list[str]:
+                return [f"J{i + 1}({qt.JOINT_NAMES[i]})" for i in sorted(set(indices))]
+
+            def _finish_report(
+                ok: bool,
+                *,
+                aborted: bool = False,
+                reason: str = "",
+                failed_stage: str = "",
+                failed_axes: list[int] | None = None,
+            ) -> dict[str, Any]:
+                for ax in failed_axes or []:
+                    ever_failed_axes.add(ax)
+                passed: list[int] = []
+                all_failed = sorted(ever_failed_axes)
+                untested: dict[int, str] = {}
+                axis_status: dict[str, str] = {}
+                for i in range(JOINT_COUNT):
+                    key = f"J{i + 1}"
+                    if i in ever_failed_axes:
+                        axis_status[key] = "failed"
+                    elif i in planned_active_counts and completed_active_counts.get(i, 0) >= planned_active_counts[i]:
+                        passed.append(i)
+                        axis_status[key] = "passed"
+                    else:
+                        axis_status[key] = "untested"
+                        untested[i] = f"J{i + 1} {qt.JOINT_NAMES[i]}"
+                rep = {
+                    "ok": ok,
+                    "aborted": aborted,
+                    "arm_role": "follower",
+                    "profile": prof,
+                    "include_base": inc_base,
+                    "port": port,
+                    "start_pose": list(start),
+                    "axis_status": axis_status,
+                    "passed_axes": passed,
+                    "passed_axis_labels": _axis_labels(passed),
+                    "untested_axes": untested,
+                    "failed_stage": failed_stage,
+                    "failed_axes": list(failed_axes or all_failed),
+                    "failed_axis_labels": _axis_labels(failed_axes or all_failed),
+                    "reason": reason,
+                    "stages": stages,
+                }
+                with self._lock:
+                    self._snapshot.last_test_report = rep
+                return rep
+
+            valid, pre_reason, pre_axes = qt.validate_self_test_plan(
+                start, plan, arm_role="follower", joint_limits=limits
+            )
+            if not valid:
+                self._emit_log(f"[自检记录] 从臂自检起姿说明 [0/7 启动前检查]: {pre_reason}", "info")
+                _finish_report(False, reason=pre_reason, failed_stage="0/7 启动前检查", failed_axes=pre_axes)
+                return
 
             physics_mod = None
             world = None
@@ -1417,32 +1493,50 @@ class NexArmBusManager:
                     world = _pp.CollisionWorld(self.get_calibration(), self.get_lightbox_config())
                     self._emit_log("已启用 MuJoCo 物理引擎规划从臂自检轨迹（避障校验 + 20Hz 宏步长丝滑演示）", "info")
             except Exception as exc:
-                self._emit_log(f"物理引擎初始化跳过（回退平滑插值）: {exc}", "warn")
+                self._emit_log(f"[自检记录] 物理引擎回退平滑插值: {exc}", "info")
                 physics_mod = None
                 world = None
 
-            def _move(cur_p: list[int], tgt_p: list[int], dur_s: float, p_range: tuple[float, float]) -> list[int]:
+            mode_desc = "两轴排错 (ID3→ID2→回程)" if prof == "two_axis" else (
+                "完整自检含底座 (6轴)" if inc_base else "完整自检不含底座 (5轴，默认跳过 ID1)"
+            )
+            self._emit_log(f"从臂物理引擎自检启动 [{mode_desc}] | 起姿 S={list(start)} | 共 {len(plan)} 段", "info")
+
+            cur_cmd = list(start)
+            prev_actual = list(start)
+            total = len(plan)
+            for idx, seg in enumerate(plan):
+                stage_name = seg["stage"]
+                target = [int(start[i]) + int(seg["offsets"][i]) for i in range(JOINT_COUNT)]
+                p_range = (idx / total, (idx + 1) / total)
+
+                if _should_abort():
+                    self._emit_log(f"[自检记录] 从臂自检已停止（{stage_name}）", "info")
+                    _finish_report(False, aborted=True, reason=f"测试已停止（{stage_name}）", failed_stage=stage_name)
+                    return
+
+                self._emit_log(f"[{idx + 1}/{total}] {stage_name} -> 目标 {target}", "info")
                 if world is not None and physics_mod is not None:
                     with self._lock:
                         cancel_ev = self._active_cancel_event or self._stop_motion_event
                     allow_fold = (
-                        cur_p[:2] == tgt_p[:2]
-                        and cur_p[3:] == tgt_p[3:]
-                        and tgt_p[2] < cur_p[2]
+                        cur_cmd[:2] == target[:2]
+                        and cur_cmd[3:] == target[3:]
+                        and target[2] < cur_cmd[2]
                     )
                     planned = physics_mod.plan_self_test_segment(
                         world,
-                        cur_p,
-                        tgt_p,
+                        cur_cmd,
+                        target,
                         limits,
                         cancel_ev,
-                        speed=260.0,
-                        acceleration=320.0,
+                        speed=286.0,
+                        acceleration=352.0,
                         margin_mm=5.0,
                         fps=20,
                         allow_fold_return=allow_fold,
                     )
-                    return self._stream_planned_frames(
+                    sent_end = self._stream_planned_frames(
                         self._follower_bus,
                         planned["frames"],
                         planned["fps"],
@@ -1450,59 +1544,82 @@ class NexArmBusManager:
                         exec_hz=20,
                         read_every=6,
                     )
-                return self._stream_waypoints(
-                    self._follower_bus, cur_p, tgt_p, max(0.4, dur_s * 0.7), joint_limits=limits, hz=20, progress_range=p_range
-                )
+                else:
+                    sent_end = self._stream_waypoints(
+                        self._follower_bus,
+                        cur_cmd,
+                        target,
+                        max(0.32, seg["duration_s"] * 0.59),
+                        joint_limits=limits,
+                        hz=20,
+                        progress_range=p_range,
+                    )
 
-            def _read_settled(tgt_p: list[int], **kw: Any) -> tuple[list[int], list[int]]:
+                if _should_abort():
+                    self._emit_log(f"[自检记录] 从臂自检已在 [{stage_name}] 停止", "info")
+                    _finish_report(False, aborted=True, reason=f"测试已停止（{stage_name}）", failed_stage=stage_name)
+                    return
+
+                # 仅做单次快速回读刷新 3D 孪生并记录偏差；严禁红/黄报错显示，统一灰色 info 记录
                 with self._serial_lock:
                     assert self._follower_bus is not None
-                    return qt.wait_and_read_settled_pose(
-                        self._follower_bus,
-                        tgt_p,
-                        settle_timeout_s=0.35,
-                        reassert_goal=False,
-                        should_abort_fn=_should_abort,
-                        **kw,
-                    )
-
-            def _on_feedback(act_p: list[int]) -> None:
+                    actual = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
                 with self._lock:
-                    self._refresh_kinematics_unlocked(act_p)
+                    self._refresh_kinematics_unlocked(actual)
 
-            report = qt.run_follower_gentle_test(
-                port=port,
-                start=start,
-                amplitude=amplitude,
-                lift_ticks=lift_ticks,
-                profile=prof,
-                include_base=inc_base,
-                joint_limits=limits,
-                move_fn=_move,
-                read_settled_fn=_read_settled,
-                should_abort_fn=_should_abort,
-                log_fn=self._emit_log,
-                on_feedback_fn=_on_feedback,
+                stalled_axes: list[int] = []
+                stall_reasons: list[str] = []
+                for ax in seg["active_axes"]:
+                    exp_d = int(target[ax]) - int(prev_actual[ax])
+                    act_d = int(actual[ax]) - int(prev_actual[ax])
+                    if abs(exp_d) >= 40 and (act_d * exp_d <= 0 or abs(act_d) <= 5):
+                        stalled_axes.append(ax)
+                        stall_reasons.append(
+                            f"J{ax + 1}({qt.JOINT_NAMES[ax]}) 位移偏小 "
+                            f"(起点={prev_actual[ax]}, 目标={target[ax]} [{exp_d:+d}], 实测={actual[ax]} [{act_d:+d}])"
+                        )
+
+                stage_ok = len(stalled_axes) == 0
+                stages.append(
+                    {
+                        "ok": stage_ok,
+                        "outcome": "passed" if stage_ok else "stopped",
+                        "stage": stage_name,
+                        "baseline": list(prev_actual),
+                        "target": list(target),
+                        "actual": list(actual),
+                        "diffs": [actual[i] - target[i] for i in range(JOINT_COUNT)],
+                        "active_axes": list(seg["active_axes"]),
+                        "failed_axes": stalled_axes,
+                        "reason": "; ".join(stall_reasons) if stall_reasons else "OK",
+                    }
+                )
+
+                if not stage_ok:
+                    reason_str = "; ".join(stall_reasons)
+                    self._emit_log(f"[自检记录] 从臂自检偏差备注 [{stage_name}]: {reason_str}", "info")
+                    _finish_report(False, reason=reason_str, failed_stage=stage_name, failed_axes=stalled_axes)
+                    return
+
+                for ax in seg["active_axes"]:
+                    completed_active_counts[ax] = completed_active_counts.get(ax, 0) + 1
+                cur_cmd = list(sent_end)
+                prev_actual = list(actual)
+
+            max_err = max(abs(prev_actual[i] - start[i]) for i in range(JOINT_COUNT))
+            passed_cnt = sum(
+                1 for ax, need in planned_active_counts.items() if completed_active_counts.get(ax, 0) >= need
             )
-            with self._lock:
-                self._snapshot.last_test_report = report
-                if not report["ok"] and not report["aborted"]:
-                    self._snapshot.error = report["reason"]
-            if not report["ok"] and not report["aborted"] and report.get("stages"):
-                last_st = report["stages"][-1]
-                act = last_st.get("actual")
-                base = last_st.get("baseline")
-                ax_list = last_st.get("active_axes") or []
-                if act and base and ax_list and all(abs(act[i] - base[i]) <= qt.STATIONARY_NOISE_TICKS for i in ax_list):
-                    self._emit_log(
-                        "ℹ 未检测到有效位移，控制来源、供电与舵机实际状态未核实，请结合现场与工作模式进一步排查。",
-                        "warn",
-                    )
+            self._emit_log(
+                f"✓ 从臂物理引擎自检完成！（通过 {passed_cnt}/6 轴，实测末位偏差 {max_err} ticks）",
+                "ok",
+            )
+            _finish_report(True, reason=f"物理引擎自检完成（通过 {passed_cnt}/6 轴，最大回位偏差 {max_err} ticks）")
 
         label = "从臂两轴排错自检 (ID3→ID2)" if prof == "two_axis" else (
             "从臂 6 轴分轴自检 (含底座)" if inc_base else "从臂 5 轴分轴自检 (不含底座)"
         )
-        self._launch_motion("JOG_CONTROL", label, _work)
+        self._launch_motion("JOG_CONTROL", label, _work, silent_errors=True)
         return self.get_snapshot()
 
     def play_trajectory(

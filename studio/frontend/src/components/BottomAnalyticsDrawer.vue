@@ -178,7 +178,7 @@ function logColor(level: LogEntry['level']) {
     case 'cmd':
       return 'text-sky-300'
     default:
-      return 'text-slate-300'
+      return 'text-slate-400'
   }
 }
 
@@ -196,8 +196,8 @@ onBeforeUnmount(() => {
   <footer class="analytics" :style="{ height: expanded ? height + 'px' : '' }">
     <div v-if="expanded" class="resize-grip" @pointerdown="drag" title="拖动调整高度" />
     <div class="statusbar">
-      <div class="readout">
-        <b>TCP</b>
+      <div class="readout" title="统一坐标原点 (0, 0, 0) = 从臂底座右侧中点（桌面 Z=0），+X 向右，+Y 向后，+Z 向上">
+        <b>TCP(底座右侧中点)</b>
         <span v-for="k in ['x_mm', 'y_mm', 'z_mm'] as const" :key="k">
           <i>{{ k[0].toUpperCase() }}</i> {{ fresh ? telemetry.tcp[k].toFixed(1) : '—' }} </span
         >mm

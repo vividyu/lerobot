@@ -270,8 +270,6 @@ class PhotoService:
                 target = (pose["ticks"] if pose else DEMO_GOAL)[:5] + [start[5]]
             else:
                 target = self._return_target(destination, start[5], env)
-            if not env["lamp"]["calibrated"]:
-                reasons.append("灯箱未标定")
             self.cancelled = threading.Event()
             self.plan = {
                 "plan_id": uuid4().hex,

@@ -82,7 +82,7 @@ const destination = computed(() => plan.value?.destination_label || '拍照位')
 const returning = computed(() => !!plan.value?.destination && plan.value.destination !== 'photo')
 const canPlanReturn = computed(() => idle.value && info.value?.available && !working.value && !pending.value)
 const reviewedId = ref('')
-const armVisible = computed(() => active.value && zoom.value <= 1)
+const armVisible = computed(() => !props.presenting && (!active.value || zoom.value <= 1))
 const working = computed(() => ['planning', 'executing'].includes(plan.value?.state ?? ''))
 const pending = ref('')
 const message = ref('')
@@ -96,7 +96,10 @@ function enlarge(i: number) {
 function escape(e: KeyboardEvent) {
   if (e.key === 'Escape') zoom.value = 0
 }
-onMounted(() => window.addEventListener('keydown', escape))
+onMounted(() => {
+  window.addEventListener('keydown', escape)
+  void refresh()
+})
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', escape)
   window.clearTimeout(timer)
@@ -115,15 +118,14 @@ function dimensionsOf(id: CameraName, e: Event) {
   sizes[id] = img.naturalWidth + ' × ' + img.naturalHeight
 }
 function reviewed() {
-  if (active.value && plan.value?.state === 'ready' && zoom.value <= 1) reviewedId.value = plan.value.plan_id
+  if (armVisible.value && plan.value?.state === 'ready') reviewedId.value = plan.value.plan_id
 }
 const executable = computed(
   () =>
     idle.value &&
     plan.value?.executable &&
     reviewedId.value === plan.value.plan_id &&
-    !pending.value &&
-    props.lamp.calibrated,
+    !pending.value,
 )
 function post<T>(url: string, body?: unknown) {
   return requestJson<T>(url, { method: 'POST', body: JSON.stringify(body) })
@@ -172,13 +174,15 @@ watch([active, locked], ([show, exclusive]) => {
 watch(
   () => props.workspace,
   (w) => {
-    if (w === 'vision') refresh()
+    if (w === 'vision' || w === 'control') refresh()
+    else if (!working.value) plan.value = undefined
   },
 )
 watch([() => props.calibration, () => props.lamp], () => {
   if (!working.value) plan.value = undefined
 })
 function save() {
+  if (active.value) zoom.value = 1
   if (info.value?.pose && !window.confirm('用当前从臂实测姿态覆盖独立拍照位？')) return
   action('save', async () => {
     info.value = await post<PhotoInfo>('/api/photo-pose/save')
@@ -212,7 +216,7 @@ function calculate(target: PhotoPlan['destination']) {
   if (working.value) return
   action('plan', async () => {
     reviewedId.value = ''
-    zoom.value = 0
+    if (active.value) zoom.value = 1
     plan.value = undefined
     if (target === 'photo') {
       track(await post('/api/photo-pose/plan'))
@@ -226,11 +230,12 @@ function calculate(target: PhotoPlan['destination']) {
     }
   })
 }
-defineExpose({ calculate })
 function cancel() {
+  if (active.value) zoom.value = 1
   action('cancel', async () => track(await post('/api/photo-pose/cancel', { plan_id: plan.value?.plan_id })))
 }
 function execute() {
+  if (active.value) zoom.value = 1
   if (
     !executable.value ||
     !window.confirm(`规划未包含原石或临时物品。确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至${destination.value}。`)
@@ -248,6 +253,7 @@ function execute() {
     }
   })
 }
+defineExpose({ calculate, execute, cancel, plan, executable, working, pending, danger, message })
 </script>
 <template>
   <div class="vision-stage" :class="{ split: active, focused: zoom }">
@@ -267,7 +273,7 @@ function execute() {
           :arm-visible="armVisible"
           :photo="active"
           :reference="info?.reference"
-          :plan="active ? plan : undefined"
+          :plan="active || workspace === 'control' ? plan : undefined"
           :reviewed="reviewed"
         />
       </div>
@@ -392,7 +398,7 @@ function execute() {
               >{{ k[0].toUpperCase() }} <b>{{ info?.pose?.tcp[k].toFixed(1) ?? '—' }}</b></span
             ><small>mm</small>
           </div>
-          <details v-if="info?.pose">
+          <details v-if="info?.pose" open>
             <summary>关节姿态与标定版本</summary>
             <div class="fields">
               <small v-for="(t, i) in info.pose.ticks" :key="i"
@@ -442,9 +448,8 @@ function execute() {
               executable ? '预演完成，等待确认' : '请完整查看预演并确认从臂就绪'
             }}</small>
           </template>
-          <small v-else-if="!idle || !info?.pose || !lamp.calibrated" class="warn"
-            >{{ !idle ? '从臂未就绪 · ' : !info?.pose ? '未示教 · ' : '' }}{{ !lamp.calibrated ? '灯箱未标定 · ' : ''
-            }}拍照轨迹仅可预演</small
+          <small v-else-if="!idle || !info?.pose" class="warn"
+            >{{ !idle ? '从臂未就绪 · ' : '' }}{{ !info?.pose ? '未示教 · ' : '' }}拍照轨迹仅可预演</small
           >
           <button v-if="working" class="stop" @click="cancel" :disabled="!!pending">
             <Square />{{ plan?.state === 'executing' ? '停止运动' : '取消规划' }}

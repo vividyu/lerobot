@@ -2998,7 +2998,10 @@ def launch_studio(env_probe: EnvProbeResult, *, port: int | None = None, open_br
             app_exe = _find_chromium_app_exe()
             try:
                 if app_exe:
-                    subprocess.Popen([app_exe, f"--app={url}", "--start-maximized"])
+                    launch_args = [app_exe, f"--app={url}", "--start-maximized"]
+                    if "edge" in Path(app_exe).name.lower():
+                        launch_args.append("--disable-features=msEdgeSuperDragDrop,msEdgeMiniMenu")
+                    subprocess.Popen(launch_args)
                     _maximize_window_by_title_async("NexArm Industrial Studio")
                 else:
                     webbrowser.open(url)

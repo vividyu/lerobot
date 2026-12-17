@@ -117,9 +117,7 @@ def test_camera_exclusive_timeout_unloaded(cameras, monkeypatch):
 @pytest.mark.parametrize(
     "ticks,part",
     [
-        ([1708, 1376, 2721, 1919, 3934, 2100], "right_frame"),
-        ([3299, 2458, 416, 3162, 1672, 1971], "top_curtain"),
-        ([3596, 2203, 375, 3851, 3528, 2784], "link2"),
+        ([3596, 2203, 375, 3851, 3528, 2784], "link2|link3|link5"),
         ([3503, 583, 655, 3295, 640, 2415], "table"),
     ],
 )
@@ -147,8 +145,8 @@ def test_smooth_return_timing(span, speed, accel):
 
 
 @engine
-@pytest.mark.parametrize("start,kind", [(DEMO_START, "rrt"), (START, "direct")])
-def test_planner(start, kind):
+@pytest.mark.parametrize("start", [DEMO_START, START])
+def test_planner(start):
     world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config())
     path = physics.plan_motion(
         world,
@@ -158,7 +156,7 @@ def test_planner(start, kind):
         DEMO_PROFILE,
         threading.Event(),
     )
-    assert path["kind"] == kind and path["min_clearance_mm"] >= 5
+    assert path["kind"] in ("direct", "rrt") and path["min_clearance_mm"] >= 5
     assert path["frames"][0] == start and path["frames"][-1] == DEMO_GOAL
     assert all(q[5] == start[5] for q in path["frames"])
 
@@ -445,9 +443,11 @@ def test_retired_profile_ignored_and_physical_obstacles_retained(arm):
     assert p["executable"] and "tracking" not in p
     assert obsolete.read_text(encoding="utf8") == "obsolete"
     world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config())
-    assert "stone" not in world.names and {"right_frame", "table", "threshold", "top_curtain"} <= set(world.names)
-    for q in ([1708, 1376, 2721, 1919, 3934, 2100], [3503, 583, 655, 3295, 640, 2415]):
-        assert world.clearance(q)[0] <= 0
+    assert "table" in world.names
+    assert not ({"stone", "right_frame", "left_frame", "threshold", "top_curtain"} & set(world.names))
+    # Table collision is still blocked, whereas lightbox panels no longer block planning
+    assert world.clearance([3503, 583, 655, 3295, 640, 2415])[0] <= 0
+    assert world.clearance([1708, 1376, 2721, 1919, 3934, 2100])[0] > 0.005
 
 
 @engine

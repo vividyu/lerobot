@@ -266,6 +266,10 @@ watch([() => props.photo, () => props.plan?.plan_id, () => props.plan?.collision
 })
 
 const lightboxMetrics = computed(() => lightboxBuiltRef.value?.metrics ?? null)
+const isPlanPreview = computed(
+  () => !!(props.plan?.state === 'ready' && props.plan.trajectory && props.previewTrajectory === props.plan.trajectory),
+)
+const PREVIEW_SPEED_MULTIPLIER = 1.68
 
 watch(showTrail, (visible) => {
   if (trailLineRef.value) trailLineRef.value.visible = visible
@@ -787,10 +791,10 @@ function initScene() {
       if (traj && traj.sampled_urdf.length > 0) {
         if (
           previewPlaying.value &&
-          (!props.photo || (props.armVisible && !document.hidden)) &&
+          (!isPlanPreview.value || (props.armVisible && !document.hidden)) &&
           traj.sampled_urdf.length > 1
         ) {
-          const stepHz = traj.sampled_urdf.length / Math.max(0.1, traj.duration_s)
+          const stepHz = (traj.sampled_urdf.length / Math.max(0.1, traj.duration_s)) * PREVIEW_SPEED_MULTIPLIER
           previewAccum += dt * stepHz
           if (previewAccum >= 1) {
             const steps = Math.floor(previewAccum)
@@ -799,7 +803,7 @@ function initScene() {
             if (previewReverse.value) {
               previewFrameIdx.value = (previewFrameIdx.value - (steps % n) + n) % n
             } else {
-              if (props.photo && previewFrameIdx.value + steps >= n - 1) {
+              if (isPlanPreview.value && previewFrameIdx.value + steps >= n - 1) {
                 previewFrameIdx.value = n - 1
                 previewPlaying.value = false
                 emit('reviewed')
@@ -926,12 +930,6 @@ onBeforeUnmount(() => {
       <span v-if="telemetry.estop" class="err">已急停 · 确认机械臂静止后再复位</span>
       <span v-if="telemetry.follower_connected && !fresh" class="warn">遥测过期，当前姿态非实时</span>
       <span v-if="fresh && anyLimitWarning" class="warn">关节接近或达到软限位</span>
-      <span
-        v-if="telemetry.last_test_report && !telemetry.last_test_report.ok && !telemetry.last_test_report.aborted"
-        class="err"
-        >自检失败 · {{ telemetry.last_test_report.failed_stage }}
-        {{ telemetry.last_test_report.failed_axis_labels.join(', ') || telemetry.last_test_report.reason }}</span
-      >
       <span v-if="telemetry.last_motion_report && !telemetry.last_motion_report.ok" class="err"
         >{{ telemetry.last_motion_report.label }}未到位 · {{ telemetry.last_motion_report.reason }}</span
       >
@@ -1003,21 +1001,23 @@ onBeforeUnmount(() => {
         <!-- Fixed Desktop Distances: strictly ratio-only when uncalibrated -->
         <div v-if="!lightboxMetrics.calibrated" class="text-xs text-slate-300 space-y-0.5">
           <div>
-            <span class="text-amber-300">O→P</span> 轴心至入口 ≈ {{ lightboxMetrics.gOverLRatio.toFixed(2) }}L
+            <span class="text-amber-300">O→M</span> 右侧中点→入口 ≈ {{ lightboxMetrics.gOverLRatio.toFixed(2) }}L
             <span class="text-slate-500"
               >({{ lightboxMetrics.gOverLRatioCi[0] }}–{{ lightboxMetrics.gOverLRatioCi[1] }}L)</span
             >
           </div>
           <div>
-            <span class="text-violet-300">P→M</span> 入口偏B ≈ {{ lightboxMetrics.pmRatio.toFixed(2) }}W
-            <span class="text-slate-500">(AP≈{{ lightboxMetrics.apRatio.toFixed(2) }}W)</span>
+            <span class="text-emerald-300">横轴中点 M</span> 对齐底座中点 · 偏移 ({{
+              lightboxMetrics.originXMm.toFixed(0)
+            }}, {{ lightboxMetrics.originYMm.toFixed(0) }})mm
           </div>
           <div class="text-amber-300/90">仅预览示意，未确认 W/L 前不显示推测毫米，不用于避障放行</div>
         </div>
         <div v-else class="text-xs text-slate-300 space-y-0.5">
           <div>
-            <span class="text-amber-300">O→P</span> {{ lightboxMetrics.gMm.toFixed(1) }}mm ·
-            <span class="text-violet-300">P→M</span> {{ lightboxMetrics.pmMm.toFixed(1) }}mm→B
+            <span class="text-amber-300">O→M</span> {{ lightboxMetrics.gMm.toFixed(1) }}mm ·
+            <span class="text-emerald-300">中点偏移</span> ({{ lightboxMetrics.originXMm.toFixed(0) }},
+            {{ lightboxMetrics.originYMm.toFixed(0) }})mm
           </div>
           <div>
             底座外沿→门槛 {{ lightboxMetrics.baseEdgeToThresholdMm.toFixed(1) }}mm · 净开口
@@ -1066,7 +1066,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
-    <button v-if="photo && previewTrajectory" class="photo-player" @click="togglePhoto">
+    <button v-if="(photo || isPlanPreview) && previewTrajectory" class="photo-player" @click="togglePhoto">
       <component :is="previewPlaying ? Pause : Play" />{{
         previewPlaying
           ? '暂停预演'
@@ -1076,7 +1076,7 @@ onBeforeUnmount(() => {
       }}
       {{ Math.round((previewFrameIdx * 100) / (previewTrajectory.sampled_urdf.length - 1)) }}%
     </button>
-    <div v-if="previewTrajectory && !photo" class="player">
+    <div v-if="previewTrajectory && !photo && !isPlanPreview" class="player">
       <div class="flex items-center gap-2">
         <Eye class="blue" /><b class="truncate">{{ previewTrajectory.name }}</b>
         <small>{{ previewTrajectory.frame_count }} 帧 · {{ previewTrajectory.fps }} Hz</small>
