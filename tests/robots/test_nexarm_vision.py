@@ -23,7 +23,6 @@ from backend.photo_pose import PhotoService, DEMO_START, DEMO_GOAL, DEMO_PROFILE
 pytestmark = pytest.mark.base
 engine = pytest.mark.skipif(physics.mj is None, reason="optional MuJoCo is not installed")
 LOG = SimpleNamespace(emit=lambda *a: None)
-ZONE = {"depth_start": 40, "left": -100, "depth": 180, "width": 200, "height": 95}
 START = [1100, 1910, 1250, 1750, 2048, 1790]
 
 
@@ -122,21 +121,35 @@ def test_camera_exclusive_timeout_unloaded(cameras, monkeypatch):
         ([3299, 2458, 416, 3162, 1672, 1971], "top_curtain"),
         ([3596, 2203, 375, 3851, 3528, 2784], "link2"),
         ([3503, 583, 655, 3295, 640, 2415], "table"),
-        (DEMO_GOAL, "stone"),
     ],
 )
 def test_collision_invalid_target(ticks, part):
-    world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config(), ZONE)
+    world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config())
     with pytest.raises(physics.PlanningError, match=part):
         physics.plan_motion(
             world, DEMO_START, ticks, qt.DEFAULT_FOLLOWER_JOINT_LIMITS, DEMO_PROFILE, threading.Event()
         )
 
 
+@pytest.mark.parametrize("span,speed,accel", [(1, 100, 120), (60, 100, 120), (1434, 100, 120), (600, 60, 45)])
+def test_smooth_return_timing(span, speed, accel):
+    count, ramp = physics.return_timing(span, speed, accel)
+    q = span * np.array([physics.return_progress(i / count, ramp) for i in range(count + 1)])
+    velocity = np.diff(q) * physics.PLAN_HZ
+    acceleration = np.diff(velocity) * physics.PLAN_HZ
+    assert q[0] == 0 and q[-1] == span and np.all(velocity >= 0)
+    assert np.allclose(q + q[::-1], span)
+    assert max(velocity) <= speed + 1e-7
+    assert max(abs(acceleration)) <= accel * (1 - physics.RETURN_SLEW_FRACTION) + 1e-7
+    if span == 1434:
+        assert 16 < count / physics.PLAN_HZ < 17
+        assert np.ptp(velocity[count // 4 : 3 * count // 4]) < 1e-7
+
+
 @engine
 @pytest.mark.parametrize("start,kind", [(DEMO_START, "rrt"), (START, "direct")])
 def test_planner(start, kind):
-    world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config(), None)
+    world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config())
     path = physics.plan_motion(
         world,
         start,
@@ -227,25 +240,12 @@ def test_offline_preview(arm):
 
 @engine
 @pytest.mark.parametrize(
-    "case", ["start", "grip", "cal", "stale", "estop", "comm", "cancel", "tracking", "success"]
+    "case", ["cal", "stale", "estop", "comm", "cancel", "success"]
 )
 def test_motion_guard(arm, case):
     api, bus, dev = arm
-    bus.update_lightbox_config(dict(default_lightbox_config(), calibrated=True, g_mm=166))
+    bus.update_lightbox_config(dict(default_lightbox_config(), calibrated=True, g_mm=500, ap_mm=79.2))
     assert api.post("/api/photo-pose/save").status_code == 200
-    assert (
-        api.post(
-            "/api/photo-pose/config",
-            json=dict(
-                speed=200,
-                acceleration=500,
-                tracking_ticks=1,
-                margin_mm=2,
-                zone=dict(ZONE, depth_start=185, depth=35, height=30),
-            ),
-        ).status_code
-        == 200
-    )
     dev.actual = DEMO_GOAL.copy()
     dev.actual[3] += 60
     plan_id = api.post("/api/photo-pose/plan").json()["plan_id"]
@@ -256,13 +256,9 @@ def test_motion_guard(arm, case):
         bus._snapshot.telemetry_stale = True
     if case == "cal":
         bus.update_lightbox_config(dict(bus.get_lightbox_config(), g_mm=180))
-    if case == "start":
-        dev.actual[0] += 2
-    if case == "grip":
-        dev.actual[5] += 2
     dev.fault = case
     r = api.post("/api/photo-pose/execute", json={"plan_id": plan_id})
-    if case in ("cal", "start", "grip", "stale"):
+    if case in ("cal", "stale"):
         assert r.status_code == 409 and not dev.writes
         return
     assert r.status_code == 200, r.text
@@ -279,7 +275,7 @@ def test_motion_guard(arm, case):
             api.post("/api/photo-pose/cancel", json={"plan_id": restored["plan_id"]})
         n = len(dev.writes)
     p = wait(api, plan_id)
-    if case in ("comm", "tracking"):
+    if case == "comm":
         assert len(dev.writes) == 1
     if case in ("estop", "cancel"):
         assert n == len(dev.writes)
@@ -287,6 +283,39 @@ def test_motion_guard(arm, case):
         "completed" if case == "success" else "cancelled" if case == "cancel" else "failed"
     ), p.get("message")
     assert api.post("/api/photo-pose/execute", json={"plan_id": plan_id}).status_code == 409
+
+
+@engine
+@pytest.mark.parametrize("start_drift,mid_lag,end_bias", [(1, 0, 0), (25, 80, 45), (-15, 120, -60)])
+def test_photo_motion_ignores_servo_deviation_limits(arm, start_drift, mid_lag, end_bias):
+    """Servo jitter, mid-motion lag, and steady-state arrival bias must NOT block or fail photo/return motion."""
+    api, bus, dev = arm
+    bus.update_lightbox_config(dict(default_lightbox_config(), calibrated=True, g_mm=500, ap_mm=79.2))
+    dev.actual = [966, 3029, 1182, 2070, 2046, 2624]
+    assert api.post("/api/photo-pose/save").status_code == 200
+    dev.actual[1] = 3089
+    pid = api.post("/api/photo-pose/plan").json()["plan_id"]
+    plan = wait(api, pid)
+    assert plan["executable"] and "tracking" not in plan and not dev.writes
+
+    # Simulate start drift before confirmation and mid-motion lag + final steady bias
+    dev.actual[4] = 2046 + start_drift
+    dev.actual[5] -= 5
+    orig_write = dev.write_positions
+
+    def lagging_write(q):
+        orig_write(q)
+        dev.actual[1] = q[1] + mid_lag
+        dev.actual[2] = q[2] + end_bias
+
+    dev.write_positions = lagging_write
+    bus._snapshot.ts = time.time()
+    assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 200
+    final = wait(api, pid)
+    assert final["state"] == "completed", final.get("message")
+    assert dev.writes[-1] == plan["target_ticks"]
+    report = bus.get_snapshot()["last_motion_report"]
+    assert report is not None and report["ok"] is True and report["diffs"][2] == end_bias
 
 
 @engine
@@ -305,10 +334,175 @@ def test_cancel_and_replace(arm):
     assert not dev.writes
 
 
-def test_reject_invalid_zone_and_excess_speed(arm):
+def test_retired_controls_are_not_accepted(arm):
     api, bus, dev = arm
-    for values in ({"speed": 400}, {"zone": dict(ZONE, depth=600)}):
-        profile = dict(DEMO_PROFILE, zone=ZONE, tracking_ticks=2)
-        profile.update(values)
-        assert api.post("/api/photo-pose/config", json=profile).status_code == 422
-    assert api.get("/api/photo-pose").json()["settings"] is None
+    assert api.post("/api/photo-pose/config", json={"speed": 400}).status_code == 404
+    assert "settings" not in api.get("/api/photo-pose").json()
+    assert api.post(RETURN, json={"destination": "home", "empty_lightbox": True}).status_code == 422
+    assert api.post(RETURN, json={"destination": "home", "speed": 400}).status_code == 422
+    assert api.post("/api/photo-pose/execute", json={"plan_id": "x", "confirm_empty": True}).status_code == 422
+    assert not dev.writes
+
+
+RETURN = "/api/photo-pose/plan-return"
+PHOTO_TICKS = [1054, 1660, 1876, 2074, 2046, 2623]
+HOME_TICKS = [962, 3088, 1025, 2057, 2047, 2594]
+
+
+def set_home(bus, ticks):
+    cfg = qt.load_sorting_config(bus.config_path)
+    cfg["poses"]["home"] = ticks
+    qt.save_sorting_config(cfg, bus.config_path)
+
+
+@engine
+def test_return_both_destinations_from_photo(arm):
+    """The saved folded posture overlaps the model. Only an explicit high target can replace it."""
+    api, bus, dev = arm
+    dev.actual = PHOTO_TICKS.copy()
+    set_home(bus, HOME_TICKS)
+    original = bus.config_path.read_bytes()
+    bus.update_lightbox_config(dict(default_lightbox_config(), calibrated=True, g_mm=500, ap_mm=79.2,
+                                     width_mm=600, depth_mm=500, height_mm=600))
+    bus._snapshot.ts = time.time()
+    assert api.post("/api/photo-pose/save").status_code == 200
+    saved = api.get("/api/photo-pose").json()["pose"]
+    for destination in ("home", "high_home"):
+        bus._snapshot.ts = time.time()
+        response = api.post(RETURN, json={"destination": destination})
+        assert response.status_code == 200, response.text
+        p = wait(api, response.json()["plan_id"])
+        assert p["executable"] == (destination == "high_home") and p["destination"] == destination
+        if destination == "home":
+            assert p["state"] == "failed" and p["collision"] and "gripper_link" in p["collision"]
+            assert p["target_ticks"] == HOME_TICKS[:5] + [2623]
+        else:
+            assert p["state"] == "ready" and p["min_clearance_mm"] >= 5
+            frames = p["trajectory"]["sampled_ticks"]
+            assert frames[0] == PHOTO_TICKS and frames[-1] == [962, 3088, 1185, 2057, 2047, 2623]
+            assert all(f[5] == 2623 for f in frames)
+        if destination == "home":
+            assert api.post("/api/photo-pose/execute", json={"plan_id": p["plan_id"]}).status_code == 409
+    assert not dev.writes and bus.config_path.read_bytes() == original
+    assert api.get("/api/photo-pose").json()["pose"] == saved
+
+
+@engine
+def test_return_rejects_invalid_inputs(arm):
+    api, bus, dev = arm
+    for payload in ({"destination": "other"}, {"destination": "home", "ticks": DEMO_GOAL}):
+        assert api.post(RETURN, json=payload).status_code == 422
+    for target in (None, [1], [*HOME_TICKS[:2], 4000, *HOME_TICKS[3:]]):
+        set_home(bus, target)
+        bus._snapshot.ts = time.time()
+        assert api.post(RETURN, json={"destination": "high_home"}).status_code == 409
+    set_home(bus, HOME_TICKS)
+    bus._snapshot.telemetry_stale = True
+    assert api.post(RETURN, json={"destination": "home"}).status_code == 409
+    assert not dev.writes
+
+
+@engine
+def test_replan_from_stopped_shoulder(arm):
+    api, bus, dev = arm
+    bus.update_lightbox_config(dict(default_lightbox_config(), calibrated=True, g_mm=500, ap_mm=79.2,
+                                     width_mm=600, depth_mm=500, height_mm=600, threshold_height_mm=12,
+                                     curtain_drop_mm=48, origin_x_mm=0))
+    dev.actual = [1054, 1654, 1853, 2074, 2045, 2624]
+    set_home(bus, HOME_TICKS)
+    bus._snapshot.ts = time.time()
+    pid = api.post(RETURN, json=dict(destination="high_home")).json()["plan_id"]
+    p = wait(api, pid)
+    assert p["executable"] and p["min_clearance_mm"] >= 5
+    assert p["trajectory"]["sampled_ticks"][0] == dev.actual and not dev.writes
+    assert p["duration_s"] == pytest.approx(16.4333, abs=0.01)
+
+
+@engine
+def test_retired_profile_ignored_and_physical_obstacles_retained(arm):
+    api, bus, dev = arm
+    bus.update_lightbox_config(dict(default_lightbox_config(), calibrated=True, g_mm=500, ap_mm=79.2))
+    dev.actual = PHOTO_TICKS.copy()
+    set_home(bus, HOME_TICKS)
+    obsolete = bus.config_path.with_name("photo_limits.json")
+    obsolete.write_text("obsolete", encoding="utf8")
+    bus._snapshot.ts = time.time()
+    pid = api.post(RETURN, json=dict(destination="high_home")).json()["plan_id"]
+    p = wait(api, pid)
+    assert p["executable"] and "tracking" not in p
+    assert obsolete.read_text(encoding="utf8") == "obsolete"
+    world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config())
+    assert "stone" not in world.names and {"right_frame", "table", "threshold", "top_curtain"} <= set(world.names)
+    for q in ([1708, 1376, 2721, 1919, 3934, 2100], [3503, 583, 655, 3295, 640, 2415]):
+        assert world.clearance(q)[0] <= 0
+
+
+@engine
+@pytest.mark.parametrize("case", ["changed", "success", "cancel"])
+def test_return_execution_uses_shared_gateway(arm, case):
+    api, bus, dev = arm
+    bus.update_lightbox_config(dict(default_lightbox_config(), calibrated=True, g_mm=500, ap_mm=79.2))
+    set_home(bus, [*DEMO_GOAL[:5], 2600])
+    dev.actual[3] += 60
+    bus._snapshot.ts = time.time()
+    pid = api.post(RETURN, json={"destination": "home"}).json()["plan_id"]
+    plan = wait(api, pid)
+    assert plan["executable"] and plan["target_ticks"] == DEMO_GOAL and not dev.writes
+    if case == "changed":
+        set_home(bus, HOME_TICKS)
+    bus._snapshot.ts = time.time()
+    res = api.post("/api/photo-pose/execute", json={"plan_id": pid})
+    if case == "changed":
+        assert res.status_code == 409 and not dev.writes
+        return
+    assert res.status_code == 200, res.text
+    if case == "cancel":
+        assert api.post("/api/photo-pose/cancel", json={"plan_id": pid}).status_code == 200
+    final = wait(api, pid)
+    assert final["state"] == ("cancelled" if case == "cancel" else "completed")
+    if case == "success":
+        assert dev.writes[-1] == DEMO_GOAL and "待命位" in final["message"]
+    assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 409
+
+
+@engine
+@pytest.mark.parametrize(
+    "folded_start",
+    [
+        [964, 3046, 1069, 2068, 2050, 2599],  # link4/link2 ~0.52 mm
+        [962, 3088, 1025, 2057, 2047, 2594],  # gripper_link/link2 folded
+    ],
+)
+def test_folded_start_auto_unfolds_j3_before_planning_photo_pose(arm, folded_start):
+    """Fully folded start postures auto-lift J3 first so one-click photo planning succeeds."""
+    api, bus, dev = arm
+    bus.update_lightbox_config(
+        dict(default_lightbox_config(), calibrated=True, g_mm=500, ap_mm=79.2, width_mm=600, depth_mm=500, height_mm=600)
+    )
+    dev.actual = PHOTO_TICKS.copy()
+    assert api.post("/api/photo-pose/save").status_code == 200
+    dev.actual = folded_start.copy()
+    bus._snapshot.ts = time.time()
+    pid = api.post("/api/photo-pose/plan").json()["plan_id"]
+    plan = wait(api, pid)
+    assert plan["state"] == "ready" and plan["executable"] is True, plan.get("message")
+    assert plan["min_clearance_mm"] >= 5
+    sampled = plan["trajectory"]["sampled_ticks"]
+    assert sampled[0] == folded_start
+    assert sampled[-1] == PHOTO_TICKS[:5] + [folded_start[5]]
+    # First motion lifts J3 while keeping J1/J2/J4/J5 stationary
+    first_moved = next(f for f in sampled[1:] if f != folded_start)
+    assert first_moved[2] > folded_start[2]
+    assert first_moved[0] == folded_start[0] and first_moved[1] == folded_start[1]
+
+
+@engine
+def test_folded_auto_unfold_still_rejects_external_obstacle_start():
+    """Auto-unfold must NOT bypass external obstacle collisions (e.g. table) at start."""
+    world = physics.CollisionWorld(default_urdf_calibration(), default_lightbox_config())
+    table_hit = [3503, 583, 655, 3295, 640, 2415]
+    with pytest.raises(physics.PlanningError, match="table"):
+        physics.plan_motion(
+            world, table_hit, DEMO_GOAL, qt.DEFAULT_FOLLOWER_JOINT_LIMITS, DEMO_PROFILE, threading.Event()
+        )
+

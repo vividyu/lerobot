@@ -9,11 +9,11 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from . import photo_planner as physics
 from .bus_manager import NexArmBusManager, compute_tcp_pose, qt, ticks_to_urdf_joints
@@ -22,6 +22,9 @@ from .bus_manager import NexArmBusManager, compute_tcp_pose, qt, ticks_to_urdf_j
 DEMO_START = [1024, 2400, 1200, 2048, 2048, 1790]
 DEMO_GOAL = [1100, 1828, 1241, 1511, 2048, 1790]
 DEMO_PROFILE = {"speed": 130, "acceleration": 180, "margin_mm": 5}
+HIGH_HOME_J3_OFFSET = 160
+DESTINATIONS = {"photo": "拍照位", "home": "待命位", "high_home": "高位待命"}
+MOTION_LIMITS = {"speed": 100, "acceleration": 120, "margin_mm": 5}
 
 
 class StrictModel(BaseModel):
@@ -30,30 +33,16 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True)
 
 
-class Zone(StrictModel):
-    """Measured stone envelope in lightbox-local millimetres."""
-
-    depth_start: float = Field(ge=0)
-    left: float
-    depth: float = Field(gt=0)
-    width: float = Field(gt=0)
-    height: float = Field(gt=0)
-
-
-class Profile(StrictModel):
-    """Site-validated motion settings. No implicit physical defaults."""
-
-    zone: Zone
-    speed: float = Field(gt=0, le=qt.SAFE_TICKS_PER_SEC)
-    acceleration: float = Field(gt=0)
-    tracking_ticks: int = Field(gt=0)
-    margin_mm: float = Field(gt=0)
-
-
 class PlanId(StrictModel):
     """Reference to the sole plan owned by this gateway."""
 
     plan_id: str
+
+
+class ReturnRequest(StrictModel):
+    """Choose a named destination. The client never supplies servo commands."""
+
+    destination: Literal["home", "high_home"]
 
 
 def fingerprint(data: Any) -> str:
@@ -81,16 +70,15 @@ class PhotoService:
         """Bind local state, routes and the hardware gateway."""
         self.bus, self.logs = bus, logs
         self.pose_path = bus.config_path.with_name("photo_pose.json")
-        self.profile_path = bus.config_path.with_name("photo_limits.json")
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
         self.plan: dict = {}
         self.frames: list = []
         self.router = r = APIRouter(prefix="/api/photo-pose")
         r.get("")(self.status)
-        r.post("/config")(self.configure)
         r.post("/save")(self.save)
         r.post("/plan")(self.begin)
+        r.post("/plan-return")(self.plan_return)
         r.get("/plan/{plan_id}")(self.get)
         r.post("/execute")(self.execute)
         r.post("/cancel")(self.cancel)
@@ -100,7 +88,6 @@ class PhotoService:
         with self.lock:
             return {
                 "pose": read(self.pose_path),
-                "settings": read(self.profile_path),
                 "available": physics.mj is not None,
                 "reference": ticks_to_urdf_joints(DEMO_START, self.bus.get_calibration()),
             }
@@ -128,7 +115,6 @@ class PhotoService:
             self.bus.lightbox_path,
             self.bus.config_path,
             self.pose_path,
-            self.profile_path,
         ]
         return (
             fingerprint(self.environment()),
@@ -142,19 +128,6 @@ class PhotoService:
             raise HTTPException(409, "请先取消当前规划或运动")
         self.plan = {}
         self.frames = []
-
-    def configure(self, profile: Profile) -> dict:
-        """Store a measured exclusion volume and its motion limits."""
-        with self.lock:
-            env = self.environment()
-            try:
-                physics.obstacles(env["lamp"], profile.zone.model_dump())
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from exc
-            self.invalidate()
-            store(self.profile_path, {**profile.model_dump(), "version": fingerprint(env)})
-            self.logs.emit("已保存拍照位禁入区及运动参数", "ok")
-            return self.info()
 
     def save(self) -> dict:
         """Teach an independent target from stable hardware feedback."""
@@ -184,14 +157,39 @@ class PhotoService:
             return self.info()
 
     def begin(self) -> dict:
-        """Start planning, making fallback paths permanently preview-only."""
+        """Keep the existing photo endpoint separate from return requests."""
+        return self._begin("photo")
+
+    def plan_return(self, request: ReturnRequest) -> dict:
+        """Plan a return from the current arm, independently of the taught photo pose."""
+        return self._begin(request.destination)
+
+    def _return_target(self, destination: str, grip: int, env: dict) -> list[int]:
+        home = qt.load_sorting_config(self.bus.config_path)["poses"].get("home")
+        if not isinstance(home, list) or len(home) != 6 or any(type(x) is not int for x in home):
+            raise HTTPException(409, "未保存有效待命位，请先在控制页示教待命位")
+        target = [*home[:5], grip]
+        if any(not lo <= t <= hi for t, (lo, hi) in zip(target, env["limits"], strict=True)):
+            raise HTTPException(409, "待命位或当前夹爪开度超出关节限位")
+        if destination == "high_home":
+            original = compute_tcp_pose(ticks_to_urdf_joints(target, env["cal"]))
+            target[2] += HIGH_HOME_J3_OFFSET
+            if target[2] > env["limits"][2][1]:
+                raise HTTPException(409, "高位待命超出 J3 限位，请复核待命位")
+            raised = compute_tcp_pose(ticks_to_urdf_joints(target, env["cal"]))
+            if raised["z_mm"] <= original["z_mm"]:
+                raise HTTPException(409, "当前待命位不适用抬高方案，请重新示教")
+        return target
+
+    def _begin(self, destination: str) -> dict:
+        """Plan in one shared slot so a return cannot race a photo move."""
         with self.lock:
             if physics.mj is None:
                 raise HTTPException(503, "请先运行 python nexarm.py --setup-planner")
             self.invalidate()
             self.stamp = self.signature()
             env, info = self.environment(), self.info()
-            pose, settings = info["pose"], info["settings"]
+            pose = info["pose"]
             reasons = []
             self.source = None
             try:
@@ -201,27 +199,26 @@ class PhotoService:
                 if not self.bus.get_snapshot()["torque_enabled"]:
                     reasons.append("力矩已关闭")
             except Exception as exc:
+                if destination != "photo":
+                    raise HTTPException(409, f"无法读取返程起姿：{exc}") from exc
                 start = DEMO_START.copy()
                 reasons.append(str(exc) if self.bus.get_snapshot()["follower_connected"] else "从臂离线")
-            if not pose:
-                reasons.append("未示教，使用示例目标")
-            elif pose["calibration"] != fingerprint(env["cal"]) or pose["port"] != env["port"]:
-                reasons.append("设备或标定已改变，请重新示教")
+            if destination == "photo":
+                if not pose:
+                    reasons.append("未示教，使用示例目标")
+                elif pose["calibration"] != fingerprint(env["cal"]) or pose["port"] != env["port"]:
+                    reasons.append("设备或标定已改变，请重新示教")
+                target = (pose["ticks"] if pose else DEMO_GOAL)[:5] + [start[5]]
+            else:
+                target = self._return_target(destination, start[5], env)
             if not env["lamp"]["calibrated"]:
                 reasons.append("灯箱未标定")
-            if not settings:
-                reasons.append("未配置原石区及运动参数")
-            elif settings["version"] != fingerprint(env):
-                reasons.append("请复核禁入区及运动参数并重新保存")
-            if settings:
-                settings = Profile.model_validate(
-                    {k: v for k, v in settings.items() if k != "version"}
-                ).model_dump()
-            self.profile = settings or DEMO_PROFILE
             self.cancelled = threading.Event()
-            target = (pose["ticks"] if pose else DEMO_GOAL)[:5] + [start[5]]
             self.plan = {
                 "plan_id": uuid4().hex,
+                "destination": destination,
+                "destination_label": DESTINATIONS[destination],
+                "target_ticks": target,
                 "state": "planning",
                 "reasons": reasons,
                 "executable": False,
@@ -237,11 +234,8 @@ class PhotoService:
         """Validate the path and publish a decimated copy for visualization."""
         begin = time.monotonic()
         try:
-            world = physics.CollisionWorld(env["cal"], env["lamp"], self.profile.get("zone"))
-            settings = dict(self.profile)
-            # Enlarge the clearance budget for all five axes' simultaneous tracking
-            # error and the sliding jaw. Demo-only paths have no tracking allowance.
-            settings["margin_mm"] += 6 * settings.get("tracking_ticks", 0)
+            world = physics.CollisionWorld(env["cal"], env["lamp"])
+            settings = MOTION_LIMITS if self.source is not None else DEMO_PROFILE
             result = physics.plan_motion(world, start, target, env["limits"], settings, self.cancelled)
             frames = result.pop("frames")
             count = len(frames)
@@ -252,7 +246,7 @@ class PhotoService:
             coords = [[p[k + "_mm"] for k in "xyz"] for p in points]
             length = sum(math.dist(a, b) for a, b in zip(coords, coords[1:], strict=False))
             trajectory = {
-                "name": "拍照位避障",
+                "name": self.plan["destination_label"] + "避障",
                 "fps": result["fps"],
                 "duration_s": result["duration_s"],
                 "frame_count": count,
@@ -275,7 +269,7 @@ class PhotoService:
                     executable=not self.plan["reasons"],
                 )
                 self.logs.emit(
-                    "拍照位轨迹已验证 · " + ("仅供预演" if self.plan["reasons"] else "等待确认"), "ok"
+                    self.plan["destination_label"] + "轨迹已验证 · " + ("仅供预演" if self.plan["reasons"] else "等待确认"), "ok"
                 )
         except Exception as exc:
             with self.lock:
@@ -286,12 +280,17 @@ class PhotoService:
     def finish(self, error: str) -> None:
         """Latch the terminal state and consume execution permission."""
         with self.lock:
+            label = self.plan["destination_label"]
             if self.cancelled.is_set():
-                state, message = "cancelled", "拍照位任务已取消"
+                state, message = "cancelled", f"{label}任务已取消"
             elif error:
                 state, message = "failed", error
             else:
-                state, message = "completed", "已到达拍照位，请手动拍照"
+                state = "completed"
+                message = "已到达拍照位，请手动拍照" if self.plan["destination"] == "photo" else f"从臂已回到{label}"
+                report = self.bus.get_snapshot()["last_motion_report"]
+                if report and report.get("diffs"):
+                    message += f" · 实测偏差 {report['diffs']} ticks"
             self.plan.update(state=state, message=message, executable=False)
             self.logs.emit(
                 message, "ok" if state == "completed" else "warn" if state == "cancelled" else "err"
@@ -323,20 +322,18 @@ class PhotoService:
 
             try:
                 validate()
-                if (
-                    time.monotonic() > self.deadline
-                    or self.bus.read_photo_pose(self.source) != self.frames[0]
-                ):
-                    raise RuntimeError("规划超时、起姿或夹爪开度已改变，请重新规划")
+                if time.monotonic() > self.deadline:
+                    raise RuntimeError("规划超时，请重新规划")
+                self.bus.read_photo_pose(self.source)
                 self.plan.update(state="executing", executable=False)
                 self.bus.launch_photo_motion(
                     self.source,
                     self.frames,
                     plan["fps"],
-                    self.profile["tracking_ticks"],
                     self.cancelled,
                     validate,
                     self.finish,
+                    destination=plan["destination_label"],
                 )
             except Exception as exc:
                 self.finish(str(exc))
