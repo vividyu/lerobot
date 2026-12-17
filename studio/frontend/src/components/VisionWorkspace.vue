@@ -7,19 +7,17 @@ import {
   Minimize2,
   ScanSearch,
   Route,
+  Home,
   Crosshair,
   Square,
   Power,
-  ShieldCheck,
   MoveRight,
-  CircleCheck,
 } from 'lucide-vue-next'
 import { requestJson } from '../services/studioApi'
 import {
   axisValue,
   type Workspace,
   type PhotoPlan,
-  type PhotoZone,
   type JobStatus,
   type TcpPose,
   type UrdfCalibration,
@@ -47,7 +45,6 @@ type PhotoInfo = {
   reference: Record<string, number>
   available: boolean
   pose: null | { ticks: number[]; tcp: TcpPose; saved_at: string; calibration: string }
-  settings: null | { zone: PhotoZone; speed: number; acceleration: number; margin_mm: number; tracking_ticks: number }
 }
 const props = defineProps<{
   workspace: Workspace
@@ -81,26 +78,15 @@ const result = ref<Result>()
 const health = ref<{ available: boolean; loaded: boolean; device: string }>()
 const info = ref<PhotoInfo>()
 const plan = ref<PhotoPlan>()
+const destination = computed(() => plan.value?.destination_label || '拍照位')
+const returning = computed(() => !!plan.value?.destination && plan.value.destination !== 'photo')
+const canPlanReturn = computed(() => idle.value && info.value?.available && !working.value && !pending.value)
 const reviewedId = ref('')
 const armVisible = computed(() => active.value && zoom.value <= 1)
 const working = computed(() => ['planning', 'executing'].includes(plan.value?.state ?? ''))
 const pending = ref('')
 const message = ref('')
 const danger = ref('')
-const form = reactive<Record<string, number | string>>({})
-const dimensions = {
-  depth_start: '前缘深度',
-  left: '左缘偏移',
-  depth: '占用深度',
-  width: '占用宽度',
-  height: '最大高度',
-}
-const limits = {
-  speed: '速度 · tick/s',
-  acceleration: '加速度 · tick/s²',
-  tracking_ticks: '跟踪偏差 · tick',
-  margin_mm: '净距 · mm',
-}
 const percent = (v: number) => (v * 100).toFixed(2) + '%'
 const xyz = ['x_mm', 'y_mm', 'z_mm'] as const
 let timer: number | undefined
@@ -175,10 +161,6 @@ async function refresh() {
     const data = await requestJson<PhotoInfo>('/api/photo-pose')
     info.value = data
     if (data.active && data.active.plan_id !== plan.value?.plan_id) track(data.active)
-    if (data.settings) {
-      const { zone, ...rest } = data.settings
-      Object.assign(form, zone, rest)
-    }
   } catch {
     danger.value = '无法读取拍照位配置'
   }
@@ -190,21 +172,12 @@ watch([active, locked], ([show, exclusive]) => {
 watch(
   () => props.workspace,
   (w) => {
-    if (['vision', 'calibration'].includes(w)) refresh()
+    if (w === 'vision') refresh()
   },
 )
 watch([() => props.calibration, () => props.lamp], () => {
   if (!working.value) plan.value = undefined
 })
-function configure() {
-  const zone = Object.fromEntries(Object.keys(dimensions).map((k) => [k, form[k]]))
-  const settings = Object.fromEntries(Object.keys(limits).map((k) => [k, form[k]]))
-  action('settings', async () => {
-    info.value = await post<PhotoInfo>('/api/photo-pose/config', { zone, ...settings })
-    plan.value = undefined
-    message.value = '已保存禁入区和运动参数'
-  })
-}
 function save() {
   if (info.value?.pose && !window.confirm('用当前从臂实测姿态覆盖独立拍照位？')) return
   action('save', async () => {
@@ -235,21 +208,32 @@ function track(p: PhotoPlan) {
     }
   }, 500)
 }
-function calculate() {
+function calculate(target: PhotoPlan['destination']) {
+  if (working.value) return
   action('plan', async () => {
     reviewedId.value = ''
     zoom.value = 0
     plan.value = undefined
-    track(await post('/api/photo-pose/plan'))
+    if (target === 'photo') {
+      track(await post('/api/photo-pose/plan'))
+    } else {
+      const data = await post<PhotoPlan>('/api/photo-pose/plan-return', {
+        destination: target,
+      })
+      if (data.destination !== target)
+        throw new Error('返程终点不符，请重新规划')
+      track(data)
+    }
   })
 }
+defineExpose({ calculate })
 function cancel() {
   action('cancel', async () => track(await post('/api/photo-pose/cancel', { plan_id: plan.value?.plan_id })))
 }
 function execute() {
   if (
     !executable.value ||
-    !window.confirm('确认空爪、工作区无人、实测禁入区覆盖原石，已核对预演路径？确认后从臂将保持当前开度移动。')
+    !window.confirm(`规划未包含原石或临时物品。确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至${destination.value}。`)
   )
     return
   action('execute', async () => {
@@ -284,7 +268,6 @@ function execute() {
           :photo="active"
           :reference="info?.reference"
           :plan="active ? plan : undefined"
-          :zone="active ? info?.settings?.zone : undefined"
           :reviewed="reviewed"
         />
       </div>
@@ -379,7 +362,7 @@ function execute() {
       </div>
     </template>
   </div>
-  <Teleport v-if="active || workspace === 'calibration'" to="#vision-tools">
+  <Teleport v-if="active" to="#vision-tools">
     <div class="vision-tools">
       <template v-if="active">
         <section>
@@ -428,11 +411,19 @@ function execute() {
             >
           </details>
           <button :disabled="!idle || !!pending || working" @click="save"><Crosshair />保存当前姿态为拍照位</button>
-          <button class="path" :disabled="!info?.available || !!pending || working" @click="calculate">
-            <Route />{{ plan?.state === 'planning' ? '正在计算…' : '计算避障轨迹' }}
+          <button class="path" :disabled="!info?.available || !!pending || working" @click="calculate('photo')">
+            <Route />计算拍照轨迹
           </button>
+          <h3>从臂返程<small>MuJoCo · 保持夹爪开度</small></h3>
+          <div class="return-actions">
+            <button class="path" :disabled="!canPlanReturn" @click="calculate('home')"><Home />回待命位</button>
+            <button class="path" :disabled="!canPlanReturn" @click="calculate('high_home')"><Route />高位待命</button>
+          </div>
+          <small>高位在原待命位基础上抬高 J3 160 ticks。先预演，确认后执行。</small>
           <small v-if="info && !info.available" class="warn">请补装引擎 · python nexarm.py --setup-planner</small>
           <template v-else-if="plan">
+            <strong>{{ plan.state === 'planning' ? '正在规划' : '目标' }} · {{ destination }}</strong>
+            <small v-if="returning">J1–J6 · {{ plan.target_ticks.join(' / ') }}</small>
             <div class="stats" v-if="plan.trajectory">
               {{ plan.kind === 'direct' ? '直达' : '绕行' }} · {{ plan.length_mm }} mm ·
               {{ plan.duration_s?.toFixed(2) }} s<br />净距 ≥ {{ plan.min_clearance_mm }} mm · 规划
@@ -451,14 +442,16 @@ function execute() {
               executable ? '预演完成，等待确认' : '请完整查看预演并确认从臂就绪'
             }}</small>
           </template>
-          <small v-else-if="!idle || !info?.pose || !lamp.calibrated || !info?.settings" class="warn"
+          <small v-else-if="!idle || !info?.pose || !lamp.calibrated" class="warn"
             >{{ !idle ? '从臂未就绪 · ' : !info?.pose ? '未示教 · ' : '' }}{{ !lamp.calibrated ? '灯箱未标定 · ' : ''
-            }}{{ !info?.settings ? '禁入区未配置 · ' : '' }}仅可预演</small
+            }}拍照轨迹仅可预演</small
           >
           <button v-if="working" class="stop" @click="cancel" :disabled="!!pending">
-            <Square />{{ plan?.state === 'executing' ? '停止拍照位运动' : '取消规划' }}
+            <Square />{{ plan?.state === 'executing' ? '停止运动' : '取消规划' }}
           </button>
-          <button v-else :disabled="!executable" @click="execute" class="move"><MoveRight />移动到拍照位</button>
+          <button v-else-if="plan?.state === 'ready'" :disabled="!executable" @click="execute" class="move">
+            <MoveRight />{{ returning ? '执行返程 · ' + destination : '移动到拍照位' }}
+          </button>
         </section>
         <section>
           <h3>
@@ -472,30 +465,6 @@ function execute() {
           <small>独立抓拍，不触发抓放或计入分拣统计</small>
         </section>
       </template>
-      <details v-else>
-        <summary><ShieldCheck /> 拍照位禁入区与运动参数</summary>
-        <form @submit.prevent="configure">
-          <p>请先保存灯箱实测标定，按原石最大占用范围填写。以开口中心为原点，向内为深度，向 B 为正偏移，单位 mm。</p>
-          <div class="fields">
-            <label v-for="(label, k) in dimensions" :key="k"
-              >{{ label }}<input type="number" step="any" required v-model.number="form[k]"
-            /></label>
-          </div>
-          <p>依据厂家资料及现场验证填写，速度上限 350 tick/s。修改标定后须重新核对保存。</p>
-          <div class="fields">
-            <label v-for="(label, k) in limits" :key="k"
-              >{{ label
-              }}<input
-                type="number"
-                required
-                :step="k === 'tracking_ticks' ? 1 : 'any'"
-                :min="k === 'tracking_ticks' ? 1 : 0.001"
-                v-model.number="form[k]"
-            /></label>
-          </div>
-          <button :disabled="!!pending || working" class="path"><CircleCheck />保存拍照位参数</button>
-        </form>
-      </details>
       <p role="alert" v-if="danger" class="err">{{ danger }}</p>
       <p v-if="message" class="ok">{{ message }}</p>
     </div>
@@ -688,8 +657,7 @@ function execute() {
 .chosen .summary img {
   height: clamp(120px, 24vh, 320px);
 }
-.vision-tools section,
-.vision-tools form {
+.vision-tools section {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -718,6 +686,15 @@ function execute() {
 .vision-tools button.path {
   background: #233955;
   color: #9fc4ff;
+}
+.return-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.return-actions button:last-child {
+  background: #19413f;
+  color: #9ce9d6;
 }
 .vision-tools button.move:enabled {
   background: #594020;

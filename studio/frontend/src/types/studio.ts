@@ -193,15 +193,12 @@ export interface TrajectorySummary {
   end_pose: number[]
 }
 
-export interface PhotoZone {
-  depth_start: number
-  left: number
-  depth: number
-  width: number
-  height: number
-}
+export type ReturnDestination = 'home' | 'high_home'
 
 export interface PhotoPlan {
+  destination: 'photo' | ReturnDestination
+  destination_label: string
+  target_ticks: number[]
   plan_id: string
   state: 'planning' | 'ready' | 'executing' | 'failed' | 'completed' | 'cancelled'
   reasons: string[]

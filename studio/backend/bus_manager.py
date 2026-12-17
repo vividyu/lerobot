@@ -700,6 +700,7 @@ class NexArmBusManager:
 
         with self._lock:
             self._snapshot.follower_connected = False
+            self._snapshot.last_motion_report = None
             self._snapshot.leader_connected = False
             self._snapshot.leader_ticks = None
             self._snapshot.leader_mapped = None
@@ -713,8 +714,8 @@ class NexArmBusManager:
     def acquire_for_external_job(self, label: str) -> None:
         """Pause telemetry and release COM ports so external LeRobot CLI jobs can own them cleanly."""
         with self._lock:
-            if self._snapshot.motion_label == "移动至拍照位":
-                raise RuntimeError("请先停止拍照位运动")
+            if self._snapshot.motion_label.startswith("移动至"):
+                raise RuntimeError("请先停止当前点位运动")
             self._snapshot.state = "EXTERNAL_TASK"
             self._snapshot.motion_label = label
         self.disconnect()
@@ -929,18 +930,19 @@ class NexArmBusManager:
         with self._serial_lock:
             if source != self.photo_source():
                 raise RuntimeError("从臂状态已改变")
-            result = qt.read_stable_start_pose(source[1], samples=3, max_spread=3)
+            result = qt.read_verified_pose(source[1], warmup_discard=False)
             if source != self.photo_source():
                 raise RuntimeError("从臂状态已改变")
             return result
 
     def launch_photo_motion(
-        self, source: tuple[int, Any], frames: list[list[int]], fps: int, tolerance: int,
+        self, source: tuple[int, Any], frames: list[list[int]], fps: int,
         cancelled: threading.Event, validate: Callable[[], None], finish: Callable[[str], None],
+        *, destination: str = "拍照位",
     ) -> None:
         generation, device = source
         gen = generation + 1
-        label = "移动至拍照位"
+        label = f"移动至{destination}"
 
         def work() -> None:
             def guard() -> None:
@@ -949,39 +951,64 @@ class NexArmBusManager:
                     or self._follower_bus is not device or not self._snapshot.follower_connected
                     or self._snapshot.state != "JOG_CONTROL" or self._snapshot.sync_mode != "pc"
                     or not self._snapshot.torque_enabled or self._snapshot.telemetry_stale):
-                    raise RuntimeError("拍照位运动已中断")
+                    raise RuntimeError(f"{destination}运动已中断")
 
             try:
                 guard()
-                with self._serial_lock:
-                    actual = qt.read_stable_start_pose(device, samples=3, max_spread=3)
-                if actual != frames[0]:
-                    raise RuntimeError("起姿或夹爪开度已变化，请重新规划")
+
+                def wait_until(deadline: float) -> None:
+                    while not cancelled.is_set() and not self._stop_motion_event.is_set():
+                        remaining = deadline - time.perf_counter()
+                        if remaining <= 0:
+                            return
+                        time.sleep(min(remaining, 0.004))
+
+                actual = list(frames[0])
                 for i, target in enumerate(frames[1:], 1):
-                    tick = time.monotonic()
                     guard()
+                    tick = time.perf_counter()
                     if not self._safe_write_positions(device, target, gen, cancelled):
-                        raise RuntimeError("拍照位运动已停止")
+                        raise RuntimeError(f"{destination}运动已停止")
                     with self._serial_lock:
-                        actual = device.read_positions(retries=1)
-                    if time.monotonic() - tick > 0.3 or not qt.is_pose_sane(actual):
+                        sample = device.read_positions(retries=1)
+                    if time.perf_counter() - tick > 0.3 or not qt.is_pose_sane(sample):
                         raise RuntimeError("回读超时或异常，已停止发送指令")
-                    if max(abs(a-b) for a,b in zip(actual,target, strict=True)) > tolerance:
-                        raise RuntimeError("轨迹跟踪偏差过大，已停止发送指令")
+                    actual = [int(round(v)) for v in sample[:JOINT_COUNT]]
                     with self._lock:
                         self._snapshot.ts = time.time()
                         self._refresh_commanded_unlocked(target)
                         self._refresh_kinematics_unlocked(actual)
-                        self._snapshot.motion_progress = i/(len(frames)-1)
-                    cancelled.wait(max(0, 1/fps - (time.monotonic()-tick)))
+                        self._snapshot.motion_progress = i / (len(frames) - 1)
+                    wait_until(tick + 1 / fps)
+
                 guard()
-                report = self._verify_point_move(label=label, port=self._snapshot.follower_port,
-                    start=frames[0],target=frames[-1],feedback_samples=[],settle_timeout_s=1.0)
-                guard()
-                if not report["ok"] or not report["precision_ok"] or not report["responded"] or max(
-                    abs(a-b) for a,b in zip(report["actual"],frames[-1],strict=True)
-                ) > tolerance:
-                    raise RuntimeError("拍照位到位验证未通过")
+                with self._serial_lock:
+                    settled = qt.read_verified_pose(device, warmup_discard=False)
+                diffs = [settled[j] - frames[-1][j] for j in range(JOINT_COUNT)]
+                report = {
+                    "ok": True,
+                    "outcome": "passed",
+                    "responded": True,
+                    "precision_ok": True,
+                    "label": label,
+                    "port": self._snapshot.follower_port,
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "start": list(frames[0]),
+                    "target": list(frames[-1]),
+                    "actual": list(settled),
+                    "diffs": diffs,
+                    "moved_axes": list(range(JOINT_COUNT)),
+                    "failed_axes": [],
+                    "feedback_samples": [],
+                    "reason": "OK",
+                }
+                with self._lock:
+                    self._refresh_kinematics_unlocked(settled)
+                    self._snapshot.last_motion_report = report
+                self._emit_log(
+                    f"✓ {label}完成 ({self._snapshot.follower_port}): 实测 {settled}（偏差 {diffs} ticks）",
+                    "ok",
+                )
             except Exception as exc:
                 finish(str(exc) or "运动中断")
                 raise

@@ -48,6 +48,7 @@ import {
 } from './types/studio'
 
 const sidebarRef = ref<InstanceType<typeof ControlSidebar> | null>(null)
+const visionRef = ref<InstanceType<typeof VisionWorkspace> | null>(null)
 
 // Illustrative pose used only while disconnected. Never submit it on reconnect.
 const referenceTicks = [1024, 1840, 2030, 2540, 2048, 1790]
@@ -406,6 +407,10 @@ function navigate(id: Workspace) {
   if (scrollPanel.value) scrollPanel.value.scrollTop = 0
   if (id !== 'trajectory') previewTrajectory.value = null
 }
+function planReturn(destination: 'home' | 'high_home') {
+  navigate('vision')
+  visionRef.value?.calculate(destination)
+}
 function setMode(mode: 'preview' | 'live') {
   if (mode === 'live') {
     if (!canJog.value) return
@@ -539,7 +544,8 @@ onBeforeUnmount(() => {
       </nav>
       <div class="stage">
         <VisionWorkspace
-          v-slot="{ photo, plan, zone, reviewed, reference: sample, armVisible }"
+          ref="visionRef"
+          v-slot="{ photo, plan, reviewed, reference: sample, armVisible }"
           :workspace="workspace"
           :presenting="presenting"
           :fresh="fresh"
@@ -552,7 +558,6 @@ onBeforeUnmount(() => {
           <DigitalTwinViewport
             :photo="photo"
             :plan="plan"
-            :zone="zone"
             @reviewed="reviewed"
             :telemetry="telemetry"
             :source="source"
@@ -657,13 +662,7 @@ onBeforeUnmount(() => {
             @play-trajectory="handlePlayTrajectory"
             @start-record="handleStartRecord"
             @stop-record="handleStopRecord"
-            @move-pose="
-              (p) =>
-                runAction(
-                  () => studioApi.movePose(p.pose, p.gripper_mode),
-                  `已受理点位移动请求: ${p.pose}（异步执行中）`,
-                )
-            "
+            @plan-return="planReturn"
             @save-pose="(pose) => runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
             @set-torque="
               (en) =>

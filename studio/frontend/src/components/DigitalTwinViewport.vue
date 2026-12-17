@@ -27,7 +27,6 @@ import {
   DEFAULT_LIGHTBOX_CONFIG,
   type LightboxConfig,
   type PhotoPlan,
-  type PhotoZone,
   type TelemetrySnapshot,
   type TrajectoryDetail,
 } from '../types/studio'
@@ -46,7 +45,6 @@ const props = withDefaults(
     armVisible: boolean
     photo: boolean
     plan?: PhotoPlan
-    zone?: PhotoZone
     telemetry: TelemetrySnapshot
     source: string
     reference: Record<string, number>
@@ -262,7 +260,7 @@ watch(
     autoFit = true
   },
 )
-watch([() => props.photo, () => props.zone, () => props.plan?.plan_id, () => props.plan?.collision], () => {
+watch([() => props.photo, () => props.plan?.plan_id, () => props.plan?.collision], () => {
   rebuildLightboxInScene(props.lightboxConfig)
   if (autoFit) fitRobot()
 })
@@ -380,23 +378,6 @@ function rebuildLightboxInScene(cfg: LightboxConfig) {
   const built = buildLightboxScene(cfg)
   if (props.photo) {
     for (const child of built.root.children) child.visible = child === built.cavityFrame
-    const zone = props.zone
-    if (zone) {
-      const stone = new THREE.Mesh(
-        new THREE.BoxGeometry(zone.depth / 1000, zone.height / 1000, zone.width / 1000),
-        new THREE.MeshBasicMaterial({
-          color: props.plan?.collision?.includes('stone') ? 0xff3848 : 0xff921d,
-          transparent: true,
-          opacity: 0.44,
-        }),
-      )
-      stone.position.set(
-        (zone.depth_start + zone.depth / 2) / 1000,
-        zone.height / 2000,
-        (zone.left + zone.width / 2) / 1000,
-      )
-      built.cavityFrame.add(stone)
-    }
     for (const panel of built.solidPanels) {
       if (!props.plan?.collision?.includes(panel.id)) continue
       const block = new THREE.Mesh(
