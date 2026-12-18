@@ -7,7 +7,7 @@ import type {
   LogEntry,
   MidpointAction,
   PositionSample,
-  PortProbeItem,
+  PortProbeResult,
   TelemetrySnapshot,
   TrajectoryDetail,
   TrajectorySummary,
@@ -53,7 +53,7 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
 
 export const studioApi = {
   health: () => requestJson<HealthPayload>('/api/health'),
-  connect: (payload: { follower_port?: string; leader_port?: string; connect_leader?: boolean; firmware_v1?: boolean }) =>
+  connect: (payload: { follower_port?: string; leader_port?: string; connect_leader?: boolean; firmware_v1: boolean }) =>
     requestJson<TelemetrySnapshot>('/api/connect', {
       method: 'POST',
       body: JSON.stringify(payload.firmware_v1 ? payload : { ...payload, confirmed_pc: true }),
@@ -73,7 +73,10 @@ export const studioApi = {
       signal,
     }),
   disconnect: () => requestJson<TelemetrySnapshot>('/api/disconnect', { method: 'POST' }),
-  probePorts: () => requestJson<{ ports: PortProbeItem[] }>('/api/ports/probe', { method: 'POST' }),
+  probePorts: () => requestJson<PortProbeResult>('/api/ports/probe', {
+    method: 'POST',
+    body: JSON.stringify({ query_status: true }),
+  }),
   saveHardwareConfig: (payload: {
     follower_port: string
     leader_port: string

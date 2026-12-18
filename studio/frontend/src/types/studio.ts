@@ -280,9 +280,25 @@ export interface LogEntry {
 export interface PortProbeItem {
   port: string
   role: string
+  firmware: 'v1' | 'factory' | null
   detail: string
   hwid?: string
   description?: string
+}
+
+export interface PortProbeResult {
+  ports: PortProbeItem[]
+  follower_port: string | null
+  leader_port: string | null
+  follower_firmware: 'v1' | 'factory' | null
+  ambiguous: boolean
+  synced: boolean
+}
+
+export interface ArmConnection {
+  follower_port: string
+  leader_port: string
+  firmware_v1: boolean
 }
 
 export const JOINT_META = [

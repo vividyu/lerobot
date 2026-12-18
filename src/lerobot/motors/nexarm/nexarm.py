@@ -156,6 +156,8 @@ class NexArmMotorsBus:
     def _connect(self) -> None:
         if self.is_connected:
             return
+        if not self.port or not self.port.strip():
+            raise ValueError("未指定 NexArm 串口，请先智能探测或指定端口")
         self._v1 = False
         # Configure the control lines before opening the device. Do not pulse
         # the ESP32 reset/boot pins as part of a telemetry connection.
@@ -178,7 +180,9 @@ class NexArmMotorsBus:
         self._serial = device
         logger.info(f"NexArmMotorsBus connected on {self.port}")
 
-    def listen_identity(self, timeout: float = 1.6) -> tuple[str, list[int] | None]:
+    def listen_identity(
+        self, timeout: float = 1.6, *, distinguish_silence: bool = False
+    ) -> tuple[str, list[int] | None]:
         """Recognize unsolicited leader logs or full follower telemetry without writing to USB."""
         with self._lock:
             if self._serial is None:
@@ -204,7 +208,17 @@ class NexArmMotorsBus:
                     frame = buf[start:start + 30]
                     if sum(frame[2:]) & 0xFF == 0xFF:
                         return "follower", list(struct.unpack_from("<6h", frame, 17))
+            if distinguish_silence and not buf:
+                return "silent", None
             return "unknown", None
+
+    @property
+    def has_pending_input(self) -> bool:
+        """Check for late traffic before issuing a discovery query."""
+        with self._lock:
+            if self._serial is None:
+                raise ConnectionError("Serial port not open")
+            return bool(self._serial.in_waiting)
 
     def disconnect(self) -> None:
         with self._lock:

@@ -63,6 +63,10 @@ DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
 # ============================================================================
 
 
+class PortProbeRequest(BaseModel):
+    query_status: bool = Field(False, strict=True)
+
+
 class ConnectRequest(BaseModel):
     firmware_v1: bool = Field(False, strict=True)
     confirmed_pc: bool = Field(False, strict=True)
@@ -678,55 +682,37 @@ def create_app(
         return bus.disconnect()
 
     @app.post("/api/ports/probe")
-    def api_probe_ports() -> dict[str, Any]:
+    def api_probe_ports(req: PortProbeRequest | None = None) -> dict[str, Any]:
         if jobs.status()["running"]:
-            raise HTTPException(status_code=409, detail="当前有外部任务正在运行，无法探测串口。")
-        snapshot = bus.get_snapshot()
-        if snapshot["estop"] or snapshot["state"] != "DISCONNECTED" or snapshot["sync_mode"] == "released":
-            raise HTTPException(409, "请在未急停、未交给无线且串口已断开的状态下识别")
-        detected_followers: list[str] = []
-        detected_leaders: list[str] = []
+            raise HTTPException(409, "当前有外部任务正在运行，无法探测串口。")
         try:
+            bus.begin_port_probe()
             probe = launcher_core.EnvProbeResult(python_exe=Path(sys.executable), env_name="nexarm", ok=True)
-            rows = launcher_core.auto_probe_nexarm_ports(probe)
-            for r in rows:
-                role = r.get("role")
-                port = str(r.get("port") or "").strip()
-                if role == "follower" and port:
-                    detected_followers.append(port)
-                elif role == "leader" and port:
-                    detected_leaders.append(port)
+            rows = launcher_core.auto_probe_nexarm_ports(probe, query_status=bool(req and req.query_status))
+            selection = launcher_core.resolve_probed_ports(rows)
+            for row in rows:
                 log_hub.emit(
-                    f"串口探测 {port}: {role} ({r.get('detail')})",
-                    "ok" if role in ("leader", "follower") else "info",
+                    f"串口探测 {row.get('port')} · {row.get('detail')}",
+                    "ok" if row.get("role") in ("leader", "follower") else "warn",
                 )
 
-            has_ambiguous_port = any(r.get("role") == "ambiguous" for r in rows)
-            ambiguous = len(detected_followers) > 1 or len(detected_leaders) > 1 or has_ambiguous_port
-            detected_follower = detected_followers[0] if len(detected_followers) == 1 else None
-            detected_leader = detected_leaders[0] if len(detected_leaders) == 1 else None
-            same_port = bool(detected_follower and detected_leader and detected_follower.upper() == detected_leader.upper())
-
-            if ambiguous or same_port:
-                log_hub.emit("⚠️ 探测结果存在歧义或未确认端口，未自动覆盖 YAML，请人工核对端口。", "warn")
-            elif detected_follower and detected_leader and not bus.get_snapshot()["estop"]:
-                bus.update_ports(follower_port=detected_follower, leader_port=detected_leader)
-                updated = launcher_core.sync_hardware_to_all_yamls(
-                    follower_port=detected_follower,
-                    leader_port=detected_leader,
-                )
+            # E-stop bypasses the normal single-writer guard and can race discovery.
+            snapshot = bus.get_snapshot()
+            if snapshot["estop"] or snapshot["state"] != "DISCONNECTED" or snapshot["sync_mode"] == "released":
+                raise HTTPException(409, "探测期间设备状态已改变，已丢弃识别结果")
+            follower, leader = selection["follower_port"], selection["leader_port"]
+            synced = False
+            if selection["ambiguous"]:
+                log_hub.emit("端口存在歧义或未确认，保留原配置。", "warn")
+            elif follower and leader:
+                updated = launcher_core.sync_hardware_to_all_yamls(follower_port=follower, leader_port=leader)
+                bus.update_ports(follower_port=follower, leader_port=leader)
+                synced = True
                 log_hub.emit(
-                    f"✓ 已自动更新串口配置：从臂={detected_follower or '未变'} / 主臂={detected_leader or '未变'} "
-                    f"(同步 YAML: {', '.join(updated) or '已一致'})",
-                    "ok",
+                    f"已识别从臂 {follower} / 主臂 {leader} · YAML {', '.join(updated) or '已一致'}", "ok"
                 )
-            return {
-                "ports": rows,
-                "follower_port": detected_follower,
-                "leader_port": detected_leader,
-                "ambiguous": ambiguous or same_port,
-            }
-        except RuntimeError as exc:
+            return {"ports": rows, **selection, "synced": synced}
+        except (RuntimeError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/config/hardware")
@@ -889,6 +875,8 @@ def create_app(
         if req.target == "leader":
             # 主臂分轴自检独立在主臂串口运行，无需释放从臂串口
             l_port = bus.get_snapshot()["leader_port"]
+            if not l_port:
+                raise HTTPException(409, "未指定主臂端口，请先智能探测")
             cmd = [
                 sys.executable,
                 str(launcher_core.QUICK_TEST_SCRIPT),
