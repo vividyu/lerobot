@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "studio")]
 from backend.bus_manager import NexArmBusManager  # noqa: E402
-from backend.follower_v1 import BoardStatus, parse_mac  # noqa: E402
+from backend.follower_v1 import FRAME_MAX_AGE, UI_TIMEOUT, BoardStatus, parse_mac  # noqa: E402
 from backend.server import create_app  # noqa: E402
 from lerobot.motors.nexarm.nexarm import NexArmMotorsBus  # noqa: E402
 
@@ -406,3 +406,207 @@ def test_v1_lost_feedback_mid_jog(rig):
     assert mgr.get_snapshot()["estop"]
     assert sim.history[-1] == 0xE1
     assert sim.step("STEP 0")["mode"] == 0
+
+
+PAGE = "a" * 32
+OTHER_PAGE = "b" * 32
+WS = "/ws/telemetry?page_id="
+PULSE = "/api/follower/pulse"
+
+
+def current_frame(ws, mgr):
+    """Ignore queued telemetry from before an acknowledged session change."""
+    current = session(mgr)
+    for _ in range(40):
+        snap = ws.receive_json()
+        if (snap.get("firmware") or {}).get("session") == current:
+            return snap
+    pytest.fail("no telemetry for the current firmware session")
+
+
+def pulse_body(ws, mgr):
+    snap = current_frame(ws, mgr)
+    token = snap.get("pulse_token")
+    assert isinstance(token, str) and token
+    return {"session": snap["firmware"]["session"], "page_id": PAGE, "pulse_token": token}
+
+
+def page_power(api, identity):
+    return api.post(TORQUE, json={"enable": True, **identity})
+
+
+def prepare_page(rig, wireless=False):
+    api, mgr, sim = rig
+    connect(rig)
+    if wireless:
+        assert control(api, mgr, "listen", mac=MAC).status_code == 200
+        sim.step(LEADER)
+        sim.step("STEP 20")
+        service(mgr)
+    else:
+        assert control(api, mgr, "pc").status_code == 200
+
+
+@pytest.mark.parametrize("wireless", [False, True], ids=["pc", "following"])
+def test_v1_page_heartbeat_and_owner_timeout(rig, wireless):
+    api, mgr, sim = rig
+    prepare_page(rig, wireless)
+    with api.websocket_connect(WS + PAGE) as ws:
+        assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        if wireless:
+            assert control(api, mgr, "follow", **pulse_body(ws, mgr)).status_code == 200
+        with api.websocket_connect(WS + OTHER_PAGE) as other:
+            spectator = current_frame(other, mgr)
+            assert spectator["pulse_owner"] is False and not spectator.get("pulse_token")
+            for _ in range(5):
+                assert api.post(PULSE, json=pulse_body(ws, mgr)).json() == {"ok": True}
+                assert sim.step("STEP 150" if wireless else "STEP 450")["mode"] == (5 if wireless else 2)
+                service(mgr)
+                assert sim.history[-1] == 0xE5
+            assert sim.history.count(0xE5) == 5 and sim.history.count(98) == 1
+            assert (0xE4 in sim.history) == wireless
+            # Fresh telemetry and a late browser reply must not revive an expired lease.
+            late = pulse_body(ws, mgr)
+            with mgr._lock:
+                mgr._v1.pulse_at -= UI_TIMEOUT + 1
+            assert api.post(PULSE, json=late).json() == {"ok": False}
+            service(mgr)
+            assert mgr.get_snapshot()["estop"] and sim.history[-1] == 0xE1
+            assert sim.step("STEP 700")["mode"] == 0
+            assert not current_frame(ws, mgr).get("pulse_token")
+
+
+def test_v1_page_binding_and_replay_protection(rig):
+    api, mgr, sim = rig
+    prepare_page(rig)
+    assert page_power(api, {"session": session(mgr), "page_id": PAGE}).status_code == 409
+    with api.websocket_connect(WS + PAGE) as ws:
+        request = pulse_body(ws, mgr)
+        old_session = request["session"]
+        assert page_power(api, {**request, "page_id": OTHER_PAGE}).status_code == 409
+        assert 98 not in sim.history
+        assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        older, newer = pulse_body(ws, mgr), pulse_body(ws, mgr)
+        assert newer["session"] != old_session and older["pulse_token"] != newer["pulse_token"]
+        assert api.post(PULSE, json=newer).json() == {"ok": True}
+        timestamp = mgr._v1.pulse_at
+        with api.websocket_connect("/ws/telemetry") as legacy:
+            assert not current_frame(legacy, mgr).get("pulse_token")
+            assert api.post(PULSE, json={"session": session(mgr)}).json() == {"ok": False}
+            assert mgr._v1.pulse_at == timestamp
+        with api.websocket_connect(WS + OTHER_PAGE) as other:
+            current_frame(other, mgr)
+            for rejected in (
+                newer,  # duplicate
+                older,  # out of order
+                {**pulse_body(ws, mgr), "session": old_session},
+                {**pulse_body(ws, mgr), "page_id": OTHER_PAGE},
+            ):
+                assert api.post(PULSE, json=rejected).json() == {"ok": False}
+                assert mgr._v1.pulse_at == timestamp
+        pending = pulse_body(ws, mgr)
+    with api.websocket_connect(WS + PAGE) as reconnected:
+        current = pulse_body(reconnected, mgr)
+        assert current["session"] == pending["session"]
+        assert api.post(PULSE, json=pending).json() == {"ok": False}
+        assert api.post(PULSE, json=current).json() == {"ok": True}
+        service(mgr)
+        assert sim.history[-1] == 0xE5 and sim.history.count(98) == 1
+
+
+def test_v1_expired_frame_cannot_refresh_an_active_page(rig):
+    api, mgr, _ = rig
+    prepare_page(rig)
+    with api.websocket_connect(WS + PAGE) as ws:
+        assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        assert api.post(PULSE, json=pulse_body(ws, mgr)).json() == {"ok": True}
+        with mgr._lock:
+            # Newer than the previous ACK, yet stale by itself. The page is still well within its lease.
+            link, page = mgr._v1, mgr._pages[PAGE]
+            now = time.perf_counter()
+            previous = now - (FRAME_MAX_AGE + UI_TIMEOUT) / 2
+            link.last_page_ack = link.pulse_at = previous
+            token = page.issue(link.session)
+            page.frames[-1] = (token, now - FRAME_MAX_AGE - 0.1)
+            assert not link.expired()
+            assert not mgr.follower_pulse(link.session, PAGE, token)
+            assert link.pulse_at == link.last_page_ack == previous
+        assert api.post(PULSE, json=pulse_body(ws, mgr)).json() == {"ok": True}
+
+
+@pytest.mark.parametrize("wireless", [False, True], ids=["power", "follow"])
+@pytest.mark.parametrize("invalid", ["missing", "expired", "reconnected"])
+def test_v1_page_action_requires_recent_frame_on_this_socket(rig, wireless, invalid):
+    api, mgr, sim = rig
+    prepare_page(rig, wireless)
+    with api.websocket_connect(WS + PAGE) as ws:
+        if wireless:
+            assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        previous = pulse_body(ws, mgr)
+    with api.websocket_connect(WS + PAGE) as ws:
+        request = pulse_body(ws, mgr)
+        assert request["session"] == previous["session"]
+        if invalid == "reconnected":
+            request = previous
+        elif invalid == "missing":
+            del request["pulse_token"]
+        else:
+            with mgr._lock:
+                frames = mgr._pages[PAGE].frames
+                token = request["pulse_token"]
+                index = next(i for i, (key, _) in enumerate(frames) if key == token)
+                frames[index] = (token, time.perf_counter() - FRAME_MAX_AGE - 0.1)
+            # A different fresh frame must not make the expired request acceptable.
+            assert pulse_body(ws, mgr)["pulse_token"] != token
+        result = control(api, mgr, "follow", **request) if wireless else page_power(api, request)
+        assert result.status_code == 409
+        assert sim.history.count(98) == int(wireless) and 0xE4 not in sim.history
+        assert sim.step("STEP 0")["moves"] == 0
+
+
+def test_v1_only_power_owner_can_confirm_follow(rig):
+    api, mgr, sim = rig
+    prepare_page(rig, wireless=True)
+    with api.websocket_connect(WS + PAGE) as ws, api.websocket_connect(WS + OTHER_PAGE) as other:
+        assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        assert not current_frame(other, mgr).get("pulse_token")
+        assert control(api, mgr, "follow").status_code == 409
+        stolen = {**pulse_body(ws, mgr), "page_id": OTHER_PAGE}
+        assert control(api, mgr, "follow", **stolen).status_code == 409
+        assert 0xE4 not in sim.history
+        assert control(api, mgr, "follow", **pulse_body(ws, mgr)).status_code == 200
+        assert sim.history.count(0xE4) == 1 and sim.history.count(98) == 1
+
+
+def test_v1_bound_pc_jog_requires_both_owner_headers(rig):
+    api, mgr, sim = rig
+    prepare_page(rig)
+    with api.websocket_connect(WS + PAGE) as ws:
+        assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        owner = {"X-NexArm-Session": str(session(mgr))}
+        request = {"ticks": [978, 3144, 1160, 2013, 2120, 2597], "duration_s": 2.0}
+        for headers in (owner, {**owner, "X-NexArm-Page": OTHER_PAGE}, {"X-NexArm-Page": PAGE}):
+            assert api.post("/api/motion/jog", json=request, headers=headers).status_code == 409
+        assert 97 not in sim.history
+        headers = {**owner, "X-NexArm-Page": PAGE}
+        assert api.post("/api/motion/jog", json=request, headers=headers).status_code == 200
+        assert api.post(STOP).json()["firmware"]["mode"] == "locked"
+        mgr._motion_thread.join(timeout=2)
+        assert not mgr._motion_thread.is_alive()
+
+
+@pytest.mark.parametrize("valid_token", [True, False])
+def test_v1_expired_listening_page_cannot_start_following(rig, valid_token):
+    api, mgr, sim = rig
+    prepare_page(rig, wireless=True)
+    with api.websocket_connect(WS + PAGE) as ws:
+        assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        request = pulse_body(ws, mgr)
+        if not valid_token:
+            request["pulse_token"] = "0" * 24
+        with mgr._lock:
+            mgr._v1.pulse_at -= UI_TIMEOUT + 1
+        assert control(api, mgr, "follow", **request).status_code == 409
+        assert 0xE4 not in sim.history and sim.history[-1] == 0xE1
+        board = sim.step("STEP 0")
+        assert board["mode"] == 0 and board["moves"] == 0 and mgr.get_snapshot()["estop"]

@@ -32,7 +32,7 @@ from lerobot.motors.nexarm.nexarm import (
 )
 
 from .follower_v1 import (
-    HEARTBEAT, HEARTBEAT_INTERVAL, REASONS, STOP, UI_TIMEOUT, BoardStatus, FollowerLink, parse_mac,
+    HEARTBEAT, HEARTBEAT_INTERVAL, REASONS, STOP, BoardStatus, FollowerLink, PulseWindow, parse_mac,
 )
 
 STUDIO_ROOT = Path(__file__).resolve().parents[1]
@@ -446,6 +446,7 @@ class NexArmBusManager:
         self._lock = threading.RLock()
         self._serial_lock = threading.RLock()
         self._v1: FollowerLink | None = None
+        self._pages: dict[str, PulseWindow] = {}
         self._stops_pending = 0
         self._link_lock = threading.Lock()
         self._verified_bridge: str | None = None
@@ -489,9 +490,42 @@ class NexArmBusManager:
             except Exception:
                 pass
 
-    def get_snapshot(self) -> dict[str, Any]:
+    def open_page(self, page_id: str) -> PulseWindow:
         with self._lock:
-            return {**self._snapshot.to_dict(), "firmware": self._v1.public() if self._v1 else None}
+            page = PulseWindow(page_id)
+            self._pages[page_id] = page
+            return page
+
+    def close_page(self, page: PulseWindow) -> None:
+        with self._lock:
+            if self._pages.get(page.page_id) is page:
+                del self._pages[page.page_id]
+
+    def owns_control(self, page_id: str | None) -> bool:
+        with self._lock:
+            link = self._v1
+            return not link or not link.status.authorized or link.page_id == page_id
+
+    def _check_page_frame(self, link: FollowerLink, page_id: str | None, token: str | None) -> None:
+        """Check command provenance under _lock, without acknowledging a heartbeat."""
+        if not self.owns_control(page_id):
+            raise RuntimeError("请在本次申请上电的页面操作")
+        if page_id is None and token is None:
+            return  # Original API clients without a browser session.
+        page = self._pages.get(page_id) if page_id else None
+        if not page or not token or page.sent_at(link.session, token) is None:
+            raise RuntimeError("页面遥测已变化或过期，请等待新帧后重新确认")
+
+    def get_snapshot(self, page: PulseWindow | None = None) -> dict[str, Any]:
+        with self._lock:
+            link = self._v1
+            snap = {**self._snapshot.to_dict(), "firmware": link.public() if link else None}
+            if page and link and not self._snapshot.estop:
+                owner = self._pages.get(page.page_id) is page and self.owns_control(page.page_id)
+                snap["pulse_owner"] = owner
+                if owner and not link.expired():
+                    snap["pulse_token"] = page.issue(link.session)
+            return snap
 
     def get_calibration(self) -> dict[str, Any]:
         with self._lock:
@@ -772,9 +806,15 @@ class NexArmBusManager:
     def _unknown_v1() -> BoardStatus:
         return BoardStatus("unknown", 7, False, False, False, 2, b"")
 
-    def _publish_v1(self, status: BoardStatus, mac: str = "") -> None:
+    def _publish_v1(self, status: BoardStatus, mac: str = "", *, page_id: str | None = None) -> None:
         """Commit an acknowledged transition under _lock. Invalidate old UI operations."""
-        self._v1 = FollowerLink(status, mac=mac)
+        prior = self._v1
+        self._v1 = FollowerLink(status, mac=mac, page_id=page_id)
+        # Listening -> following rotates the session, not the page or its deadline.
+        if status.authorized and prior and prior.status.authorized:
+            self._v1.page_id = prior.page_id
+            self._v1.pulse_at = prior.pulse_at
+            self._v1.last_page_ack = prior.last_page_ack
         snap = self._snapshot
         snap.sync_mode = {"pc": "pc", "following": "espnow"}.get(status.mode, "unknown")
         snap.estop = status.mode in ("locked", "unknown")
@@ -793,15 +833,27 @@ class NexArmBusManager:
             snap.motion_label = ""
             snap.motion_progress = 0.0
 
-    def follower_pulse(self, session: int) -> bool:
+    def follower_pulse(self, session: int, page_id: str | None = None, token: str | None = None) -> bool:
         with self._lock:
             link = self._v1
-            if link is None or link.session != session or self._snapshot.estop:
+            if (not link or link.session != session or self._snapshot.estop
+                    or self._estop_requested.is_set() or self._shutdown_event.is_set() or link.expired()):
                 return False
-            now = time.monotonic()
-            if link.status.authorized and now - link.pulse_at >= UI_TIMEOUT:
+            if not self.owns_control(page_id):
                 return False
-            link.pulse_at = now
+            if page_id is not None:
+                page = self._pages.get(page_id)
+                sent = page.sent_at(session, token) if page and token else None
+                # Queueing, a duplicate ACK or an old socket must never extend a lease.
+                if sent is None or sent <= link.pulse_at:
+                    return False
+                link.pulse_at = sent
+            elif token is None:
+                # Compatibility for API clients that also enabled torque without a page.
+                link.pulse_at = time.perf_counter()
+            else:
+                return False
+            link.last_page_ack = link.pulse_at
             return True
 
     def _service_v1(self) -> None:
@@ -818,7 +870,7 @@ class NexArmBusManager:
             try:
                 current = link.status
                 active = current.authorized and current.mode in ("pc", "following")
-                if current.authorized and time.monotonic() - link.pulse_at >= UI_TIMEOUT:
+                if link.expired():
                     raise RuntimeError("工控台页面心跳丢失")
                 device = self._follower_bus
                 status = BoardStatus.read(device, HEARTBEAT) if active else BoardStatus.read(device)
@@ -845,7 +897,10 @@ class NexArmBusManager:
             self._snapshot.error = f"v1 交互失败 · {exc}"
         self._emit_log(self._snapshot.error, "err")
 
-    def follower_control(self, action: str, session: int, *, confirmed: bool, mac: str = "") -> dict[str, Any]:
+    def follower_control(
+        self, action: str, session: int, *, confirmed: bool, mac: str = "",
+        page_id: str | None = None, pulse_token: str | None = None,
+    ) -> dict[str, Any]:
         if not confirmed or action not in ("unlock", "idle", "pc", "listen", "follow"):
             raise RuntimeError("请明确确认本次从臂操作")
         peer = parse_mac(mac) if action == "listen" else b""
@@ -878,10 +933,15 @@ class NexArmBusManager:
                         or self._shutdown_event.is_set() or generation != self._motion_gen
                         or (action != "unlock" and self._estop_requested.is_set())):
                     raise RuntimeError("交接已被急停或断连取消")
+                if link.expired():
+                    raise RuntimeError("工控台页面心跳丢失")
 
             with self._serial_lock:
-                guard()
+                if action == "follow" and not link.expired():
+                    with self._lock:
+                        self._check_page_frame(link, page_id, pulse_token)
                 try:
+                    guard()
                     result = link.change(device, action, peer, guard)
                     with self._lock:
                         guard()
@@ -1103,7 +1163,9 @@ class NexArmBusManager:
             self._snapshot.torque_requested = enable
             self._snapshot.torque_verified = False
 
-    def _v1_torque(self, enable: bool, session: int | None) -> dict[str, Any]:
+    def _v1_torque(
+        self, enable: bool, session: int | None, page_id: str | None, pulse_token: str | None
+    ) -> dict[str, Any]:
         with self._serial_lock:
             with self._lock:
                 self._ensure_readable()
@@ -1115,6 +1177,8 @@ class NexArmBusManager:
                     raise RuntimeError("上力矩需要 PC 或监听模式和未授权状态")
                 if enable and link.status.mode == "listening" and not link.status.fresh:
                     raise RuntimeError("等待指定主臂的连续有效样本")
+                if enable:
+                    self._check_page_frame(link, page_id, pulse_token)
             try:
                 if enable:
                     # E0 confirms ESP32 state only. Require live AT32 feedback,
@@ -1129,6 +1193,7 @@ class NexArmBusManager:
                     if generation != self._motion_gen or (enable and self._estop_requested.is_set()):
                         raise RuntimeError("力矩操作已取消")
                     if enable:
+                        self._check_page_frame(link, page_id, pulse_token)
                         self._refresh_kinematics_unlocked(measured)
                         self._snapshot.ts = time.time()
                         self._snapshot.telemetry_stale = False
@@ -1140,7 +1205,7 @@ class NexArmBusManager:
                     if generation != self._motion_gen or link is not self._v1:
                         raise RuntimeError("力矩操作期间控制权发生变化")
                     self._motion_gen += 1
-                    self._publish_v1(result, link.mac if enable else "")
+                    self._publish_v1(result, link.mac if enable else "", page_id=page_id if enable else None)
                     self._snapshot.torque_requested = enable
             except Exception as exc:
                 if generation == self._motion_gen and link is self._v1:
@@ -1149,9 +1214,12 @@ class NexArmBusManager:
         self._emit_log(f"v1 已请求{'上电' if enable else '掉电'}，舵机实际力矩未经核实。", "info")
         return self.get_snapshot()
 
-    def set_torque(self, enable: bool, *, session: int | None = None) -> dict[str, Any]:
+    def set_torque(
+        self, enable: bool, *, session: int | None = None,
+        page_id: str | None = None, pulse_token: str | None = None,
+    ) -> dict[str, Any]:
         if self._v1 is not None or session is not None:
-            return self._v1_torque(enable, session)
+            return self._v1_torque(enable, session, page_id, pulse_token)
         with self._lock:
             self._ensure_ready_for_motion(allow_estop=not enable)
             generation, device = self._motion_gen, self._follower_bus
@@ -1203,8 +1271,7 @@ class NexArmBusManager:
         with self._serial_lock, self._lock:
             if bus is not self._follower_bus or not self._can_write_motion(gen, cancel_ev):
                 return False
-            if self._v1 is not None and (not self._v1.status.authorized
-                                         or time.monotonic() - self._v1.pulse_at >= UI_TIMEOUT):
+            if self._v1 is not None and (not self._v1.status.authorized or self._v1.expired()):
                 return False
             bus.write_positions(wp)
             return True
@@ -1227,8 +1294,7 @@ class NexArmBusManager:
     ) -> None:
         with self._lock:
             self._ensure_ready_for_motion()
-            if self._v1 is not None and (not self._v1.status.authorized
-                                         or time.monotonic() - self._v1.pulse_at >= UI_TIMEOUT):
+            if self._v1 is not None and (not self._v1.status.authorized or self._v1.expired()):
                 raise RuntimeError("v1 需要页面在线且已手动请求上力矩")
             self._stop_motion_event.clear()
             self._motion_gen += 1

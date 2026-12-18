@@ -85,6 +85,7 @@ export interface FollowerFirmware {
   channel: number
   mac: string
   heartbeat_age_ms: number | null
+  page_heartbeat_age_ms?: number | null
   session: number
 }
 
@@ -100,6 +101,8 @@ export const firmwareModes: Record<FollowerFirmware['mode'], string> = {
 
 export interface TelemetrySnapshot {
   firmware?: FollowerFirmware | null
+  pulse_owner?: boolean
+  pulse_token?: string
   midpoint?: MidpointSession | null
   torque_requested?: boolean | null
   ts: number
