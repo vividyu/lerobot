@@ -3,7 +3,7 @@
 from contextlib import ExitStack
 from typing import Any
 
-from .follower_v1 import BoardStatus
+from .follower_v1 import BoardStatus, device_error
 
 
 def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
@@ -37,14 +37,14 @@ def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
                                detail="已收到主臂位置日志")
                 elif role == "follower":
                     row.update(role="unsupported", firmware="factory", positions=pos,
-                               detail="检测到原厂从臂，比赛版仅支持 V1，未接管")
+                               detail="此设备与工控台不兼容，请核对从臂和端口")
                 elif role == "silent" and query_status and ch340:
                     silent.append((row, bus))
                     row["detail"] = "静默设备，候选不唯一或其他端口未确认，未查询状态"
                 elif query_status:
                     row["detail"] = "设备身份不明或数据异常，未查询状态"
             except Exception as exc:
-                row.update(role="error", detail=f"无法监听串口，请检查占用或连接 · {exc}")
+                row.update(role="error", detail=f"无法打开或读取串口 · {device_error(exc)}")
 
         # Only an explicit smart scan may issue E0, and only for a single
         # silent CH340 alone or alongside one positively identified leader.
@@ -53,10 +53,10 @@ def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
             row, bus = silent[0]
             try:
                 if bus.has_pending_input:
-                    row["detail"] = "监听结束后又收到数据，未查询状态，请重新探测"
+                    row["detail"] = "收到新的串口数据，暂时无法确认设备，请重新探测"
                 else:
                     BoardStatus.read(bus)
-                    row.update(role="follower", firmware="v1", detail="V1 从臂 · E0 状态已验证")
+                    row.update(role="follower", firmware="v1", detail="从臂身份已确认")
             except (RuntimeError, OSError) as exc:
-                row["detail"] = f"未取得有效 V1 状态，请检查连接或原厂桥接状态 · {exc}"
+                row["detail"] = f"无法确认从臂 · {device_error(exc)}"
     return rows

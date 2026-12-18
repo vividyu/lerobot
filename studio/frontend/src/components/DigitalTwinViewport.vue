@@ -169,19 +169,19 @@ const stateBadge = computed(() => {
   const s = props.telemetry.state
   switch (s) {
     case 'IDLE_MONITOR':
-      return '实机回读'
+      return props.telemetry.firmware?.mode === 'following' ? '正在跟随主臂' : '实时位置'
     case 'JOG_CONTROL':
-      return '点动控制中'
+      return '实机调整中'
     case 'TELEOP_RECORD':
       return '轨迹录制中'
     case 'TRAJ_PLAYBACK':
       return '轨迹执行中'
     case 'EXTERNAL_TASK':
-      return '外部任务占用串口'
+      return '任务运行中'
     case 'ESTOP':
-      return '已触发急停 E-STOP'
+      return props.telemetry.firmware?.mode === 'locked' ? '已锁定' : '急停未确认'
     default:
-      return '未连接硬件'
+      return '从臂未连接'
   }
 })
 
@@ -928,25 +928,25 @@ onBeforeUnmount(() => {
     <div ref="containerRef" class="scene-mount" />
     <div v-if="!fresh && !loading && !loadError" class="pose-frozen-overlay" aria-live="polite">
       <div class="pose-frozen-card">
-        <span class="pose-frozen-title">实机姿态界面已禁用 · {{ hasLastRealPose ? '已冻结断开前姿态' : '未连接从臂' }}</span>
+        <span class="pose-frozen-title">{{ hasLastRealPose ? '显示上次读取的位置' : '当前为示例姿态' }}</span>
         <span class="pose-frozen-sub">{{ poseDisabledReason }}</span>
       </div>
     </div>
     <div class="view-info">
       <div class="source-line">
         <i class="led" :class="{ on: fresh }" />{{ stateBadge }}
-        <span v-if="live" class="warn">实机联动 · {{ telemetry.follower_port }}</span>
-        <span v-if="liveCommandedGhostActive" class="warn">指令目标</span>
-        <span v-if="ghostActive || previewTrajectory" class="blue">虚影预演</span>
+        <span v-if="live" class="warn">实机控制 · {{ telemetry.follower_port }}</span>
+        <span v-if="liveCommandedGhostActive" class="warn">目标姿态</span>
+        <span v-if="ghostActive || previewTrajectory" class="blue">3D 预演</span>
       </div>
-      <span v-if="telemetry.motion_label && fresh"
+      <span v-if="telemetry.motion_label && fresh && !telemetry.estop"
         >{{ telemetry.motion_label }} {{ Math.round(telemetry.motion_progress * 100) }}%</span
       >
-      <span v-if="telemetry.error && fresh" class="err" :title="telemetry.error">{{ telemetry.error }}</span>
-      <span v-if="telemetry.firmware?.mode === 'unknown'" class="err">急停未确认 · 请现场检查</span>
-      <span v-else-if="telemetry.estop" class="err">已锁存 · 确认机械臂静止后再复位</span>
-      <span v-if="telemetry.follower_connected && !fresh" class="warn">遥测过期，当前姿态非实时</span>
-      <span v-if="fresh && anyLimitWarning" class="warn">关节接近或达到软限位</span>
+      <span v-if="telemetry.error && fresh && telemetry.firmware?.mode !== 'listening'" class="err" :title="telemetry.error">{{ telemetry.error }}</span>
+      <span v-if="telemetry.firmware?.mode === 'unknown'" class="err">急停未确认，请重发急停并现场检查</span>
+      <span v-else-if="telemetry.estop" class="err">请确认机械臂静止，再{{ telemetry.follower_connected ? '解除锁定' : '点「允许重新连接」' }}</span>
+      <span v-if="telemetry.follower_connected && !fresh" class="warn">未收到最新位置，请检查连接</span>
+      <span v-if="fresh && anyLimitWarning" class="warn">关节接近或已达到限位</span>
       <span v-if="telemetry.last_motion_report && !telemetry.last_motion_report.ok" class="err"
         >{{ telemetry.last_motion_report.label }}未到位 · {{ telemetry.last_motion_report.reason }}</span
       >

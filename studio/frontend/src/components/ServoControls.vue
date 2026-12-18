@@ -31,19 +31,19 @@ const emit = defineEmits<{
   <div class="tool-forms">
     <section>
       <h3 class="flex items-center justify-between">
-        舵机控制
+        从臂操作
         <span class="text-xs" :class="fresh ? 'text-emerald-400' : 'text-slate-400'">
-          ● {{ fresh ? '从臂在线' : canRead ? '遥测过期' : '从臂离线' }}
+          ● {{ fresh ? '从臂在线' : telemetry.follower_connected ? '位置未更新' : '从臂离线' }}
         </span>
       </h3>
       <div class="grid grid-cols-2 gap-1.5">
-        <button class="btn-industrial" :disabled="!canPower" @click="emit('torque', true)">
+        <button class="btn-industrial" data-testid="torque-on" :disabled="!canPower" @click="emit('torque', true)">
           <Power class="w-3.5 h-3.5 text-emerald-400" /> 全部上电
         </button>
-        <button class="btn-industrial" :disabled="!canRelease" @click="emit('torque', false)">
+        <button class="btn-industrial" data-testid="torque-off" :disabled="!canRelease" @click="emit('torque', false)">
           <PowerOff class="w-3.5 h-3.5 text-amber-400" /> 全部掉电
         </button>
-        <button class="btn-industrial" :disabled="!canRead" @click="emit('read')">
+        <button class="btn-industrial" data-testid="read-position" :disabled="!canRead" @click="emit('read')">
           <RefreshCw class="w-3.5 h-3.5 text-cyan-400" /> 读取位置
         </button>
         <button
@@ -56,8 +56,10 @@ const emit = defineEmits<{
         </button>
       </div>
       <div class="text-xs text-slate-400" role="status">
-        力矩 · {{ telemetry.torque_requested == null ? '尚无请求' : telemetry.torque_requested ? '已请求上电' : '已请求掉电' }}
-        {{ telemetry.torque_requested != null && !telemetry.torque_verified ? ' · 硬件未确认' : '' }}
+        {{ telemetry.torque_requested == null
+          ? telemetry.follower_connected ? '舵机实际出力未知' : '连接从臂后可操作'
+          : telemetry.torque_requested ? '已请求全部上电' : '已请求全部掉电' }}
+        {{ telemetry.torque_requested != null && !telemetry.torque_verified ? ' · 舵机未确认' : '' }}
       </div>
       <div
         v-if="returnPlan || returnDanger || returnMessage"
@@ -84,7 +86,7 @@ const emit = defineEmits<{
             仅预演 · {{ returnPlan.reasons.join(' · ') }}
           </div>
           <div v-else-if="returnPlan.state === 'ready'" class="text-emerald-300">
-            {{ returnExecutable ? '预演完成，点击下方按钮执行返程' : '正在 3D 预演轨迹，请查看路径…' }}
+            {{ returnExecutable ? '预演完成，请确认路径安全后执行返程' : '正在预演，请查看返回路径…' }}
           </div>
           <button
             v-if="returnWorking"

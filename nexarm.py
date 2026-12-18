@@ -55,6 +55,7 @@ MIN_CU128_DRIVER = 570.0
 STUDIO_PACKAGES = {
     "fastapi": "fastapi>=0.110,<1",
     "pydantic": "pydantic>=2,<3",
+    "psutil": "psutil>=6",
     "requests": "requests>=2.28,<3",
     "uvicorn": "uvicorn>=0.27",
     "websockets": "websockets>=12",
@@ -2242,53 +2243,51 @@ def select_studio_port(requested: int | None) -> int:
 
 
 def launch_studio(env_probe: EnvProbeResult, *, port: int | None = None, open_browser: bool = True) -> int:
-    """启动 NexArm Industrial Studio (FastAPI + Vue 3 / Three.js 3D 数字孪生工控台)。"""
-    import urllib.request
+    """串行交接本项目的 Studio 硬件网关，直至新进程确认就绪。"""
     import webbrowser
 
-    server_script = FINSH_ROOT / "studio" / "backend" / "server.py"
+    from studio.backend.instance import contact_gateway, gateway_lock
+
+    studio = FINSH_ROOT / "studio"
+    server_script = studio / "backend" / "server.py"
     if not server_script.is_file():
         raise FileNotFoundError(f"未找到 Studio 后端入口: {server_script}")
-
-    try:
-        port = select_studio_port(port)
-    except (ValueError, OSError) as exc:
-        if port is None:
-            print(red(f"Studio 无法在 127.0.0.1 分配监听端口（{exc}）。"))
-        else:
-            print(red(f"Studio 无法使用端口 {port}（{exc}）。请省略 --port 自动选择，或指定其他端口。"))
+    if port is not None and not 0 <= port <= 65535:
+        print(red("端口号应在 0 到 65535 之间"))
         return 1
 
-    url = f"http://127.0.0.1:{port}"
-    health_url = f"{url}/api/health"
-    shutdown_url = f"{url}/api/shutdown"
-    cmd = [str(env_probe.python_exe), str(server_script), "--host", "127.0.0.1", "--port", str(port)]
-    if open_browser:
-        cmd.append("--exit-on-window-close")
-    print(cyan(f"正在启动 NexArm Industrial Studio 硬件网关 -> {url}"))
-    popen_kwargs: dict[str, Any] = {"cwd": str(FINSH_ROOT)}
-    if os.name == "nt":
-        # 独立进程组，避免 Ctrl+C 直接打断 Uvicorn 产生 CancelledError 堆栈，由启动器统一优雅关停
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    proc = subprocess.Popen(cmd, env=build_conda_subproc_env(env_probe), **popen_kwargs)
+    env = build_conda_subproc_env(env_probe)
+    proc = None
+    try:
+        with gateway_lock(studio / "logs", "startup"):
+            check = subprocess.run(
+                [str(env_probe.python_exe), str(server_script.with_name("instance.py")), str(port or 0)],
+                cwd=FINSH_ROOT, env=env,
+            )
+            if check.returncode:
+                return 1
+            port = select_studio_port(port)
+            url = f"http://127.0.0.1:{port}"
+            cmd = [str(env_probe.python_exe), str(server_script), "--host", "127.0.0.1", "--port", str(port)]
+            if open_browser:
+                cmd.append("--exit-on-window-close")
+            print(cyan(f"正在启动 NexArm Industrial Studio 硬件网关 -> {url}"))
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            proc = subprocess.Popen(cmd, cwd=FINSH_ROOT, env=env, creationflags=flags)
 
-    ready = False
-    deadline = time.monotonic() + 18.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            print(red(f"Studio 后端进程提前退出 (code={proc.returncode})。"))
-            return proc.returncode or 1
-        try:
-            with urllib.request.urlopen(health_url, timeout=0.6) as resp:
-                if resp.status == 200:
-                    ready = True
+            deadline = time.monotonic() + 18.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    print(red(f"Studio 后端进程提前退出 (code={proc.returncode})。"))
+                    return proc.returncode or 1
+                if contact_gateway(port, proc.pid):
                     break
-        except Exception:
-            time.sleep(0.25)
+                time.sleep(0.25)
+            else:
+                print(red(f"无法确认端口 {port} 上的新网关 PID {proc.pid}，已取消启动。"))
+                _stop_studio_child(proc, port)
+                return 1
 
-    if not ready:
-        print(yellow(f"[警告] 等待 {health_url} 响应超时，请检查端口 {port} 是否被占用或后端依赖是否完整。"))
-    else:
         print(green(f"✓ NexArm Industrial Studio 已就绪: {url}"))
         if open_browser:
             app_exe = _find_chromium_app_exe()
@@ -2304,36 +2303,42 @@ def launch_studio(env_probe: EnvProbeResult, *, port: int | None = None, open_br
             except Exception as exc:
                 print(yellow(f"[提示] 自动打开浏览器窗口失败 ({exc})，请手动访问: {url}"))
 
-    if open_browser:
-        print(dim("关闭 Studio 窗口（或按 Ctrl+C）将自动安全关闭硬件网关并释放串口。"))
-    else:
-        print(dim("按 Ctrl+C 可安全关闭 NexArm Industrial Studio 硬件网关并释放串口。"))
-    try:
+            print(dim("关闭 Studio 窗口（或按 Ctrl+C）将自动安全关闭硬件网关并释放串口。"))
+        else:
+            print(dim("按 Ctrl+C 可安全关闭 NexArm Industrial Studio 硬件网关并释放串口。"))
         while True:
             try:
                 rc = proc.wait(timeout=0.25)
-                print(green("已安全退出 NexArm Industrial Studio 并释放串口。"))
+                print(green("NexArm Industrial Studio 网关已退出。"))
                 return rc
             except subprocess.TimeoutExpired:
                 continue
     except KeyboardInterrupt:
+        if proc is None:
+            return 130
         print(yellow("\n正在安全关闭 NexArm Industrial Studio..."))
+        return _stop_studio_child(proc, port)
+    except (OSError, RuntimeError) as exc:
+        print(red(f"Studio 启动失败（{exc}）"))
+        return 1
+
+
+def _stop_studio_child(proc: subprocess.Popen, port: int) -> int:
+    """Ctrl+C 只能关停本次子进程，不能影响在相同端口接班的新网关。"""
+    from studio.backend.instance import contact_gateway
+
+    # Ctrl+C may arrive before Uvicorn has begun listening.
+    deadline = time.monotonic() + 12
+    accepted = False
+    while time.monotonic() < deadline:
+        if proc.poll() is None and not accepted:
+            accepted = contact_gateway(port, proc.pid, shutdown=True)
         try:
-            req = urllib.request.Request(shutdown_url, method="POST")
-            with urllib.request.urlopen(req, timeout=1.5):
-                pass
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=3.5)
+            return proc.wait(timeout=0.25)
         except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        print(green("已安全退出 NexArm Industrial Studio。"))
-        return 0
+            continue
+    print(red(f"网关 PID {proc.pid} 仍未退出，请检查该进程，未强制结束。"))
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
