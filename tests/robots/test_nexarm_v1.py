@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
@@ -27,6 +28,9 @@ SIM = Path(os.getenv("NEXARM_SIMULATOR", ROOT.parents[1] / "firmware/nexarm-foll
 MAC = "02:03:04:05:06:07"
 LEADER = "LEADER 020304050607 978 952 1080 2013 2120 1989"
 CONNECT = {"firmware_v1": True, "follower_port": "SIM", "leader_port": "LEADER"}
+FACTORY_TELEMETRY = build_frame(
+    SYSTEM_ID, 11, bytes(12) + struct.pack("<6h", 978, 3144, 1060, 2013, 2120, 2597)
+)
 CONTROL = "/api/follower/control"
 TORQUE = "/api/motion/torque"
 STOP = "/api/motion/estop"
@@ -62,6 +66,7 @@ class Simulator:
         self.process = subprocess.Popen([str(SIM)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.lock = threading.RLock()
         self.rx = bytearray()
+        self.opened = []
         self.history = []
         self.drop = None
         self.paused = threading.Event()
@@ -108,13 +113,18 @@ class Simulator:
 
 
 @pytest.fixture
-def rig(tmp_path):
+def rig(tmp_path, monkeypatch):
     if not SIM.is_file():
         pytest.skip("Run firmware/nexarm-follower/build_sim.py or set NEXARM_SIMULATOR")
     sim = Simulator()
+    monkeypatch.setattr(
+        "backend.bus_manager.qt.resolve_ports_from_yaml",
+        lambda: {"follower_port": "SIM", "leader_port": "LEADER", "baudrate": 1_000_000},
+    )
 
     class MemoryBus(NexArmMotorsBus):
         def connect(self):
+            sim.opened.append(self.port)
             assert self.port == "SIM"
             self._serial = sim
 
@@ -144,12 +154,14 @@ def session(mgr):
     "devices,query,roles,commands",
     [
         (["v1", "leader"], True, ["follower", "leader"], [0xE0]),
-        (["leader", "factory"], True, ["leader", "follower"], []),
+        (["leader", "factory"], True, ["leader", "unsupported"], []),
+        (["factory"], True, ["unsupported"], []),
+        (["factory"], False, ["unsupported"], []),
         (["v1"], True, ["follower"], [0xE0]),
         (["v1"], False, ["ambiguous"], []),
         (["no_reply"], True, ["ambiguous"], [0xE0]),
         (["v1", "silent"], True, ["ambiguous", "ambiguous"], []),
-        (["v1", "factory"], True, ["ambiguous", "follower"], []),
+        (["v1", "factory"], True, ["ambiguous", "unsupported"], []),
         (["busy", "v1"], True, ["error", "ambiguous"], []),
         (["noise"], True, ["ambiguous"], []),
         (["late", "leader"], True, ["ambiguous", "leader"], []),
@@ -179,7 +191,7 @@ def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, c
                 return
             raw = bytearray({
                 "leader": b"[POS] 978 952 1080 2013 2120 1989\r\n",
-                "factory": build_frame(SYSTEM_ID, 11, bytes(24)),
+                "factory": FACTORY_TELEMETRY,
                 "noise": b"\xff\xff\xff\x1a\x0b",
             }.get(self.name, b""))
             self._serial = SimpleNamespace(read=lambda n: bytes([raw.pop(0)]) if raw else b"",
@@ -202,7 +214,8 @@ def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, c
     assert sorted(closed) == sorted(set(devices) - {"other"})
     assert "challenge" not in json.dumps(rows)
     for row, name in zip(rows, devices):
-        assert row["firmware"] == (name if row["role"] == "follower" else None)
+        expected = {"follower": "v1", "unsupported": "factory"}.get(row["role"])
+        assert row["firmware"] == expected
         if name == "v1":
             assert not sim.is_open
 
@@ -251,6 +264,73 @@ def follow(rig):
     assert sim.step("STEP 0")["moves"] == 0
 
 
+def test_v1_wireless_following_cannot_be_blocked_by_external_jobs(rig, monkeypatch):
+    api, _, sim = rig
+    follow(rig)
+    monkeypatch.setattr("backend.server.subprocess.Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    for kind in ("train", "jade_sorting"):
+        assert api.post("/api/jobs/start", json={"kind": kind, "params": {"vision_only": True}}).status_code == 409
+    assert api.post(STOP).json()["firmware"]["mode"] == "locked"
+    assert sim.history[-1] == 0xE1
+
+
+def test_v1_default_connection_is_read_only_and_locked(rig):
+    api, _, sim = rig
+    response = api.post("/api/connect", json={})
+    assert response.status_code == 200, response.text
+    snap = response.json()
+    assert snap["firmware"]["version"] == 1 and snap["firmware"]["mode"] == "locked"
+    assert snap["estop"] and snap["follower_connected"] and not snap["leader_connected"]
+    assert sim.opened == ["SIM"] and sim.history == [0xE0, 96]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"firmware_v1": False},
+        {"firmware_v1": False, "confirmed_pc": True},
+        {"confirmed_pc": True},
+        {"firmware_v1": True, "confirmed_pc": True},
+        {"firmware_v1": 1},
+        {"firmware_v1": "true"},
+        {"firmware_v1": None},
+    ],
+)
+def test_v1_rejects_legacy_or_non_boolean_selection_before_open(rig, options):
+    api, mgr, sim = rig
+    response = api.post("/api/connect", json={"follower_port": "SIM", **options})
+    assert 400 <= response.status_code < 500, response.text
+    assert not sim.opened and not sim.history
+    assert not mgr.get_snapshot()["follower_connected"]
+
+
+def test_v1_disabled_factory_routes_never_open_a_port(rig):
+    api, _, sim = rig
+    for path, body in (
+        ("/api/sync-mode", {"mode": "off", "confirmed": True}),
+        ("/api/sync-mode", {"mode": "espnow", "confirmed": True}),
+        ("/api/calibration/midpoint", {"action": "begin"}),
+    ):
+        assert 400 <= api.post(path, json=body).status_code < 500
+    assert not sim.opened and not sim.history
+
+
+def test_v1_factory_telemetry_cannot_answer_status_handshake(rig, monkeypatch):
+    api, mgr, sim = rig
+
+    def factory_reply(data):
+        sim.history.append(data[4])
+        sim.rx.extend(FACTORY_TELEMETRY)
+        return len(data)
+
+    monkeypatch.setattr(sim, "write", factory_reply)
+    result = api.post("/api/connect", json={"follower_port": "SIM"})
+    assert result.status_code == 409, result.text
+    assert sim.opened == ["SIM"] and sim.history == [0xE0]
+    snap = mgr.get_snapshot()
+    assert snap["firmware"] is None and not snap["follower_connected"]
+
+
 def test_v1_no_fallback_or_automatic_unlock(rig):
     api, mgr, sim = rig
     sim.drop = 0xE0
@@ -266,8 +346,10 @@ def test_v1_confirmation_sessions_and_pc(rig):
     assert control(api, mgr, "pc").json()["sync_mode"] == "pc"
     assert api.post(TORQUE, json={"enable": True, "session": old}).status_code == 409
     assert api.post("/api/follower/pulse", json={"session": old}).json() == {"ok": False}
-    assert api.post("/api/sync-mode", json={"mode": "espnow", "confirmed": True}).status_code == 409
-    assert api.post("/api/calibration/midpoint", json={}).status_code == 409
+    prior = sim.history.copy()
+    assert 400 <= api.post("/api/sync-mode", json={"mode": "espnow", "confirmed": True}).status_code < 500
+    assert 400 <= api.post("/api/calibration/midpoint", json={"action": "begin"}).status_code < 500
+    assert sim.history == prior and sim.opened == ["SIM"]
     assert (
         api.post("/api/motion/test-arm", json={"target": "leader", "profile": "two-axis"}).status_code == 409
     )
@@ -652,6 +734,10 @@ def test_v1_bound_pc_jog_requires_both_owner_headers(rig):
     prepare_page(rig)
     with api.websocket_connect(WS + PAGE) as ws:
         assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        for page in (None, OTHER_PAGE):
+            req = {"enable": False, "session": session(mgr), "page_id": page}
+            assert api.post(TORQUE, json=req).status_code == 409
+        assert sim.history.count(98) == 1
         owner = {"X-NexArm-Session": str(session(mgr))}
         request = {"ticks": [978, 3144, 1160, 2013, 2120, 2597], "duration_s": 2.0}
         for headers in (owner, {**owner, "X-NexArm-Page": OTHER_PAGE}, {"X-NexArm-Page": PAGE}):

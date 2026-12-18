@@ -25,6 +25,22 @@ def test_missing_yaml_does_not_guess_ports(tmp_path):
         quick_test.NexArmMotorsBus(port=ports["follower_port"]).connect()
 
 
+def _simulate_command(argv):
+    """Exercise existing trajectory algorithms with the test's injected bus, outside the retired CLI."""
+    args = quick_test.build_parser().parse_args(argv)
+    return getattr(quick_test, "cmd_" + args.subcommand.replace("-", "_"))(args)
+
+
+@pytest.mark.parametrize("args", [
+    ["test-follower", "-y"], ["test-leader", "-y"], ["read-joints"],
+    ["gripper", "--action", "open"], ["move-pose", "--pose", "lightbox", "-y"],
+])
+def test_competition_cli_cannot_take_a_serial_port(args):
+    with patch.object(quick_test, "NexArmMotorsBus") as bus:
+        assert quick_test.main(args) == 2
+        bus.assert_not_called()
+
+
 class _FakeBus:
     """In-memory mock of NexArmMotorsBus recording all commands."""
 
@@ -104,7 +120,7 @@ class TestQuickMotionCommands:
             patch.object(quick_test, "NexArmMotorsBus", return_value=fake_bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
+            rc = _simulate_command(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
 
         assert rc == 0
         assert fake_bus.torque_calls == [True, False]
@@ -124,7 +140,7 @@ class TestQuickMotionCommands:
             patch.object(quick_test.time, "sleep"),
         ):
             with pytest.raises(RuntimeError, match="Simulated serial write fault"):
-                quick_test.main(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
+                _simulate_command(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
 
         # Safety invariant: once motion has started (arm may be lifted), do NOT suddenly drop torque on fault
         assert fake_bus.torque_calls == [True]
@@ -137,7 +153,7 @@ class TestQuickMotionCommands:
             patch.object(quick_test, "NexArmMotorsBus", return_value=preflight_bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
+            rc = _simulate_command(["--config", str(tmp_path / "sorting.json"), "test-leader", "--port", "COM6", "-y"])
         assert rc == 1
         assert preflight_bus.writes == []
         assert preflight_bus.torque_calls == [True, False]
@@ -150,7 +166,7 @@ class TestQuickMotionCommands:
             patch.object(quick_test, "NexArmMotorsBus", return_value=fake_bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["--config", str(tmp_path / "sorting.json"), "test-follower", "--port", "COM4", "-y"])
+            rc = _simulate_command(["--config", str(tmp_path / "sorting.json"), "test-follower", "--port", "COM4", "-y"])
 
         assert rc == 0
         # Critical safety invariant: Follower torque MUST stay ON (never False)
@@ -165,7 +181,7 @@ class TestQuickMotionCommands:
     def test_move_pose_lightbox_uncalibrated_returns_2_without_opening_serial(self, tmp_path):
         cfg_path = tmp_path / "sorting.json"
         with patch.object(quick_test, "NexArmMotorsBus") as mock_bus_cls:
-            rc = quick_test.main(["--config", str(cfg_path), "move-pose", "--pose", "lightbox", "-y"])
+            rc = _simulate_command(["--config", str(cfg_path), "move-pose", "--pose", "lightbox", "-y"])
         assert rc == 2
         mock_bus_cls.assert_not_called()
 
@@ -183,7 +199,7 @@ class TestQuickMotionCommands:
             patch.object(quick_test, "NexArmMotorsBus", return_value=fake_bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(
+            rc = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -213,7 +229,7 @@ class TestQuickMotionCommands:
             patch.object(quick_test, "NexArmMotorsBus", return_value=fake_bus),
             patch("builtins.input", side_effect=[""]),
         ):
-            rc = quick_test.main(
+            rc = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -239,7 +255,7 @@ class TestQuickMotionCommands:
             patch.object(quick_test, "NexArmMotorsBus", return_value=fake_bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(
+            rc = _simulate_command(
                 ["--config", str(tmp_path / "sorting.json"), "gripper", "--action", "open", "--port", "COM4"]
             )
 
@@ -253,7 +269,7 @@ class TestQuickMotionCommands:
         follower_bus = _FakeBus([994, 3142, 1012, 2039, 2176, 2715])
 
         with patch.object(quick_test, "NexArmMotorsBus", side_effect=[leader_bus, follower_bus]):
-            rc = quick_test.main(
+            rc = _simulate_command(
                 [
                     "--config",
                     str(tmp_path / "sorting.json"),
@@ -316,7 +332,7 @@ class TestTrajectoryRecordAndReplay:
             patch.object(quick_test.time, "sleep"),
             patch.object(quick_test, "_check_stop_key_pressed", return_value=False),
         ):
-            rc = quick_test.main(
+            rc = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -375,7 +391,7 @@ class TestTrajectoryRecordAndReplay:
             patch.object(quick_test.time, "sleep"),
             patch.object(quick_test, "_check_stop_key_pressed", return_value=False),
         ):
-            rc = quick_test.main(
+            rc = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -414,7 +430,7 @@ class TestTrajectoryRecordAndReplay:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_fwd),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_fwd = quick_test.main(
+            rc_fwd = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -440,7 +456,7 @@ class TestTrajectoryRecordAndReplay:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_rev),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_rev = quick_test.main(
+            rc_rev = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -496,7 +512,7 @@ class TestTrajectoryRecordAndReplay:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_rest),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(
+            rc = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -520,7 +536,7 @@ class TestTrajectoryRecordAndReplay:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_at_end),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_guard = quick_test.main(
+            rc_guard = _simulate_command(
                 [
                     "--config",
                     str(cfg_path),
@@ -693,7 +709,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 0
         rep = reports[0]
@@ -728,7 +744,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy_2),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_2 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+            rc_2 = _simulate_command(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
         assert rc_2 == 0
         assert len(rep_2[0]["stages"]) == 8
         assert rep_2[0]["passed_axes"] == [1, 2]
@@ -749,7 +765,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy_6),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_6 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "full", "--include-base", "-y"])
+            rc_6 = _simulate_command(["test-follower", "--port", "COM3", "--profile", "full", "--include-base", "-y"])
         assert rc_6 == 0
         assert len(rep_6[0]["stages"]) == 20
         assert rep_6[0]["passed_axes"] == [0, 1, 2, 3, 4, 5]
@@ -770,7 +786,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-leader", "--port", "COM4", "-y"])
+            rc = _simulate_command(["test-leader", "--port", "COM4", "-y"])
 
         assert rc == 0
         rep = reports[0]
@@ -798,7 +814,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
         rep = reports[0]
@@ -825,7 +841,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
         rep = reports[0]
@@ -848,7 +864,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
         rep = reports[0]
@@ -876,7 +892,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
         rep = reports[0]
@@ -893,7 +909,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
         assert all(wp[1] == BASELINE_COM3[1] for wp in bus.writes)
@@ -913,7 +929,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "-y"])
 
         assert rc == 1
         assert reports[0]["ok"] is False
@@ -925,7 +941,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_ok),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_ok = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+            rc_ok = _simulate_command(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
         assert rc_ok == 0
 
         bus_slow = _SimFollowerBus(BASELINE_COM3, lag_reads=10_000)
@@ -940,7 +956,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test.time, "sleep"),
             patch.object(quick_test.time, "perf_counter", side_effect=_advancing_perf),
         ):
-            rc_slow = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+            rc_slow = _simulate_command(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
         assert rc_slow == 1
 
     def test_f_return_stage_failures_prevent_id3_drop_and_fail_overall(self):
@@ -950,7 +966,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_r1),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_r1 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+            rc_r1 = _simulate_command(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
         assert rc_r1 == 1
         # Once ID2 moved, ID3 must stay at +160 (never commanded back to +40 or 0 after ID2 return failed)
         first_id2 = next(i for i, wp in enumerate(bus_r1.writes) if wp[1] != BASELINE_COM3[1])
@@ -971,7 +987,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "run_arm_staged_self_test", side_effect=_spy),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_r2 = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+            rc_r2 = _simulate_command(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
         assert rc_r2 == 1
         assert reports[0]["failed_stage"] == "7/7 回程 ID3 归零 (0)"
         assert 0 in reports[0]["failed_axes"]
@@ -984,7 +1000,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "--profile", "full", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "--profile", "full", "-y"])
         assert rc == 1
         assert bus.writes == []
 
@@ -1157,7 +1173,7 @@ class TestFollowerClosedLoopVerification:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
+            rc = _simulate_command(["test-follower", "--port", "COM3", "--profile", "two-axis", "-y"])
 
         assert rc == 1
         assert all(wp[1] == BASELINE_COM3[1] for wp in bus.writes)
@@ -1637,7 +1653,7 @@ class TestMotionToleranceAndContinuousSemantics:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_ok),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc = quick_test.main(["test-leader", "--port", "COM11", "--profile", "full", "--smooth-demo", "-y"])
+            rc = _simulate_command(["test-leader", "--port", "COM11", "--profile", "full", "--smooth-demo", "-y"])
         assert rc == 0
         # Only pre-read + post-torque start read + 1 final read (no mid-stage settle polling pauses!)
         assert read_count["n"] <= 3
@@ -1651,7 +1667,7 @@ class TestMotionToleranceAndContinuousSemantics:
             patch.object(quick_test, "NexArmMotorsBus", return_value=bus_fault),
             patch.object(quick_test.time, "sleep"),
         ):
-            rc_fault = quick_test.main(["test-leader", "--port", "COM11", "--profile", "full", "--smooth-demo", "-y"])
+            rc_fault = _simulate_command(["test-leader", "--port", "COM11", "--profile", "full", "--smooth-demo", "-y"])
         assert rc_fault == 0
 
 

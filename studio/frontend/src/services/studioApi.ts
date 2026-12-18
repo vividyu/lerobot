@@ -5,7 +5,7 @@ import type {
   JobStatus,
   LightboxConfig,
   LogEntry,
-  MidpointAction,
+  StudioJob,
   PositionSample,
   PortProbeResult,
   TelemetrySnapshot,
@@ -25,11 +25,16 @@ export function setFollowerSession(session: number | undefined) {
 export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers)
   if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-  // Bind all local writes, including photo plans and trajectory execution, to
-  // the V1 owner that issued them. Never retry a stale request with a new ID.
-  if (followerSession !== undefined && url.startsWith('/api/') && init?.method?.toUpperCase() === 'POST') {
-    headers.set('X-NexArm-Session', String(followerSession))
-    headers.set('X-NexArm-Page', pageId)
+  if (url.startsWith('/api/') && init?.method?.toUpperCase() === 'POST') {
+    // Emergency stop must remain available even before a valid V1 handshake.
+    const safetyAction = url === '/api/motion/estop' || url === '/api/motion/reset-estop'
+    if (!safetyAction && /^\/api\/(motion|follower|trajectories|photo-pose)\//.test(url) && followerSession === undefined) {
+      throw new Error('尚未确认从臂 V1 会话，请重新连接')
+    }
+    if (followerSession !== undefined) {
+      headers.set('X-NexArm-Session', String(followerSession))
+      headers.set('X-NexArm-Page', pageId)
+    }
   }
   const res = await fetch(url, { ...init, headers })
   const text = await res.text()
@@ -53,10 +58,10 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
 
 export const studioApi = {
   health: () => requestJson<HealthPayload>('/api/health'),
-  connect: (payload: { follower_port?: string; leader_port?: string; connect_leader?: boolean; firmware_v1: boolean }) =>
+  connect: (payload: { follower_port: string; leader_port: string; connect_leader: boolean }) =>
     requestJson<TelemetrySnapshot>('/api/connect', {
       method: 'POST',
-      body: JSON.stringify(payload.firmware_v1 ? payload : { ...payload, confirmed_pc: true }),
+      body: JSON.stringify({ ...payload, firmware_v1: true }),
     }),
   controlFollower: (action: FirmwareAction, session: number, mac?: string, pulseToken?: string) =>
     requestJson<TelemetrySnapshot>('/api/follower/control', {
@@ -93,23 +98,13 @@ export const studioApi = {
 
   estop: () => requestJson<TelemetrySnapshot>('/api/motion/estop', { method: 'POST' }),
   resetEstop: () => requestJson<TelemetrySnapshot>('/api/motion/reset-estop', { method: 'POST' }),
-  switchSyncMode: (mode: 'off' | 'espnow') =>
-    requestJson<TelemetrySnapshot>('/api/sync-mode', {
-      method: 'POST',
-      body: JSON.stringify({ mode, confirmed: true }),
-    }),
   readPosition: () => requestJson<PositionSample>('/api/motion/read-position', { method: 'POST' }),
-  midpoint: (action: MidpointAction, session_id?: string, confirmed = false) =>
-    requestJson<TelemetrySnapshot>('/api/calibration/midpoint', {
-      method: 'POST',
-      body: JSON.stringify({ action, session_id, confirmed }),
-    }),
-  setTorque: (enable: boolean, session?: number, pulseToken?: string) =>
+  setTorque: (enable: boolean, session: number, pulseToken?: string) =>
     requestJson<TelemetrySnapshot>('/api/motion/torque', {
       method: 'POST',
       body: JSON.stringify({
-        enable, session,
-        ...(enable && session !== undefined ? { page_id: pageId, pulse_token: pulseToken } : {}),
+        enable, session, page_id: pageId,
+        ...(enable ? { pulse_token: pulseToken } : {}),
       }),
     }),
   jogTo: (ticks: number[], duration_s = 0.0) =>
@@ -132,19 +127,15 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify({ pose }),
     }),
-  testArm: (
-    target: 'follower' | 'leader',
-    profile: 'two_axis' | 'full' = 'two_axis',
-    include_base = false,
-  ) =>
+  testArm: (profile: 'two_axis' | 'full' = 'two_axis', include_base = false) =>
     requestJson<Record<string, unknown>>('/api/motion/test-arm', {
       method: 'POST',
-      body: JSON.stringify({ target, profile, include_base }),
+      body: JSON.stringify({ target: 'follower', profile, include_base }),
     }),
 
   listTrajectories: () => requestJson<{ trajectories: TrajectorySummary[] }>('/api/trajectories'),
   getTrajectory: (name: string) => requestJson<TrajectoryDetail>(`/api/trajectories/${encodeURIComponent(name)}`),
-  startRecord: (name: string, mode: 'teleop' | 'follower' | 'leader' = 'teleop', fps = 60) =>
+  startRecord: (name: string, mode: 'teleop' | 'leader' = 'teleop', fps = 60) =>
     requestJson<TelemetrySnapshot>('/api/trajectories/record/start', {
       method: 'POST',
       body: JSON.stringify({ name, mode, fps }),
@@ -180,10 +171,10 @@ export const studioApi = {
       body: JSON.stringify(cfg),
     }),
 
-  startJob: (kind: string, params: Record<string, unknown> = {}) =>
+  startJob: (job: StudioJob) =>
     requestJson<JobStatus>('/api/jobs/start', {
       method: 'POST',
-      body: JSON.stringify({ kind, params }),
+      body: JSON.stringify(job),
     }),
   stopJob: () => requestJson<JobStatus>('/api/jobs/stop', { method: 'POST' }),
 }

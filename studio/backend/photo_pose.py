@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from . import photo_planner as physics
-from .bus_manager import NexArmBusManager, compute_tcp_pose, qt, ticks_to_urdf_joints
+from .bus_manager import NexArmBusManager, compute_tcp_pose, qt, ticks_to_urdf_joints, v1_joint_limits
 
 # These examples have no hardware authority, including after reconnect.
 DEMO_START = [1024, 2400, 1200, 2048, 2048, 1790]
@@ -100,7 +100,7 @@ class PhotoService:
 
     def environment(self) -> dict:
         """Capture all calibration and limit inputs to the collision model."""
-        limits = qt.get_joint_limits(qt.load_sorting_config(self.bus.config_path))
+        limits = v1_joint_limits(qt.load_sorting_config(self.bus.config_path))
         return {
             "cal": self.bus.get_calibration(),
             "lamp": self.bus.get_lightbox_config(),

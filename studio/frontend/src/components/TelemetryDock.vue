@@ -204,7 +204,7 @@ function saveCalDraft() {
       </button>
     </div>
   </div>
-  <div v-if="workspace === 'calibration'" class="tool-forms" :inert="!!telemetry.midpoint">
+  <div v-if="workspace === 'calibration'" class="tool-forms">
     <section>
       <h3>URDF 零位校准</h3>
       <div class="text-xs text-slate-400 bg-[#0e1624] border border-studio-border rounded p-2 leading-relaxed">

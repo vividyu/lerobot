@@ -984,13 +984,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_backend(args)
     if args.subcommand == "classify-once":
         return cmd_classify_once(args)
-    if args.subcommand == "teach-poses":
-        return cmd_teach_poses(args)
-    if args.subcommand == "test-bin":
-        return cmd_test_bin(args)
-    if args.subcommand == "run":
+    if args.subcommand == "run" and args.vision_only:
         return cmd_run(args)
-    return 1
+    print("比赛版分拣仅支持检查、判类和 --vision-only 演练。实机控制请使用 V1 Studio。")
+    return 2
 
 
 if __name__ == "__main__":

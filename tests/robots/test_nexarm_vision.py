@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "studio"), str(ROOT)]
 from backend import photo_planner as physics, vision
 from backend.bus_manager import NexArmBusManager, default_urdf_calibration, default_lightbox_config, qt
+from backend.follower_v1 import BoardStatus, STOP
 from backend.photo_pose import PhotoService, DEMO_START, DEMO_GOAL, DEMO_PROFILE
 
 pytestmark = pytest.mark.base
@@ -167,6 +168,10 @@ class Device:
         self.writes = []
         self.fault = ""
 
+    def v1_command(self, cmd, data):
+        assert cmd == STOP and not data
+        return bytes.fromhex("01 00 00 08 01 02 01 02 03 04")
+
     def write_positions(self, q):
         self.writes.append(q.copy())
         self.actual = q.copy()
@@ -192,10 +197,20 @@ def arm(tmp_path):
     dev = Device()
     bus._follower_bus = dev
     bus._snapshot.follower_connected = True
-    bus._snapshot.state = "IDLE_MONITOR"
-    bus._snapshot.sync_mode = "pc"
+    bus._publish_v1(BoardStatus("pc", 0, True, False, True, 2, bytes(4)))
     bus._snapshot.ts = time.time()
+    session = bus.get_snapshot()["firmware"]["session"]
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.wait(0.15) and bus.follower_pulse(session):
+            pass
+
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    worker.start()
     yield TestClient(app), bus, dev
+    stop.set()
+    worker.join(1)
     service.close()
     if bus._motion_thread:
         bus._motion_thread.join(2)

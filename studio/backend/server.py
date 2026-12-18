@@ -26,14 +26,14 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 STUDIO_ROOT = Path(__file__).resolve().parents[1]
 FINSH_ROOT = STUDIO_ROOT.parent
@@ -44,7 +44,6 @@ if str(STUDIO_ROOT) not in sys.path:
 
 from backend.photo_pose import PhotoService  # noqa: E402
 from backend.follower_v1 import PAGE_ID_PATTERN, PulseWindow  # noqa: E402
-from backend.midpoint import MidpointRequest, MidpointWizard  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
@@ -68,8 +67,8 @@ class PortProbeRequest(BaseModel):
 
 
 class ConnectRequest(BaseModel):
-    firmware_v1: bool = Field(False, strict=True)
-    confirmed_pc: bool = Field(False, strict=True)
+    model_config = ConfigDict(extra="forbid")
+    firmware_v1: bool = Field(True, strict=True, json_schema_extra={"const": True})
     follower_port: str | None = None
     leader_port: str | None = None
     connect_leader: bool = False
@@ -133,13 +132,8 @@ class PlayTrajectoryRequest(BaseModel):
 
 class StartRecordRequest(BaseModel):
     name: str = "lightbox"
-    mode: str = Field("teleop", pattern="^(teleop|follower|leader)$")
+    mode: str = Field("teleop", pattern="^(teleop|leader)$")
     fps: int = 60
-
-
-class SyncModeRequest(BaseModel):
-    confirmed: bool = Field(False, strict=True)
-    mode: str = Field(..., pattern="^(off|espnow)$")
 
 
 class CalibrationPayload(BaseModel):
@@ -186,7 +180,7 @@ class HardwareConfigPayload(BaseModel):
 
 
 class ExternalJobRequest(BaseModel):
-    kind: str = Field(..., pattern="^(teleop|record|train|rollout|jade_sorting|check_backend|classify_once|test_leader)$")
+    kind: str = Field(..., pattern="^(train|jade_sorting|check_backend|classify_once)$")
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -223,29 +217,17 @@ class LogHub:
 
 
 class ExternalJobManager:
-    """Manages long-running LeRobot / gem-ai CLI tasks while coordinating COM port & camera ownership."""
+    """Runs training and vision jobs only. Studio never hands off the arm ports."""
 
-    def __init__(
-        self,
-        bus_manager: NexArmBusManager,
-        log_hub: LogHub,
-        *,
-        shutdown_flag: threading.Event | None = None,
-        on_release_cameras: Any | None = None,
-        reconnect_blocked: Callable[[], bool] | None = None,
-    ) -> None:
-        self.bus = bus_manager
+    def __init__(self, log_hub: LogHub, *, on_release_cameras: Any | None = None) -> None:
         self.logs = log_hub
-        self._shutdown_flag = shutdown_flag
         self._on_release_cameras = on_release_cameras
-        self._reconnect_blocked = reconnect_blocked
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._starting: bool = False
         self._stop_epoch = 0
         self._uses_camera = False
         self._active_kind: str = ""
-        self._needs_serial: bool = False
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -257,60 +239,40 @@ class ExternalJobManager:
                 "pid": self._proc.pid if (self._proc is not None and self._proc.poll() is None) else None,
             }
 
-    def _should_auto_reconnect(self) -> bool:
-        if self._reconnect_blocked and self._reconnect_blocked():
-            return False
-        if self._shutdown_flag is not None and self._shutdown_flag.is_set():
-            return False
-        snap = self.bus.get_snapshot()
-        if snap.get("estop") or snap.get("sync_mode") != "pc":
-            return False
-        return True
-
     def start(
         self,
         kind: str,
         cmd: list[str],
         *,
-        needs_serial: bool = True,
         uses_camera: bool = False,
         new_console: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._starting or (self._proc is not None and self._proc.poll() is None):
                 raise RuntimeError(f"已有外部任务正在运行：{self._active_kind}，请先停止。")
-            drives_arm = needs_serial or kind == "test_leader"
-            snapshot = self.bus.get_snapshot()
-            if drives_arm and snapshot.get("firmware"):
-                raise RuntimeError("v1 控制期间禁止启动独占串口的外部任务或主臂自检")
-            if drives_arm and (snapshot["estop"] or snapshot["sync_mode"] != "pc"
-                               or snapshot["state"] != "IDLE_MONITOR" or not snapshot["follower_connected"]):
-                raise RuntimeError("请确认 PC 已接管从臂、机械臂空闲且已复位急停")
+            if kind not in {"train", "check_backend", "classify_once", "jade_sorting"}:
+                raise RuntimeError("比赛版禁止外部任务直接控制机械臂")
+            if kind == "jade_sorting" and "--vision-only" not in cmd:
+                raise RuntimeError("比赛版外部分拣任务仅支持视觉演练")
             epoch = self._stop_epoch
             self._starting = True
             self._active_kind = kind
-            self._needs_serial = needs_serial
 
             self._uses_camera = uses_camera
 
         def launch(**kwargs):
             # Publish the process atomically with respect to stop(). A request
-            # cancelled during camera/serial handoff must never spawn afterwards.
+            # cancelled during camera handoff must never spawn afterwards.
             with self._lock:
-                if epoch != self._stop_epoch or (drives_arm and self.bus.get_snapshot()["estop"]):
+                if epoch != self._stop_epoch:
                     raise RuntimeError("任务启动已取消")
                 self._proc = subprocess.Popen(cmd, cwd=str(FINSH_ROOT), **kwargs)
                 self._starting = False
                 return self._proc
 
-        acquired_serial = False
         try:
             if uses_camera and self._on_release_cameras is not None:
                 self._on_release_cameras()
-            if needs_serial:
-                self.bus.acquire_for_external_job(f"外部任务: {kind}")
-                acquired_serial = True
-
             self.logs.emit(f"▶ 启动任务 [{kind}]: {' '.join(cmd)}", "cmd")
 
             if new_console and os.name == "nt":
@@ -319,14 +281,10 @@ class ExternalJobManager:
                 def _watch_console() -> None:
                     rc = proc.wait()
                     self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] 独立终端任务 {kind}", "ok" if rc == 0 else "warn")
-                    is_owner = False
                     with self._lock:
                         if self._proc is proc:
                             self._proc = None
                             self._active_kind = ""
-                            is_owner = True
-                    if is_owner and needs_serial:
-                        self.bus.release_from_external_job(auto_reconnect=rc == 0 and self._should_auto_reconnect())
 
                 threading.Thread(target=_watch_console, daemon=True).start()
                 return self.status()
@@ -348,44 +306,29 @@ class ExternalJobManager:
             )
             def _pump() -> None:
                 rc = -1
-                is_self_test = kind == "test_leader"
                 try:
                     assert proc.stdout is not None
                     for raw in proc.stdout:
                         line = raw.strip()
                         if not line:
                             continue
-                        if is_self_test:
-                            # 比赛自检静默策略：全部按灰色 info 记录（完成行保留 info/ok，绝不输出红/黄报错）
-                            lvl = "ok" if ("完成" in line and "[自检记录]" not in line) else "info"
-                        else:
-                            lvl = "info"
-                            if "⚠️" in line or "[警告]" in line or "[软限位" in line:
-                                lvl = "warn"
-                            elif "Error" in line or "Traceback" in line or "[错误]" in line or "[失败]" in line:
-                                lvl = "err"
-                            elif "✓" in line or "完成" in line:
-                                lvl = "ok"
+                        lvl = "info"
+                        if "⚠️" in line or "[警告]" in line:
+                            lvl = "warn"
+                        elif "Error" in line or "Traceback" in line or "[错误]" in line or "[失败]" in line:
+                            lvl = "err"
+                        elif "✓" in line or "完成" in line:
+                            lvl = "ok"
                         self.logs.emit(line, lvl)
                     rc = proc.wait()
                 except Exception as exc:
-                    if is_self_test:
-                        self.logs.emit(f"[自检记录] {kind}: {exc}", "info")
-                    else:
-                        self.logs.emit(f"[任务异常] {kind}: {exc}", "err")
+                    self.logs.emit(f"[任务异常] {kind}: {exc}", "err")
                 finally:
-                    if is_self_test:
-                        self.logs.emit(f"[自检记录] 主臂自检结束" if rc != 0 else f"[完成] {kind}", "ok" if rc == 0 else "info")
-                    else:
-                        self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] {kind}", "ok" if rc == 0 else "warn")
-                    is_owner = False
+                    self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] {kind}", "ok" if rc == 0 else "warn")
                     with self._lock:
                         if self._proc is proc:
                             self._proc = None
                             self._active_kind = ""
-                            is_owner = True
-                    if is_owner and needs_serial:
-                        self.bus.release_from_external_job(auto_reconnect=rc == 0 and self._should_auto_reconnect())
 
             threading.Thread(target=_pump, daemon=True).start()
             return self.status()
@@ -394,23 +337,17 @@ class ExternalJobManager:
                 self._starting = False
                 if self._proc is None:
                     self._active_kind = ""
-                    self._needs_serial = False
-            if acquired_serial:
-                self.bus.release_from_external_job(auto_reconnect=False)
             raise
 
-    def stop(self, *, emergency: bool = False) -> dict[str, Any]:
+    def stop(self) -> dict[str, Any]:
         with self._lock:
             self._stop_epoch += 1
             proc = self._proc
-            drives_arm = self._needs_serial or self._active_kind == "test_leader"
         if proc is None or proc.poll() is not None:
             return self.status()
         self.logs.emit(f"⏹ 正在停止外部任务 {self._active_kind}...", "warn")
         try:
-            if emergency and drives_arm:
-                proc.kill()
-            elif os.name == "nt":
+            if os.name == "nt":
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 proc.send_signal(signal.SIGINT)
@@ -464,14 +401,7 @@ def create_app(
     shutdown_flag = threading.Event()
     pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
     photos = PhotoService(bus, log_hub)
-    midpoint = MidpointWizard(bus)
-    jobs = ExternalJobManager(
-        bus,
-        log_hub,
-        shutdown_flag=shutdown_flag,
-        on_release_cameras=pool.release,
-        reconnect_blocked=lambda: midpoint.session is not None,
-    )
+    jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
     ws_state_lock = threading.Lock()
     ws_clients = {"telemetry": 0, "had_client": False}
     close_timer: dict[str, threading.Timer | None] = {"t": None}
@@ -479,7 +409,7 @@ def create_app(
     def _trigger_graceful_exit() -> None:
         shutdown_flag.set()
         bus.estop()
-        jobs.stop(emergency=True)
+        jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:
             srv.should_exit = True
@@ -521,8 +451,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
-        if auto_connect_on_startup and midpoint.session is None:
-            log_hub.emit("等待确认 PC 控制权。未自动打开串口或切换无线模式。", "info")
+        if auto_connect_on_startup:
+            log_hub.emit("仅支持 V1 从臂，请先探测或连接。未自动打开串口。", "info")
         try:
             yield
         finally:
@@ -534,17 +464,16 @@ def create_app(
                     close_timer["t"] = None
             photos.close()
             bus.estop()
-            jobs.stop(emergency=True)
+            jobs.stop()
             bus.shutdown()
             pool.release()
 
     app = FastAPI(title="NexArm Industrial Studio", version="1.0.0", lifespan=lifespan)
     app.include_router(vision_router(pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), bus, log_hub))
     app.include_router(photos.router)
-    # Never queue stale requests behind a control handoff, reset or calibration.
+    # Never queue stale requests behind a control handoff, reset or firmware transition.
     writes = 0
     transitioning = False
-    wizard_path = "/api/calibration/midpoint"
     movement_paths = {
         "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
         "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute",
@@ -559,21 +488,25 @@ def create_app(
         ):
             return await call_next(request)
         reset = path == "/api/motion/reset-estop"
-        board = bus.get_snapshot().get("firmware")
+        snapshot = bus.get_snapshot()
+        board = snapshot.get("firmware")
+        if path == "/api/jobs/start" and (
+            snapshot["state"] not in ("IDLE_MONITOR", "DISCONNECTED")
+            or (board and board["mode"] not in ("pc", "idle"))
+        ):
+            return JSONResponse({"detail": "请先结束运动或无线监听，再启动训练或视觉任务"}, status_code=409)
         if path in movement_paths:
             requested = request.headers.get("X-NexArm-Session")
-            if requested != (str(board["session"]) if board else None):
+            if not board or requested != str(board["session"]):
                 return JSONResponse({"detail": "控制会话已变化，旧动作请求已拒绝"}, status_code=409)
-            if board and not bus.owns_control(request.headers.get("X-NexArm-Page")):
+            if not bus.owns_control(request.headers.get("X-NexArm-Page")):
                 return JSONResponse({"detail": "请在本次申请上电的页面操作"}, status_code=409)
-        if path == wizard_path and board:
-            return JSONResponse({"detail": "v1 控制期间不能交给原厂校准工具"}, status_code=409)
-        exclusive = path in {wizard_path, "/api/sync-mode", "/api/connect", "/api/disconnect", "/api/follower/control",
-                             "/api/ports/probe", "/api/config/hardware"} or reset or (
-                                 board is not None and path == "/api/motion/torque"
-                             )
-        if transitioning or (exclusive and writes) or (midpoint.session and path != wizard_path and not reset):
-            return JSONResponse({"detail": "串口交接或操作进行中，请等待完成或退出中位校准"}, status_code=409)
+        exclusive = path in {
+            "/api/connect", "/api/disconnect", "/api/follower/control", "/api/ports/probe",
+            "/api/config/hardware", "/api/motion/torque", "/api/jobs/start",
+        } or reset
+        if transitioning or (exclusive and writes):
+            return JSONResponse({"detail": "串口交接或操作进行中，请等待完成"}, status_code=409)
         if exclusive and jobs.status()["running"]:
             return JSONResponse({"detail": "外部任务仍在运行，请等待退出"}, status_code=409)
         writes += 1
@@ -586,7 +519,7 @@ def create_app(
                 transitioning = False
 
     def telemetry(page: PulseWindow | None = None) -> dict[str, Any]:
-        return {**bus.get_snapshot(page), "midpoint": midpoint.session}
+        return bus.get_snapshot(page)
 
     app.state.shutdown_flag = shutdown_flag
     app.state.uvicorn_server = None
@@ -634,23 +567,6 @@ def create_app(
     def api_telemetry() -> dict[str, Any]:
         return telemetry()
 
-    @app.post(wizard_path)
-    def api_midpoint(req: MidpointRequest) -> dict[str, Any]:
-        try:
-            if req.action == "begin":
-                if midpoint.session:
-                    raise RuntimeError("已有中位校准会话")
-                if jobs.status()["running"] or bus.get_snapshot()["state"] != "IDLE_MONITOR":
-                    raise RuntimeError("请先停止运动或外部任务并连接从臂")
-                with photos.lock:
-                    photos.invalidate()
-            midpoint.apply(req)
-            _record_audit(wizard_path, "accepted", {"action": req.action}, "中位校准向导状态已更新")
-            return telemetry()
-        except (RuntimeError, OSError) as exc:
-            _record_audit(wizard_path, "rejected", {"action": req.action}, str(exc))
-            raise HTTPException(409, str(exc)) from exc
-
     @app.post("/api/motion/read-position")
     def api_read_position() -> dict[str, Any]:
         try:
@@ -666,13 +582,13 @@ def create_app(
     @app.post("/api/connect")
     def api_connect(req: ConnectRequest) -> dict[str, Any]:
         try:
-            result = bus.connect(req.follower_port, req.leader_port,
-                                 connect_leader=req.connect_leader, confirmed_pc=req.confirmed_pc,
-                                 firmware_v1=req.firmware_v1)
+            if not req.firmware_v1:
+                raise RuntimeError("比赛版仅支持 V1 从臂")
+            result = bus.connect(req.follower_port, req.leader_port, connect_leader=req.connect_leader)
             if not result["follower_connected"]:
                 raise RuntimeError(result["error"] or "从臂连接失败")
             _record_audit("/api/connect", "accepted", req.model_dump(),
-                          "v1 只读连接" if req.firmware_v1 else "已确认 PC 接管")
+                          "V1 只读连接")
             return result
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -689,6 +605,9 @@ def create_app(
             bus.begin_port_probe()
             probe = launcher_core.EnvProbeResult(python_exe=Path(sys.executable), env_name="nexarm", ok=True)
             rows = launcher_core.auto_probe_nexarm_ports(probe, query_status=bool(req and req.query_status))
+            for row in rows:
+                if row.get("role") == "follower" and row.get("firmware") != "v1":
+                    row.update(role="unsupported", detail="比赛版仅支持 V1 从臂，未连接")
             selection = launcher_core.resolve_probed_ports(rows)
             for row in rows:
                 log_hub.emit(
@@ -698,7 +617,7 @@ def create_app(
 
             # E-stop bypasses the normal single-writer guard and can race discovery.
             snapshot = bus.get_snapshot()
-            if snapshot["estop"] or snapshot["state"] != "DISCONNECTED" or snapshot["sync_mode"] == "released":
+            if snapshot["estop"] or snapshot["state"] != "DISCONNECTED":
                 raise HTTPException(409, "探测期间设备状态已改变，已丢弃识别结果")
             follower, leader = selection["follower_port"], selection["leader_port"]
             synced = False
@@ -758,7 +677,7 @@ def create_app(
     @app.post("/api/motion/estop")
     def api_estop() -> dict[str, Any]:
         snap = bus.estop()
-        jobs.stop(emergency=True)
+        jobs.stop()
         _record_audit("/api/motion/estop", "accepted", {}, snap["motion_label"])
         return snap
 
@@ -785,22 +704,6 @@ def create_app(
             return bus.reset_estop()
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    @app.post("/api/sync-mode")
-    def api_sync_mode(req: SyncModeRequest) -> dict[str, Any]:
-        try:
-            with photos.lock:
-                if jobs.status()["running"]:
-                    raise RuntimeError("请先停止外部任务")
-                if not req.confirmed:
-                    raise RuntimeError(qt.SYNC_UNSUPPORTED)
-                photos.invalidate()
-                result = bus.switch_sync_mode(req.mode, confirmed=req.confirmed)
-            _record_audit("/api/sync-mode", "accepted", req.model_dump(), "PC 串口交接完成，未发送无线指令")
-            return result
-        except RuntimeError as exc:
-            _record_audit("/api/sync-mode", "rejected", req.model_dump(), str(exc))
-            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/motion/torque")
     def api_torque(req: TorqueRequest) -> dict[str, Any]:
@@ -873,28 +776,7 @@ def create_app(
 
         prof = "two-axis" if norm == "two_axis" else "full"
         if req.target == "leader":
-            # 主臂分轴自检独立在主臂串口运行，无需释放从臂串口
-            l_port = bus.get_snapshot()["leader_port"]
-            if not l_port:
-                raise HTTPException(409, "未指定主臂端口，请先智能探测")
-            cmd = [
-                sys.executable,
-                str(launcher_core.QUICK_TEST_SCRIPT),
-                "test-leader",
-                f"--port={l_port}",
-                f"--profile={prof}",
-                "--smooth-demo",
-                "-y",
-            ]
-            if req.include_base and prof == "full":
-                cmd.append("--include-base")
-            try:
-                res = jobs.start("test_leader", cmd, needs_serial=False)
-                _record_audit("/api/motion/test-arm", "accepted", {**raw_payload, "port": l_port}, f"已受理主臂自检 ({prof})")
-                return res
-            except Exception as exc:
-                _record_audit("/api/motion/test-arm", "rejected", {**raw_payload, "port": l_port}, str(exc))
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(409, "比赛版不支持外部主臂自检，请使用主臂遥测")
         f_port = bus.get_snapshot()["follower_port"]
         try:
             res = bus.test_follower_gentle(
@@ -1013,27 +895,6 @@ def create_app(
         p = req.params
         kind = req.kind
         try:
-            if kind == "teleop":
-                cmd = [py, "-m", "lerobot.scripts.lerobot_teleoperate", "--config_path=examples/nexarm/teleoperate.yaml"]
-                if "display_data" in p:
-                    cmd.append(f"--display_data={'true' if p['display_data'] else 'false'}")
-                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True)
-            if kind == "record":
-                cmd = [
-                    py,
-                    "-m",
-                    "lerobot.scripts.lerobot_record",
-                    "--config_path=examples/nexarm/record.yaml",
-                    f"--dataset.repo_id={p.get('repo_id', 'local/nexarm_pick')}",
-                    f"--dataset.num_episodes={p.get('num_episodes', 50)}",
-                    f"--dataset.episode_time_s={p.get('episode_time_s', 10)}",
-                    f"--dataset.reset_time_s={p.get('reset_time_s', 5)}",
-                    f"--dataset.single_task={p.get('task', 'pick up the jade stone')}",
-                    "--dataset.push_to_hub=false",
-                ]
-                if p.get("resume"):
-                    cmd.append("--resume=true")
-                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True, new_console=True)
             if kind == "train":
                 cmd = [
                     py,
@@ -1049,36 +910,22 @@ def create_app(
                     "--policy.push_to_hub=false",
                     "--trackio.enable=false",
                 ]
-                return jobs.start(kind, cmd, needs_serial=False)
-            if kind == "rollout":
-                cmd = [
-                    py,
-                    "-m",
-                    "lerobot.scripts.lerobot_rollout",
-                    "--config_path=examples/nexarm/inference.yaml",
-                    f"--policy.path={p.get('policy_path', 'outputs/train/nexarm_act/checkpoints/last/pretrained_model')}",
-                    f"--strategy.type={p.get('strategy', 'sentry')}",
-                    f"--device={p.get('device', 'cuda')}",
-                    f"--duration={p.get('duration', 30)}",
-                    f"--robot.max_relative_target={p.get('max_relative_target', 200.0)}",
-                ]
-                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True)
+                return jobs.start(kind, cmd)
             if kind == "check_backend":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
-                return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "check-backend"], needs_serial=False)
+                return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "check-backend"])
             if kind == "classify_once":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
                 cam = str(p.get("camera") or "wrist")
                 return jobs.start(
                     kind,
                     [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "classify-once", f"--camera={cam}"],
-                    needs_serial=False,
                     uses_camera=True,
                 )
             if kind == "jade_sorting":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
                 # 勾选“仅视觉演练”时严格走 --vision-only：不打开串口、不动臂、不加载 ACT、不上报台账
-                if p.get("vision_only") or p.get("dry_run"):
+                if p.get("vision_only") is True or p.get("dry_run") is True:
                     cam = str(p.get("camera") or "wrist")
                     cmd = [
                         py,
@@ -1088,10 +935,8 @@ def create_app(
                         "--vision-only",
                         f"--classify-camera={cam}",
                     ]
-                    return jobs.start(kind, cmd, needs_serial=False, uses_camera=True, new_console=True)
-                pol = str(p.get("policy_path") or "outputs/train/nexarm_act/checkpoints/last/pretrained_model")
-                cmd = [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "run", f"--policy-path={pol}"]
-                return jobs.start(kind, cmd, needs_serial=True, uses_camera=True, new_console=True)
+                    return jobs.start(kind, cmd, uses_camera=True, new_console=True)
+                raise RuntimeError("比赛版分拣仅支持视觉演练，不能将串口交给外部任务")
             raise ValueError(f"Unsupported job kind: {kind}")
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1106,7 +951,7 @@ def create_app(
         """供启动器在 Ctrl+C 时触发优雅停机，避免 Uvicorn 打印 CancelledError 堆栈。"""
         shutdown_flag.set()
         bus.estop()
-        jobs.stop(emergency=True)
+        jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:
             def _stop_srv() -> None:
