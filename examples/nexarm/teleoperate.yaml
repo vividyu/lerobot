@@ -3,7 +3,7 @@
 
 robot:
   type: nexarm_follower
-  port: COM12           # Follower (slave) ESP32 serial port
+  port: COM13           # Follower (slave) ESP32 serial port
                        # Windows: COM4  |  Linux: /dev/ttyUSB1  |  macOS: /dev/tty.usbserial-120
   baudrate: 1000000
   cameras:
