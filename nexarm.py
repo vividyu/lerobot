@@ -1452,52 +1452,17 @@ def render_dashboard(env_probe: EnvProbeResult) -> None:
 # ============================================================================
 
 
-def auto_probe_nexarm_ports(env_probe: EnvProbeResult) -> list[dict[str, Any]]:
-    """Identify NexArm ports from unsolicited telemetry only. Never request a bridge or reboot."""
-    probe_code = r"""
-import json
-from serial.tools import list_ports
-from lerobot.motors.nexarm.nexarm import NexArmMotorsBus, map_leader_to_follower
-
-rows = []
-for p in list_ports.comports():
-    dev = p.device
-    desc = p.description or ""
-    hwid = p.hwid or ""
-    if "1a86:7523" not in hwid.lower() and "ch340" not in desc.lower():
-        continue
-    row = {
-        "port": dev,
-        "description": desc,
-        "role": "unknown",
-        "positions": None,
-        "mapped": None,
-        "avg_ms": None,
-        "detail": "",
-    }
-    bus = NexArmMotorsBus(port=dev)
-    try:
-        bus.connect()
-        role, pos = bus.listen_identity()
-        row["positions"] = pos
-        if role == "leader":
-            row.update(role=role, mapped=map_leader_to_follower(pos), detail="已收到主臂位置日志")
-        elif role == "follower":
-            row.update(role=role, detail="已收到从臂 CMD 11 遥测")
-        else:
-            row.update(role="ambiguous", detail="无身份帧，可能已桥接或设备离线。未发送模式命令")
-    except Exception as exc:
-        row["role"] = "error"
-        row["detail"] = str(exc)
-    finally:
-        bus.disconnect()
-    rows.append(row)
-
-print(json.dumps(rows, ensure_ascii=False))
-"""
+def auto_probe_nexarm_ports(env_probe: EnvProbeResult, *, query_status: bool = False) -> list[dict[str, Any]]:
+    """Default to passive discovery. An explicit scan may request one V1 status frame."""
+    probe_code = (
+        "import json\n"
+        "from studio.backend.port_probe import scan_ports\n"
+        f"print(json.dumps(scan_ports(query_status={bool(query_status)})))"
+    )
     try:
         completed = subprocess.run(
             [str(env_probe.python_exe), "-c", probe_code],
+            cwd=FINSH_ROOT,
             env=build_conda_subproc_env(env_probe),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -1507,11 +1472,32 @@ print(json.dumps(rows, ensure_ascii=False))
             timeout=15,
             check=False,
         )
-        if completed.returncode == 0 and completed.stdout.strip():
-            return json.loads(completed.stdout.strip().splitlines()[-1])
-    except Exception as exc:
-        print(red(f"自动协议探测异常：{exc}"))
-    return []
+        if completed.returncode:
+            raise RuntimeError(f"串口探测进程失败 · {completed.stderr.strip()[-300:] or completed.returncode}")
+        rows = json.loads(completed.stdout.strip().splitlines()[-1])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("探测结果格式异常")
+        return rows
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError) as exc:
+        raise RuntimeError(f"串口探测失败 · {exc}") from exc
+
+
+def resolve_probed_ports(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Only present unique, verified identities as usable connection candidates."""
+    ports = {}
+    firmware = None
+    for row in rows:
+        role = row.get("role")
+        port = str(row.get("port") or "").strip()
+        if (role not in ("leader", "follower") or role in ports or not port
+                or any(p.upper() == port.upper() for p in ports.values())
+                or (role == "follower" and row.get("firmware") not in ("factory", "v1"))):
+            return dict(ambiguous=True, follower_port=None, leader_port=None, follower_firmware=None)
+        ports[role] = port
+        if role == "follower":
+            firmware = row["firmware"]
+    return dict(ambiguous=False, follower_port=ports.get("follower"),
+                leader_port=ports.get("leader"), follower_firmware=firmware)
 
 
 def action_find_ports(env_probe: EnvProbeResult) -> None:
@@ -1521,10 +1507,10 @@ def action_find_ports(env_probe: EnvProbeResult) -> None:
     print(bold("  [1] 检测主/从臂串口号（免拔线智能探测）"))
     print(cyan("═" * 78))
     print(dim("说明：默认通过 NexArm 通信协议自动区分主臂 (Leader) 与从臂 (Follower)，无需拔插 USB 线，"))
-    print(dim("      全程只读不驱动运动、不掉力矩，识别后一键同步写入全部 YAML。\n"))
+    print(dim("      先监听主臂和原厂从臂，必要时向唯一静默候选查询一次 V1 状态（E0）。\n"))
 
     print(bold("选择检测方式："))
-    print(f"  [1] {green('免拔线智能自动识别主/从臂')}（推荐：1 秒识别并同步 YAML）")
+    print(f"  [1] {green('免拔线智能自动识别主/从臂')}（原厂与 V1）")
     print("  [2] 直接手动输入主/从臂串口并写入全部 YAML")
     print("  [3] 兼容旧方式：调用官方 lerobot_find_port（需按提示拔插 USB）")
     print("  [0] 返回主菜单")
@@ -1537,8 +1523,15 @@ def action_find_ports(env_probe: EnvProbeResult) -> None:
     new_leader: str | None = None
 
     if sub == "1":
-        print(cyan("\n正在免拔线探测所有 USB 串口（只读协议握手）..."))
-        results = auto_probe_nexarm_ports(env_probe)
+        print(yellow("打开串口可能复位控制板。请稳放两臂、断开舵机电源、退出原厂桥接，并确认 CH340 仅连接 NexArm。"))
+        if not prompt_yes_no("已确认，开始智能探测？", default=False):
+            return
+        try:
+            results = auto_probe_nexarm_ports(env_probe, query_status=True)
+        except RuntimeError as exc:
+            print(red(str(exc)))
+            pause_return()
+            return
         if not results:
             print(yellow("未检测到可用 USB 串口，请确认两台机械臂已插好数据线且 CH340 驱动正常。"))
         else:
@@ -1549,20 +1542,19 @@ def action_find_ports(env_probe: EnvProbeResult) -> None:
                 pos = r.get("positions")
                 detail = str(r.get("detail", ""))
                 if role == "follower":
-                    new_follower = port
-                    print(f"  {green('● 从臂 (Follower)')} : {cyan(pad_col(port, 8))} pos={pos}  {dim(detail)}")
+                    print(f"  {green('● 从臂 (Follower)')} : {cyan(pad_col(port, 8))}  {dim(detail)}")
                 elif role == "leader":
-                    new_leader = port
                     print(f"  {green('● 主臂 (Leader)  ')} : {cyan(pad_col(port, 8))} pos={pos}  {dim(detail)}")
                 elif role == "error":
                     print(f"  {red('✖ 串口异常       ')} : {pad_col(port, 8)} {detail}")
                 else:
-                    print(f"  {dim('○ 非 NexArm 设备 ')} : {pad_col(port, 8)} {r.get('description', '')} {dim(detail)}")
+                    print(f"  {dim('○ 身份待确认     ')} : {pad_col(port, 8)} {r.get('description', '')} {dim(detail)}")
 
-            if not new_follower:
-                print(yellow("\n  [提示] 未探测到从臂 (Follower)，请检查从臂 USB 连接。"))
-            if not new_leader:
-                print(yellow("  [提示] 未探测到主臂 (Leader)，请检查主臂 USB 连接。"))
+            pair = resolve_probed_ports(results)
+            if pair["follower_port"] and pair["leader_port"]:
+                new_follower, new_leader = pair["follower_port"], pair["leader_port"]
+            else:
+                print(yellow("未确认唯一的主从臂组合，保留原串口配置。"))
     elif sub == "2":
         cur = read_nexarm_yaml(TELEOP_YAML)
         new_follower = prompt_input("请输入【从臂 Follower】串口", cur.follower_port)
@@ -2733,7 +2725,11 @@ def dispatch_direct_command(env_probe: EnvProbeResult, command: str, extra_args:
     if command == "port":
         if passthrough:
             return run_foreground_cmd(env_probe, [py, "-m", "lerobot.scripts.lerobot_find_port", *passthrough], title="检测串口")
-        results = auto_probe_nexarm_ports(env_probe)
+        try:
+            results = auto_probe_nexarm_ports(env_probe)
+        except RuntimeError as exc:
+            print(red(str(exc)))
+            return 1
         for r in results:
             print(f"{r.get('port')}: role={r.get('role')} pos={r.get('positions')} ({r.get('detail')})")
         return 0 if any(r.get("role") in ("leader", "follower") for r in results) else 1

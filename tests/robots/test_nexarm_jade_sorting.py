@@ -19,6 +19,10 @@ spec.loader.exec_module(jade_sorting)
 
 
 class TestSortingConfigAndRouting:
+    def test_missing_config_does_not_guess_ports(self, tmp_path):
+        hw = jade_sorting.resolve_hardware_from_yaml(tmp_path / "missing.yaml")
+        assert hw["follower_port"] == hw["leader_port"] == ""
+
     def test_load_and_save_roundtrip(self, tmp_path):
         cfg_path = tmp_path / "sorting_bins.json"
         cfg = jade_sorting.default_sorting_config()
