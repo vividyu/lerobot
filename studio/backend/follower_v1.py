@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,6 +27,34 @@ REASONS = (
 )
 HEARTBEAT_INTERVAL = 0.15
 UI_TIMEOUT = 1.2
+FRAME_MAX_AGE = 0.6
+PAGE_ID_PATTERN = r"^[0-9a-f]{32}$"
+
+
+@dataclass
+class PulseWindow:
+    """Recent frames of one live telemetry socket. Caller holds the bus state lock."""
+
+    page_id: str
+    session: int | None = None
+    frames: deque[tuple[str, float]] = field(default_factory=lambda: deque(maxlen=24), repr=False)
+
+    def issue(self, session: int) -> str:
+        if self.session != session:
+            self.frames.clear()
+            self.session = session
+        token = secrets.token_hex(12)
+        # Windows Python 3.12 monotonic() can round an entire 15.6 ms tick
+        # together. Use the high-resolution clock for ordering UI receipts.
+        self.frames.append((token, time.perf_counter()))
+        return token
+
+    def sent_at(self, session: int, token: str) -> float | None:
+        if self.session == session:
+            for key, sent in reversed(self.frames):
+                if key == token:
+                    return sent if time.perf_counter() - sent < FRAME_MAX_AGE else None
+        return None
 
 
 def parse_mac(value: str) -> bytes:
@@ -87,9 +116,14 @@ class FollowerLink:
     status: BoardStatus
     session: int = field(default_factory=lambda: secrets.randbits(48))
     mac: str = ""
-    pulse_at: float = field(default_factory=time.monotonic)
+    pulse_at: float = field(default_factory=time.perf_counter)
     checked_at: float = 0
     heartbeat_at: float | None = None
+    page_id: str | None = field(default=None, repr=False)
+    last_page_ack: float | None = None
+
+    def expired(self) -> bool:
+        return self.status.authorized and time.perf_counter() - self.pulse_at >= UI_TIMEOUT
 
     def public(self) -> dict[str, Any]:
         s = self.status
@@ -103,6 +137,9 @@ class FollowerLink:
             "channel": s.channel,
             "session": self.session,
             "mac": self.mac,
+            "page_heartbeat_age_ms": (
+                int((time.perf_counter() - self.last_page_ack) * 1000) if self.last_page_ack is not None else None
+            ),
             "heartbeat_age_ms": (
                 int((time.monotonic() - self.heartbeat_at) * 1000) if self.heartbeat_at is not None else None
             ),

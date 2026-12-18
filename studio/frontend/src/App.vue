@@ -183,6 +183,7 @@ const { wsConnected } = useTelemetrySocket((snap) => {
   lastSeen.value = performance.now()
   timedOut.value = false
   telemetry.value = snap
+  void pulseFromFrame(snap)
   if (snap.job) jobStatus.value = snap.job
   captureRealPose(snap, !hasLastRealPose.value)
   if (snap.follower_connected && !snap.telemetry_stale && !ghostDirty.value && snap.follower_ticks?.length === 6) {
@@ -364,10 +365,11 @@ async function handleFirmwareAction(action: FirmwareAction, mac?: string) {
   if (action === 'follow' && (!board.fresh || !board.authorized)) return
   if (action !== 'pc' && action !== 'idle' && !await confirmControl(prompts[action])) return
   if (firmwareBlocked.value || board.session !== firmware.value?.session || board.mode !== firmware.value.mode) return
-  if (action === 'follow' && (!firmware.value.fresh || !firmware.value.authorized || !fresh.value)) return
+  if (action === 'follow' && (!firmware.value.fresh || !firmware.value.authorized || !fresh.value ||
+      telemetry.value.pulse_owner === false)) return
   ghostMode.value = 'preview'
   await runAction(async () => {
-    const snap = await studioApi.controlFollower(action, board.session, mac)
+    const snap = await studioApi.controlFollower(action, board.session, mac, telemetry.value.pulse_token)
     // WebSocket is authoritative. Never restore an old owner from a delayed HTTP response.
     if (snap.firmware && !snap.estop && !stopPending.value) {
       notify(`从臂 V1 · ${firmwareModes[snap.firmware.mode]}`)
@@ -443,7 +445,7 @@ async function handleTorque(enable: boolean) {
   if (board?.session !== firmware.value?.session || (enable ? !canPower.value : !canRelease.value)) return
   ghostMode.value = 'preview'
   runAction(async () => {
-    const snap = await studioApi.setTorque(enable, board?.session)
+    const snap = await studioApi.setTorque(enable, board?.session, telemetry.value.pulse_token)
     if (!board && connected.value && telemetry.value.follower_port === snap.follower_port) {
       telemetry.value.torque_enabled = snap.torque_enabled
       telemetry.value.torque_requested = snap.torque_requested
@@ -539,7 +541,7 @@ const firmwareBlocked = computed(() =>
 )
 const canMove = computed(() =>
   fresh.value && !telemetry.value.estop && !busy.value && !question.value && !stopPending.value && !telemetry.value.midpoint &&
-  (!firmware.value || (firmware.value.mode === 'pc' && firmware.value.authorized)) &&
+  (!firmware.value || (firmware.value.mode === 'pc' && firmware.value.authorized && telemetry.value.pulse_owner !== false)) &&
   telemetry.value.sync_mode === 'pc' && !jobStatus.value.running,
 )
 const canJog = computed(
@@ -697,37 +699,47 @@ watch(presenting, (show) => {
   pip.value = ''
   if (!show && document.fullscreenElement) void document.exitFullscreen()
 })
-// Pulse independently of long-running UI actions. A frozen WS or an emergency
-// must stop renewal. Never replay an outstanding request after reconnection.
-let pulseTimer = 0
+// Only a newly delivered telemetry frame can trigger a page heartbeat. Background
+// timers may run seconds late, including the timer that would abort a hung fetch.
+const pulseInterval = 250
+const pulseTimeout = 500
+let lastPulse = -Infinity
 let pendingPulse: AbortController | undefined
-async function pulse() {
-  const board = firmware.value
-  if (!board || !connected.value || telemetry.value.estop || stopPending.value ||
-      performance.now() - lastSeen.value > 600 || pendingPulse) return
+function resetPulse() {
+  pendingPulse?.abort()
+  pendingPulse = undefined
+  lastPulse = -Infinity
+  pulseError.value = false
+}
+async function pulseFromFrame(snap: TelemetrySnapshot) {
+  const board = snap.firmware
+  if (!board || !connected.value || snap.estop || stopPending.value || board.mode === 'locked' ||
+      board.mode === 'unknown' || snap.pulse_owner === false) return
+  // Only pre-upgrade servers omit both fields. Never downgrade a bound session.
+  if (snap.pulse_owner && !snap.pulse_token) return
+  const now = performance.now()
+  if (now - lastPulse < (pendingPulse ? pulseTimeout : pulseInterval)) return
+  if (pendingPulse) {
+    pendingPulse.abort()
+    pulseError.value = true
+  }
+  lastPulse = now
   const request = new AbortController()
   pendingPulse = request
-  const timer = window.setTimeout(() => request.abort(), 500)
   try {
-    const result = await studioApi.pulse(board.session, request.signal)
+    const result = await studioApi.pulse(board.session, request.signal, snap.pulse_token)
     if (pendingPulse === request) pulseError.value = !result.ok
   } catch {
     if (pendingPulse === request) pulseError.value = true
   } finally {
-    clearTimeout(timer)
     if (pendingPulse === request) pendingPulse = undefined
   }
 }
-watch([() => firmware.value?.session, () => telemetry.value.estop, connected, stopPending], () => {
-  pendingPulse?.abort()
-  pendingPulse = undefined
-  pulseError.value = false
-  void pulse()
-})
+watch([() => firmware.value?.session, () => telemetry.value.estop, connected, stopPending],
+  resetPulse, { flush: 'sync' })
 
 onMounted(() => {
   refreshInitialState()
-  pulseTimer = window.setInterval(pulse, 300)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   window.addEventListener('keydown', onKey)
   watchdog = window.setInterval(() => {
@@ -740,8 +752,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   setFollowerSession(undefined)
   answerControl(false)
-  clearInterval(pulseTimer)
-  pendingPulse?.abort()
+  resetPulse()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('keydown', onKey)
   clearInterval(watchdog)
@@ -952,6 +963,7 @@ onBeforeUnmount(() => {
             :disabled="firmwareBlocked"
             :fresh="fresh"
             :pulse-error="pulseError"
+            :pulse-owner="telemetry.pulse_owner !== false"
             @action="handleFirmwareAction"
             @power="handleTorque(true)"
           />

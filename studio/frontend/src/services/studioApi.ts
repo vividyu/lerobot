@@ -14,6 +14,8 @@ import type {
   UrdfCalibration,
 } from '../types/studio'
 
+// Keep the same identity through socket reconnects, never across page loads.
+const pageId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 let followerSession: number | undefined
 
 export function setFollowerSession(session: number | undefined) {
@@ -27,6 +29,7 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
   // the V1 owner that issued them. Never retry a stale request with a new ID.
   if (followerSession !== undefined && url.startsWith('/api/') && init?.method?.toUpperCase() === 'POST') {
     headers.set('X-NexArm-Session', String(followerSession))
+    headers.set('X-NexArm-Page', pageId)
   }
   const res = await fetch(url, { ...init, headers })
   const text = await res.text()
@@ -55,15 +58,18 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify(payload.firmware_v1 ? payload : { ...payload, confirmed_pc: true }),
     }),
-  controlFollower: (action: FirmwareAction, session: number, mac?: string) =>
+  controlFollower: (action: FirmwareAction, session: number, mac?: string, pulseToken?: string) =>
     requestJson<TelemetrySnapshot>('/api/follower/control', {
       method: 'POST',
-      body: JSON.stringify({ action, session, mac, confirmed: true }),
+      body: JSON.stringify({
+        action, session, mac, confirmed: true,
+        ...(action === 'follow' ? { page_id: pageId, pulse_token: pulseToken } : {}),
+      }),
     }),
-  pulse: (session: number, signal: AbortSignal) =>
+  pulse: (session: number, signal: AbortSignal, pulseToken?: string) =>
     requestJson<{ ok: boolean }>('/api/follower/pulse', {
       method: 'POST',
-      body: JSON.stringify({ session }),
+      body: JSON.stringify(pulseToken ? { session, page_id: pageId, pulse_token: pulseToken } : { session }),
       signal,
     }),
   disconnect: () => requestJson<TelemetrySnapshot>('/api/disconnect', { method: 'POST' }),
@@ -95,10 +101,13 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify({ action, session_id, confirmed }),
     }),
-  setTorque: (enable: boolean, session?: number) =>
+  setTorque: (enable: boolean, session?: number, pulseToken?: string) =>
     requestJson<TelemetrySnapshot>('/api/motion/torque', {
       method: 'POST',
-      body: JSON.stringify({ enable, session }),
+      body: JSON.stringify({
+        enable, session,
+        ...(enable && session !== undefined ? { page_id: pageId, pulse_token: pulseToken } : {}),
+      }),
     }),
   jogTo: (ticks: number[], duration_s = 0.0) =>
     requestJson<TelemetrySnapshot>('/api/motion/jog', {
@@ -186,36 +195,51 @@ export function useTelemetrySocket(onSnapshot: (snap: TelemetrySnapshot) => void
   let ws: WebSocket | null = null
   let timer: number | null = null
   let disposed = false
+  let failures = 0
 
-  function connect() {
-    if (disposed) return
+  function retry() {
+    ws = null
+    wsConnected.value = false
+    // Reopen immediately once, even if background timers are throttled.
+    if (failures++ === 0) return connect()
+    const delay = Math.min(2000, 100 * 2 ** Math.min(5, failures - 2))
+    timer = window.setTimeout(connect, delay)
+  }
+
+  function connect(): void {
+    if (disposed || ws) return
+    timer = null
+    let socket: WebSocket
     try {
-      ws = new WebSocket(wsUrl('/ws/telemetry'))
-      ws.onopen = () => {
-        wsConnected.value = true
-      }
-      ws.onmessage = (ev) => {
-        try {
-          const data = JSON.parse(ev.data) as TelemetrySnapshot
-          onSnapshot(data)
-        } catch {
-          // ignore malformed frame
-        }
-      }
-      ws.onclose = () => {
-        wsConnected.value = false
-        if (!disposed) {
-          timer = window.setTimeout(connect, 1000)
-        }
-      }
-      ws.onerror = () => {
-        ws?.close()
-      }
+      socket = new WebSocket(wsUrl(`/ws/telemetry?page_id=${pageId}`))
     } catch {
-      wsConnected.value = false
-      if (!disposed) {
-        timer = window.setTimeout(connect, 1500)
+      retry()
+      return
+    }
+    ws = socket
+    let firstFrame: number | undefined
+    socket.onmessage = (ev) => {
+      if (disposed || ws !== socket) return
+      let data: TelemetrySnapshot
+      try {
+        data = JSON.parse(ev.data) as TelemetrySnapshot
+      } catch {
+        return
       }
+      if (!data || typeof data.state !== 'string' || typeof data.estop !== 'boolean' ||
+          typeof data.follower_connected !== 'boolean' || !Number.isFinite(data.ts)) return
+      wsConnected.value = true
+      onSnapshot(data)
+      // An open/close loop or one isolated frame must not reset the backoff.
+      const now = performance.now()
+      firstFrame ??= now
+      if (now - firstFrame >= 500) failures = 0
+    }
+    socket.onclose = () => {
+      if (!disposed && ws === socket) retry()
+    }
+    socket.onerror = () => {
+      if (!disposed && ws === socket) socket.close()
     }
   }
 

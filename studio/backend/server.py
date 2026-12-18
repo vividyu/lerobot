@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -43,6 +43,7 @@ if str(STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(STUDIO_ROOT))
 
 from backend.photo_pose import PhotoService  # noqa: E402
+from backend.follower_v1 import PAGE_ID_PATTERN, PulseWindow  # noqa: E402
 from backend.midpoint import MidpointRequest, MidpointWizard  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
@@ -93,10 +94,14 @@ class SavePoseRequest(BaseModel):
 class TorqueRequest(BaseModel):
     enable: bool = Field(strict=True)
     session: int | None = Field(None, strict=True)
+    page_id: str | None = Field(None, pattern=PAGE_ID_PATTERN)
+    pulse_token: str | None = Field(None, max_length=64)
 
 
 class FollowerPulse(BaseModel):
     session: int = Field(strict=True, ge=0)
+    page_id: str | None = Field(None, pattern=PAGE_ID_PATTERN)
+    pulse_token: str | None = Field(None, max_length=64)
 
 
 class FollowerControl(FollowerPulse):
@@ -555,6 +560,8 @@ def create_app(
             requested = request.headers.get("X-NexArm-Session")
             if requested != (str(board["session"]) if board else None):
                 return JSONResponse({"detail": "控制会话已变化，旧动作请求已拒绝"}, status_code=409)
+            if board and not bus.owns_control(request.headers.get("X-NexArm-Page")):
+                return JSONResponse({"detail": "请在本次申请上电的页面操作"}, status_code=409)
         if path == wizard_path and board:
             return JSONResponse({"detail": "v1 控制期间不能交给原厂校准工具"}, status_code=409)
         exclusive = path in {wizard_path, "/api/sync-mode", "/api/connect", "/api/disconnect", "/api/follower/control",
@@ -574,8 +581,8 @@ def create_app(
             if exclusive:
                 transitioning = False
 
-    def telemetry() -> dict[str, Any]:
-        return {**bus.get_snapshot(), "midpoint": midpoint.session}
+    def telemetry(page: PulseWindow | None = None) -> dict[str, Any]:
+        return {**bus.get_snapshot(page), "midpoint": midpoint.session}
 
     app.state.shutdown_flag = shutdown_flag
     app.state.uvicorn_server = None
@@ -771,14 +778,14 @@ def create_app(
 
     @app.post("/api/follower/pulse")
     def api_follower_pulse(req: FollowerPulse) -> dict[str, bool]:
-        return {"ok": bus.follower_pulse(req.session)}
+        return {"ok": bus.follower_pulse(req.session, req.page_id, req.pulse_token)}
 
     @app.post("/api/follower/control")
     def api_follower_control(req: FollowerControl) -> dict[str, Any]:
         try:
             with photos.lock:
                 photos.invalidate()
-                result = bus.follower_control(req.action, req.session, confirmed=req.confirmed, mac=req.mac)
+                result = bus.follower_control(**req.model_dump())
             _record_audit("/api/follower/control", "accepted", {"action": req.action},
                           f"v1 · {result['firmware']['mode']}")
             return result
@@ -813,7 +820,7 @@ def create_app(
     def api_torque(req: TorqueRequest) -> dict[str, Any]:
         payload = {"enable": req.enable}
         try:
-            res = bus.set_torque(req.enable, session=req.session)
+            res = bus.set_torque(**req.model_dump())
             _record_audit("/api/motion/torque", "accepted", payload, "已下发 CMD 98 力矩指令")
             return res
         except Exception as exc:
@@ -1124,12 +1131,13 @@ def create_app(
     # ---- WebSocket 实时遥测 (30~50Hz) 与日志流 ----
 
     @app.websocket("/ws/telemetry")
-    async def ws_telemetry(ws: WebSocket) -> None:
+    async def ws_telemetry(ws: WebSocket, page_id: str | None = Query(None, pattern=PAGE_ID_PATTERN)) -> None:
         await ws.accept()
+        page = bus.open_page(page_id) if page_id else None
         _on_telemetry_ws_open()
         try:
             while not shutdown_flag.is_set():
-                payload = telemetry()
+                payload = telemetry(page)
                 payload["job"] = jobs.status()
                 await ws.send_json(payload)
                 await asyncio.sleep(0.025)  # 40 Hz 稳定推送
@@ -1138,6 +1146,8 @@ def create_app(
         except Exception:
             return
         finally:
+            if page:
+                bus.close_page(page)
             _on_telemetry_ws_close()
 
     @app.websocket("/ws/logs")
