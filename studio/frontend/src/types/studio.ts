@@ -88,23 +88,25 @@ export function v1Firmware(snapshot: TelemetrySnapshot) {
 
 export function canDriveFollower(snapshot: TelemetrySnapshot) {
   const board = v1Firmware(snapshot)
-  return board?.mode === 'pc' && board.authorized && snapshot.pulse_owner !== false &&
+  return board?.mode === 'pc' && board.authorized && snapshot.pulse_owner === true &&
+    !!snapshot.pulse_token && !snapshot.handover_pending && !snapshot.telemetry_stale &&
     !snapshot.estop && snapshot.sync_mode === 'pc'
 }
 
 export const firmwareModes: Record<FollowerFirmware['mode'], string> = {
-  locked: '已锁存',
-  idle: '空闲',
-  pc: 'PC 控制',
-  listening: '无线监听',
-  verifying: '姿态核验中',
-  following: 'ESP-NOW 跟随',
-  unknown: '状态未知',
+  locked: '从臂已锁定',
+  idle: '电脑控制 · 待上电',
+  pc: '电脑控制',
+  listening: '未开始跟随',
+  verifying: '正在核对姿态',
+  following: '正在跟随主臂',
+  unknown: '急停未确认',
 }
 
 export interface TelemetrySnapshot {
   firmware?: FollowerFirmware | null
   pulse_owner?: boolean
+  handover_pending?: boolean
   pulse_token?: string
   torque_requested?: boolean | null
   ts: number

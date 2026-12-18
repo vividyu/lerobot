@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -43,7 +44,9 @@ if str(STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(STUDIO_ROOT))
 
 from backend.photo_pose import PhotoService  # noqa: E402
-from backend.follower_v1 import PAGE_ID_PATTERN, PulseWindow  # noqa: E402
+from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, parse_mac  # noqa: E402
+from backend.instance import TITLE, gateway_lock  # noqa: E402
+from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
@@ -55,6 +58,7 @@ from backend.bus_manager import (  # noqa: E402
 
 FRONTEND_DIST = STUDIO_ROOT / "frontend" / "dist"
 DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
+DEFAULT_PAIRING_PATH = STUDIO_ROOT / "data" / "follower_pairing.json"
 
 
 # ============================================================================
@@ -99,6 +103,7 @@ class TorqueRequest(BaseModel):
     session: int | None = Field(None, strict=True)
     page_id: str | None = Field(None, pattern=PAGE_ID_PATTERN)
     pulse_token: str | None = Field(None, max_length=64)
+    handover_id: str | None = Field(None, pattern=PAGE_ID_PATTERN)
 
 
 class FollowerPulse(BaseModel):
@@ -111,6 +116,17 @@ class FollowerControl(FollowerPulse):
     action: str = Field(pattern="^(unlock|pc|idle|listen|follow)$")
     confirmed: bool = Field(False, strict=True)
     mac: str = ""
+    handover_id: str | None = Field(None, pattern=PAGE_ID_PATTERN)
+
+
+class CancelHandover(BaseModel):
+    handover_id: str = Field(pattern=PAGE_ID_PATTERN)
+    page_id: str = Field(pattern=PAGE_ID_PATTERN)
+
+
+class PairingRequest(BaseModel):
+    mac: str
+    confirmed: bool = Field(False, strict=True)
 
 
 class TestArmRequest(BaseModel):
@@ -370,6 +386,7 @@ def create_app(
     auto_connect_on_startup: bool = True,
     exit_on_window_close: bool = False,
     audit_log_path: Path | None = DEFAULT_AUDIT_LOG_PATH,
+    pairing_path: Path = DEFAULT_PAIRING_PATH,
 ) -> FastAPI:
     log_hub = LogHub()
     audit_lock = threading.Lock()
@@ -384,9 +401,9 @@ def create_app(
             "detail": detail,
         }
         if status == "rejected":
-            log_hub.emit(f"[请求拒绝] {endpoint}: {detail} (参数={payload})", "warn")
+            log_hub.emit(f"操作未完成 · {detail}", "warn")
         else:
-            log_hub.emit(f"[请求受理] {endpoint}: {detail or '已进入异步队列'} (参数={payload})", "cmd")
+            log_hub.emit(detail or "操作已受理", "cmd")
         if audit_log_path is not None:
             try:
                 with audit_lock:
@@ -452,7 +469,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
         if auto_connect_on_startup:
-            log_hub.emit("仅支持 V1 从臂，请先探测或连接。未自动打开串口。", "info")
+            log_hub.emit("请先识别或连接从臂。", "info")
         try:
             yield
         finally:
@@ -468,7 +485,16 @@ def create_app(
             bus.shutdown()
             pool.release()
 
-    app = FastAPI(title="NexArm Industrial Studio", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title=TITLE, version="1.0.0", lifespan=lifespan)
+    # A previous window may still be retrying its WebSockets on this same port.
+    gateway_id = secrets.token_hex(16)
+
+    def stale_window(headers, supplied: str | None) -> bool:
+        if supplied is not None:
+            return supplied != gateway_id
+        # Pre-upgrade desktop pages have an Origin but no gateway ID. Keep CLI clients usable.
+        return app.state.exit_on_window_close and "origin" in headers
+
     app.include_router(vision_router(pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), bus, log_hub))
     app.include_router(photos.router)
     # Never queue stale requests behind a control handoff, reset or firmware transition.
@@ -484,31 +510,54 @@ def create_app(
         nonlocal writes, transitioning
         path = request.url.path.rstrip("/")
         if request.method in ("GET", "OPTIONS", "HEAD") or path in (
-            "/api/motion/estop", "/api/jobs/stop", "/api/shutdown", "/api/follower/pulse",
+            "/api/motion/estop", "/api/jobs/stop",
         ):
+            return await call_next(request)
+        if stale_window(request.headers, request.headers.get("X-NexArm-Gateway")):
+            return JSONResponse({"detail": "网关已重启，请关闭旧窗口或刷新页面"}, status_code=409)
+        if path == "/api/shutdown":
+            return await call_next(request)
+        if shutdown_flag.is_set():
+            return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
+        if path in ("/api/follower/pulse", "/api/follower/cancel-handover"):
             return await call_next(request)
         reset = path == "/api/motion/reset-estop"
         snapshot = bus.get_snapshot()
         board = snapshot.get("firmware")
+        # Control and torque bind to the page in their request body. Keep
+        # position reads and stop actions available to other windows.
+        if path not in {
+            "/api/follower/control", "/api/motion/torque", "/api/motion/read-position",
+            "/api/trajectories/record/stop", "/api/photo-pose/cancel",
+        }:
+            if snapshot.get("handover_pending"):
+                return JSONResponse({"detail": "正在切换控制方式，请等待完成或取消切换"}, status_code=409)
+            if board and board["authorized"] and not bus.owns_control(request.headers.get("X-NexArm-Page")):
+                return JSONResponse({"detail": "请在本次申请上电的页面操作"}, status_code=409)
         if path == "/api/jobs/start" and (
             snapshot["state"] not in ("IDLE_MONITOR", "DISCONNECTED")
             or (board and board["mode"] not in ("pc", "idle"))
         ):
-            return JSONResponse({"detail": "请先结束运动或无线监听，再启动训练或视觉任务"}, status_code=409)
+            return JSONResponse({"detail": "请先结束运动并返回电脑控制，再启动训练或视觉任务"}, status_code=409)
         if path in movement_paths:
             requested = request.headers.get("X-NexArm-Session")
             if not board or requested != str(board["session"]):
-                return JSONResponse({"detail": "控制会话已变化，旧动作请求已拒绝"}, status_code=409)
-            if not bus.owns_control(request.headers.get("X-NexArm-Page")):
-                return JSONResponse({"detail": "请在本次申请上电的页面操作"}, status_code=409)
+                return JSONResponse({"detail": "控制方式已变化，请重新确认动作"}, status_code=409)
         exclusive = path in {
             "/api/connect", "/api/disconnect", "/api/follower/control", "/api/ports/probe",
-            "/api/config/hardware", "/api/motion/torque", "/api/jobs/start",
+            "/api/config/hardware", "/api/motion/torque", "/api/jobs/start", "/api/follower/pairing",
         } or reset
         if transitioning or (exclusive and writes):
             return JSONResponse({"detail": "串口交接或操作进行中，请等待完成"}, status_code=409)
         if exclusive and jobs.status()["running"]:
             return JSONResponse({"detail": "外部任务仍在运行，请等待退出"}, status_code=409)
+        if path in ("/api/follower/control", "/api/motion/torque"):
+            # Reject at arrival, even when the worker would finish before the
+            # request body is parsed or a serial transaction could be acquired.
+            if snapshot["state"] not in ("IDLE_MONITOR", "ESTOP"):
+                return JSONResponse({"detail": "请先连接从臂并结束当前运动或录制"}, status_code=409)
+            if photos.plan.get("state") in ("planning", "executing"):
+                return JSONResponse({"detail": "请先取消当前规划或运动"}, status_code=409)
         writes += 1
         transitioning = exclusive
         try:
@@ -537,6 +586,10 @@ def create_app(
         app.mount("/urdf", StaticFiles(directory=str(URDF_DIR)), name="urdf-assets")
 
     # ---- 健康与总览状态 ----
+
+    @app.get("/api/instance")
+    def api_instance() -> dict[str, Any]:
+        return {"app": TITLE, "pid": os.getpid()}
 
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
@@ -571,7 +624,7 @@ def create_app(
     def api_read_position() -> dict[str, Any]:
         try:
             result = bus.read_position()
-            _record_audit("/api/motion/read-position", "accepted", {}, "已读取从臂六轴位置（CMD 96）")
+            _record_audit("/api/motion/read-position", "accepted", {}, "已读取从臂六轴位置")
             return result
         except RuntimeError as exc:
             _record_audit("/api/motion/read-position", "rejected", {}, str(exc))
@@ -583,12 +636,12 @@ def create_app(
     def api_connect(req: ConnectRequest) -> dict[str, Any]:
         try:
             if not req.firmware_v1:
-                raise RuntimeError("比赛版仅支持 V1 从臂")
+                raise RuntimeError("从臂与工控台不兼容，请检查设备")
             result = bus.connect(req.follower_port, req.leader_port, connect_leader=req.connect_leader)
             if not result["follower_connected"]:
                 raise RuntimeError(result["error"] or "从臂连接失败")
             _record_audit("/api/connect", "accepted", req.model_dump(),
-                          "V1 只读连接")
+                          "已连接从臂，尚未改变力矩")
             return result
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -607,7 +660,7 @@ def create_app(
             rows = launcher_core.auto_probe_nexarm_ports(probe, query_status=bool(req and req.query_status))
             for row in rows:
                 if row.get("role") == "follower" and row.get("firmware") != "v1":
-                    row.update(role="unsupported", detail="比赛版仅支持 V1 从臂，未连接")
+                    row.update(role="unsupported", detail="从臂与工控台不兼容，未连接")
             selection = launcher_core.resolve_probed_ports(rows)
             for row in rows:
                 log_hub.emit(
@@ -685,16 +738,61 @@ def create_app(
     def api_follower_pulse(req: FollowerPulse) -> dict[str, bool]:
         return {"ok": bus.follower_pulse(req.session, req.page_id, req.pulse_token)}
 
+    @app.get("/api/follower/pairing")
+    def api_get_pairing() -> dict[str, str]:
+        try:
+            return {"mac": read_pairing(pairing_path)}
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/follower/pairing")
+    def api_save_pairing(req: PairingRequest) -> dict[str, str]:
+        if not req.confirmed:
+            raise HTTPException(409, "请核对并确认主臂无线地址")
+        snapshot = bus.get_snapshot()
+        board = snapshot.get("firmware")
+        if (snapshot["state"] not in {"DISCONNECTED", "IDLE_MONITOR", "ESTOP"}
+                or (board and (board["authorized"] or board["mode"] not in {"idle", "pc", "locked"}))):
+            raise HTTPException(409, "请在未上电且已退出主从控制时更改配对")
+        try:
+            return {"mac": write_pairing(pairing_path, req.mac)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(409, "主臂地址保存失败，请检查本地文件权限") from exc
+
+    @app.post("/api/follower/cancel-handover")
+    def api_cancel_handover(req: CancelHandover) -> dict[str, bool]:
+        try:
+            bus.cancel_handover(req.handover_id, req.page_id)
+            return {"ok": True}
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/follower/control")
     def api_follower_control(req: FollowerControl) -> dict[str, Any]:
         try:
-            with photos.lock:
-                photos.invalidate()
+            if req.action == "listen":
+                paired = read_pairing(pairing_path)
+                if not paired and (req.handover_id or req.page_id):
+                    raise RuntimeError("请先确认并保存主臂无线地址")
+                if paired and req.mac and parse_mac(req.mac) != parse_mac(paired):
+                    raise RuntimeError("主臂地址已改变，请重新核对")
+                req.mac = paired or req.mac
+            if not photos.lock.acquire(blocking=False):
+                raise RuntimeError("正在更新拍照或返程任务，请稍后再试")
+            try:
+                if photos.plan.get("state") in ("planning", "executing"):
+                    raise RuntimeError("请先取消当前规划或运动")
                 result = bus.follower_control(**req.model_dump())
+                photos.invalidate()
+            finally:
+                photos.lock.release()
             _record_audit("/api/follower/control", "accepted", {"action": req.action},
-                          f"v1 · {result['firmware']['mode']}")
+                          MODE_LABELS.get(result["firmware"]["mode"], "状态未确认"))
             return result
         except (RuntimeError, ValueError) as exc:
+            bus.fail_handover(req.handover_id, req.page_id, req.session, str(exc))
             _record_audit("/api/follower/control", "rejected", {"action": req.action}, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -710,9 +808,10 @@ def create_app(
         payload = {"enable": req.enable}
         try:
             res = bus.set_torque(**req.model_dump())
-            _record_audit("/api/motion/torque", "accepted", payload, "已下发 CMD 98 力矩指令")
+            _record_audit("/api/motion/torque", "accepted", payload, "已发送力矩请求")
             return res
         except Exception as exc:
+            bus.fail_handover(req.handover_id, req.page_id, req.session, str(exc))
             _record_audit("/api/motion/torque", "rejected", payload, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -948,7 +1047,7 @@ def create_app(
 
     @app.post("/api/shutdown")
     def api_shutdown() -> dict[str, Any]:
-        """供启动器在 Ctrl+C 时触发优雅停机，避免 Uvicorn 打印 CancelledError 堆栈。"""
+        """供启动器交接或 Ctrl+C 时触发优雅停机。"""
         shutdown_flag.set()
         bus.estop()
         jobs.stop()
@@ -966,6 +1065,9 @@ def create_app(
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(ws: WebSocket, page_id: str | None = Query(None, pattern=PAGE_ID_PATTERN)) -> None:
         await ws.accept()
+        if stale_window(ws.headers, ws.query_params.get("gateway")):
+            await ws.close(code=4001, reason="Gateway replaced")
+            return
         page = bus.open_page(page_id) if page_id else None
         _on_telemetry_ws_open()
         try:
@@ -986,6 +1088,9 @@ def create_app(
     @app.websocket("/ws/logs")
     async def ws_logs(ws: WebSocket) -> None:
         await ws.accept()
+        if stale_window(ws.headers, ws.query_params.get("gateway")):
+            await ws.close(code=4001, reason="Gateway replaced")
+            return
         recent = log_hub.recent(60)
         last_id = recent[-1]["id"] if recent else 0
         try:
@@ -1013,8 +1118,9 @@ def create_app(
 
         @app.get("/", include_in_schema=False)
         def serve_index():
-            return FileResponse(
-                FRONTEND_DIST / "index.html",
+            html = (FRONTEND_DIST / "index.html").read_text(encoding="utf-8")
+            return HTMLResponse(
+                html.replace("<head>", f'<head><meta name="nexarm-gateway" content="{gateway_id}">', 1),
                 headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
             )
     else:
@@ -1057,7 +1163,8 @@ def main() -> int:
     server = uvicorn.Server(config)
     app.state.uvicorn_server = server
     try:
-        server.run()
+        with gateway_lock(STUDIO_ROOT / "logs", "running"):
+            server.run()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     return 0

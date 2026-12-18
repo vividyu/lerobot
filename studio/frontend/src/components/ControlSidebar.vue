@@ -28,6 +28,7 @@ import {
   type JobStatus,
   type LightboxConfig,
   type ArmConnection,
+  type PortProbeItem,
   type PortProbeResult,
   type TelemetrySnapshot,
   type TrajectorySummary,
@@ -39,6 +40,9 @@ const props = defineProps<{
   probeNotice: string
   canProbe: boolean
   probing: boolean
+  pairedMac: string
+  pairingBusy: boolean
+  canPair: boolean
   workspace: Workspace
   fresh: boolean
   poseDisabledReason: string
@@ -72,6 +76,7 @@ const emit = defineEmits<{
   (e: 'connect', connectLeader: boolean, manual?: ArmConnection): void
   (e: 'disconnect'): void
   (e: 'probe-ports'): void
+  (e: 'save-pairing', mac: string): void
   (
     e: 'save-hardware',
     payload: {
@@ -104,6 +109,55 @@ const trainPolicy = ref('act')
 const trainSteps = ref(100000)
 const trainBatch = ref(16)
 const trainOutput = ref('outputs/train/nexarm_act')
+
+// Keep edits separate from the last pairing confirmed by the server.
+const pairingDraft = ref('')
+const editingPairing = ref(false)
+const confirmingPairing = ref(false)
+const normalizedMac = computed(() => {
+  const value = pairingDraft.value.trim().toUpperCase()
+  if (!/^(?:[\dA-F]{12}|(?:[\dA-F]{2}:){5}[\dA-F]{2}|(?:[\dA-F]{2}-){5}[\dA-F]{2})$/.test(value)) return ''
+  const hex = value.replace(/[:-]/g, '')
+  if (hex === '000000000000' || (parseInt(hex.slice(0, 2), 16) & 1)) return ''
+  return hex.match(/../g)!.join(':')
+})
+const pairingBlockedReason = computed(() => {
+  if (props.canPair || props.pairingBusy) return ''
+  const board = props.telemetry.firmware
+  if (board && ['listening', 'verifying', 'following'].includes(board.mode)) {
+    return '请在控制页退出主从控制后再配对。'
+  }
+  if (board?.authorized) return '请先托稳从臂，在控制页点击「全部掉电」。'
+  if (props.probing) return '请等待串口探测结束。'
+  if (props.jobStatus.running || props.busy) return '请等待当前操作结束。'
+  return '请检查工控台连接，结束当前操作后再试。'
+})
+function resetPairing() {
+  pairingDraft.value = ''
+  confirmingPairing.value = false
+  editingPairing.value = false
+}
+watch(() => props.pairedMac, resetPairing)
+watch(() => props.workspace, resetPairing)
+watch(() => props.canPair, allowed => {
+  if (!allowed) confirmingPairing.value = false
+})
+function savePairing(confirmed = false) {
+  if (!props.canPair || props.pairingBusy || !normalizedMac.value || normalizedMac.value === props.pairedMac) return
+  if (props.pairedMac && !confirmed) {
+    confirmingPairing.value = true
+    return
+  }
+  confirmingPairing.value = false
+  emit('save-pairing', normalizedMac.value)
+}
+
+function portHint(port: PortProbeItem) {
+  if (port.role === 'unsupported' || port.firmware === 'factory') return '此从臂与工控台不兼容，请检查连接的设备。'
+  if (port.role === 'leader' || port.role === 'follower') return ''
+  if (port.role === 'error') return '无法打开串口，请关闭占用串口的程序，检查 USB 连接。'
+  return '未能识别。请检查 USB 连接，并确认只接入了主臂和从臂。'
+}
 
 // Hardware config local draft
 const hwFollowerPort = ref(props.yamlConfig.follower_port)
@@ -213,17 +267,18 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
     <details v-if="workspace === 'control'" class="quick" :class="{ 'pose-section-disabled': !fresh }" open>
       <summary>快捷姿态与夹爪</summary>
       <section>
-        <div v-if="!fresh" class="pose-disabled-banner">{{ poseDisabledReason }} · 快捷操作已禁用</div>
+        <div v-if="!fresh || !canDriveFollower(telemetry)" class="pose-disabled-banner">{{ poseDisabledReason }}</div>
+        <p v-else class="meta">夹爪按钮直接操作实机。高位待命先预演，确认后移动。</p>
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial"
             :disabled="!canCommandMotion || returnWorking"
-            title="待命位 J3 增加 160 ticks，在当前控制页规划并预演"
+            title="预演返回高位待命，保持夹爪开度"
             @click="emit('plan-return', 'high_home')"
           >
             <Home class="w-3.5 h-3.5 text-teal-400" /> 高位待命
           </button>
-          <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('save-pose', 'home')">
+          <button class="btn-industrial" :disabled="!canCommandMotion" title="将实机当前位置保存为待命位" @click="emit('save-pose', 'home')">
             <BookmarkCheck class="w-3.5 h-3.5 text-emerald-400" /> 记为待命位
           </button>
           <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('set-gripper', 'open')">
@@ -237,7 +292,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
     </details>
     <template v-if="workspace === 'trajectory'">
       <section :class="{ 'pose-section-disabled': !fresh }">
-        <div v-if="!fresh" class="pose-disabled-banner">{{ poseDisabledReason }} · 轨迹预演与执行已禁用</div>
+        <div v-if="!fresh || !canDriveFollower(telemetry)" class="pose-disabled-banner">{{ poseDisabledReason }}</div>
         <div class="flex items-center justify-between">
           <span class="text-xs font-semibold text-sky-300">轨迹库</span>
           <button
@@ -261,7 +316,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           </select>
           <button
             class="btn-industrial primary"
-            title="仅在 3D 场景播放虚影，真机不动"
+            title="仅播放 3D 轨迹，实机不动"
             :disabled="!fresh || !selectedTrajMeta"
             @click="emit('preview-trajectory', selectedTraj)"
           >
@@ -363,7 +418,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           </button>
         </div>
         <p v-if="!isRecording" class="meta">
-          {{ telemetry.leader_port ? '录制将释放主臂力矩，请先托稳主臂。' : '请在设置中确认主臂串口后重新连接。' }}
+          {{ telemetry.leader_port ? '录制将使主臂卸力，请先托稳主臂。' : '请在设置中确认主臂串口后重新连接。' }}
         </p>
       </section>
     </template>
@@ -444,13 +499,55 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
       </section>
     </template>
     <template v-if="workspace === 'settings'">
+      <section aria-label="主臂配对">
+        <h3 class="flex items-center justify-between">
+          主臂配对
+          <span class="text-xs" :class="pairedMac ? 'ok' : 'warn'">{{ pairedMac ? '已配对' : '未配对' }}</span>
+        </h3>
+        <template v-if="pairedMac && !editingPairing">
+          <p class="meta">使用主从控制时会自动使用已保存的主臂。</p>
+          <button
+            class="btn-industrial" data-testid="pairing-edit" :disabled="!canPair || pairingBusy"
+            @click="editingPairing = true"
+          >更换主臂</button>
+        </template>
+        <template v-else>
+          <p class="meta">{{ pairedMac ? '确认更换前，当前配对保持不变。' : '首次使用主从控制前，请填写主臂的无线地址。电脑控制无需配对。' }}</p>
+          <label>
+            {{ pairedMac ? '新主臂无线地址' : '主臂无线地址' }}
+            <input
+              v-model.trim="pairingDraft" data-testid="pairing-mac" autocomplete="off" spellcheck="false"
+              placeholder="例如 02:03:04:05:06:07" class="font-mono" :disabled="pairingBusy || confirmingPairing"
+            />
+          </label>
+          <small v-if="pairingDraft && !normalizedMac" class="warn">地址无效，请核对主臂的 12 位无线地址。</small>
+          <small v-else-if="pairedMac && normalizedMac === pairedMac" class="warn">与当前主臂相同，无需更换。</small>
+          <p v-if="confirmingPairing" class="warn text-xs">更换后，从臂将只跟随新主臂。确认替换当前配对？</p>
+          <div class="flex gap-2">
+            <button
+              v-if="confirmingPairing" class="btn-industrial caution flex-1" data-testid="pairing-confirm"
+              :disabled="!canPair || pairingBusy" @click="savePairing(true)"
+            >确认更换</button>
+            <button
+              v-else class="btn-industrial primary flex-1" data-testid="pairing-save"
+              :disabled="!canPair || pairingBusy || !normalizedMac || normalizedMac === pairedMac"
+              @click="savePairing()"
+            >{{ pairingBusy ? '保存中…' : pairedMac ? '更换配对' : '保存配对' }}</button>
+            <button
+              v-if="pairedMac" class="btn-industrial flex-1" data-testid="pairing-cancel"
+              :disabled="pairingBusy" @click="resetPairing"
+            >取消</button>
+          </div>
+        </template>
+        <small v-if="pairingBlockedReason" class="muted">{{ pairingBlockedReason }}</small>
+      </section>
       <section>
-        <div class="text-xs font-semibold text-sky-300">串口连接与智能探测</div>
+        <h3>连接机械臂</h3>
         <p v-if="telemetry.follower_connected || telemetry.leader_connected" class="meta">
-          串口已连接。更换 USB 口前请先停止动作并断开连接。
+          更换 USB 口前，请先停止动作并断开连接。
         </p>
-        <p v-else-if="telemetry.estop" class="meta">本地急停期间暂停探测。复位本地急停不会解锁 V1 控制板。</p>
-        <p v-else class="meta">换 USB 口后请重新探测。自动识别主臂和 V1 从臂，两臂身份唯一时同步配置，不自动连接。</p>
+        <p v-else-if="telemetry.estop" class="meta">请先复位工控台急停，再探测串口。从臂需要单独解除锁定。</p>
+        <p v-else class="meta">更换 USB 口后，请重新探测。识别到两臂后会保存串口，连接需手动确认。</p>
         <button class="btn-industrial w-full primary" :disabled="!canProbe" @click="emit('probe-ports')">
           <Search class="w-3.5 h-3.5" /> {{ probing ? '探测中…' : '智能探测' }}
         </button>
@@ -459,21 +556,20 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           <div v-for="port in probeResult.ports" :key="port.port">
             <div class="flex items-center justify-between">
               <b class="font-mono">{{ port.port }}</b>
-              <span v-if="port.role === 'unsupported' || port.firmware === 'factory'" class="warn">不支持的从臂固件</span>
-              <span v-else-if="port.role === 'follower' && port.firmware === 'v1'" class="ok">从臂 · V1</span>
+              <span v-if="port.role === 'unsupported' || port.firmware === 'factory'" class="warn">不支持此设备</span>
+              <span v-else-if="port.role === 'follower' && port.firmware === 'v1'" class="ok">从臂</span>
               <span v-else-if="port.role === 'leader'" class="blue">主臂</span>
               <span v-else class="muted">未确认</span>
             </div>
-            <small v-if="port.detail" class="block break-words">{{ port.detail }}</small>
+            <small v-if="portHint(port)" class="block break-words">{{ portHint(port) }}</small>
           </div>
         </div>
         <p v-if="connection?.follower_port" class="meta">
-          {{ telemetry.follower_connected ? '当前从臂' : '待连接从臂' }} {{ connection.follower_port }} ·
-          V1 只读握手
+          {{ telemetry.follower_connected ? '当前从臂' : '待连接从臂' }} {{ connection.follower_port }}
         </p>
         <label v-if="!telemetry.follower_connected && connection?.leader_port" class="flex items-center gap-2 text-xs text-slate-400">
           <input v-model="connectLeaderAlso" type="checkbox" :disabled="!canProbe" class="rounded bg-slate-900 border-slate-600" />
-          同时连接主臂 ({{ connection.leader_port }}) 遥测
+          同时读取主臂位置（{{ connection.leader_port }}）
         </label>
         <div class="grid grid-cols-2 gap-1.5">
           <button
@@ -481,26 +577,26 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             :disabled="!canProbe || !connection?.follower_port"
             @click="emit('connect', connectLeaderAlso && !!connection?.leader_port)"
           >
-            <Plug class="w-3.5 h-3.5" /> 连接 V1
+            <Plug class="w-3.5 h-3.5" /> 连接从臂
           </button>
           <button class="btn-industrial" :disabled="busy || !telemetry.follower_connected" @click="emit('disconnect')">
-            <Unplug class="w-3.5 h-3.5" /> 断开释放
+            <Unplug class="w-3.5 h-3.5" /> 断开连接
           </button>
         </div>
         <details v-if="!telemetry.follower_connected" class="space-y-2">
-          <summary class="cursor-pointer muted">高级 · 手动连接</summary>
-          <p class="meta">仅连接 V1 从臂。填写主臂口将同时连接主臂遥测。</p>
+          <summary class="cursor-pointer muted" data-testid="manual-options">高级 · 手动连接</summary>
+          <p class="meta">填写主臂串口后，会同时读取主臂位置。</p>
           <div class="grid grid-cols-2 gap-1.5">
-            <label>从臂串口<input v-model.trim="manualFollower" placeholder="必填" :disabled="!canProbe" /></label>
-            <label>主臂串口<input v-model.trim="manualLeader" placeholder="可留空" :disabled="!canProbe" /></label>
+            <label>从臂串口<input v-model.trim="manualFollower" data-testid="manual-follower" placeholder="必填" :disabled="!canProbe" /></label>
+            <label>主臂串口<input v-model.trim="manualLeader" data-testid="manual-leader" placeholder="可留空" :disabled="!canProbe" /></label>
           </div>
           <p v-if="manualConflict" class="warn">主从串口不能相同</p>
-          <button class="btn-industrial w-full" :disabled="!canProbe || !manualFollower || manualConflict" @click="manualConnect">连接 V1</button>
+          <button class="btn-industrial w-full" data-testid="manual-connect" :disabled="!canProbe || !manualFollower || manualConflict" @click="manualConnect">手动连接</button>
         </details>
       </section>
       <!-- YAML & Soft Limits -->
       <section>
-        <div class="text-xs font-semibold text-amber-300">硬件参数与软限位同步</div>
+        <h3>硬件设置与关节限位</h3>
         <div class="grid grid-cols-2 gap-2 text-xs">
           <label class="space-y-1">
             <span class="text-xs text-slate-400">从臂串口</span>
@@ -562,13 +658,13 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             })
           "
         >
-          <Save class="w-3.5 h-3.5" /> 保存配置并同步全部 YAML
+          <Save class="w-3.5 h-3.5" /> 保存并同步硬件配置
         </button>
       </section>
       <section>
-        <div class="flex items-center justify-between">
-          <div class="text-xs font-semibold text-slate-300">分轴闭环自检 (先 ID3 后 ID2)</div>
-        </div>
+        <h3>从臂自检</h3>
+        <p v-if="!fresh || !canDriveFollower(telemetry)" class="meta">{{ poseDisabledReason }}</p>
+        <p v-else class="meta">自检会移动实机，先动肘部，再动肩部。请清空周围空间。</p>
         <div class="grid grid-cols-2 gap-1">
           <button
             class="btn-industrial"
@@ -579,7 +675,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             "
             @click="selfTestProfile = 'two_axis'"
           >
-            两轴排错 (ID3→ID2)
+            两轴自检
           </button>
           <button
             class="btn-industrial"
@@ -590,7 +686,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             "
             @click="selfTestProfile = 'full'"
           >
-            完整自检 (5轴)
+            完整自检（5 轴）
           </button>
         </div>
         <label
@@ -602,7 +698,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             type="checkbox"
             class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-0"
           />
-          <span>含底座 ID1 ±90（需确认灯箱/线缆净空）</span>
+          <span>加测底座（左右各 90 刻度，请确认灯箱和线缆不挡路）</span>
         </label>
         <div>
           <button
@@ -615,7 +711,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
               })
             "
           >
-            <FlaskConical class="w-3.5 h-3.5" /> 自检从臂
+            <FlaskConical class="w-3.5 h-3.5" /> 开始自检
           </button>
         </div>
       </section>
