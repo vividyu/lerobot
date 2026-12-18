@@ -63,6 +63,7 @@ DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
 
 
 class ConnectRequest(BaseModel):
+    confirmed_pc: bool = Field(False, strict=True)
     follower_port: str | None = None
     leader_port: str | None = None
     connect_leader: bool = False
@@ -116,6 +117,7 @@ class StartRecordRequest(BaseModel):
 
 
 class SyncModeRequest(BaseModel):
+    confirmed: bool = Field(False, strict=True)
     mode: str = Field(..., pattern="^(off|espnow)$")
 
 
@@ -219,6 +221,7 @@ class ExternalJobManager:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._starting: bool = False
+        self._stop_epoch = 0
         self._uses_camera = False
         self._active_kind: str = ""
         self._needs_serial: bool = False
@@ -239,7 +242,7 @@ class ExternalJobManager:
         if self._shutdown_flag is not None and self._shutdown_flag.is_set():
             return False
         snap = self.bus.get_snapshot()
-        if snap.get("estop") or snap.get("sync_mode") == "espnow":
+        if snap.get("estop") or snap.get("sync_mode") != "pc":
             return False
         return True
 
@@ -255,11 +258,27 @@ class ExternalJobManager:
         with self._lock:
             if self._starting or (self._proc is not None and self._proc.poll() is None):
                 raise RuntimeError(f"已有外部任务正在运行：{self._active_kind}，请先停止。")
+            drives_arm = needs_serial or kind == "test_leader"
+            snapshot = self.bus.get_snapshot()
+            if drives_arm and (snapshot["estop"] or snapshot["sync_mode"] != "pc"
+                               or snapshot["state"] != "IDLE_MONITOR" or not snapshot["follower_connected"]):
+                raise RuntimeError("请确认 PC 已接管从臂、机械臂空闲且已复位急停")
+            epoch = self._stop_epoch
             self._starting = True
             self._active_kind = kind
             self._needs_serial = needs_serial
 
             self._uses_camera = uses_camera
+
+        def launch(**kwargs):
+            # Publish the process atomically with respect to stop(). A request
+            # cancelled during camera/serial handoff must never spawn afterwards.
+            with self._lock:
+                if epoch != self._stop_epoch or (drives_arm and self.bus.get_snapshot()["estop"]):
+                    raise RuntimeError("任务启动已取消")
+                self._proc = subprocess.Popen(cmd, cwd=str(FINSH_ROOT), **kwargs)
+                self._starting = False
+                return self._proc
 
         acquired_serial = False
         try:
@@ -272,10 +291,7 @@ class ExternalJobManager:
             self.logs.emit(f"▶ 启动任务 [{kind}]: {' '.join(cmd)}", "cmd")
 
             if new_console and os.name == "nt":
-                proc = subprocess.Popen(cmd, cwd=str(FINSH_ROOT), creationflags=subprocess.CREATE_NEW_CONSOLE)
-                with self._lock:
-                    self._proc = proc
-                    self._starting = False
+                proc = launch(creationflags=subprocess.CREATE_NEW_CONSOLE)
 
                 def _watch_console() -> None:
                     rc = proc.wait()
@@ -287,7 +303,7 @@ class ExternalJobManager:
                             self._active_kind = ""
                             is_owner = True
                     if is_owner and needs_serial:
-                        self.bus.release_from_external_job(auto_reconnect=self._should_auto_reconnect())
+                        self.bus.release_from_external_job(auto_reconnect=rc == 0 and self._should_auto_reconnect())
 
                 threading.Thread(target=_watch_console, daemon=True).start()
                 return self.status()
@@ -297,9 +313,7 @@ class ExternalJobManager:
             env["PYTHONUTF8"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(FINSH_ROOT),
+            proc = launch(
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -309,10 +323,6 @@ class ExternalJobManager:
                 bufsize=1,
                 creationflags=creationflags,
             )
-            with self._lock:
-                self._proc = proc
-                self._starting = False
-
             def _pump() -> None:
                 rc = -1
                 is_self_test = kind == "test_leader"
@@ -352,7 +362,7 @@ class ExternalJobManager:
                             self._active_kind = ""
                             is_owner = True
                     if is_owner and needs_serial:
-                        self.bus.release_from_external_job(auto_reconnect=self._should_auto_reconnect())
+                        self.bus.release_from_external_job(auto_reconnect=rc == 0 and self._should_auto_reconnect())
 
             threading.Thread(target=_pump, daemon=True).start()
             return self.status()
@@ -363,17 +373,21 @@ class ExternalJobManager:
                     self._active_kind = ""
                     self._needs_serial = False
             if acquired_serial:
-                self.bus.release_from_external_job(auto_reconnect=self._should_auto_reconnect())
+                self.bus.release_from_external_job(auto_reconnect=False)
             raise
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, *, emergency: bool = False) -> dict[str, Any]:
         with self._lock:
+            self._stop_epoch += 1
             proc = self._proc
+            drives_arm = self._needs_serial or self._active_kind == "test_leader"
         if proc is None or proc.poll() is not None:
             return self.status()
         self.logs.emit(f"⏹ 正在停止外部任务 {self._active_kind}...", "warn")
         try:
-            if os.name == "nt":
+            if emergency and drives_arm:
+                proc.kill()
+            elif os.name == "nt":
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 proc.send_signal(signal.SIGINT)
@@ -441,6 +455,8 @@ def create_app(
 
     def _trigger_graceful_exit() -> None:
         shutdown_flag.set()
+        bus.estop()
+        jobs.stop(emergency=True)
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:
             srv.should_exit = True
@@ -483,8 +499,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
         if auto_connect_on_startup and midpoint.session is None:
-            # 后台非阻塞自动连接从臂，进入 40Hz 实时数字孪生监控
-            threading.Thread(target=lambda: bus.connect(), name="nexarm-autoconnect", daemon=True).start()
+            log_hub.emit("等待确认 PC 控制权。未自动打开串口或切换无线模式。", "info")
         try:
             yield
         finally:
@@ -495,37 +510,41 @@ def create_app(
                     t.cancel()
                     close_timer["t"] = None
             photos.close()
-            jobs.stop()
+            bus.estop()
+            jobs.stop(emergency=True)
             bus.shutdown()
             pool.release()
 
     app = FastAPI(title="NexArm Industrial Studio", version="1.0.0", lifespan=lifespan)
     app.include_router(vision_router(pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), bus, log_hub))
     app.include_router(photos.router)
-    # The event loop admits normal writes concurrently, but the wizard must have
-    # exclusive access. Do not queue a stale motion behind a port handoff.
+    # Never queue stale requests behind a control handoff, reset or calibration.
     writes = 0
     transitioning = False
     wizard_path = "/api/calibration/midpoint"
 
     @app.middleware("http")
-    async def guard_midpoint(request, call_next):
+    async def guard_control(request, call_next):
         nonlocal writes, transitioning
         path = request.url.path.rstrip("/")
         if request.method in ("GET", "OPTIONS", "HEAD") or path in (
-            "/api/motion/estop", "/api/motion/reset-estop", "/api/jobs/stop", "/api/shutdown",
+            "/api/motion/estop", "/api/jobs/stop", "/api/shutdown",
         ):
             return await call_next(request)
-        wizard = path == wizard_path
-        if transitioning or (wizard and writes) or (not wizard and midpoint.session is not None):
-            return JSONResponse({"detail": "串口正在使用中，请先完成当前操作或退出中位校准"}, status_code=409)
+        reset = path == "/api/motion/reset-estop"
+        exclusive = path in {wizard_path, "/api/sync-mode", "/api/connect", "/api/disconnect",
+                             "/api/ports/probe", "/api/config/hardware"} or reset
+        if transitioning or (exclusive and writes) or (midpoint.session and path != wizard_path and not reset):
+            return JSONResponse({"detail": "串口交接或操作进行中，请等待完成或退出中位校准"}, status_code=409)
+        if exclusive and jobs.status()["running"]:
+            return JSONResponse({"detail": "外部任务仍在运行，请等待退出"}, status_code=409)
         writes += 1
-        transitioning = wizard
+        transitioning = exclusive
         try:
             return await call_next(request)
         finally:
             writes -= 1
-            if wizard:
+            if exclusive:
                 transitioning = False
 
     def telemetry() -> dict[str, Any]:
@@ -609,7 +628,12 @@ def create_app(
     @app.post("/api/connect")
     def api_connect(req: ConnectRequest) -> dict[str, Any]:
         try:
-            return bus.connect(req.follower_port, req.leader_port, connect_leader=req.connect_leader)
+            result = bus.connect(req.follower_port, req.leader_port,
+                                 connect_leader=req.connect_leader, confirmed_pc=req.confirmed_pc)
+            if not result["follower_connected"]:
+                raise RuntimeError(result["error"] or "从臂连接失败")
+            _record_audit("/api/connect", "accepted", req.model_dump(), "已确认 PC 接管")
+            return result
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -621,7 +645,9 @@ def create_app(
     def api_probe_ports() -> dict[str, Any]:
         if jobs.status()["running"]:
             raise HTTPException(status_code=409, detail="当前有外部任务正在运行，无法探测串口。")
-        bus.acquire_for_external_job("免拔线智能识别串口")
+        snapshot = bus.get_snapshot()
+        if snapshot["estop"] or snapshot["state"] != "DISCONNECTED" or snapshot["sync_mode"] == "released":
+            raise HTTPException(409, "请在未急停、未交给无线且串口已断开的状态下识别")
         detected_followers: list[str] = []
         detected_leaders: list[str] = []
         try:
@@ -647,7 +673,7 @@ def create_app(
 
             if ambiguous or same_port:
                 log_hub.emit("⚠️ 探测结果存在歧义或未确认端口，未自动覆盖 YAML，请人工核对端口。", "warn")
-            elif detected_follower or detected_leader:
+            elif detected_follower and detected_leader and not bus.get_snapshot()["estop"]:
                 bus.update_ports(follower_port=detected_follower, leader_port=detected_leader)
                 updated = launcher_core.sync_hardware_to_all_yamls(
                     follower_port=detected_follower,
@@ -664,9 +690,8 @@ def create_app(
                 "leader_port": detected_leader,
                 "ambiguous": ambiguous or same_port,
             }
-        finally:
-            auto_reconn = not shutdown_flag.is_set() and bus.get_snapshot().get("sync_mode") != "espnow"
-            bus.release_from_external_job(auto_reconnect=auto_reconn)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/config/hardware")
     def api_save_hardware_config(req: HardwareConfigPayload) -> dict[str, Any]:
@@ -677,6 +702,8 @@ def create_app(
         if new_f and new_l and new_f.upper() == new_l.upper():
             raise HTTPException(status_code=400, detail=f"从臂串口与主臂串口不能相同 ({new_f})！")
 
+        if (new_f, new_l) != (prev_f, prev["leader_port"]) and prev["follower_connected"]:
+            raise HTTPException(409, "请先断开机械臂再更换串口")
         updated = launcher_core.sync_hardware_to_all_yamls(
             follower_port=new_f,
             leader_port=new_l,
@@ -693,13 +720,6 @@ def create_app(
         bus.reload_config_limits()
         bus.update_ports(follower_port=new_f, leader_port=new_l)
 
-        # 串口号发生变更或当前离线时，立即切口重连，确保改动立刻生效
-        if (new_f and new_f.upper() != str(prev_f).upper()) or not prev["follower_connected"]:
-            try:
-                bus.connect(new_f, new_l, connect_leader=bool(prev.get("leader_connected")))
-            except Exception as exc:
-                log_hub.emit(f"切换从臂串口到 {new_f} 失败: {exc}", "warn")
-
         log_hub.emit(
             f"✓ 已保存硬件配置 (从臂={new_f}, 主臂={new_l}) 并同步 YAML ({', '.join(updated) or '已一致'})，软限位 ID2≤{limits[1][1]}。",
             "ok",
@@ -715,8 +735,10 @@ def create_app(
 
     @app.post("/api/motion/estop")
     def api_estop() -> dict[str, Any]:
-        jobs.stop()
-        return bus.estop()
+        snap = bus.estop()
+        jobs.stop(emergency=True)
+        _record_audit("/api/motion/estop", "accepted", {}, "PC 急停已锁存，无法确认板端无线状态")
+        return snap
 
     @app.post("/api/motion/reset-estop")
     def api_reset_estop() -> dict[str, Any]:
@@ -728,9 +750,18 @@ def create_app(
     @app.post("/api/sync-mode")
     def api_sync_mode(req: SyncModeRequest) -> dict[str, Any]:
         try:
-            return bus.switch_sync_mode(req.mode)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            with photos.lock:
+                if jobs.status()["running"]:
+                    raise RuntimeError("请先停止外部任务")
+                if not req.confirmed:
+                    raise RuntimeError(qt.SYNC_UNSUPPORTED)
+                photos.invalidate()
+                result = bus.switch_sync_mode(req.mode, confirmed=req.confirmed)
+            _record_audit("/api/sync-mode", "accepted", req.model_dump(), "PC 串口交接完成，未发送无线指令")
+            return result
+        except RuntimeError as exc:
+            _record_audit("/api/sync-mode", "rejected", req.model_dump(), str(exc))
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/motion/torque")
     def api_torque(req: TorqueRequest) -> dict[str, Any]:
@@ -1033,6 +1064,8 @@ def create_app(
     def api_shutdown() -> dict[str, Any]:
         """供启动器在 Ctrl+C 时触发优雅停机，避免 Uvicorn 打印 CancelledError 堆栈。"""
         shutdown_flag.set()
+        bus.estop()
+        jobs.stop(emergency=True)
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:
             def _stop_srv() -> None:

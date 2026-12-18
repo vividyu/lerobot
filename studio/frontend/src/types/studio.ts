@@ -78,7 +78,7 @@ export interface TelemetrySnapshot {
   torque_requested?: boolean | null
   ts: number
   state: RobotState
-  sync_mode: 'pc' | 'espnow'
+  sync_mode: 'unknown' | 'pc' | 'released'
   estop: boolean
   torque_enabled: boolean
   torque_verified?: boolean

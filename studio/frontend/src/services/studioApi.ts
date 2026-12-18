@@ -42,7 +42,7 @@ export const studioApi = {
   connect: (payload: { follower_port?: string; leader_port?: string; connect_leader?: boolean }) =>
     requestJson<TelemetrySnapshot>('/api/connect', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, confirmed_pc: true }),
     }),
   disconnect: () => requestJson<TelemetrySnapshot>('/api/disconnect', { method: 'POST' }),
   probePorts: () => requestJson<{ ports: PortProbeItem[] }>('/api/ports/probe', { method: 'POST' }),
@@ -65,7 +65,7 @@ export const studioApi = {
   switchSyncMode: (mode: 'off' | 'espnow') =>
     requestJson<TelemetrySnapshot>('/api/sync-mode', {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ mode, confirmed: true }),
     }),
   readPosition: () => requestJson<PositionSample>('/api/motion/read-position', { method: 'POST' }),
   midpoint: (action: MidpointAction, session_id?: string, confirmed = false) =>
