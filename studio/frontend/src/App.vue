@@ -59,7 +59,7 @@ const referenceTicks = [1024, 1840, 2030, 2540, 2048, 1790]
 const telemetry = ref<TelemetrySnapshot>({
   ts: 0,
   state: 'DISCONNECTED',
-  sync_mode: 'pc',
+  sync_mode: 'unknown',
   estop: false,
   torque_enabled: true,
   follower_connected: false,
@@ -287,27 +287,45 @@ async function handleStopRecord() {
   })
 }
 
-async function handleToggleSyncMode() {
-  const next = telemetry.value.sync_mode === 'espnow' ? 'off' : 'espnow'
-  const label = next === 'espnow' ? 'ESP-NOW 主从同步' : 'PC 纯净控制'
-  await runAction(async () => {
-    await studioApi.switchSyncMode(next)
-  }, `正在切换至 ${label} 模式...`)
+function confirmPcControl(port: string) {
+  return window.confirm(
+    `接管从臂 ${port} 前，请核对端口，并确认板端已处于 WiFi AP 模式、无线跟随已关闭。工控台无法代为关闭无线。确认后将连接串口并进入 PC 桥接。`,
+  )
 }
 
-async function handleForceDisableEspNow() {
+async function handleConnect(p: { follower_port: string; leader_port: string; connect_leader: boolean }) {
+  if (handoffBlocked.value || !confirmPcControl(p.follower_port)) return
+  ghostMode.value = 'preview'
   await runAction(async () => {
-    await studioApi.switchSyncMode('off')
-  }, '正在通过 RTS 硬件复位强制关闭从臂 ESP-NOW 无线同步（约 5 秒）...')
+    const snap = await studioApi.connect(p)
+    syncSample(snap)
+  }, `已接管从臂 ${p.follower_port} · 板端模式由操作员确认`)
+}
+
+async function handleHandoff() {
+  if (handoffBlocked.value) return
+  const release = telemetry.value.sync_mode === 'pc' && telemetry.value.follower_connected
+  if (release) {
+    if (!window.confirm(
+      '交给 ESP-NOW 前将断开主从串口。工控台不会启动无线跟随、回位或改变力矩，断开后也无法急停板端无线运动。确认释放 PC 控制？',
+    )) return
+  } else if (!confirmPcControl(telemetry.value.follower_port)) return
+  ghostMode.value = 'preview'
+  await runAction(async () => {
+    const snap = await studioApi.switchSyncMode(release ? 'espnow' : 'off')
+    if (release) telemetry.value = snap
+    else syncSample(snap)
+  }, release ? '已释放 PC 控制 · 无线状态未确认' : '已接管 PC 控制 · 板端模式由操作员确认')
 }
 
 async function handleEstopToggle() {
   if (telemetry.value.estop) {
-    await runAction(() => studioApi.resetEstop(), '已复位急停，恢复控制权限')
+    await runAction(async () => { telemetry.value = await studioApi.resetEstop() }, '已复位 PC 急停，旧任务不会恢复')
   } else {
     try {
-      await studioApi.estop()
-      notify('已触发急停 E-STOP（已停发运动指令并锁存，请确认机械臂静止后再复位）', 'err')
+      ghostMode.value = 'preview'
+      telemetry.value = await studioApi.estop()
+      notify('PC 急停已锁存 · 无法停止板端无线指令，请确认设备已静止', 'err')
     } catch (err) {
       notify(String(err), 'err')
     }
@@ -388,7 +406,7 @@ async function handleProbePorts() {
     const res = await studioApi.probePorts()
     sidebarRef.value?.setProbedPorts(res.ports)
     await refreshInitialState()
-  }, '已完成串口识别并自动同步重连')
+  }, '已完成被动识别，未自动连接')
 }
 
 async function handleSaveCalibration(cal: UrdfCalibration) {
@@ -435,7 +453,10 @@ const connected = computed(
   () => wsConnected.value && !timedOut.value && !!lastSeen.value && telemetry.value.follower_connected,
 )
 const fresh = computed(() => connected.value && !telemetry.value.telemetry_stale)
-const canMove = computed(() => fresh.value && !telemetry.value.estop && !busy.value && !telemetry.value.midpoint)
+const canMove = computed(() =>
+  fresh.value && !telemetry.value.estop && !busy.value && !telemetry.value.midpoint &&
+  telemetry.value.sync_mode === 'pc' && !jobStatus.value.running,
+)
 const canJog = computed(
   () =>
     canMove.value && panel.value && !presenting.value && workspace.value === 'control' && !previewTrajectory.value,
@@ -459,7 +480,8 @@ const displayTicks = computed(() => {
 const displayTcp = computed(() => (fresh.value ? telemetry.value.tcp : lastRealTcp.value))
 const poseDisabledReason = computed(() => {
   if (!wsConnected.value || timedOut.value) return '网关离线 · 实机姿态已禁用'
-  if (telemetry.value.sync_mode === 'espnow') return 'ESP-NOW 无线同步中 · 从臂串口已断开'
+  if (telemetry.value.sync_mode === 'released') return 'PC 已释放 · 板端无线状态未知'
+  if (telemetry.value.sync_mode !== 'pc') return '请在顶栏确认接管 PC 控制'
   if (telemetry.value.state === 'EXTERNAL_TASK' || jobStatus.value.running) return '外部任务/遥操占用串口 · 实机姿态已冻结'
   if (telemetry.value.follower_connected && telemetry.value.telemetry_stale) return '从臂遥测超时 · 实机姿态已冻结'
   return '从臂串口已断开 · 实机姿态已冻结'
@@ -476,7 +498,7 @@ watch(fresh, (value) => {
 const source = computed(() => {
   if (fresh.value) return '实机回读'
   if (hasLastRealPose.value) {
-    if (telemetry.value.sync_mode === 'espnow') return 'ESP-NOW 中 · 姿态已冻结'
+    if (telemetry.value.sync_mode === 'released') return 'PC 已释放 · 姿态已冻结'
     if (telemetry.value.state === 'EXTERNAL_TASK' || jobStatus.value.running) return '遥操/外部占用 · 姿态已冻结'
     if (telemetry.value.follower_connected) return '遥测超时 · 姿态已冻结'
     return '串口断开 · 姿态已冻结'
@@ -524,6 +546,11 @@ const returnPlan = computed(() => {
 const returnExecutable = computed(() => Boolean(visionRef.value?.executable))
 const returnWorking = computed(() => Boolean(visionRef.value?.working))
 const returnPending = computed(() => String(visionRef.value?.pending ?? ''))
+const handoffBlocked = computed(() =>
+  busy.value || !!telemetry.value.midpoint || telemetry.value.estop || !wsConnected.value || timedOut.value ||
+  jobStatus.value.running || returnWorking.value || !!returnPending.value ||
+  !['DISCONNECTED', 'IDLE_MONITOR'].includes(telemetry.value.state),
+)
 const canRead = computed(() =>
   connected.value && !busy.value && !telemetry.value.midpoint && !jobStatus.value.running &&
   !returnWorking.value && !returnPending.value && telemetry.value.sync_mode === 'pc' &&
@@ -626,27 +653,18 @@ onBeforeUnmount(() => {
       <div class="top-actions">
         <button
           v-if="!presenting"
-          :disabled="busy || !!telemetry.midpoint || telemetry.estop || !wsConnected"
-          @click="handleToggleSyncMode"
-          title="切换 PC 控制与 ESP-NOW 主从同步"
+          :disabled="handoffBlocked"
+          title="ESP-NOW 交接仅释放或接管 PC 串口，需单独确认板端模式"
+          @click="handleHandoff"
         >
-          <component :is="telemetry.sync_mode === 'espnow' ? Radio : Laptop" />{{
-            telemetry.sync_mode === 'espnow' ? 'ESP-NOW' : 'PC 控制'
-          }}
+          <template v-if="telemetry.sync_mode === 'pc' && connected"><Radio />释放 PC 控制</template>
+          <template v-else><Laptop />接管 PC 控制</template>
         </button>
-        <button
-          v-if="!presenting"
-          class="force"
-          title="通过 RTS 复位关闭无线同步"
-          :disabled="busy || !!telemetry.midpoint || telemetry.estop || !wsConnected"
-          @click="handleForceDisableEspNow"
-        >
-          强制关同步
-        </button>
+        <span v-if="!presenting && telemetry.sync_mode === 'released'" class="warn">ESP-NOW 未确认</span>
         <button :class="{ active: presenting }" @click="presenting = !presenting">
           <MonitorPlay />{{ presenting ? '退出演示' : '演示模式' }}
         </button>
-        <button v-if="telemetry.estop" class="reset" @click="handleEstopToggle"><RotateCw />复位急停</button>
+        <button v-if="telemetry.estop" class="reset" :disabled="busy || jobStatus.running" @click="handleEstopToggle"><RotateCw />复位急停</button>
         <button v-else class="stop" @click="handleEstopToggle"><AlertOctagon />急停 E-STOP</button>
       </div>
     </header>
@@ -852,7 +870,7 @@ onBeforeUnmount(() => {
                   `已受理${p.target === 'follower' ? '从臂' : '主臂'}分轴自检请求 (${p.profile === 'two_axis' ? '两轴排错' : p.include_base ? '6轴含底座' : '5轴不含底座'})`,
                 )
             "
-            @connect="(p) => runAction(() => studioApi.connect(p), `已连接从臂 ${p.follower_port}`)"
+            @connect="handleConnect"
             @disconnect="() => runAction(() => studioApi.disconnect(), '已断开并释放串口')"
             @probe-ports="handleProbePorts"
             @save-hardware="

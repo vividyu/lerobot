@@ -528,8 +528,9 @@ defineExpose({ setProbedPorts })
     <template v-if="workspace === 'settings'">
       <section>
         <div class="text-xs font-semibold text-sky-300">串口连接与智能探测</div>
-        <button class="btn-industrial w-full primary" :disabled="busy" @click="emit('probe-ports')">
-          <Search class="w-3.5 h-3.5" /> 一键免拔线识别主/从臂串口
+        <p class="text-xs text-slate-400">仅监听身份帧。两臂均确认后更新端口，不自动重连。板端无线须单独关闭。</p>
+        <button class="btn-industrial w-full primary" :disabled="busy || telemetry.estop || telemetry.state !== 'DISCONNECTED' || telemetry.sync_mode === 'released'" @click="emit('probe-ports')">
+          <Search class="w-3.5 h-3.5" /> 被动识别主从串口
         </button>
         <div
           v-if="probedPorts.length"
@@ -553,7 +554,7 @@ defineExpose({ setProbedPorts })
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial primary"
-            :disabled="busy"
+            :disabled="busy || telemetry.estop || jobStatus.running"
             @click="
               emit('connect', {
                 follower_port: hwFollowerPort,

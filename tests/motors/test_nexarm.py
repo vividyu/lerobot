@@ -287,11 +287,14 @@ class TestNexArmMotorsBus:
             bus.connect()
             assert bus.is_connected
             mock_serial_cls.assert_called_once_with(
-                port="/dev/null",
+                port=None,
                 baudrate=DEFAULT_BAUDRATE,
                 timeout=bus.timeout,
                 write_timeout=bus.timeout,
             )
+            assert mock_ser.port == "/dev/null"
+            assert mock_ser.dtr is False and mock_ser.rts is False
+            mock_ser.open.assert_called_once()
 
             bus.disconnect()
             assert not bus.is_connected
@@ -305,6 +308,30 @@ class TestNexArmMotorsBus:
             bus.connect()
             bus.connect()  # second call should be no-op
             assert mock_serial_cls.call_count == 1
+
+    @pytest.mark.parametrize("leader", [False, True])
+    def test_passive_identity_from_split_factory_telemetry(self, leader):
+        port = _make_mock_serial()
+        bus = NexArmMotorsBus("SIM")
+        bus._serial = port
+        if leader:
+            sample = b"[POS] 1015 920 1018 2112 2098 1932\r\n"
+            expected = ("leader", [1015, 920, 1018, 2112, 2098, 1932])
+        else:
+            sample = bytes.fromhex("ff ff ff 1a 0b ff ff 29 00 9a 00 7c 00 00 00 2c 00 ec 03 9c 0c f8 03 06 08 fc 07 f3 09 d3")
+            expected = ("follower", [1004, 3228, 1016, 2054, 2044, 2547])
+        port.read.side_effect = [b"noise" + sample[:6], sample[6:]]
+        assert bus.listen_identity() == expected
+        port.write.assert_not_called()
+
+    def test_bad_checksum_and_short_coordinates_do_not_identify_follower(self):
+        port = _make_mock_serial()
+        bus = NexArmMotorsBus("SIM")
+        bus._serial = port
+        broken = build_frame(SYSTEM_ID, 11, bytes(24))[:-1] + b"\x00"
+        port.read.return_value = broken + build_frame(SYSTEM_ID, 11, bytes(6))
+        assert bus.listen_identity(timeout=0.01) == ("unknown", None)
+        port.write.assert_not_called()
 
     def test_disconnect_when_not_connected(self):
         bus = NexArmMotorsBus(port="/dev/null")

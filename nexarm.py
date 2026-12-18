@@ -1453,35 +1453,18 @@ def render_dashboard(env_probe: EnvProbeResult) -> None:
 
 
 def auto_probe_nexarm_ports(env_probe: EnvProbeResult) -> list[dict[str, Any]]:
-    """免拔线智能探测 NexArm 主/从臂串口（全程只读，绝不发 CMD 68=0 触发从臂重启或切换模式）。
-
-    固件级 100% 无副作用区分原理（对照 NexArm 出厂源码）：
-    1) 先直接发 CMD 96 读位置（不发任何 CMD 68）：
-       - 若直接有 12 字节位置回复，设备一定是【主臂】或【已处于桥接模式的从臂】；
-         再发一次无害的 CMD 68=1 并监听 CMD 68 回包：
-         * 主臂固件 (Nex_Arm.ino) 会立刻回包 (cmd=68, args=0x01) -> 100% 主臂；
-         * 已在桥接模式的从臂 (bridge_usb_callback) 不会回包 CMD 68 -> 100% 从臂！
-       - 若直接发 CMD 96 无回复，设备可能是【刚上电、未进桥接模式的从臂】或非 NexArm 设备：
-         发 CMD 68=1 进入桥接模式，等待 0.15s 后再发 CMD 96，若有位置回复 -> 100% 从臂！
-    2) 全程严禁发送 CMD 68=0（从臂未进桥接时 CMD 68=0 会触发 ESP.restart() 重启并导致下次失联）。
-    """
+    """Identify NexArm ports from unsolicited telemetry only. Never request a bridge or reboot."""
     probe_code = r"""
-import json, time
+import json
 from serial.tools import list_ports
-from lerobot.motors.nexarm.nexarm import (
-    CMD_LEROBOT_MODE,
-    SYSTEM_ID,
-    NexArmMotorsBus,
-    build_frame,
-    map_leader_to_follower,
-)
+from lerobot.motors.nexarm.nexarm import NexArmMotorsBus, map_leader_to_follower
 
 rows = []
 for p in list_ports.comports():
     dev = p.device
     desc = p.description or ""
     hwid = p.hwid or ""
-    if "bluetooth" in desc.lower() or "bthenum" in hwid.lower():
+    if "1a86:7523" not in hwid.lower() and "ch340" not in desc.lower():
         continue
     row = {
         "port": dev,
@@ -1495,78 +1478,20 @@ for p in list_ports.comports():
     bus = NexArmMotorsBus(port=dev)
     try:
         bus.connect()
-        # Step 1: 直接尝试 CMD 96 读位置（零模式切换、零重启风险）
-        direct_pos = None
-        try:
-            direct_pos = bus.read_positions(retries=2)
-        except Exception:
-            direct_pos = None
-
-        if direct_pos is not None:
-            # 额外测 3 次读耗时作为硬件指纹（从臂桥接 ~4.5ms vs 主臂轮询 ~13.8ms）
-            dts = []
-            for _ in range(3):
-                t0 = time.perf_counter()
-                try:
-                    bus.read_positions(retries=1)
-                    dts.append((time.perf_counter() - t0) * 1000.0)
-                except Exception:
-                    pass
-            avg_ms = round(sum(dts) / len(dts), 1) if dts else None
-            row["avg_ms"] = avg_ms
-
-            # Step 2a: 用无害的 CMD 68=1 回包区分主臂 vs 已桥接从臂（重试 2 次防单次丢包误判）
-            reply68 = None
-            for _ in range(2):
-                reply68 = bus._send(
-                    build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
-                    expect_reply=True,
-                    reply_timeout=0.24,
-                    expected_cmd=CMD_LEROBOT_MODE,
-                )
-                if reply68 is not None:
-                    break
-                time.sleep(0.03)
-
-            if reply68 is not None:
-                row["role"] = "leader"
-                row["positions"] = direct_pos
-                row["mapped"] = map_leader_to_follower(direct_pos)
-                row["detail"] = f"CMD 96 正常 + CMD 68=1 回包确认主臂 ({avg_ms}ms)"
-            elif avg_ms is not None and avg_ms >= 9.5:
-                # 严禁仅凭高延迟自动把设备改判为主臂（从臂总线异常/超时时也会 >=9.5ms）
-                row["role"] = "ambiguous"
-                row["positions"] = direct_pos
-                row["detail"] = f"无 CMD 68=1 回包但读耗时偏高 ({avg_ms}ms)，未确认角色（疑似高延迟从臂或主臂丢包）"
-            else:
-                row["role"] = "follower"
-                row["positions"] = direct_pos
-                row["detail"] = f"从臂已在 LeRobot 桥接模式 ({avg_ms}ms)"
+        role, pos = bus.listen_identity()
+        row["positions"] = pos
+        if role == "leader":
+            row.update(role=role, mapped=map_leader_to_follower(pos), detail="已收到主臂位置日志")
+        elif role == "follower":
+            row.update(role=role, detail="已收到从臂 CMD 11 遥测")
         else:
-            # Step 2b: 未直接响应 CMD 96 -> 尝试发 CMD 68=1 进入从臂桥接模式后再读 CMD 96
-            bus.enter_lerobot_mode()
-            time.sleep(0.10)
-            try:
-                pos = bus.read_positions(retries=3)
-                row["role"] = "follower"
-                row["positions"] = pos
-                row["detail"] = "已进入从臂桥接模式，CMD 96 读数正常"
-            except Exception as exc:
-                row["detail"] = f"无 NexArm 应答 ({exc})"
+            row.update(role="ambiguous", detail="无身份帧，可能已桥接或设备离线。未发送模式命令")
     except Exception as exc:
         row["role"] = "error"
         row["detail"] = str(exc)
     finally:
         bus.disconnect()
     rows.append(row)
-
-# 多端口一致性防呆校验：禁止仅凭耗时差自动把两个未回包 CMD 68 的端口改判为主臂，改为保持歧义态
-followers = [r for r in rows if r["role"] == "follower"]
-leaders = [r for r in rows if r["role"] == "leader"]
-if len(followers) > 1 and not leaders:
-    for r in followers:
-        r["role"] = "ambiguous"
-        r["detail"] = f"多口均无 CMD 68=1 回包，保持未确认防止误判 ({r.get('avg_ms')}ms)"
 
 print(json.dumps(rows, ensure_ascii=False))
 """

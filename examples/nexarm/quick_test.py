@@ -21,7 +21,6 @@ import json
 import math
 import os
 import re
-import struct
 import sys
 import time
 from datetime import datetime
@@ -30,25 +29,14 @@ from typing import Any
 
 import yaml
 
-import serial
-
 from lerobot.motors.nexarm.nexarm import (
-    CMD_LEROBOT_MODE,
     JOINT_COUNT,
     JOINT_NAMES,
     POSITION_MAX,
     POSITION_MIN,
-    SYSTEM_ID,
     NexArmMotorsBus,
-    build_frame,
     map_leader_to_follower,
 )
-
-CMD_ESPNOW_SYNC_CTRL = 33
-CMD_SET_MOVE_ACC = 56
-CMD_PC_SYNC_TEACH = 69
-CMD_SYNC_TEACH_ENTER = 128
-CMD_SYNC_TEACH_EXIT = 129
 
 if os.name == "nt":
     import msvcrt
@@ -1758,17 +1746,10 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
         torque_enabled = False
         try:
             bus.connect()
-            pre_pos = read_verified_pose(bus, warmup_discard=False, retries=2)
-            if hasattr(bus, "_send"):
-                reply68 = bus._send(
-                    build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
-                    expect_reply=True,
-                    reply_timeout=0.22,
-                    expected_cmd=CMD_LEROBOT_MODE,
-                )
-                if reply68 is None and pre_pos[1] > 2200:
-                    print(f"  [自检记录] 串口 {port} 姿态特征偏向从臂 (ID2={pre_pos[1]})，本次跳过主臂动作。")
-                    return 0
+            if bus.listen_identity()[0] != "leader":
+                print(f"未确认 {port} 为主臂，未发送力矩和运动命令。")
+                return 2
+            read_verified_pose(bus, warmup_discard=False, retries=2)
             bus.set_torque(True)
             torque_enabled = True
             time.sleep(0.06)
@@ -1811,19 +1792,8 @@ def cmd_test_leader(args: argparse.Namespace) -> int:
     report_ok = False
     try:
         pre_pos = read_verified_pose(bus, warmup_discard=False)
-        # 安全防误连校验：确认目标串口确实是主臂（主臂回包 CMD 68=1），严禁误对从臂执行测试后卸力！
-        if hasattr(bus, "_send"):
-            reply68 = bus._send(
-                build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1])),
-                expect_reply=True,
-                reply_timeout=0.22,
-                expected_cmd=CMD_LEROBOT_MODE,
-            )
-            if reply68 is None and pre_pos[1] > 2200:
-                raise RuntimeError(
-                    f"安全拦截：串口 {port} 无主臂 CMD 68=1 回包且 ID2={pre_pos[1]} 符合从臂特征，"
-                    "疑似主/从串口填反！已中止主臂测试以防从臂卸力坠落。"
-                )
+        if bus.listen_identity()[0] != "leader":
+            raise RuntimeError(f"未确认 {port} 为主臂，已中止测试")
         print(f"\n  上力矩前位置 : {pre_pos}")
 
         bus.set_torque(True)
@@ -2015,7 +1985,7 @@ def cmd_move_pose(args: argparse.Namespace) -> int:
         if max_err > 120:
             print(
                 "  [提示] 偏差较大！常见原因：\n"
-                "    1) 从臂开启了 ESP-NOW 无线同步且主臂仍通电（主臂 50Hz 无线广播在抢控），请按从臂 BOOT 键重启退出 ESP-NOW 或拔掉主臂；\n"
+                "    1) 检查控制板模式、串口和供电，确认无线跟随已关闭。\n"
                 "    2) 若为单点直连绕障受阻，请改用 `record-traj` 录制完整轨迹。"
             )
         return 0
@@ -2362,8 +2332,8 @@ def cmd_play_traj(args: argparse.Namespace) -> int:
                                     print(
                                         "\n  ⚠️  [检测到从臂未响应 / 疑似 ESP-NOW 无线抢控！]\n"
                                         f"     已下发位移 {cmd_travel} ticks，但从臂实测仅移动 {actual_travel} ticks。\n"
-                                        "     原因：从臂处于 ESP-NOW 无线同步模式且主臂仍通电，主臂正以 50Hz 无线广播覆盖 PC 指令！\n"
-                                        "     👉 解决：点界面「一键关闭无线同步」或按从臂主板 BOOT/Key0 键重启，或关闭主臂电源。"
+                                        "     仅凭位移不足无法确定 ESP-NOW 是否启用。\n"
+                                        "     请核对供电、机械阻挡和板端控制模式。"
                                     )
                         except Exception:
                             pass
@@ -2535,286 +2505,40 @@ def cmd_gripper(args: argparse.Namespace) -> int:
 # ============================================================================
 
 
-def _read_arm_snapshot(port: str, baudrate: int, *, enter_bridge: bool) -> tuple[list[int] | None, str]:
+def _read_arm_snapshot(port: str, baudrate: int) -> tuple[list[int] | None, str]:
     bus = NexArmMotorsBus(port=port, baudrate=baudrate)
     try:
         bus.connect()
-        try:
-            pos = [int(v) for v in bus.read_positions(retries=2)]
-            return pos, "在线"
-        except Exception:
-            if not enter_bridge:
-                raise
-        bus.enter_lerobot_mode()
-        pos = [int(v) for v in bus.read_positions(retries=3)]
-        return pos, "在线"
+        if hasattr(bus, "listen_identity"):
+            role, sample = bus.listen_identity()
+            if sample is not None:
+                return sample, f"被动遥测 ({role})"
+        return [int(v) for v in bus.read_positions(retries=2)], "在线"
     except Exception as exc:
-        return None, f"离线 ({exc})"
-    finally:
-        try:
-            bus.disconnect()
-        except Exception:
-            pass
-
-
-def _pulse_esp32_rts_reset(port: str, baudrate: int) -> None:
-    """Toggle RTS (EN) with DTR=False to reset ESP32 over USB-UART without entering download mode."""
-    ser = serial.Serial()
-    ser.port = port
-    ser.baudrate = baudrate
-    ser.timeout = 0.1
-    ser.dtr = False
-    ser.rts = False
-    ser.open()
-    try:
-        ser.dtr = False
-        ser.rts = True
-        time.sleep(0.12)
-        ser.rts = False
-        time.sleep(0.05)
-    finally:
-        ser.close()
-
-
-def _update_saved_sync_mode(cfg_path: Path, mode: str) -> None:
-    try:
-        cfg = load_sorting_config(cfg_path)
-        cfg["sync_mode"] = mode
-        save_sorting_config(cfg, cfg_path)
-    except Exception:
-        pass
-
-
-def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
-    """通过 USB 串口平稳切换从臂进入 ESP-NOW 无线主从同步模式（避免 AT32 复位与 ESP-NOW 250Hz 抢总线）。"""
-    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
-    port = args.port or ports["follower_port"]
-    leader_port = getattr(args, "leader_port", None) or ports["leader_port"]
-    baud = ports["baudrate"]
-    wait_s = max(1.0, float(getattr(args, "wait_seconds", 9.0)))
-
-    print("═" * 74)
-    print(f"  平稳切换从臂 -> ESP-NOW 无线主从同步模式  |  从臂串口: {port}")
-    print("═" * 74)
-
-    # 1. 仅只读探测是否仍在 LeRobot 桥接模式（不在重启前做无效预对齐，统一在 CMD 129 复位结束后再低速对准主臂）
-    in_bridge = False
-    bus = NexArmMotorsBus(port=port, baudrate=baud)
-    bus.connect()
-    try:
-        try:
-            _ = bus.read_positions(retries=1)
-            in_bridge = True
-        except Exception:
-            in_bridge = False
+        return None, f"未取得位置，未尝试切换桥接 ({exc})"
     finally:
         bus.disconnect()
 
-    if in_bridge:
-        print("  [1/4] 从臂当前处于 LeRobot 桥接模式 -> 通过 USB RTS 脉冲复位退出桥接...")
-        _pulse_esp32_rts_reset(port, baud)
-        initial_wait = min(3.5, wait_s)
-        print(f"  [2/4] 等待从臂重启进入常规固件（约 5~6s，最长等待 {wait_s:.1f}s）...")
-        time.sleep(initial_wait)
-    else:
-        print("  [1/4] 从臂当前未在桥接模式，准备直接切换 ESP-NOW 无线同步...")
 
-    # 2. 激活 ESP-NOW：
-    #    - 必须先恢复 AT32 默认加速度 (CMD 56=0)，且绝对不在 CMD 33=1 之后发 CMD 56（固件 CMD 56 未锁 servo_uart_busy，会与 250Hz ESP-NOW 撞包）
-    #    - 固件 CMD 129 (exit_sync_teach_mode) 会硬编码触发 AT32 执行 arm.move(200,0,200,1000)，
-    #      必须等这 1.0s 运动彻底结束后再开启同步，彻底杜绝 AT32 复位轨迹与 ESP32 250Hz ESP-NOW 抢舵机总线导致的疯狂乱动！
-    print("  [3/4] 启动 ESP-NOW 并等待固件退出录教复位完成（杜绝 AT32/ESP32 抢总线）...")
-    bus2 = NexArmMotorsBus(port=port, baudrate=baud)
-    bus2.connect()
-    try:
-        if in_bridge:
-            still_bridged = False
-            try:
-                _ = bus2.read_positions(retries=1)
-                still_bridged = True
-            except Exception:
-                still_bridged = False
-            if still_bridged:
-                print("  ⚠️  检测到从臂未发生硬件复位（仍在桥接模式），请轻按一下从臂主板 BOOT/Key0 键重启后再试。")
-                return 2
-
-        deadline = time.perf_counter() + max(2.5, wait_s)
-        entered = False
-        rejected = False
-        while True:
-            reply128 = bus2._send(
-                build_frame(SYSTEM_ID, CMD_SYNC_TEACH_ENTER),
-                expect_reply=True,
-                reply_timeout=0.35,
-                expected_cmd=CMD_SYNC_TEACH_ENTER,
-            )
-            if reply128 is not None:
-                args128 = reply128[1]
-                # 固件回包 args[0]==0 表示当前模式拒绝进入同步录教
-                if args128 and args128[0] == 0:
-                    rejected = True
-                    break
-                entered = True
-                break
-            if time.perf_counter() >= deadline:
-                break
-            time.sleep(0.45)
-
-        if rejected:
-            print("  [拒绝] 从臂固件拒绝进入 CMD 128 同步态，已保持原配置未写入 espnow。")
-            return 2
-
-        if not entered:
-            print("  [超时] 未收到从臂 CMD 128 应答，请确认从臂已启动完成或轻按一次从臂 BOOT/Key0 键切换。")
-            return 1
-
-        # 等待主循环完成 espnow_ctrl.begin(global_channel)
-        time.sleep(0.35)
-
-        # 在 sync_enabled=false 时先确保 AT32 运动加速度为默认 0（防止历史残留 ACC=5 拖长复位时间），严禁在 CMD 33=1 后再发
-        bus2._send(build_frame(SYSTEM_ID, CMD_SET_MOVE_ACC, bytes([0])), expect_reply=False)
-        time.sleep(0.03)
-
-        # 退出 SyncTeach 录教态：固件会自动执行 arm.move(200,0,200,0,0,0,1000)
-        bus2._send(
-            build_frame(SYSTEM_ID, CMD_SYNC_TEACH_EXIT),
-            expect_reply=True,
-            reply_timeout=0.3,
-            expected_cmd=CMD_SYNC_TEACH_EXIT,
-        )
-        # 必须等待 AT32 的 1000ms 复位运动彻底结束，再进行限速对准主臂与开启 ESP-NOW，绝不抢总线
-        time.sleep(1.35)
-
-        # 3. 若主臂 USB 在线，在开启 250Hz 无限速 ESP-NOW 前，先用固件 CMD 69 (CMD_PC_SYNC_TEACH) 以温和限速滑向主臂当前姿态
-        if not getattr(args, "no_prealign", False) and leader_port:
-            l_raw, _ = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
-            if l_raw is not None and is_pose_sane(l_raw):
-                print("  [4/4] 使用限速预对齐 (CMD 69, speed=450) 平滑贴合主臂姿态后再激活 ESP-NOW...")
-                payload69 = struct.pack("<6hh", *[int(v) for v in l_raw[:6]], 450)
-                bus2._send(build_frame(SYSTEM_ID, CMD_PC_SYNC_TEACH, payload69), expect_reply=False)
-                time.sleep(1.40)
-                # 临开启前再复读一次主臂，微调贴合
-                l_raw2, _ = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
-                if l_raw2 is not None and is_pose_sane(l_raw2):
-                    payload69_2 = struct.pack("<6hh", *[int(v) for v in l_raw2[:6]], 450)
-                    bus2._send(build_frame(SYSTEM_ID, CMD_PC_SYNC_TEACH, payload69_2), expect_reply=False)
-                    time.sleep(0.35)
-        else:
-            print("  [4/4] AT32 复位已完成，激活 ESP-NOW 无线主从同步 (CMD 33=1)...")
-
-        # 最后一步仅发 CMD 33=1 开启 ESP-NOW 同步，发送后立即释放串口不再发任何总线指令
-        bus2._send(build_frame(SYSTEM_ID, CMD_ESPNOW_SYNC_CTRL, bytes([1])), expect_reply=False)
-        time.sleep(0.08)
-
-        _update_saved_sync_mode(args.config, "espnow")
-        print("  ✓ 从臂已平稳切换为【ESP-NOW 无线主从同步模式】（AT32 已净空 + 平滑贴合主臂，蜂鸣器嘀嘀两声确认）！")
-        return 0
-    finally:
-        bus2.disconnect()
-
-
-def cmd_disable_sync(args: argparse.Namespace) -> int:
-    """关闭从臂 ESP-NOW 无线主从同步（回到默认 WiFi AP 模式 + 保持力矩 + 重新进入 LeRobot 桥接）。"""
-    ports = resolve_ports_from_yaml(args.teleop_config, args.inference_config)
-    port = args.port or ports["follower_port"]
-    baud = ports["baudrate"]
-    method = args.method
-
-    print("═" * 74)
-    print(f"  关闭从臂 ESP-NOW 无线主从同步  |  从臂串口: {port}  |  模式: {method}")
-    print("═" * 74)
-
-    if method == "cmd33":
-        print("  ⚠️  注意：固件 CMD 33=0 会顺带关闭从臂力矩，仅建议从臂平放桌面时使用！")
-        bus = NexArmMotorsBus(port=port, baudrate=baud)
-        bus.connect()
-        try:
-            bus._send(build_frame(SYSTEM_ID, CMD_ESPNOW_SYNC_CTRL, bytes([0])), expect_reply=False)
-            time.sleep(0.1)
-            bus.enter_lerobot_mode()
-            bus.set_torque(True)
-            pos = read_verified_pose(bus, warmup_discard=True)
-            print(f"  ✓ 已下发 CMD 33=0 并恢复桥接与力矩，当前位置: {pos}")
-            return 0
-        finally:
-            bus.disconnect()
-
-    # 检查当前是否已处于 LeRobot 桥接模式
-    in_bridge = False
-    bus = NexArmMotorsBus(port=port, baudrate=baud)
-    bus.connect()
-    try:
-        try:
-            _ = bus.read_positions(retries=1)
-            in_bridge = True
-        except Exception:
-            in_bridge = False
-
-        if method == "cmd68" or (method == "auto" and not in_bridge):
-            print("  [1/3] 从臂当前未在桥接模式 -> 下发 CMD 68=0 触发软重启（不掉力矩，自动恢复 WiFi AP 关闭 ESP-NOW）...")
-            bus._send(build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([0])), expect_reply=False)
-    finally:
-        bus.disconnect()
-
-    if method == "rts" or (method == "auto" and in_bridge):
-        print("  [1/3] 从臂当前已在桥接模式 -> 通过 USB 串口 RTS 脉冲触发 ESP32 硬件复位（不掉力矩，关闭 ESP-NOW）...")
-        _pulse_esp32_rts_reset(port, baud)
-
-    wait_s = max(1.0, float(args.wait_seconds))
-    initial_wait = min(3.5, wait_s)
-    print(f"  [2/3] 等待从臂重启并初始化 WiFi AP + BLE（最长等待 {wait_s:.1f}s，就绪即自动继续）...")
-    time.sleep(initial_wait)
-
-    print("  [3/3] 校验重启结果并重新进入纯净 LeRobot 桥接模式...")
-    bus2 = NexArmMotorsBus(port=port, baudrate=baud)
-    bus2.connect()
-    try:
-        still_bridged = False
-        try:
-            _ = bus2.read_positions(retries=1)
-            still_bridged = True
-        except Exception:
-            still_bridged = False
-
-        if still_bridged and (method == "rts" or (method == "auto" and in_bridge)):
-            print("  ⚠️  检测到从臂未发生硬件复位（该串口芯片可能未连接 RTS->EN 复位脚）。")
-            print("  👉 请轻按一下从臂主板上的 BOOT/Key0 键触发重启（约 5 秒后即自动关闭 ESP-NOW 回到 WiFi AP 模式）。")
-            return 2
-
-        deadline = time.perf_counter() + max(2.0, wait_s - initial_wait + 4.0)
-        pos: list[int] | None = None
-        attempt = 0
-        while True:
-            attempt += 1
-            bus2.enter_lerobot_mode()
-            time.sleep(0.08)
-            try:
-                cand = bus2.read_positions(retries=1)
-                if is_pose_sane(cand):
-                    pos = cand
-                    break
-            except Exception:
-                pass
-            if time.perf_counter() >= deadline:
-                break
-            time.sleep(0.5)
-
-        if pos is None:
-            print("  [超时] 从臂重启后仍未响应 CMD 96，请稍等 2 秒再点「读取 6 轴状态」确认。")
-            return 1
-
-        _update_saved_sync_mode(args.config, "pc")
-        print(f"  ✓ 从臂已确认重启并关闭 ESP-NOW 无线主从同步（第 {attempt} 次轮询就绪）！")
-        print(f"    当前位置: {pos}（力矩已保持，已处于纯净 LeRobot 桥接模式）")
-        return 0
-    finally:
-        bus2.disconnect()
+# The stock firmware has no acknowledged, motion-free mode change. In
+# particular 129 commands a fixed move, 33 changes torque and 68=0 reboots.
+SYNC_UNSUPPORTED = (
+    "当前固件不支持可核验的无动作无线切换。未打开串口或修改配置。"
+    "请使用 Studio 交接 PC 控制权，板端模式须单独确认。"
+)
 
 
 def cmd_sync_mode(args: argparse.Namespace) -> int:
-    if args.mode == "espnow":
-        return cmd_enable_espnow_sync(args)
-    return cmd_disable_sync(args)
+    print(SYNC_UNSUPPORTED)
+    return 2
+
+
+def cmd_disable_sync(args: argparse.Namespace) -> int:
+    return cmd_sync_mode(args)
+
+
+def cmd_enable_espnow_sync(args: argparse.Namespace) -> int:
+    return cmd_sync_mode(args)
 
 
 def cmd_torque(args: argparse.Namespace) -> int:
@@ -2880,11 +2604,11 @@ def cmd_read_joints(args: argparse.Namespace) -> int:
     follower_status = "跳过"
 
     if args.target in ("both", "leader"):
-        leader_raw, leader_status = _read_arm_snapshot(leader_port, baud, enter_bridge=False)
+        leader_raw, leader_status = _read_arm_snapshot(leader_port, baud)
         if leader_raw is not None:
             leader_mapped = map_leader_to_follower(leader_raw)
     if args.target in ("both", "follower"):
-        follower_pos, follower_status = _read_arm_snapshot(follower_port, baud, enter_bridge=True)
+        follower_pos, follower_status = _read_arm_snapshot(follower_port, baud)
 
     if getattr(args, "json_out", False):
         payload = {
@@ -3027,18 +2751,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--leader-port", default=None, help="主臂串口")
     p_read.add_argument("--json", dest="json_out", action="store_true", help="以 JSON 格式输出（供 GUI 读取）")
 
-    p_sync = sub.add_parser("disable-sync", help="通过命令行重启从臂关闭 ESP-NOW 无线主从同步（不掉力矩）")
-    p_sync.add_argument("--port", default=None, help="从臂串口")
-    p_sync.add_argument("--method", choices=("auto", "cmd68", "rts", "cmd33"), default="auto", help="关闭方式（默认 auto）")
-    p_sync.add_argument("--wait-seconds", type=float, default=9.0, help="等待从臂重启就绪最长秒数（默认 9.0s，就绪即提前返回）")
-
-    p_smode = sub.add_parser("sync-mode", help="在 PC 控制模式 (off) 与 ESP-NOW 无线主从同步模式 (espnow) 之间双向切换")
-    p_smode.add_argument("--mode", choices=("off", "espnow"), required=True, help="off=关闭无线同步进PC模式 / espnow=切回ESP-NOW主从同步")
-    p_smode.add_argument("--port", default=None, help="从臂串口")
-    p_smode.add_argument("--leader-port", default=None, help="主臂串口（切回 espnow 前用于平滑预对齐）")
-    p_smode.add_argument("--no-prealign", action="store_true", help="切回 espnow 前跳过主臂预对齐")
-    p_smode.add_argument("--method", choices=("auto", "cmd68", "rts", "cmd33"), default="auto", help="关闭同步方式（mode=off 时生效）")
-    p_smode.add_argument("--wait-seconds", type=float, default=9.0, help="等待从臂重启就绪最长秒数（默认 9.0s）")
+    # Keep parsing legacy invocations so automation gets an explicit failure.
+    for command in ("disable-sync", "sync-mode"):
+        legacy = sub.add_parser(command, help=SYNC_UNSUPPORTED)
+        if command == "sync-mode":
+            legacy.add_argument("--mode", choices=("off", "espnow"), required=True)
+            legacy.add_argument("--leader-port", help=argparse.SUPPRESS)
+            legacy.add_argument("--no-prealign", action="store_true", help=argparse.SUPPRESS)
+        legacy.add_argument("--port", help=argparse.SUPPRESS)
+        legacy.add_argument("--method", choices=("auto", "cmd68", "rts", "cmd33"), help=argparse.SUPPRESS)
+        legacy.add_argument("--wait-seconds", type=float, help=argparse.SUPPRESS)
 
     p_trq = sub.add_parser("torque", help="手动开启或释放从臂力矩")
     p_trq.add_argument("--state", choices=("on", "off"), required=True, help="on=锁止力矩 / off=释放力矩")
