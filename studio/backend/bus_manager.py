@@ -4,7 +4,7 @@
 核心职责：
 1. 独占管理从臂与可选主臂的串口连接，避免多子进程抢占串口；
 2. 维护工业级状态机（DISCONNECTED / IDLE_MONITOR / JOG_CONTROL / TELEOP_RECORD /
-   TRAJ_PLAYBACK / EXTERNAL_TASK / ESTOP），支持毫秒级急停（急停保持从臂力矩不掉臂）；
+   TRAJ_PLAYBACK / ESTOP），支持毫秒级急停（急停保持从臂力矩不掉臂）；
 3. 常驻 40Hz 后台遥测循环，实时计算 URDF 关节弧度、对称双指行程与末端 TCP(x,y,z,rpy)；
 4. 复用 examples/nexarm/quick_test.py 的全部安全算法（软限位、防毛刺、先抬臂小幅测试、
    60Hz 双串口并行录制、100Hz 平滑重采样回放与 PC 串口控制权交接）。
@@ -332,6 +332,14 @@ def compute_tcp_pose(urdf_joints: dict[str, float]) -> dict[str, float]:
     }
 
 
+def v1_joint_limits(cfg: dict[str, Any]) -> list[tuple[int, int]]:
+    """Exclude the V1 protocol's invalid endpoints without rewriting calibration."""
+    limits = [(max(1, lo), min(4094, hi)) for lo, hi in qt.get_joint_limits(cfg)]
+    if any(lo > hi for lo, hi in limits):
+        raise ValueError("关节限位与 V1 有效范围 1–4094 无交集")
+    return limits
+
+
 def compute_limit_status(ticks: list[int], joint_limits: list[tuple[int, int]]) -> list[str]:
     """Return per-joint status: 'ok' | 'warn' (within 50 ticks of custom limit) | 'limit' (at/beyond custom limit)."""
     out: list[str] = []
@@ -359,7 +367,7 @@ class TelemetrySnapshot:
     state: str = "DISCONNECTED"
     sync_mode: str = "unknown"
     estop: bool = False
-    torque_enabled: bool = True
+    torque_enabled: bool = False
     torque_verified: bool = False
     torque_requested: bool | None = None
     follower_connected: bool = False
@@ -449,7 +457,6 @@ class NexArmBusManager:
         self._pages: dict[str, PulseWindow] = {}
         self._stops_pending = 0
         self._link_lock = threading.Lock()
-        self._verified_bridge: str | None = None
         self._stop_motion_event = threading.Event()
         self._estop_requested = threading.Event()
         self._stop_record_event = threading.Event()
@@ -475,7 +482,7 @@ class NexArmBusManager:
             sync_mode="unknown",
             follower_port=str(ports["follower_port"]),
             leader_port=str(ports["leader_port"]),
-            joint_limits=[list(p) for p in qt.get_joint_limits(cfg)],
+            joint_limits=[list(p) for p in v1_joint_limits(cfg)],
         )
         self._refresh_kinematics_unlocked(self._snapshot.follower_ticks)
 
@@ -565,18 +572,16 @@ class NexArmBusManager:
 
     def reload_config_limits(self) -> list[tuple[int, int]]:
         cfg = qt.load_sorting_config(self.config_path)
-        limits = qt.get_joint_limits(cfg)
+        limits = v1_joint_limits(cfg)
         with self._lock:
             self._snapshot.joint_limits = [list(p) for p in limits]
         return limits
 
     def begin_port_probe(self) -> None:
         with self._lock:
-            if (self._snapshot.state != "DISCONNECTED" or self._snapshot.sync_mode == "released"
+            if (self._snapshot.state != "DISCONNECTED"
                     or self._estop_requested.is_set() or self._shutdown_event.is_set()):
-                raise RuntimeError("请在未急停、未交给无线且串口已断开的状态下识别")
-            # A recycled COM number no longer proves a previously verified bridge.
-            self._verified_bridge = None
+                raise RuntimeError("请在未急停且串口已断开的状态下识别")
 
     def update_ports(self, follower_port: str | None = None, leader_port: str | None = None) -> tuple[str, str]:
         """Update configured follower/leader COM ports in manager state."""
@@ -620,9 +625,11 @@ class NexArmBusManager:
         *,
         connect_leader: bool = False,
         confirmed_pc: bool = False,
-        firmware_v1: bool = False,
+        firmware_v1: bool = True,
     ) -> dict[str, Any]:
-        """Use a read-only v1 handshake or the operator-confirmed factory path, never auto-fallback."""
+        """Only a verified V1 follower can acquire a Studio session."""
+        if firmware_v1 is not True or confirmed_pc is not False:
+            raise RuntimeError("比赛版仅支持 V1 从臂，已拒绝旧协议连接")
         if not self._link_lock.acquire(blocking=False):
             raise RuntimeError("串口交接中，请勿重复操作")
         try:
@@ -633,8 +640,6 @@ class NexArmBusManager:
                     raise RuntimeError("请先停止当前运动或外部任务")
                 if self._v1 is not None:
                     raise RuntimeError("请先断开当前 v1 连接")
-                if not confirmed_pc and not firmware_v1:
-                    raise RuntimeError("请先确认从臂已处于 WiFi AP 模式且无线跟随已关闭")
                 f_port = (self._snapshot.follower_port if follower_port is None else follower_port).strip()
                 l_port = (self._snapshot.leader_port if leader_port is None else leader_port).strip()
                 if not f_port or (connect_leader and not l_port):
@@ -660,33 +665,16 @@ class NexArmBusManager:
                     check()
                     f_bus = self._bus_factory(port=f_port, baudrate=self._baudrate)
                     f_bus.connect()
-                    board = None
-                    if firmware_v1:
-                        self._verified_bridge = None
-                        board = BoardStatus.read(f_bus)
-                        role = "v1"
-                    else:
-                        role, _ = f_bus.listen_identity()
-                    if role == "leader":
-                        self._verified_bridge = None
-                        raise RuntimeError(f"{f_port} 收到主臂日志，拒绝用作从臂")
-                    if role == "follower":
-                        with self._lock:
-                            check()
-                            f_bus.enter_lerobot_mode()
-                    elif board is None and (role != "unknown" or self._verified_bridge != f_port):
-                        raise RuntimeError(f"{f_port} 缺少从臂 CMD 11 身份帧，未切换桥接，请检查端口和板端模式")
                     check()
-                    pos = None
+                    board = BoardStatus.read(f_bus)
+                    check()
                     try:
-                        pos = f_bus.read_positions(retries=1 if board else 3)
+                        pos = f_bus.read_positions(retries=1)
                     except (RuntimeError, OSError):
-                        if board is None:
-                            raise
+                        # USB-only operation can identify V1 without powered servos.
+                        pos = None
                     if pos is not None and not qt.is_pose_sane(pos):
                         raise RuntimeError(f"从臂 {f_port} 位置数据异常")
-                    if board is None:
-                        self._verified_bridge = f_port
                     l_pos = None
                     if connect_leader:
                         check()
@@ -709,17 +697,15 @@ class NexArmBusManager:
                         self._follower_bus, self._leader_bus = f_bus, l_bus
                         snap.follower_connected = True
                         snap.leader_connected = l_bus is not None
-                        snap.state, snap.sync_mode = "IDLE_MONITOR", "pc"
                         snap.ts = time.time()
                         snap.telemetry_stale = pos is None
                         snap.consecutive_errors = 0
                         snap.error = "" if pos is not None else "未收到从臂位置，请检查 AT32 和舵机供电"
-                        if board is not None:
-                            # No adoption of a previous host's session, even if it is still alive.
-                            if board.mode not in ("locked", "idle"):
-                                board = self._unknown_v1()
-                                snap.error = "发现未交接的旧控制会话，请先发送板端急停"
-                            self._publish_v1(board)
+                        # Never adopt a prior host's session, even if it is still alive.
+                        if board.mode not in ("locked", "idle"):
+                            board = self._unknown_v1()
+                            snap.error = "发现未交接的旧控制会话，请先发送板端急停"
+                        self._publish_v1(board)
                 except Exception as exc:
                     for dev in (l_bus, f_bus):
                         if dev is not None:
@@ -728,13 +714,11 @@ class NexArmBusManager:
                             except Exception:
                                 pass
                     with self._lock:
-                        self._snapshot.error = f"PC 接管失败 · {exc}"
+                        self._snapshot.error = f"V1 只读连接失败 · {exc}"
                     self._emit_log(self._snapshot.error, "err")
                     return self.get_snapshot()
             self.start_background_poll()
-            self._emit_log(f"已连接从臂 {f_port}，" + (
-                "v1 只读握手完成，未接管或改变力矩。" if firmware_v1 else "PC 模式由操作员确认，未改变力矩。"
-            ), "ok")
+            self._emit_log(f"已连接从臂 {f_port}，V1 只读握手完成，未接管或改变力矩。", "ok")
             return self.get_snapshot()
         finally:
             self._link_lock.release()
@@ -766,8 +750,7 @@ class NexArmBusManager:
                 self._v1 = None
                 self._snapshot.torque_enabled = False
             self._snapshot.follower_connected = False
-            if self._snapshot.state != "EXTERNAL_TASK":
-                self._snapshot.sync_mode = "unknown"
+            self._snapshot.sync_mode = "unknown"
             self._snapshot.torque_requested = None
             self._snapshot.torque_verified = False
             self._snapshot.last_motion_report = None
@@ -776,41 +759,11 @@ class NexArmBusManager:
             self._snapshot.leader_connected = False
             self._snapshot.leader_ticks = None
             self._snapshot.leader_mapped = None
-            if self._snapshot.state != "EXTERNAL_TASK":
-                self._snapshot.state = "ESTOP" if self._snapshot.estop else "DISCONNECTED"
+            self._snapshot.state = "ESTOP" if self._snapshot.estop else "DISCONNECTED"
             if not self._snapshot.estop:
                 self._snapshot.motion_label = ""
             self._snapshot.motion_progress = 0.0
         return self.get_snapshot()
-
-    def acquire_for_external_job(self, label: str) -> None:
-        """Pause telemetry and release COM ports so external LeRobot CLI jobs can own them cleanly."""
-        with self._lock:
-            if self._v1 is not None:
-                raise RuntimeError("v1 控制期间不能把串口交给外部任务")
-            self._ensure_ready_for_motion()
-            self._snapshot.state = "EXTERNAL_TASK"
-            self._snapshot.motion_label = label
-        self.disconnect()
-        self._emit_log(f"已释放串口句柄，交由外部任务运行：{label}", "info")
-
-    def release_from_external_job(self, *, auto_reconnect: bool = True) -> None:
-        with self._lock:
-            estop_active = self._snapshot.estop
-            self._snapshot.state = "ESTOP" if estop_active else "DISCONNECTED"
-            if not estop_active:
-                self._snapshot.motion_label = ""
-            # 急停锁存或网关关停中禁止自动重连抢占串口
-            reconnect = (auto_reconnect and not estop_active and not self._shutdown_event.is_set()
-                         and self._snapshot.sync_mode == "pc")
-            if not reconnect and not self._snapshot.follower_connected:
-                self._snapshot.sync_mode = "unknown"
-        if reconnect:
-            self.connect(confirmed_pc=True)
-
-    # ------------------------------------------------------------------------
-    # 常驻 40Hz 遥测循环（IDLE_MONITOR 态）
-    # ------------------------------------------------------------------------
 
     @staticmethod
     def _unknown_v1() -> BoardStatus:
@@ -977,7 +930,7 @@ class NexArmBusManager:
             self._service_v1()
             with self._lock:
                 st = self._snapshot.state
-            if st != "IDLE_MONITOR" or self._follower_bus is None or self._link_lock.locked():
+            if st != "IDLE_MONITOR" or self._v1 is None or self._follower_bus is None or self._link_lock.locked():
                 self._shutdown_event.wait(0.02 if self._v1 else 0.05)
                 continue
 
@@ -992,7 +945,7 @@ class NexArmBusManager:
                         f_pos = device.read_positions(retries=1)
                         sampled_at = time.time()
                     if (self._leader_bus is not None and self._snapshot.state == "IDLE_MONITOR"
-                            and (not self._v1 or self._v1.status.mode != "following")):
+                            and self._v1 is not None and self._v1.status.mode != "following"):
                         try:
                             l_pos = self._leader_bus.read_positions(retries=1)
                         except Exception:
@@ -1115,9 +1068,9 @@ class NexArmBusManager:
         return self.get_snapshot()
 
     def _ensure_readable(self) -> None:
-        if self._v1 is None:
-            self._ensure_ready_for_motion(allow_estop=True)
-        elif (self._v1.status.mode == "unknown" or self._link_lock.locked() or self._stops_pending
+        if self._v1 is None or self._follower_bus is None or not self._snapshot.follower_connected:
+            raise RuntimeError("请先连接 V1 从臂")
+        if (self._v1.status.mode == "unknown" or self._link_lock.locked() or self._stops_pending
               or self._shutdown_event.is_set() or self._snapshot.state not in ("IDLE_MONITOR", "ESTOP")):
             raise RuntimeError("请等待交接完成或确认板端急停")
 
@@ -1153,25 +1106,12 @@ class NexArmBusManager:
                 }
 
     def _check_worker_write(self) -> None:
-        # The caller holds both locks. Reset cannot revive an old worker.
-        if (threading.current_thread() is not self._motion_thread
-                or self._active_cancel_event is None or self._stop_motion_event.is_set()
-                or not self._can_write_motion(self._motion_gen, self._active_cancel_event)):
-            raise RuntimeError("运动已取消，拒绝改变力矩")
-
-    def _request_follower_torque(self, enable: bool, *, manual: bool = False) -> None:
-        # Caller owns _serial_lock. CMD 98 has no acknowledgement.
+        # Caller holds _serial_lock. Never enable torque on a worker's behalf.
         with self._lock:
-            if not manual:
-                self._check_worker_write()
-            if self._v1:
-                if not enable or not self._v1.status.authorized:
-                    raise RuntimeError("v1 运动任务不能自行改变力矩")
-                return
-            self._follower_bus.set_torque(enable)
-            self._snapshot.torque_enabled = enable
-            self._snapshot.torque_requested = enable
-            self._snapshot.torque_verified = False
+            if (threading.current_thread() is not self._motion_thread
+                    or self._active_cancel_event is None or self._stop_motion_event.is_set()
+                    or not self._can_write_motion(self._motion_gen, self._active_cancel_event)):
+                raise RuntimeError("运动已取消或 V1 授权已失效")
 
     def _v1_torque(
         self, enable: bool, session: int | None, page_id: str | None, pulse_token: str | None
@@ -1182,6 +1122,8 @@ class NexArmBusManager:
                 link, device, generation = self._v1, self._follower_bus, self._motion_gen
                 if not link or session != link.session:
                     raise RuntimeError("力矩请求来自失效会话")
+                if not enable and link.status.authorized and not self.owns_control(page_id):
+                    raise RuntimeError("请在本次申请上电的页面卸力")
                 if enable and (self._estop_requested.is_set() or link.status.mode not in ("pc", "listening")
                                or link.status.authorized):
                     raise RuntimeError("上力矩需要 PC 或监听模式和未授权状态")
@@ -1228,48 +1170,32 @@ class NexArmBusManager:
         self, enable: bool, *, session: int | None = None,
         page_id: str | None = None, pulse_token: str | None = None,
     ) -> dict[str, Any]:
-        if self._v1 is not None or session is not None:
-            return self._v1_torque(enable, session, page_id, pulse_token)
-        with self._lock:
-            self._ensure_ready_for_motion(allow_estop=not enable)
-            generation, device = self._motion_gen, self._follower_bus
-        with self._serial_lock, self._lock:
-            self._ensure_ready_for_motion(allow_estop=not enable)
-            if generation != self._motion_gen or device is not self._follower_bus:
-                raise RuntimeError("请求已失效，未发送力矩命令")
-            if self._snapshot.sync_mode != "pc":
-                raise RuntimeError("请先切换至 PC 控制")
-            if enable and self._snapshot.telemetry_stale:
-                raise RuntimeError("遥测已过期，请先读取位置")
-            self._request_follower_torque(enable, manual=True)
-        self._emit_log(
-            f"已下发从臂 6 轴力矩{'锁止 (CMD 98=1)' if enable else '释放 (CMD 98=0)'}指令（硬件无应答，实际扭矩状态未证实）。",
-            "info" if enable else "warn",
-        )
-        return self.get_snapshot()
+        return self._v1_torque(enable, session, page_id, pulse_token)
 
     # ------------------------------------------------------------------------
     # 异步安全运动原语（JOG / 夹爪 / 单点 / 预抬臂小幅测试 / 轨迹录制与 100Hz 回放）
     # ------------------------------------------------------------------------
 
-    def _ensure_ready_for_motion(self, *, allow_estop: bool = False) -> None:
+    def _ensure_ready_for_motion(self) -> None:
         with self._lock:
-            if not allow_estop and (self._snapshot.estop or self._estop_requested.is_set()):
+            if self._snapshot.estop or self._estop_requested.is_set():
                 raise RuntimeError("当前处于急停 (E-STOP) 状态，请先点击「复位急停」。")
             if self._link_lock.locked() or self._shutdown_event.is_set():
                 raise RuntimeError("串口正在交接或网关正在关停")
-            if self._snapshot.sync_mode != "pc":
+            if self._v1 is None or self._v1.status.mode != "pc" or self._snapshot.sync_mode != "pc":
                 raise RuntimeError("尚未接管 PC 控制，禁止发送操作指令")
             if self._follower_bus is None or not self._snapshot.follower_connected:
                 raise RuntimeError("从臂未连接，请先连接从臂串口。")
-            if self._snapshot.state not in ("IDLE_MONITOR", "ESTOP" if allow_estop else "IDLE_MONITOR"):
+            if self._snapshot.state != "IDLE_MONITOR":
                 raise RuntimeError(f"机械臂正忙（当前状态：{self._snapshot.state}），请等待完成或点击急停。")
 
     def _can_write_motion(self, gen: int, cancel_ev: threading.Event | None) -> bool:
         """Must be checked inside _serial_lock right before every hardware write."""
         with self._lock:
             if (self._estop_requested.is_set() or self._snapshot.estop or self._shutdown_event.is_set() or self._stop_motion_event.is_set()
-                    or self._snapshot.sync_mode != "pc" or not self._snapshot.follower_connected):
+                    or self._snapshot.sync_mode != "pc" or not self._snapshot.follower_connected
+                    or self._v1 is None or self._v1.status.mode != "pc"
+                    or not self._v1.status.authorized or self._v1.expired()):
                 return False
             if gen != self._motion_gen:
                 return False
@@ -1280,8 +1206,6 @@ class NexArmBusManager:
     def _safe_write_positions(self, bus: Any, wp: list[int], gen: int, cancel_ev: threading.Event | None) -> bool:
         with self._serial_lock, self._lock:
             if bus is not self._follower_bus or not self._can_write_motion(gen, cancel_ev):
-                return False
-            if self._v1 is not None and (not self._v1.status.authorized or self._v1.expired()):
                 return False
             bus.write_positions(wp)
             return True
@@ -1304,7 +1228,7 @@ class NexArmBusManager:
     ) -> None:
         with self._lock:
             self._ensure_ready_for_motion()
-            if self._v1 is not None and (not self._v1.status.authorized or self._v1.expired()):
+            if self._v1 is None or not self._v1.status.authorized or self._v1.expired():
                 raise RuntimeError("v1 需要页面在线且已手动请求上力矩")
             self._stop_motion_event.clear()
             self._motion_gen += 1
@@ -1706,7 +1630,7 @@ class NexArmBusManager:
                 port = self._snapshot.follower_port
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._request_follower_torque(True)
+                self._check_worker_write()
                 cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             with self._lock:
                 self._refresh_kinematics_unlocked(cur)
@@ -1755,7 +1679,7 @@ class NexArmBusManager:
         target = poses.get(pose_name)
         if target is None:
             raise ValueError(f"点位 `{pose_name}` 尚未标定，请先记录或标定该点位。")
-        limits = qt.get_joint_limits(cfg)
+        limits = v1_joint_limits(cfg)
         transfer = poses.get("transfer") if (via_transfer and pose_name != "transfer") else None
         open_grip = int(cfg.get("open_gripper", qt.DEFAULT_OPEN_GRIPPER))
 
@@ -1765,7 +1689,7 @@ class NexArmBusManager:
                 port = self._snapshot.follower_port
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._request_follower_torque(True)
+                self._check_worker_write()
                 cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             with self._lock:
                 self._refresh_kinematics_unlocked(cur)
@@ -1805,7 +1729,7 @@ class NexArmBusManager:
 
     def save_current_pose(self, pose_name: str) -> dict[str, Any]:
         cfg = qt.load_sorting_config(self.config_path)
-        limits = qt.get_joint_limits(cfg)
+        limits = v1_joint_limits(cfg)
         with self._lock:
             pose = qt.clamp_follower_pose(self._snapshot.follower_ticks, joint_limits=limits)
         cfg.setdefault("poses", {})[pose_name] = pose
@@ -1831,7 +1755,7 @@ class NexArmBusManager:
                 port = self._snapshot.follower_port
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._request_follower_torque(True)
+                self._check_worker_write()
                 start = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             with self._lock:
                 self._refresh_kinematics_unlocked(start)
@@ -2056,7 +1980,7 @@ class NexArmBusManager:
     ) -> dict[str, Any]:
         traj = qt.load_trajectory(name, self.traj_dir)
         cfg = qt.load_sorting_config(self.config_path)
-        limits = qt.get_joint_limits(cfg)
+        limits = v1_joint_limits(cfg)
         open_grip = int(cfg.get("open_gripper", qt.DEFAULT_OPEN_GRIPPER))
 
         clamped = [qt.clamp_follower_pose(f, joint_limits=limits) for f in traj["frames"]]
@@ -2071,7 +1995,7 @@ class NexArmBusManager:
         def _work() -> None:
             with self._serial_lock:
                 assert self._follower_bus is not None
-                self._request_follower_torque(True)
+                self._check_worker_write()
                 cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
             keep_grip = cur[5]
 
@@ -2255,7 +2179,7 @@ class NexArmBusManager:
         return self.get_snapshot()
 
     def start_record_trajectory(self, name: str, *, mode: str = "teleop", fps: int = 60) -> dict[str, Any]:
-        if self._v1 is not None and mode == "follower":
+        if mode not in ("leader", "teleop"):
             raise RuntimeError("v1 掉电会交还控制权，暂不支持从臂卸力录制")
         clean_name = qt.sanitize_traj_name(name)
         target_fps = max(10, min(100, int(fps)))
@@ -2285,18 +2209,13 @@ class NexArmBusManager:
                 if mode == "teleop":
                     assert self._follower_bus is not None and l_bus is not None
                     with self._serial_lock:
-                        self._request_follower_torque(True)
+                        self._check_worker_write()
                         f_cur = qt.read_verified_pose(self._follower_bus, warmup_discard=False)
                         l_raw = qt.read_verified_pose(l_bus, warmup_discard=False)
                     l_start = qt.clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=limits)
                     adur = qt.compute_safe_duration(f_cur, l_start, min_s=0.7, max_s=3.0)
                     self._emit_log(f"录制 `{clean_name}`：先平滑对齐起点 ({adur:.1f}s)...", "info")
                     cur_cmd = self._stream_waypoints(self._follower_bus, f_cur, l_start, adur, joint_limits=limits)
-                elif mode == "follower":
-                    assert self._follower_bus is not None
-                    with self._serial_lock:
-                        self._request_follower_torque(False)
-                        cur_cmd = qt.clamp_follower_pose(qt.read_verified_pose(self._follower_bus, warmup_discard=False), joint_limits=limits)
                 else:
                     assert l_bus is not None
                     cur_cmd = qt.clamp_follower_pose(map_leader_to_follower(qt.read_verified_pose(l_bus, warmup_discard=False)), joint_limits=limits)
@@ -2339,20 +2258,6 @@ class NexArmBusManager:
                                 self._refresh_commanded_unlocked(cur_cmd)
                                 if f_act is not None and qt.is_pose_sane(f_act):
                                     self._refresh_kinematics_unlocked(f_act)
-                    elif mode == "follower":
-                        assert self._follower_bus is not None
-                        try:
-                            pos = self._follower_bus.read_positions(retries=1)
-                        except (TimeoutError, OSError, ConnectionError):
-                            pos = None
-                        if pos is not None and qt.is_pose_sane(pos):
-                            cur_cmd = qt.clamp_follower_pose(pos, joint_limits=limits)
-                            frames.append(list(cur_cmd))
-                            with self._lock:
-                                self._snapshot.ts = time.time()
-                                self._snapshot.record_frames = len(frames)
-                                self._snapshot.record_fps = len(frames) / max(0.05, elapsed)
-                                self._refresh_kinematics_unlocked(cur_cmd)
                     else:
                         assert l_bus is not None
                         try:
@@ -2363,10 +2268,12 @@ class NexArmBusManager:
                             cur_cmd = qt.clamp_follower_pose(map_leader_to_follower(l_raw), joint_limits=limits)
                             frames.append(list(cur_cmd))
                             with self._lock:
-                                self._snapshot.ts = time.time()
+                                # No follower sample was taken in leader-only recording.
+                                self._snapshot.leader_ticks = list(l_raw)
+                                self._snapshot.leader_mapped = list(cur_cmd)
+                                self._snapshot.telemetry_stale = True
                                 self._snapshot.record_frames = len(frames)
                                 self._snapshot.record_fps = len(frames) / max(0.05, elapsed)
-                                self._refresh_kinematics_unlocked(cur_cmd)
 
                     next_t += dt
                     rem = next_t - time.perf_counter()
@@ -2415,12 +2322,6 @@ class NexArmBusManager:
             finally:
                 if io_pool is not None:
                     io_pool.shutdown(wait=False)
-                if mode == "follower" and self._follower_bus is not None and not self._snapshot.estop and not self._shutdown_event.is_set():
-                    with self._serial_lock:
-                        try:
-                            self._request_follower_torque(True)
-                        except Exception:
-                            pass
                 if own_leader and l_bus is not None:
                     try:
                         l_bus.disconnect()
@@ -2440,41 +2341,3 @@ class NexArmBusManager:
         if th is not None and th.is_alive():
             th.join(timeout=3.0)
         return dict(self._last_record_result)
-
-    def switch_sync_mode(self, mode: str, *, confirmed: bool = False) -> dict[str, Any]:
-        """Transfer PC ownership synchronously. No legacy wireless or reset frames."""
-        if self._v1 is not None:
-            raise RuntimeError("v1 从臂请使用板端控制面板，禁止原厂模式交接")
-        if mode not in ("off", "espnow"):
-            raise ValueError("未知模式")
-        if not confirmed:
-            raise RuntimeError(qt.SYNC_UNSUPPORTED)
-        if mode == "off":
-            with self._lock:
-                if self._snapshot.follower_connected:
-                    self._ensure_ready_for_motion()
-                    return self.get_snapshot()
-            snap = self.connect(confirmed_pc=True)
-            if not snap["follower_connected"]:
-                raise RuntimeError(snap["error"])
-            return snap
-        if not self._link_lock.acquire(blocking=False):
-            raise RuntimeError("串口交接中")
-        try:
-            with self._lock:
-                if self._snapshot.estop or self._shutdown_event.is_set():
-                    raise RuntimeError("急停或关停期间禁止交接")
-                if self._snapshot.state != "IDLE_MONITOR" or self._snapshot.sync_mode != "pc":
-                    raise RuntimeError("仅可在 PC 空闲时交出控制权")
-                self._motion_gen += 1
-                self._snapshot.sync_mode = "unknown"
-                self._verified_bridge = None
-            self.disconnect()
-            with self._lock:
-                if self._snapshot.estop or self._shutdown_event.is_set():
-                    raise RuntimeError("交接中止，已断开串口")
-                self._snapshot.sync_mode = "released"
-            self._emit_log("PC 已释放串口，未启用 ESP-NOW，板端无线状态未知。", "warn")
-            return self.get_snapshot()
-        finally:
-            self._link_lock.release()

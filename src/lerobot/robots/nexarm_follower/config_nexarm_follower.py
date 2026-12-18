@@ -24,15 +24,14 @@ from ..config import RobotConfig
 class NexArmFollowerConfig(RobotConfig):
     """Configuration for the NexArm follower (slave) robot.
 
-    The follower connects to a slave ESP32 via USB serial. The slave ESP32
-    forwards commands through an AT32F421 co-processor to control HX-30HM
-    servos. CMD 68 enters LeRobot bridge mode for direct servo access.
+    Direct access is read-only in the competition build. Studio owns the
+    V1 control session and all torque and motion commands.
 
     Attributes:
         port: Serial port for the slave ESP32 (e.g. "COM19", "/dev/ttyUSB1").
         baudrate: Serial baud rate (default 1 Mbps).
         cameras: Camera configurations keyed by name (e.g. "front", "wrist").
-        disable_torque_on_disconnect: Release servos on disconnect (default False to hold pose).
+        disable_torque_on_disconnect: Legacy configuration key, ignored for V1.
         max_relative_target: Optional per-step safety limit (in raw 0–4095 ticks) capping the
             maximum target delta relative to the present position. Can be a single float or a
             per-joint dict keyed by joint name.

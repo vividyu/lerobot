@@ -70,6 +70,12 @@ class NexArmLeader(Teleoperator):
             return
 
         self.bus.connect()
+        try:
+            if self.bus.listen_identity()[0] != "leader":
+                raise RuntimeError("未确认主臂身份，拒绝卸力")
+        except Exception:
+            self.bus.disconnect()
+            raise
 
         if calibrate and not self.is_calibrated:
             self.calibrate()

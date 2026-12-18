@@ -9,7 +9,6 @@ import {
   Home,
   Play,
   Plug,
-  Radio,
   RefreshCw,
   RotateCcw,
   Save,
@@ -20,7 +19,9 @@ import {
   Video,
 } from 'lucide-vue-next'
 import {
+  canDriveFollower,
   DEFAULT_LIGHTBOX_CONFIG,
+  type StudioJob,
   type HardwareYamlConfig,
   type Workspace,
   type SortingBin,
@@ -38,7 +39,6 @@ const props = defineProps<{
   probeNotice: string
   canProbe: boolean
   probing: boolean
-  handoffBlocked: boolean
   workspace: Workspace
   fresh: boolean
   poseDisabledReason: string
@@ -50,7 +50,6 @@ const props = defineProps<{
   id2MaxLimit: number
   openGripperVal: number
   datasets: { repo_id: string; root: string }[]
-  policies: { label: string; path: string }[]
   jobStatus: JobStatus
   lightboxConfig: LightboxConfig
   busy: boolean
@@ -61,14 +60,14 @@ const emit = defineEmits<{
   (e: 'refresh-trajectories'): void
   (e: 'preview-trajectory', name: string): void
   (e: 'play-trajectory', payload: { name: string; reverse: boolean; speed: number; play_hz: number }): void
-  (e: 'start-record', payload: { name: string; mode: 'teleop' | 'follower' | 'leader'; fps: number }): void
+  (e: 'start-record', payload: { name: string; mode: 'teleop' | 'leader'; fps: number }): void
   (e: 'stop-record'): void
   (e: 'plan-return', destination: 'home' | 'high_home'): void
   (e: 'save-pose', pose: string): void
   (e: 'set-gripper', action: 'open' | 'close'): void
   (
     e: 'test-arm',
-    payload: { target: 'follower' | 'leader'; profile: 'two_axis' | 'full'; include_base: boolean },
+    payload: { profile: 'two_axis' | 'full'; include_base: boolean },
   ): void
   (e: 'connect', connectLeader: boolean, manual?: ArmConnection): void
   (e: 'disconnect'): void
@@ -86,7 +85,7 @@ const emit = defineEmits<{
     },
   ): void
   (e: 'save-lightbox', payload: LightboxConfig): void
-  (e: 'start-job', payload: { kind: string; params: Record<string, unknown> }): void
+  (e: 'start-job', payload: StudioJob): void
 }>()
 
 // Motion / Trajectory state
@@ -94,23 +93,17 @@ const selectedTraj = ref('lightbox')
 const playSpeed = ref(1.0)
 const playHz = ref(100)
 const recName = ref('lightbox')
-const recMode = ref<'teleop' | 'follower' | 'leader'>('teleop')
+const recMode = ref<'teleop' | 'leader'>('teleop')
 const recFps = ref(60)
 const selfTestProfile = ref<'two_axis' | 'full'>('two_axis')
 const selfTestIncludeBase = ref(false)
 
 // External jobs form state
 const repoId = ref('local/nexarm_pick')
-const numEpisodes = ref(50)
-const episodeTimeS = ref(10)
-const taskPrompt = ref('pick up the jade stone')
 const trainPolicy = ref('act')
 const trainSteps = ref(100000)
 const trainBatch = ref(16)
 const trainOutput = ref('outputs/train/nexarm_act')
-const duration = ref(30)
-const rolloutPolicyPath = ref('outputs/train/nexarm_act/checkpoints/last/pretrained_model')
-const jadeDryRun = ref(false)
 
 // Hardware config local draft
 const hwFollowerPort = ref(props.yamlConfig.follower_port)
@@ -126,10 +119,10 @@ const manualLeader = ref('')
 const manualConflict = computed(() =>
   !!manualFollower.value && manualFollower.value.toUpperCase() === manualLeader.value.toUpperCase(),
 )
-function manualConnect(v1: boolean) {
+function manualConnect() {
   if (!props.canProbe || manualConflict.value || !manualFollower.value) return
   emit('connect', !!manualLeader.value, {
-    follower_port: manualFollower.value, leader_port: manualLeader.value, firmware_v1: v1,
+    follower_port: manualFollower.value, leader_port: manualLeader.value,
   })
 }
 watch(() => props.probing, (scanning) => {
@@ -200,21 +193,15 @@ watch(
   },
   { immediate: true },
 )
-watch(
-  () => props.policies,
-  (list) => {
-    if (list.length) rolloutPolicyPath.value = list[0].path
-  },
-  { immediate: true },
-)
-
 const isRecording = computed(() => props.telemetry.state === 'TELEOP_RECORD')
-const hasFirmware = computed(() => !!props.telemetry.firmware)
-const externalBlocked = computed(() => props.jobStatus.running || props.busy || props.telemetry.estop || hasFirmware.value)
+const canStartJob = computed(() =>
+  !props.jobStatus.running && !props.busy && !props.telemetry.estop &&
+  ['IDLE_MONITOR', 'DISCONNECTED'].includes(props.telemetry.state) &&
+  (!props.telemetry.firmware || ['idle', 'pc'].includes(props.telemetry.firmware.mode)),
+)
 const canCommandMotion = computed(() =>
-  props.fresh && !props.telemetry.estop && !props.busy && !props.telemetry.midpoint &&
-  (!hasFirmware.value || props.telemetry.firmware?.authorized) &&
-  props.telemetry.state === 'IDLE_MONITOR' && props.telemetry.sync_mode === 'pc' && !props.jobStatus.running,
+  props.fresh && canDriveFollower(props.telemetry) && !props.busy &&
+  props.telemetry.state === 'IDLE_MONITOR' && !props.jobStatus.running,
 )
 
 const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name === selectedTraj.value) ?? null)
@@ -348,7 +335,6 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none disabled:opacity-50"
           >
             <option value="teleop">主从同步</option>
-            <option value="follower" :disabled="hasFirmware">手掰从臂{{ hasFirmware ? ' (V1 不支持)' : '' }}</option>
             <option value="leader">仅录主臂</option>
           </select>
         </div>
@@ -367,7 +353,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           <button
             v-if="!isRecording"
             class="btn-industrial caution"
-            :disabled="!canCommandMotion || !recName.trim() || (hasFirmware && recMode === 'follower')"
+            :disabled="!canCommandMotion || !recName.trim() || !telemetry.leader_port"
             @click="emit('start-record', { name: recName.trim(), mode: recMode, fps: recFps })"
           >
             <Video class="w-3.5 h-3.5" /> 开始录制
@@ -376,77 +362,14 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             <Square class="w-3.5 h-3.5 fill-current" /> 停止并保存
           </button>
         </div>
+        <p v-if="!isRecording" class="meta">
+          {{ telemetry.leader_port ? '录制将释放主臂力矩，请先托稳主臂。' : '请在设置中确认主臂串口后重新连接。' }}
+        </p>
       </section>
     </template>
     <datalist id="datasets">
       <option v-for="d in datasets" :key="d.root" :value="d.repo_id">{{ d.root }}</option>
     </datalist>
-    <datalist id="policies">
-      <option v-for="p in policies" :key="p.path" :value="p.path">{{ p.label }}</option>
-    </datalist>
-    <p v-if="hasFirmware && ['capture', 'inference', 'sorting'].includes(workspace)" class="meta pt-3">
-      从臂 V1 已连接，无法将串口交给外部控制程序。
-    </p>
-    <template v-if="workspace === 'capture'">
-      <section>
-        <div class="text-xs font-semibold text-sky-300">LeRobot 遥操作与数据采集</div>
-        <button
-          class="btn-industrial w-full"
-          :disabled="externalBlocked"
-          @click="emit('start-job', { kind: 'teleop', params: { display_data: false } })"
-        >
-          <Radio class="w-3.5 h-3.5 text-sky-400" /> 启动 LeRobot 主从遥操作
-        </button>
-        <div class="space-y-3 pt-3 border-t border-slate-800">
-          <label class="field"
-            >数据集 ID
-            <input
-              v-model="repoId"
-              list="datasets"
-              type="text"
-              placeholder="数据集 repo_id"
-              class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 font-mono"
-            />
-          </label>
-          <div class="grid grid-cols-2 gap-1.5">
-            <label class="field">
-              <span>采集回合</span>
-              <input
-                v-model.number="numEpisodes"
-                type="number"
-                class="w-full bg-transparent text-right text-slate-200 font-mono outline-none"
-              />
-            </label>
-            <label class="field">
-              <span>每回合时长（秒）</span>
-              <input
-                v-model.number="episodeTimeS"
-                type="number"
-                class="w-full bg-transparent text-right text-slate-200 font-mono outline-none"
-              />
-            </label>
-          </div>
-          <label class="field">任务描述<input v-model="taskPrompt" type="text" placeholder="任务描述" /></label>
-          <button
-            class="btn-industrial w-full primary"
-            :disabled="externalBlocked"
-            @click="
-              emit('start-job', {
-                kind: 'record',
-                params: {
-                  repo_id: repoId,
-                  num_episodes: numEpisodes,
-                  episode_time_s: episodeTimeS,
-                  task: taskPrompt,
-                },
-              })
-            "
-          >
-            <Video class="w-3.5 h-3.5" /> 采集训练数据集 (独立终端)
-          </button>
-        </div>
-      </section>
-    </template>
     <section v-if="workspace === 'training'">
       <h3>训练参数</h3>
       <label>数据集 ID<input v-model="repoId" list="datasets" /></label>
@@ -466,7 +389,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
       <p class="meta">自动混合精度 · 图像增强</p>
       <button
         class="btn-industrial w-full primary"
-        :disabled="jobStatus.running || busy || telemetry.estop"
+        :disabled="!canStartJob"
         @click="
           emit('start-job', {
             kind: 'train',
@@ -485,50 +408,24 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
         <Activity class="w-3.5 h-3.5" /> 启动 GPU 训练 (不中断 3D 孪生)
       </button>
     </section>
-    <section v-if="workspace === 'inference' || workspace === 'sorting'">
-      <h3>策略模型</h3>
-      <select v-if="policies.length" v-model="rolloutPolicyPath" aria-label="已训练模型">
-        <option v-for="p in policies" :key="p.path" :value="p.path">{{ p.label }}</option>
-      </select>
-      <label>模型目录<input list="policies" v-model="rolloutPolicyPath" :title="rolloutPolicyPath" /></label>
-      <template v-if="workspace === 'inference'">
-        <label>推理时长（秒）<input type="number" v-model.number="duration" min="1" /></label>
-        <p class="meta">相对目标限幅 200 Ticks · 启动后将控制实机</p>
-        <button
-          class="btn-industrial w-full caution"
-          :disabled="externalBlocked"
-          @click="
-            emit('start-job', {
-              kind: 'rollout',
-              params: { policy_path: rolloutPolicyPath, duration, max_relative_target: 200 },
-            })
-          "
-        >
-          <Play class="w-3.5 h-3.5" /> 启动真机自主推理 (安全限幅)
-        </button>
-      </template>
-    </section>
     <template v-if="workspace === 'sorting'">
       <section>
         <div class="text-xs font-semibold text-cyan-300 flex items-center gap-1.5">
-          <Sparkles class="w-3.5 h-3.5" /> 连续分拣任务
+          <Sparkles class="w-3.5 h-3.5" /> 分拣视觉演练
         </div>
         <p class="text-xs text-slate-400">判类服务 · {{ backendUrl }}</p>
-        <label class="flex items-center gap-2 text-xs text-slate-400">
-          <input v-model="jadeDryRun" type="checkbox" class="rounded border-slate-600 bg-slate-900" />
-          仅视觉演练 (--vision-only，不动臂、不写台账)
-        </label>
+        <p class="meta">仅使用相机判类，不移动机械臂，不写入台账。</p>
         <button
           class="btn-industrial w-full"
-          :disabled="jobStatus.running || busy || telemetry.estop || (hasFirmware && !jadeDryRun)"
+          :disabled="!canStartJob"
           @click="
             emit('start-job', {
               kind: 'jade_sorting',
-              params: { backend_url: backendUrl, policy_path: rolloutPolicyPath, vision_only: jadeDryRun },
+              params: { backend_url: backendUrl, vision_only: true },
             })
           "
         >
-          <Sparkles class="w-3.5 h-3.5" /> 启动原石抓放分拣联动
+          <Sparkles class="w-3.5 h-3.5" /> 启动视觉演练
         </button>
       </section>
       <section>
@@ -543,7 +440,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             b.drop_pose?.length === 6 ? '已示教' : '未示教'
           }}</span>
         </div>
-        <p class="meta">读取 sorting_bins.json，落料点请通过终端示教。</p>
+        <p class="meta">显示 sorting_bins.json 中保存的落料点。</p>
       </section>
     </template>
     <template v-if="workspace === 'settings'">
@@ -553,8 +450,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           串口已连接。更换 USB 口前请先停止动作并断开连接。
         </p>
         <p v-else-if="telemetry.estop" class="meta">本地急停期间暂停探测。复位本地急停不会解锁 V1 控制板。</p>
-        <p v-else-if="telemetry.sync_mode === 'released'" class="meta">串口已交给无线，暂停探测。</p>
-        <p v-else class="meta">换 USB 口后请重新探测。自动识别主从臂和固件，两臂身份唯一时同步配置，不自动连接。</p>
+        <p v-else class="meta">换 USB 口后请重新探测。自动识别主臂和 V1 从臂，两臂身份唯一时同步配置，不自动连接。</p>
         <button class="btn-industrial w-full primary" :disabled="!canProbe" @click="emit('probe-ports')">
           <Search class="w-3.5 h-3.5" /> {{ probing ? '探测中…' : '智能探测' }}
         </button>
@@ -563,9 +459,8 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           <div v-for="port in probeResult.ports" :key="port.port">
             <div class="flex items-center justify-between">
               <b class="font-mono">{{ port.port }}</b>
-              <span v-if="port.role === 'follower'" class="ok">
-                从臂 · {{ port.firmware === 'v1' ? 'V1' : port.firmware === 'factory' ? '原厂' : '固件未确认' }}
-              </span>
+              <span v-if="port.role === 'unsupported' || port.firmware === 'factory'" class="warn">不支持的从臂固件</span>
+              <span v-else-if="port.role === 'follower' && port.firmware === 'v1'" class="ok">从臂 · V1</span>
               <span v-else-if="port.role === 'leader'" class="blue">主臂</span>
               <span v-else class="muted">未确认</span>
             </div>
@@ -574,36 +469,33 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
         </div>
         <p v-if="connection?.follower_port" class="meta">
           {{ telemetry.follower_connected ? '当前从臂' : '待连接从臂' }} {{ connection.follower_port }} ·
-          {{ connection.firmware_v1 ? 'V1 只读握手' : '原厂 · 需确认 PC 接管' }}
+          V1 只读握手
         </p>
         <label v-if="!telemetry.follower_connected && connection?.leader_port" class="flex items-center gap-2 text-xs text-slate-400">
-          <input v-model="connectLeaderAlso" type="checkbox" :disabled="handoffBlocked" class="rounded bg-slate-900 border-slate-600" />
+          <input v-model="connectLeaderAlso" type="checkbox" :disabled="!canProbe" class="rounded bg-slate-900 border-slate-600" />
           同时连接主臂 ({{ connection.leader_port }}) 遥测
         </label>
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial primary"
-            :disabled="handoffBlocked || telemetry.follower_connected || !connection?.follower_port"
+            :disabled="!canProbe || !connection?.follower_port"
             @click="emit('connect', connectLeaderAlso && !!connection?.leader_port)"
           >
-            <Plug class="w-3.5 h-3.5" /> 连接机械臂
+            <Plug class="w-3.5 h-3.5" /> 连接 V1
           </button>
           <button class="btn-industrial" :disabled="busy || !telemetry.follower_connected" @click="emit('disconnect')">
             <Unplug class="w-3.5 h-3.5" /> 断开释放
           </button>
         </div>
-        <details v-if="!telemetry.follower_connected && telemetry.sync_mode !== 'released'" class="space-y-2">
+        <details v-if="!telemetry.follower_connected" class="space-y-2">
           <summary class="cursor-pointer muted">高级 · 手动连接</summary>
-          <p class="meta">仅在已核实端口和固件时使用。填写主臂口将同时连接主臂遥测。</p>
+          <p class="meta">仅连接 V1 从臂。填写主臂口将同时连接主臂遥测。</p>
           <div class="grid grid-cols-2 gap-1.5">
             <label>从臂串口<input v-model.trim="manualFollower" placeholder="必填" :disabled="!canProbe" /></label>
             <label>主臂串口<input v-model.trim="manualLeader" placeholder="可留空" :disabled="!canProbe" /></label>
           </div>
           <p v-if="manualConflict" class="warn">主从串口不能相同</p>
-          <div class="grid grid-cols-2 gap-1.5">
-            <button class="btn-industrial" :disabled="!canProbe || !manualFollower || manualConflict" @click="manualConnect(true)">连接 V1</button>
-            <button class="btn-industrial" :disabled="!canProbe || !manualFollower || manualConflict" @click="manualConnect(false)">原厂 PC 接管</button>
-          </div>
+          <button class="btn-industrial w-full" :disabled="!canProbe || !manualFollower || manualConflict" @click="manualConnect">连接 V1</button>
         </details>
       </section>
       <!-- YAML & Soft Limits -->
@@ -657,7 +549,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
         </div>
         <button
           class="btn-industrial w-full primary"
-          :disabled="busy || hasFirmware"
+          :disabled="busy || telemetry.follower_connected || telemetry.leader_connected"
           @click="
             emit('save-hardware', {
               follower_port: hwFollowerPort,
@@ -712,32 +604,18 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           />
           <span>含底座 ID1 ±90（需确认灯箱/线缆净空）</span>
         </label>
-        <div class="grid grid-cols-2 gap-1.5">
+        <div>
           <button
-            class="btn-industrial"
+            class="btn-industrial w-full"
             :disabled="!canCommandMotion"
             @click="
               emit('test-arm', {
-                target: 'follower',
                 profile: selfTestProfile,
                 include_base: selfTestProfile === 'full' && selfTestIncludeBase,
               })
             "
           >
             <FlaskConical class="w-3.5 h-3.5" /> 自检从臂
-          </button>
-          <button
-            class="btn-industrial"
-            :disabled="externalBlocked || !connection?.leader_port"
-            @click="
-              emit('test-arm', {
-                target: 'leader',
-                profile: selfTestProfile,
-                include_base: selfTestProfile === 'full' && selfTestIncludeBase,
-              })
-            "
-          >
-            <FlaskConical class="w-3.5 h-3.5" /> 自检主臂
           </button>
         </div>
       </section>

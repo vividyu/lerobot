@@ -14,9 +14,8 @@
 
 """NexArm follower (slave) robot — LeRobot Robot subclass.
 
-Connects to the slave ESP32 via USB serial. Uses CMD 68 to enter bridge
-mode, then CMD 96/97/98 through the AT32 co-processor to read/write
-6-DOF servo positions.
+Competition builds expose V1 observations and action previews only. The
+Studio gateway owns the live write lease, watchdog and emergency stop.
 """
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ MOTOR_FEATURES = {f"{name}.pos": float for name in JOINT_NAMES}
 class NexArmFollower(Robot):
     config_class = NexArmFollowerConfig
     name = "nexarm_follower"
-    supports_position_hold = True
+    supports_position_hold = False
 
     def __init__(self, config: NexArmFollowerConfig):
         super().__init__(config)
@@ -78,7 +77,9 @@ class NexArmFollower(Robot):
         opened_cams = []
         try:
             self.bus.connect()
-            self.bus.enter_lerobot_mode()
+            status = self.bus.v1_command(0xE0)
+            if len(status) != 10 or status[0] != 1 or status[1] not in (0, 1) or status[2] != 0 or status[4] & 4:
+                raise RuntimeError("请使用已锁存或空闲的 V1 从臂进行只读采集")
 
             if calibrate and not self.is_calibrated:
                 self.calibrate()
@@ -113,10 +114,7 @@ class NexArmFollower(Robot):
         logger.info(f"Calibration saved to {self.calibration_fpath}")
 
     def configure(self) -> None:
-        self.bus.set_torque(True)
-        # Discard one warmup read so transient post-torque bus readings do not leak into episode frame 0.
-        with contextlib.suppress(TimeoutError):
-            self.bus.read_positions()
+        """A read-only connection must not change torque or mode."""
 
     def get_observation(self) -> RobotObservation:
         positions = self.bus.read_positions()
@@ -132,6 +130,10 @@ class NexArmFollower(Robot):
         return obs
 
     def send_action(self, action: RobotAction) -> RobotAction:
+        raise RuntimeError("比赛版禁止独立写入，请使用 Studio 的 V1 控制会话")
+
+    def preview_action(self, action: RobotAction) -> RobotAction:
+        """Compute policy targets without writing to the hardware."""
         goal_pos: dict[str, float] = {name: float(action[f"{name}.pos"]) for name in JOINT_NAMES}
 
         # Cap goal position when too far away from present position.
@@ -143,7 +145,6 @@ class NexArmFollower(Robot):
             goal_pos = ensure_safe_goal_position(goal_present_pos, self.config.max_relative_target)
 
         goal = [max(POSITION_MIN, min(POSITION_MAX, int(round(goal_pos[name])))) for name in JOINT_NAMES]
-        self.bus.write_positions(goal)
         return {f"{name}.pos": float(goal[i]) for i, name in enumerate(JOINT_NAMES)}
 
     def disconnect(self) -> None:
@@ -153,13 +154,6 @@ class NexArmFollower(Robot):
         for cam in self.cameras.values():
             with contextlib.suppress(Exception):
                 cam.disconnect()
-
-        if self.config.disable_torque_on_disconnect:
-            with contextlib.suppress(Exception):
-                self.bus.set_torque(False)
-
-        with contextlib.suppress(Exception):
-            self.bus.exit_lerobot_mode()
 
         self.bus.disconnect()
         logger.info(f"{self} disconnected.")

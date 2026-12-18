@@ -58,16 +58,6 @@ export interface MotionReport {
   reason: string
 }
 
-export type MidpointAction = 'begin' | 'release' | 'reconnect' | 'finish' | 'cancel'
-
-export interface MidpointSession {
-  session_id: string
-  phase: 'prepared' | 'released' | 'verified' | 'invalid'
-  port: string
-  before: number[]
-  after: number[] | null
-}
-
 export interface PositionSample extends TelemetrySnapshot {
   angles_deg: number[]
   gripper_open_pct: number
@@ -89,6 +79,19 @@ export interface FollowerFirmware {
   session: number
 }
 
+export function v1Firmware(snapshot: TelemetrySnapshot) {
+  const board = snapshot.firmware
+  if (snapshot.follower_connected && board?.version === 1 && Number.isSafeInteger(board.session) && board.session >= 0) {
+    return board
+  }
+}
+
+export function canDriveFollower(snapshot: TelemetrySnapshot) {
+  const board = v1Firmware(snapshot)
+  return board?.mode === 'pc' && board.authorized && snapshot.pulse_owner !== false &&
+    !snapshot.estop && snapshot.sync_mode === 'pc'
+}
+
 export const firmwareModes: Record<FollowerFirmware['mode'], string> = {
   locked: '已锁存',
   idle: '空闲',
@@ -103,11 +106,10 @@ export interface TelemetrySnapshot {
   firmware?: FollowerFirmware | null
   pulse_owner?: boolean
   pulse_token?: string
-  midpoint?: MidpointSession | null
   torque_requested?: boolean | null
   ts: number
   state: RobotState
-  sync_mode: 'unknown' | 'pc' | 'released' | 'espnow'
+  sync_mode: 'unknown' | 'pc' | 'espnow'
   estop: boolean
   torque_enabled: boolean
   torque_verified?: boolean
@@ -290,7 +292,7 @@ export interface PortProbeResult {
   ports: PortProbeItem[]
   follower_port: string | null
   leader_port: string | null
-  follower_firmware: 'v1' | 'factory' | null
+  follower_firmware: 'v1' | null
   ambiguous: boolean
   synced: boolean
 }
@@ -298,8 +300,11 @@ export interface PortProbeResult {
 export interface ArmConnection {
   follower_port: string
   leader_port: string
-  firmware_v1: boolean
 }
+
+export type StudioJob =
+  | { kind: 'train'; params: Record<string, unknown> }
+  | { kind: 'jade_sorting'; params: { backend_url: string; vision_only: true } }
 
 export const JOINT_META = [
   { id: 1, key: 'joint1', label: '底座旋转', short: 'J1 底座', color: '#38bdf8' },
@@ -432,9 +437,7 @@ export interface SortingBin {
 export type Workspace =
   | 'control'
   | 'trajectory'
-  | 'capture'
   | 'training'
-  | 'inference'
   | 'sorting'
   | 'vision'
   | 'calibration'

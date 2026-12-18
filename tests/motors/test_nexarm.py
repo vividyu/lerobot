@@ -398,127 +398,46 @@ class TestNexArmMotorsBus:
             with pytest.raises(TimeoutError, match="No position reply"):
                 bus.read_positions()
 
-    def test_write_positions(self):
-        """write_positions() should send a CMD 97 frame with 6 int16 LE values."""
-        positions = [2048, 1024, 3072, 512, 4000, 2000]
+    @pytest.mark.parametrize("method", ["enter_lerobot_mode", "exit_lerobot_mode"])
+    def test_bridge_without_v1_handshake_never_writes(self, method):
+        bus = NexArmMotorsBus("SIM")
+        port = _make_mock_serial()
+        bus._serial = port
+        with pytest.raises(RuntimeError, match="V1"):
+            getattr(bus, method)()
+        port.write.assert_not_called()
 
-        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
-            mock_ser = _make_mock_serial()
-            mock_serial_cls.return_value = mock_ser
+    @pytest.mark.parametrize("enable", [True, False])
+    def test_no_torque_on_unknown_or_factory_port(self, enable):
+        bus = NexArmMotorsBus("SIM")
+        port = _make_mock_serial()
+        bus._serial = port
+        port.read.return_value = build_frame(SYSTEM_ID, 11, bytes(24))
+        assert bus.listen_identity()[0] == "follower"
+        with pytest.raises(RuntimeError, match="V1"):
+            bus.set_torque(enable)
+        port.write.assert_not_called()
 
-            bus = NexArmMotorsBus(port="/dev/null")
-            bus.connect()
-            bus.write_positions(positions)
-
-            # Verify write was called
-            mock_ser.write.assert_called()
-            written = mock_ser.write.call_args[0][0]
-
-            # Verify the frame is valid
-            result = parse_frame(written)
-            assert result is not None
-            _, cmd, args = result
-            assert cmd == CMD_WRITE_POS
-            assert len(args) == JOINT_COUNT * 2
-
-            # Verify position values
-            parsed = [
-                struct.unpack_from("<h", args, i * 2)[0]
-                for i in range(JOINT_COUNT)
-            ]
-            assert parsed == positions
-
-    def test_write_positions_clamps(self):
-        """write_positions() should clamp values to [0, 4095]."""
-        positions = [-100, 5000, 2048, 2048, 2048, 2048]
-
-        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
-            mock_ser = _make_mock_serial()
-            mock_serial_cls.return_value = mock_ser
-
-            bus = NexArmMotorsBus(port="/dev/null")
-            bus.connect()
-            bus.write_positions(positions)
-
-            written = mock_ser.write.call_args[0][0]
-            result = parse_frame(written)
-            assert result is not None
-            _, _, args = result
-
-            parsed = [
-                struct.unpack_from("<h", args, i * 2)[0]
-                for i in range(JOINT_COUNT)
-            ]
-            assert parsed[0] == POSITION_MIN  # -100 clamped to 0
-            assert parsed[1] == POSITION_MAX  # 5000 clamped to 4095
-
-    def test_set_torque_enable(self):
-        """set_torque(True) should send CMD 98 with arg 0x01."""
-        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
-            mock_ser = _make_mock_serial()
-            mock_serial_cls.return_value = mock_ser
-
-            bus = NexArmMotorsBus(port="/dev/null")
-            bus.connect()
+    def test_only_verified_leader_can_release_for_teaching(self):
+        bus = NexArmMotorsBus("SIM")
+        port = _make_mock_serial()
+        bus._serial = port
+        port.read.return_value = b"[POS] 2048 2048 2048 2048 2048 2048\n"
+        assert bus.listen_identity()[0] == "leader"
+        bus.set_torque(False)
+        with pytest.raises(RuntimeError, match="V1"):
             bus.set_torque(True)
+        with pytest.raises(RuntimeError, match="V1"):
+            bus.write_positions([2048] * 6)
+        port.write.assert_called_once_with(build_frame(SYSTEM_ID, CMD_TORQUE, bytes([0])))
 
-            written = mock_ser.write.call_args[0][0]
-            result = parse_frame(written)
-            assert result is not None
-            _, cmd, args = result
-            assert cmd == CMD_TORQUE
-            assert args == bytes([1])
-
-    def test_set_torque_disable(self):
-        """set_torque(False) should send CMD 98 with arg 0x00."""
-        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
-            mock_ser = _make_mock_serial()
-            mock_serial_cls.return_value = mock_ser
-
-            bus = NexArmMotorsBus(port="/dev/null")
-            bus.connect()
-            bus.set_torque(False)
-
-            written = mock_ser.write.call_args[0][0]
-            result = parse_frame(written)
-            assert result is not None
-            _, cmd, args = result
-            assert cmd == CMD_TORQUE
-            assert args == bytes([0])
-
-    def test_enter_lerobot_mode(self):
-        """enter_lerobot_mode() should send CMD 68 with arg 0x01."""
-        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
-            mock_ser = _make_mock_serial()
-            mock_serial_cls.return_value = mock_ser
-
-            bus = NexArmMotorsBus(port="/dev/null")
-            bus.connect()
-            bus.enter_lerobot_mode()
-
-            written = mock_ser.write.call_args[0][0]
-            result = parse_frame(written)
-            assert result is not None
-            _, cmd, args = result
-            assert cmd == CMD_LEROBOT_MODE
-            assert args == bytes([1])
-
-    def test_exit_lerobot_mode(self):
-        """exit_lerobot_mode() should send CMD 68 with arg 0x00."""
-        with patch("lerobot.motors.nexarm.nexarm.serial.Serial") as mock_serial_cls:
-            mock_ser = _make_mock_serial()
-            mock_serial_cls.return_value = mock_ser
-
-            bus = NexArmMotorsBus(port="/dev/null")
-            bus.connect()
-            bus.exit_lerobot_mode()
-
-            written = mock_ser.write.call_args[0][0]
-            result = parse_frame(written)
-            assert result is not None
-            _, cmd, args = result
-            assert cmd == CMD_LEROBOT_MODE
-            assert args == bytes([0])
+    def test_no_unverified_position_write(self):
+        bus = NexArmMotorsBus("SIM")
+        port = _make_mock_serial()
+        bus._serial = port
+        with pytest.raises(RuntimeError, match="V1"):
+            bus.write_positions([2048] * 6)
+        port.write.assert_not_called()
 
     def test_send_raises_when_not_connected(self):
         """Sending a command when not connected should raise ConnectionError."""
@@ -628,8 +547,11 @@ class TestNexArmV1:
             self._reply(port, reply)
         with pytest.raises((RuntimeError, TimeoutError)):
             bus.v1_command(0xE0)
-        bus.write_positions([0] * 6)  # factory clamping still applies
-        assert port.write.call_count == 2
+        with pytest.raises(RuntimeError, match="V1"):
+            bus.write_positions([2048] * 6)
+        with pytest.raises(RuntimeError, match="V1"):
+            bus.enter_lerobot_mode()
+        assert port.write.call_count == 1
 
     def test_foreign_envelope_cannot_acknowledge_a_stop(self) -> None:
         bus, port = self._active()
@@ -717,6 +639,10 @@ class TestNexArmV1:
         port = _make_mock_serial()
         with patch("lerobot.motors.nexarm.nexarm.serial.Serial", return_value=port):
             bus.connect()
+        with pytest.raises(RuntimeError, match="V1"):
+            bus.set_torque(True)
+        with pytest.raises(RuntimeError, match="V1"):
+            bus.write_positions(self.positions)
         port.write.assert_not_called()
         reply = build_frame(SYSTEM_ID, CMD_READ_POS, self.ticks)
         short = reply[:-1] + bytes([~sum(reply[2:5]) & 0xFF])

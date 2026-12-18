@@ -144,6 +144,7 @@ class NexArmMotorsBus:
         self._serial: serial.Serial | None = None
         self._lock = threading.RLock()
         self._v1 = False
+        self._leader = False
 
     @property
     def is_connected(self) -> bool:
@@ -159,6 +160,7 @@ class NexArmMotorsBus:
         if not self.port or not self.port.strip():
             raise ValueError("未指定 NexArm 串口，请先智能探测或指定端口")
         self._v1 = False
+        self._leader = False
         # Configure the control lines before opening the device. Do not pulse
         # the ESP32 reset/boot pins as part of a telemetry connection.
         device = serial.Serial(
@@ -187,6 +189,7 @@ class NexArmMotorsBus:
         with self._lock:
             if self._serial is None:
                 raise ConnectionError("Serial port not open")
+            self._leader = False
             deadline = time.monotonic() + timeout
             buf = bytearray()
             while time.monotonic() < deadline:
@@ -199,6 +202,7 @@ class NexArmMotorsBus:
                 if match:
                     pos = list(map(int, match[1].split()))
                     if all(0 < v < 4095 for v in pos):
+                        self._leader = True
                         return "leader", pos
                 # CMD 11 also has a short coordinates-only response. Require the
                 # 24-byte payload and the full checksum, including servo positions.
@@ -223,6 +227,7 @@ class NexArmMotorsBus:
     def disconnect(self) -> None:
         with self._lock:
             self._v1 = False
+            self._leader = False
             if self._serial is not None:
                 with contextlib.suppress(Exception):
                     self._serial.close()
@@ -236,6 +241,8 @@ class NexArmMotorsBus:
         if cmd == CMD_LEROBOT_MODE and data[0] not in (0, 1):
             raise RuntimeError("Invalid NexArm v1 bridge selector")
         with self._lock:
+            if not self._v1 and cmd != _V1_STATUS:
+                raise RuntimeError("未通过 V1 握手，禁止发送控制指令")
             try:
                 result = self._send(
                     build_frame(SYSTEM_ID, cmd, data), expected_cmd=cmd, reply_timeout=_V1_TIMEOUT, strict=True
@@ -251,6 +258,7 @@ class NexArmMotorsBus:
             elif len(payload) != 10 or payload[0] != 1:
                 raise RuntimeError("Invalid NexArm v1 status length or version")
             if cmd == _V1_STATUS:
+                self._leader = False
                 self._v1 = True
             return payload
 
@@ -379,13 +387,17 @@ class NexArmMotorsBus:
                 if not math.isfinite(fp):
                     raise ValueError(f"Non-finite joint position at index {idx}: {p}")
                 args += struct.pack("<h", max(POSITION_MIN, min(POSITION_MAX, int(round(fp)))))
+            if not self._v1:
+                raise RuntimeError("未通过 V1 握手，禁止下发位置")
             frame = build_frame(SYSTEM_ID, CMD_WRITE_POS, args)
             self._send(frame, expect_reply=False)
 
     def set_torque(self, enable: bool) -> None:
         """Enable/disable torque on all 6 servos."""
         with self._lock:
-            if self._v1 and not isinstance(enable, bool):
+            if not self._v1 and not (self._leader and enable is False):
+                raise RuntimeError("仅 V1 从臂可控制力矩，已识别的主臂只可卸力示教")
+            if not isinstance(enable, bool):
                 raise ValueError("NexArm v1 torque requires a boolean")
             frame = build_frame(SYSTEM_ID, CMD_TORQUE, bytes([1 if enable else 0]))
             self._send(frame, expect_reply=False)
@@ -404,9 +416,4 @@ class NexArmMotorsBus:
 
     def _set_bridge(self, enable: bool) -> None:
         data = bytes([int(enable)])
-        with self._lock:
-            if self._v1:
-                self.v1_command(CMD_LEROBOT_MODE, data)
-                return
-            self._send(build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, data), expect_reply=False)
-        time.sleep(0.1)
+        self.v1_command(CMD_LEROBOT_MODE, data)

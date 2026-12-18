@@ -19,6 +19,21 @@ spec.loader.exec_module(jade_sorting)
 
 
 class TestSortingConfigAndRouting:
+    @pytest.mark.parametrize("args", [
+        ["run"], ["run", "--dry-run"], ["run", "--policy-path", "model"],
+        ["teach-poses"], ["test-bin", "--bin", "Jade"],
+    ])
+    def test_no_standalone_actuation(self, args):
+        with (
+            patch.object(jade_sorting, "cmd_run") as run,
+            patch.object(jade_sorting, "cmd_test_bin") as test_bin,
+            patch.object(jade_sorting, "cmd_teach_poses") as teach,
+        ):
+            assert jade_sorting.main(args) == 2
+            run.assert_not_called()
+            test_bin.assert_not_called()
+            teach.assert_not_called()
+
     def test_missing_config_does_not_guess_ports(self, tmp_path):
         hw = jade_sorting.resolve_hardware_from_yaml(tmp_path / "missing.yaml")
         assert hw["follower_port"] == hw["leader_port"] == ""
@@ -236,6 +251,7 @@ class TestReviewRegressions:
         cfg = NexArmFollowerConfig(port="COM3")
         follower = NexArmFollower(cfg)
         follower.bus = MagicMock(is_connected=False)
+        follower.bus.v1_command.return_value = bytes.fromhex("01 00 00 08 01 02 11 22 33 44")
 
         def _bus_connect():
             follower.bus.is_connected = True
@@ -251,4 +267,7 @@ class TestReviewRegressions:
 
         cam1.disconnect.assert_called_once()
         follower.bus.disconnect.assert_called_once()
+        follower.bus.v1_command.assert_called_once_with(0xE0)
+        follower.bus.set_torque.assert_not_called()
+        follower.bus.enter_lerobot_mode.assert_not_called()
 

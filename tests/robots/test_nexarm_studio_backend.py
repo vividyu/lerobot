@@ -32,32 +32,90 @@ from backend.bus_manager import (  # noqa: E402
     save_urdf_calibration,
     ticks_to_urdf_joints,
 )
+from backend.follower_v1 import FollowerLink  # noqa: E402
 from backend.server import create_app  # noqa: E402
+import nexarm as launcher  # noqa: E402
+
+
+@pytest.mark.parametrize("args", [
+    ["teleop"], ["record"], ["rollout"], ["test", "test-follower"],
+    ["sort", "run", "--dry-run"], ["sort", "test-bin"], ["sort", "teach-poses"],
+    ["sort", "run", "--vision-only", "--policy-path", "model"],
+])
+def test_launcher_rejects_non_studio_hardware_commands_at_entry(monkeypatch, args):
+    monkeypatch.setattr(launcher, "find_conda_exe", lambda: pytest.fail("unexpected environment lookup"))
+    assert launcher.main(args) == 2
+    assert launcher.dispatch_direct_command(None, args[0], args[1:]) == 2
+
+
+def test_launcher_identifies_v1_without_legacy_fallback():
+    assert launcher._allowed_command("sort", ["run", "--vision-only"])
+    assert launcher._allowed_command("train", [])
+    rows = [{"port": "SIM_L", "role": "leader"}, {"port": "SIM_F", "role": "follower", "firmware": "factory"}]
+    assert launcher.resolve_probed_ports(rows)["ambiguous"]
+    rows[1]["firmware"] = "v1"
+    assert launcher.resolve_probed_ports(rows)["follower_port"] == "SIM_F"
+
+
+@pytest.fixture
+def live_page(monkeypatch):
+    """Long motions run without a browser. Lease expiry is covered in test_nexarm_v1."""
+    monkeypatch.setattr(FollowerLink, "expired", lambda self: False)
 
 
 class _FakeBus:
-    """In-memory mock for NexArmMotorsBus — zero serial I/O."""
+    """In-memory v1 follower or factory leader. No serial I/O."""
 
     def __init__(self, port: str, is_leader: bool = False) -> None:
         self.port = port
         self.is_leader = is_leader
         self.connected = False
-        self.torque = True
+        self.torque = False
+        self.authorized = False
+        self.board_mode = 1  # idle
+        self.stop_count = 0
+        self.commands: list[int] = []
         self.positions = [1024, 2400, 1200, 2048, 2048, 2000]
         self.written_goals: list[list[float]] = []
 
-    def connect(self, enter_lerobot_mode: bool = True) -> None:
+    def connect(self) -> None:
         self.connected = True
 
     def listen_identity(self):
-        return ("leader" if self.is_leader else "follower"), self.positions.copy()
+        assert self.is_leader
+        return "leader", self.positions.copy()
 
-    def enter_lerobot_mode(self) -> None:
-        pass
+    def v1_command(self, cmd: int, data: bytes = b"") -> bytes:
+        assert self.connected
+        self.commands.append(cmd)
+        if self.is_leader:
+            raise TimeoutError("leader has no v1 status")
+        if cmd in (0xE1, 0xE2, 0xE3, 68):
+            self.authorized = False
+        if cmd == 0xE1:
+            self.board_mode = 0
+            self.stop_count += 1
+        elif cmd == 0xE2:
+            assert self.board_mode == 0 and data == self.stop_count.to_bytes(4, "little")
+            self.board_mode = 1
+        elif cmd == 68:
+            assert self.board_mode != 0 and data in (b"\x00", b"\x01")
+            self.board_mode = 1 + data[0]
+            return data
+        elif cmd == 0xE3:
+            assert self.board_mode != 0 and len(data) == 6
+            self.board_mode = 3
+        elif cmd == 0xE4:
+            assert self.board_mode == 3 and self.authorized
+            self.board_mode = 5
+        else:
+            assert cmd in (0xE0, 0xE5) and not data
+        locked = self.board_mode == 0
+        flags = 1 | (2 if self.board_mode in (3, 5) else 0) | (4 if self.authorized else 0)
+        challenge = self.stop_count if locked else 0
+        return bytes([1, self.board_mode, 0, 8 if locked else 0, flags, 2]) + challenge.to_bytes(4, "little")
 
-    def disconnect(self, disable_torque: bool = False, exit_lerobot_mode: bool = False) -> None:
-        if disable_torque:
-            self.torque = False
+    def disconnect(self) -> None:
         self.connected = False
 
     def read_positions(self, retries: int = 3) -> list[float]:
@@ -66,23 +124,46 @@ class _FakeBus:
         return [float(v) for v in self.positions]
 
     def write_positions(self, positions: list[float]) -> None:
-        if not self.connected:
-            raise RuntimeError("Bus not connected")
+        assert self.connected and self.board_mode == 2 and self.authorized and self.torque
         self.written_goals.append([float(v) for v in positions])
         self.positions = [int(round(v)) for v in positions]
 
     def set_torque(self, enable: bool) -> None:
-        self.torque = bool(enable)
+        assert self.connected
+        if enable:
+            assert not self.is_leader and self.board_mode in (2, 3)
+        elif self.board_mode != 0:
+            self.board_mode = 1
+        self.torque = self.authorized = enable
 
-    def send_raw_frame(self, frame: bytes) -> None:
-        pass
+
+def _session(mgr):
+    return mgr.get_snapshot()["firmware"]["session"]
+
+
+def _headers(mgr):
+    return {"X-NexArm-Session": str(_session(mgr))}
+
+
+def _authorize_pc(mgr):
+    claim = mgr.follower_control("pc", _session(mgr), confirmed=True)
+    assert claim["sync_mode"] == "pc" and not claim["firmware"]["authorized"]
+    snap = mgr.set_torque(True, session=_session(mgr))
+    assert snap["firmware"]["authorized"]
+    return snap
+
+
+def _connect_pc(mgr, follower="SIM_F", *, connect_leader=False):
+    snap = mgr.connect(follower, "SIM_L", connect_leader=connect_leader)
+    assert snap["follower_connected"] and snap["firmware"]["mode"] == "idle", snap["error"]
+    return _authorize_pc(mgr)
 
 
 def _make_manager(tmp_path: Path) -> tuple[NexArmBusManager, dict[str, _FakeBus]]:
     buses: dict[str, _FakeBus] = {}
 
     def _factory(port: str, **kwargs: Any) -> _FakeBus:
-        bus = _FakeBus(port, is_leader=bool(kwargs.get("is_leader", False)))
+        bus = _FakeBus(port, is_leader=port == "SIM_L")
         buses[port] = bus
         return bus
 
@@ -125,11 +206,20 @@ def test_servo_controls_single_request_and_read_only_feedback(tmp_path, monkeypa
         read = "/api/motion/read-position"
         torque = "/api/motion/torque"
         assert client.post(read).status_code == 409
-        mgr.connect("COM4", confirmed_pc=True)
+        mgr.connect("COM4")
+        mgr.follower_control("pc", _session(mgr), confirmed=True)
         bus = buses["COM4"]
         calls = []
-        monkeypatch.setattr(bus, "set_torque", lambda enable: calls.append(("torque", enable)))
-        monkeypatch.setattr(bus, "enter_lerobot_mode", lambda: pytest.fail("unexpected mode change"))
+        set_torque = bus.set_torque
+
+        def torque_spy(enable):
+            calls.append(("torque", enable))
+            set_torque(enable)
+
+        def power(enable):
+            return client.post(torque, json={"enable": enable, "session": _session(mgr)})
+
+        monkeypatch.setattr(bus, "set_torque", torque_spy)
 
         def sample(retries):
             calls.append(("read", retries))
@@ -137,11 +227,12 @@ def test_servo_controls_single_request_and_read_only_feedback(tmp_path, monkeypa
 
         monkeypatch.setattr(bus, "read_positions", sample)
         for enable in (True, False):
-            snap = client.post(torque, json={"enable": enable}).json()
+            snap = power(enable).json()
             assert snap["torque_requested"] is enable and snap["torque_verified"] is False
         bus.positions[1] += 100
         snap = client.post(read).json()
-        assert calls == [("torque", True), ("torque", False), ("read", 1)]
+        assert calls == [("read", 1), ("torque", True), ("torque", False), ("read", 1)]
+        assert bus.commands.count(68) == 1
         assert snap["follower_ticks"] == bus.positions and snap["ts"] > 0
         assert len(snap["angles_deg"]) == 5 and snap["tcp"] and 0 <= snap["gripper_open_pct"] <= 100
         assert snap["torque_requested"] is False
@@ -150,99 +241,78 @@ def test_servo_controls_single_request_and_read_only_feedback(tmp_path, monkeypa
         assert failed.status_code == 409 and "CMD 96" in failed.json()["detail"]
         assert client.get("/api/telemetry").json()["follower_ticks"] == snap["follower_ticks"]
         client.post("/api/motion/estop")
-        assert client.post(torque, json={"enable": True}).status_code == 409
-        assert client.post("/api/calibration/midpoint", json={"action": "begin"}).status_code == 409
-        assert client.post(torque, json={"enable": False}).json()["estop"]
+        assert power(True).status_code == 409
+        assert power(False).json()["estop"]
         assert mgr.get_snapshot()["estop"] and not bus.written_goals
-        assert calls[3:] == [("read", 1), ("torque", False)]
+        assert calls[4:] == [("read", 1), ("torque", False)]
 
 
-def test_midpoint_exclusive_handoff_and_reconnect(tmp_path, monkeypatch):
+def test_legacy_calibration_and_sync_routes_never_open_ports(tmp_path):
     mgr, buses = _make_manager(tmp_path)
     original = mgr.config_path.read_bytes()
-    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
-    app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
-    endpoint = "/api/calibration/midpoint"
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=True, audit_log_path=tmp_path / "audit.jsonl")
     with TestClient(app) as client:
-        mgr.connect("COM4", confirmed_pc=True)
-        first = buses["COM4"]
-        session = client.post(endpoint, json={"action": "begin"}).json()["midpoint"]
-        assert session["phase"] == "prepared" and session["before"] == first.positions
-        key = {"session_id": session["session_id"]}
-        assert client.post(endpoint, json=dict(key, action="release")).status_code == 409
-        assert first.connected
-        for route in ("motion/torque", "motion/jog", "motion/test-arm", "jobs/start", "connect", "ports/probe"):
-            assert client.post("/api/" + route, json={}).status_code == 409
-        key["confirmed"] = True
-        assert client.post(endpoint, json=dict(key, action="release")).json()["midpoint"]["phase"] == "released"
-        assert not first.connected and not first.written_goals
-        assert client.post("/api/motion/estop").json()["estop"]
-        assert client.post(endpoint, json=dict(key, action="reconnect")).status_code == 409
-        assert client.post("/api/motion/reset-estop").status_code == 200
-        assert client.post("/api/connect", json={"follower_port": "COM5"}).status_code == 409
-        assert client.post(endpoint, json={"action": "reconnect", "confirmed": True}).status_code == 409
-        attempts = []
-
-        def connect(device):
-            attempts.append(device.port)
-            if len(attempts) == 1:
-                raise PermissionError("port busy")
-            device.connected = True
-            device.positions[0] += 21
-
-        monkeypatch.setattr(_FakeBus, "connect", connect)
-        retry = dict(key, action="reconnect")
-        failed = client.post(endpoint, json=retry)
-        assert failed.status_code == 409 and "串口占用" in failed.json()["detail"]
-        assert attempts == ["COM4"] and not mgr.get_snapshot()["follower_connected"]
-        result = client.post(endpoint, json=retry).json()["midpoint"]
-        assert attempts == ["COM4", "COM4"] and result["phase"] == "verified"
-        assert result["after"][0] - result["before"][0] == 21
-        assert not buses["COM4"].written_goals
-        assert client.post(endpoint, json=dict(key, action="finish")).json()["midpoint"] is None
+        for action in ("begin", "release", "reconnect", "finish", "cancel"):
+            response = client.post("/api/calibration/midpoint", json={"action": action, "confirmed": True})
+            assert 400 <= response.status_code < 500
+        for mode in ("espnow", "off"):
+            response = client.post("/api/sync-mode", json={"mode": mode, "confirmed": True})
+            assert 400 <= response.status_code < 500
+        for options in ({"confirmed_pc": True}, {"firmware_v1": False}):
+            response = client.post("/api/connect", json={"follower_port": "SIM_F", **options})
+            assert 400 <= response.status_code < 500
+            with pytest.raises(RuntimeError):
+                mgr.connect("SIM_F", **options)
+        assert not buses
         assert mgr.config_path.read_bytes() == original
         assert not (tmp_path / ".midpoint-session.json").exists()
 
 
-def test_midpoint_restart_requires_explicit_reconnect(tmp_path, monkeypatch):
-    mgr, _ = _make_manager(tmp_path)
-    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
-    endpoint = "/api/calibration/midpoint"
-    with TestClient(create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "a")) as client:
-        mgr.connect("COM4", confirmed_pc=True)
-        session = client.post(endpoint, json={"action": "begin"}).json()["midpoint"]
+def test_busy_port_retries_only_on_explicit_connect(tmp_path, monkeypatch):
     mgr, buses = _make_manager(tmp_path)
-    with TestClient(create_app(bus_manager=mgr, auto_connect_on_startup=True, audit_log_path=tmp_path / "b")) as client:
-        saved = client.get("/api/telemetry").json()["midpoint"]
-        assert saved["phase"] == "released" and saved["before"] == session["before"]
-        cancel = {"action": "cancel", "session_id": saved["session_id"]}
-        assert client.post(endpoint, json=cancel).status_code == 409
-        assert client.post(endpoint, json=dict(cancel, confirmed=True)).status_code == 200
-        assert not buses
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
+    attempts = []
+
+    def connect(device):
+        attempts.append(device.port)
+        if len(attempts) == 1:
+            raise PermissionError("port busy")
+        device.connected = True
+
+    monkeypatch.setattr(_FakeBus, "connect", connect)
+    app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=None)
+    with TestClient(app) as client:
+        request = {"follower_port": "SIM_F"}
+        failed = client.post("/api/connect", json=request)
+        assert failed.status_code == 409 and "port busy" in failed.json()["detail"]
+        assert attempts == ["SIM_F"] and not mgr.get_snapshot()["follower_connected"]
+        assert client.post("/api/connect", json=request).json()["follower_connected"]
+        assert attempts == ["SIM_F", "SIM_F"] and buses["SIM_F"].commands == [0xE0]
 
 
-def test_midpoint_rejects_overlapping_serial_request(tmp_path, monkeypatch):
+def test_read_position_rejects_overlapping_torque_request(tmp_path, monkeypatch):
     mgr, buses = _make_manager(tmp_path)
     monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
     app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
-        mgr.connect("COM4", confirmed_pc=True)
+        _connect_pc(mgr)
         reading, resume = Event(), Event()
 
         def hold_read(retries):
             reading.set()
             assert resume.wait(3)
-            return buses["COM4"].positions
+            return buses["SIM_F"].positions
 
-        monkeypatch.setattr(buses["COM4"], "read_positions", hold_read)
-        begin = pool.submit(client.post, "/api/calibration/midpoint", json={"action": "begin"})
+        monkeypatch.setattr(buses["SIM_F"], "read_positions", hold_read)
+        pending = pool.submit(client.post, "/api/motion/read-position")
         try:
             assert reading.wait(3)
-            assert client.post("/api/motion/torque", json={"enable": False}).status_code == 409
-            assert buses["COM4"].torque
+            payload = {"enable": False, "session": _session(mgr)}
+            assert client.post("/api/motion/torque", json=payload).status_code == 409
+            assert buses["SIM_F"].torque
         finally:
             resume.set()
-        assert begin.result().status_code == 200
+        assert pending.result().status_code == 200
 
 
 # ============================================================================
@@ -318,10 +388,11 @@ def test_urdf_calibration_persistence_and_clamping(tmp_path: Path):
 # ============================================================================
 
 
+@pytest.mark.usefixtures("live_page")
 def test_bus_manager_connect_jog_soft_limit_and_estop(tmp_path: Path):
     mgr, buses = _make_manager(tmp_path)
     try:
-        snap = mgr.connect("COM4", confirmed_pc=True)
+        snap = _connect_pc(mgr, "COM4")
         assert snap["follower_connected"] is True
         assert snap["state"] == "IDLE_MONITOR"
         assert "joint1" in snap["urdf_joints"]
@@ -333,19 +404,23 @@ def test_bus_manager_connect_jog_soft_limit_and_estop(tmp_path: Path):
         assert buses["COM4"].positions[1] == 3120
         assert buses["COM4"].positions[0] == 1100
 
-        # Trigger E-Stop -> holds torque ON and blocks motion
+        # E1 revokes authorization without an implicit CMD 98 release.
         estop_snap = mgr.estop()
         assert estop_snap["estop"] is True
         assert estop_snap["state"] == "ESTOP"
-        assert buses["COM4"].torque is True
+        assert buses["COM4"].torque and not estop_snap["firmware"]["authorized"]
+        assert estop_snap["firmware"]["mode"] == "locked"
 
         with pytest.raises(RuntimeError):
             mgr.jog_to([1200, 2500, 1200, 2048, 2048, 1800], duration_s=0.05)
 
-        # Reset E-Stop -> control restored
-        reset_snap = mgr.reset_estop()
+        with pytest.raises(RuntimeError):
+            mgr.reset_estop()
+        reset_snap = mgr.follower_control("unlock", _session(mgr), confirmed=True)
         assert reset_snap["estop"] is False
         assert reset_snap["state"] == "IDLE_MONITOR"
+        assert not reset_snap["firmware"]["authorized"]
+        _authorize_pc(mgr)
         mgr.jog_to([1200, 2500, 1200, 2048, 2048, 1800], duration_s=0.05)
         if mgr._motion_thread is not None:
             mgr._motion_thread.join(timeout=3.0)
@@ -354,36 +429,31 @@ def test_bus_manager_connect_jog_soft_limit_and_estop(tmp_path: Path):
         mgr.shutdown()
 
 
-def test_bus_manager_external_job_handoff_and_recording(tmp_path: Path):
+def test_bus_manager_leader_recording_and_disconnected_pose(tmp_path: Path, monkeypatch):
     mgr, buses = _make_manager(tmp_path)
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
     try:
-        mgr.connect("COM4", confirmed_pc=True)
-        assert buses["COM4"].connected is True
-
-        # Hand off serial port to external LeRobot job -> must preserve exact pre-disconnect pose
-        before_handoff = mgr.get_snapshot()
-        mgr.acquire_for_external_job("unit-test-job")
-        assert buses["COM4"].connected is False
-        after_handoff = mgr.get_snapshot()
-        assert after_handoff["state"] == "EXTERNAL_TASK"
-        assert after_handoff["follower_connected"] is False
-        assert after_handoff["follower_ticks"] == before_handoff["follower_ticks"]
-        assert after_handoff["urdf_joints"] == before_handoff["urdf_joints"]
-        assert after_handoff["tcp"] == before_handoff["tcp"]
-        assert after_handoff["commanded_urdf_joints"] is None
-
-        # Release & auto-reconnect
-        mgr.release_from_external_job(auto_reconnect=True)
-        assert mgr.get_snapshot()["follower_connected"] is True
-        assert mgr.get_snapshot()["state"] == "IDLE_MONITOR"
-
-        # Record short follower trajectory and verify saved file
-        mgr.start_record_trajectory("demo_box", mode="follower", fps=50)
+        _connect_pc(mgr, connect_leader=True)
+        with pytest.raises(RuntimeError):
+            mgr.start_record_trajectory("unsupported", mode="follower")
+        mgr.start_record_trajectory("demo_box", mode="leader", fps=50)
         time.sleep(0.18)
         res = mgr.stop_record_trajectory()
         assert res["saved"] is True
         assert res["frames"] >= 2
         assert (tmp_path / "trajectories" / "demo_box.json").is_file()
+        assert not buses["SIM_F"].written_goals
+        assert mgr.get_snapshot()["follower_ticks"] == buses["SIM_F"].positions
+        assert mgr.get_snapshot()["leader_mapped"] != mgr.get_snapshot()["follower_ticks"]
+        assert mgr.get_snapshot()["telemetry_stale"]
+
+        before = mgr.read_position()
+        after = mgr.disconnect()
+        assert not buses["SIM_F"].connected and not buses["SIM_L"].connected
+        assert not after["follower_connected"] and after["firmware"] is None
+        for key in ("follower_ticks", "urdf_joints", "tcp"):
+            assert after[key] == before[key]
+        assert after["commanded_urdf_joints"] is None
     finally:
         mgr.shutdown()
 
@@ -393,6 +463,7 @@ def test_bus_manager_external_job_handoff_and_recording(tmp_path: Path):
 # ============================================================================
 
 
+@pytest.mark.usefixtures("live_page")
 def test_fastapi_endpoints_urdf_assets_and_ws_telemetry(tmp_path: Path):
     mgr, _buses = _make_manager(tmp_path)
     # Seed a sample trajectory for 3D preview endpoint test
@@ -414,7 +485,7 @@ def test_fastapi_endpoints_urdf_assets_and_ws_telemetry(tmp_path: Path):
         ),
         encoding="utf-8",
     )
-    mgr.connect("COM4", confirmed_pc=True)
+    _connect_pc(mgr, "COM4")
     app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
 
     with TestClient(app) as client:
@@ -445,7 +516,10 @@ def test_fastapi_endpoints_urdf_assets_and_ws_telemetry(tmp_path: Path):
         assert "left_jaw_joint" in detail["sampled_urdf"][0]
 
         # 4. Jog + Gripper + E-Stop + Reset via REST
-        r_jog = client.post("/api/motion/jog", json={"ticks": [1050, 3300, 1100, 2048, 2048, 1600], "duration_s": 0.05})
+        r_jog = client.post(
+            "/api/motion/jog", headers=_headers(mgr),
+            json={"ticks": [1050, 3300, 1100, 2048, 2048, 1600], "duration_s": 0.05},
+        )
         assert r_jog.status_code == 200
         if mgr._motion_thread is not None:
             mgr._motion_thread.join(timeout=3.0)
@@ -455,12 +529,15 @@ def test_fastapi_endpoints_urdf_assets_and_ws_telemetry(tmp_path: Path):
         assert r_estop.status_code == 200
         assert r_estop.json()["estop"] is True
 
-        r_blocked = client.post("/api/motion/gripper", json={"action": "open"})
+        r_blocked = client.post("/api/motion/gripper", headers=_headers(mgr), json={"action": "open"})
         assert r_blocked.status_code == 409
 
-        r_reset = client.post("/api/motion/reset-estop")
+        assert client.post("/api/motion/reset-estop").status_code == 409
+        r_reset = client.post(
+            "/api/follower/control", json={"action": "unlock", "confirmed": True, "session": _session(mgr)}
+        )
         assert r_reset.status_code == 200
-        assert r_reset.json()["estop"] is False
+        assert not r_reset.json()["estop"] and r_reset.json()["firmware"]["mode"] == "idle"
 
         # 5. Calibration update
         cal = default_urdf_calibration()
@@ -479,15 +556,11 @@ def test_fastapi_endpoints_urdf_assets_and_ws_telemetry(tmp_path: Path):
 
 
 def test_bus_manager_rejects_leader_port_as_follower_and_switches_ports(tmp_path: Path):
-    """Verify role guard blocks connecting a Leader port as Follower, and update_ports switches cleanly."""
+    """Only the V1 follower acknowledges E0. Factory leaders retain their passive identity path."""
     buses: dict[str, _FakeBus] = {}
 
-    class _RoleAwareBus(_FakeBus):
-        def listen_identity(self):
-            return ("leader" if self.port == "COM4" else "follower"), self.positions.copy()
-
-    def _factory(port: str, **kwargs: Any) -> _RoleAwareBus:
-        bus = _RoleAwareBus(port)
+    def _factory(port: str, **kwargs: Any) -> _FakeBus:
+        bus = _FakeBus(port, is_leader=port == "COM4")
         buses[port] = bus
         return bus
 
@@ -501,12 +574,13 @@ def test_bus_manager_rejects_leader_port_as_follower_and_switches_ports(tmp_path
     )
     try:
         # Attempting to connect COM4 (Leader) as Follower must be rejected
-        bad = mgr.connect("COM4", "COM3", confirmed_pc=True)
-        assert bad["follower_connected"] is False
-        assert "主臂" in bad["error"]
+        bad = mgr.connect("COM4", "COM3")
+        assert bad["follower_connected"] is False and bad["error"]
+        assert buses["COM4"].commands == [0xE0] and not buses["COM4"].connected
 
         # Switching to COM3 (real Follower) succeeds cleanly
-        good = mgr.connect("COM3", "COM4", confirmed_pc=True)
+        good = mgr.connect("COM3", "COM4", connect_leader=True)
+        assert good["leader_connected"] and not buses["COM4"].commands
         assert good["follower_connected"] is True
         assert good["follower_port"] == "COM3"
         assert good["leader_port"] == "COM4"
@@ -534,16 +608,11 @@ def probe_rig(tmp_path, monkeypatch):
         assert probe.ok
         return scan(query_status)
 
-    def v1_status(bus, cmd, data=b""):
-        assert cmd == 0xE0 and data == b""
-        return bytes([1, 0, 0, 8, 1, 2, 1, 0, 0, 0])
-
     monkeypatch.setattr("backend.server.launcher_core.auto_probe_nexarm_ports", probe_ports)
     monkeypatch.setattr("backend.server.launcher_core.sync_hardware_to_all_yamls", sync)
     monkeypatch.setattr(
         "backend.bus_manager.qt.resolve_ports_from_yaml", lambda: {**OLD_PORTS, "baudrate": 1_000_000}
     )
-    monkeypatch.setattr(_FakeBus, "v1_command", v1_status, raising=False)
     mgr = NexArmBusManager(
         bus_factory=factory,
         config_path=tmp_path / "sorting_bins.json",
@@ -557,18 +626,18 @@ def probe_rig(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "follower,leader,firmware",
-    [("COM71", "COM70", "v1"), ("COM82", "COM84", "factory")],
+    "follower,leader",
+    [("COM71", "COM70"), ("COM82", "COM84")],
     ids=["usb-swapped", "usb-renumbered"],
 )
-def test_probe_syncs_unique_firmware_and_pair(probe_rig, follower, leader, firmware):
+def test_probe_syncs_unique_firmware_and_pair(probe_rig, follower, leader):
     api, mgr, factory, scan, sync = probe_rig
-    rows = [_probe_row(leader, "leader"), _probe_row(follower, "follower", firmware)]
+    rows = [_probe_row(leader, "leader"), _probe_row(follower, "follower", "v1")]
     scan.return_value = rows
     result = api.post(PROBE, json=QUERY_STATUS)
     assert result.status_code == 200, result.text
     data = result.json()
-    assert data["ports"] == rows and data["follower_firmware"] == firmware
+    assert data["ports"] == rows and data["follower_firmware"] == "v1"
     assert data["synced"] is True and data["ambiguous"] is False
     for key, value in (("follower_port", follower), ("leader_port", leader)):
         assert data[key] == mgr.get_snapshot()[key] == value
@@ -585,13 +654,28 @@ def test_probe_without_body_remains_passive(probe_rig):
     factory.assert_not_called()
 
 
-@pytest.mark.parametrize("firmware", ["v1", "factory"])
-def test_probe_follower_only_can_reuse_former_leader_port(probe_rig, firmware):
+@pytest.mark.parametrize("with_leader", [False, True])
+def test_probe_factory_follower_is_unsupported_and_never_synced(probe_rig, with_leader):
+    api, mgr, factory, scan, sync = probe_rig
+    rows = [_probe_row("COM82", "follower", "factory")]
+    if with_leader:
+        rows.append(_probe_row("COM84", "leader"))
+    scan.return_value = rows
+    data = api.post(PROBE, json=QUERY_STATUS).json()
+    assert data["ports"][0]["role"] == "unsupported"
+    assert data["ambiguous"] and not data["synced"]
+    assert data["follower_port"] is data["leader_port"] is data["follower_firmware"] is None
+    assert all(mgr.get_snapshot()[k] == v for k, v in OLD_PORTS.items())
+    sync.assert_not_called()
+    factory.assert_not_called()
+
+
+def test_probe_follower_only_can_reuse_former_leader_port(probe_rig):
     api, mgr, factory, scan, sync = probe_rig
     port = OLD_PORTS["leader_port"]
-    scan.return_value = [_probe_row(port, "follower", firmware)]
+    scan.return_value = [_probe_row(port, "follower", "v1")]
     data = api.post(PROBE, json=QUERY_STATUS).json()
-    assert data["follower_port"] == port and data["follower_firmware"] == firmware
+    assert data["follower_port"] == port and data["follower_firmware"] == "v1"
     assert data["leader_port"] is None and not data["ambiguous"] and not data["synced"]
     assert all(mgr.get_snapshot()[k] == v for k, v in OLD_PORTS.items())
     sync.assert_not_called()
@@ -601,8 +685,7 @@ def test_probe_follower_only_can_reuse_former_leader_port(probe_rig, firmware):
         "follower_port": port,
         "leader_port": "",
         "connect_leader": False,
-        "firmware_v1": firmware == "v1",
-        "confirmed_pc": firmware == "factory",
+        "firmware_v1": True,
     }
     response = api.post("/api/connect", json=request)
     assert response.status_code == 200, response.text
@@ -627,7 +710,7 @@ def test_probe_ambiguous_never_publishes_a_partial_selection(probe_rig, conflict
     elif conflict == "missing_firmware":
         rows[0]["firmware"] = None
     elif conflict == "extra_follower":
-        rows.append(_probe_row("COM84", "follower", "factory"))
+        rows.append(_probe_row("COM84", "follower", "v1"))
     elif conflict == "extra_leader":
         rows.append(_probe_row("COM84", "leader"))
     else:
@@ -675,88 +758,72 @@ def test_control_handoff_never_drives_or_auto_reconnects(tmp_path, monkeypatch):
     monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
     mgr.config_path.write_text('{"sync_mode":"espnow"}', encoding="utf-8")
     original = mgr.config_path.read_bytes()
-    calls = []
     monkeypatch.setattr(_FakeBus, "set_torque", lambda *args: pytest.fail("unexpected torque"))
     monkeypatch.setattr(_FakeBus, "write_positions", lambda *args: pytest.fail("unexpected position"))
-    monkeypatch.setattr(_FakeBus, "enter_lerobot_mode", lambda dev: calls.append(("bridge", dev.port)))
-    endpoint = "/api/sync-mode"
     with TestClient(create_app(bus_manager=mgr, auto_connect_on_startup=True, audit_log_path=None)) as api:
         assert api.get("/api/telemetry").json()["sync_mode"] == "unknown"
-        for mode in ("espnow", "off"):
-            assert api.post(endpoint, json={"mode": mode}).status_code == 409
-        assert api.post("/api/connect", json={}).status_code == 409
         assert not buses
-        claim = {"follower_port": "SIM_F", "leader_port": "SIM_L", "confirmed_pc": True}
-        assert api.post("/api/connect", json=claim).json()["sync_mode"] == "pc"
-        assert calls == [("bridge", "SIM_F")]
-        assert api.post(endpoint, json={"mode": "espnow", "confirmed": True}).json()["sync_mode"] == "released"
-        assert not buses["SIM_F"].connected
-        mgr.reload_config_limits()
-        assert mgr.get_snapshot()["sync_mode"] == "released"
-        for route, payload in (
-            ("motion/jog", {"ticks": [1500] * 6}),
-            ("motion/torque", {"enable": True}),
-            ("motion/test-arm", {"profile": "two_axis", "target": "leader"}),
-            ("jobs/start", {"kind": "teleop"}),
-            ("ports/probe", {}),
-        ):
-            assert api.post("/api/" + route, json=payload).status_code == 409
-        assert calls == [("bridge", "SIM_F")]
-        assert api.post(endpoint, json={"mode": "off", "confirmed": True}).json()["sync_mode"] == "pc"
-        assert calls == [("bridge", "SIM_F")] * 2
+        claim = {"follower_port": "SIM_F", "leader_port": "SIM_L"}
+        assert api.post("/api/connect", json=claim).json()["firmware"]["mode"] == "idle"
+        dev = buses["SIM_F"]
+        assert dev.commands == [0xE0]
+        for action in ("pc", "idle"):
+            payload = {"action": action, "confirmed": True, "session": _session(mgr)}
+            assert api.post("/api/follower/control", json=payload).json()["firmware"]["mode"] == action
+            mgr.reload_config_limits()
+            assert mgr.get_snapshot()["firmware"]["mode"] == action
+            assert api.post("/api/motion/jog", headers=_headers(mgr), json={"ticks": dev.positions}).status_code == 409
+        assert dev.commands == [0xE0, 0xE0, 68, 0xE0, 0xE0, 68, 0xE0]
         assert mgr.config_path.read_bytes() == original
 
 
-def test_no_bridge_on_ambiguous_role_or_interrupted_handoff(tmp_path, monkeypatch):
+def test_interrupted_v1_handshake_never_enters_pc(tmp_path, monkeypatch):
     mgr, buses = _make_manager(tmp_path)
     monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
-    calls = []
-    monkeypatch.setattr(_FakeBus, "enter_lerobot_mode", lambda dev: calls.append(dev.port))
-    monkeypatch.setattr(_FakeBus, "listen_identity", lambda dev: ("unknown", None))
     held, release = Event(), Event()
+    command = _FakeBus.v1_command
 
-    def delay_identity(bus):
+    def delay_status(bus, cmd, data):
+        reply = command(bus, cmd, data)
         held.set()
         assert release.wait(3)
-        return "follower", bus.positions
+        return reply
 
+    monkeypatch.setattr(_FakeBus, "v1_command", delay_status)
     with TestClient(create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=None)) as api:
-        claim = {"mode": "off", "confirmed": True}
-        assert api.post("/api/sync-mode", json=claim).status_code == 409
-        assert not calls and not any(bus.connected for bus in buses.values())
-        monkeypatch.setattr(_FakeBus, "listen_identity", delay_identity)
+        claim = {"follower_port": "SIM_F"}
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(api.post, "/api/sync-mode", json=claim)
+            pending = pool.submit(api.post, "/api/connect", json=claim)
             try:
                 assert held.wait(3)
-                assert api.post("/api/sync-mode", json=claim).status_code == 409
-                assert api.post("/api/connect", json={"confirmed_pc": True}).status_code == 409
+                assert api.post("/api/connect", json=claim).status_code == 409
                 assert api.post("/api/motion/estop").json()["estop"]
                 assert api.post("/api/motion/reset-estop").status_code == 409
             finally:
                 release.set()
             assert pending.result().status_code == 409
-        assert api.post("/api/sync-mode", json=claim).status_code == 409
         assert mgr.get_snapshot()["state"] == "ESTOP"
-        assert not calls and not any(bus.connected for bus in buses.values())
+        assert buses["SIM_F"].commands == [0xE0] and not buses["SIM_F"].connected
         assert api.post("/api/motion/reset-estop").json()["state"] == "DISCONNECTED"
 
 
 @pytest.mark.parametrize("operation", ["jog", "gripper", "record", "selftest"])
-def test_estop_cancels_queued_implicit_torque(tmp_path, monkeypatch, operation):
+def test_estop_cancels_queued_writes(tmp_path, monkeypatch, operation):
     mgr, buses = _make_manager(tmp_path)
     monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
-    mgr.connect("SIM_F", "SIM_L", confirmed_pc=True)
+    _connect_pc(mgr, connect_leader=operation == "record")
     dev = buses["SIM_F"]
     torque = []
     monkeypatch.setattr(dev, "set_torque", torque.append)
+    if operation == "record":
+        monkeypatch.setattr(buses["SIM_L"], "set_torque", torque.append)
     with mgr._serial_lock:
         if operation == "jog":
             mgr.jog_to([1024, 2400, 1280, 2048, 2048, 2000])
         elif operation == "gripper":
             mgr.set_gripper("open")
         elif operation == "record":
-            mgr.start_record_trajectory("stopped", mode="follower")
+            mgr.start_record_trajectory("stopped", mode="teleop")
         else:
             mgr.test_follower_gentle()
         mgr.estop()
@@ -764,7 +831,7 @@ def test_estop_cancels_queued_implicit_torque(tmp_path, monkeypatch, operation):
     assert not mgr._motion_thread.is_alive()
     assert not torque and not dev.written_goals
     assert mgr.get_snapshot()["estop"]
-    mgr.reset_estop()
+    assert mgr.follower_control("unlock", _session(mgr), confirmed=True)["firmware"]["mode"] == "idle"
     assert not torque and not dev.written_goals
     mgr.shutdown()
 
@@ -772,34 +839,55 @@ def test_estop_cancels_queued_implicit_torque(tmp_path, monkeypatch, operation):
 def test_live_wireless_state_blocks_motion_despite_saved_pc_config(tmp_path, monkeypatch):
     mgr, buses = _make_manager(tmp_path)
     monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
-    mgr.connect("SIM_F", "SIM_L", confirmed_pc=True)
-    mgr._snapshot.sync_mode = "espnow"
+    mgr.connect("SIM_F", "SIM_L")
+    mgr.follower_control("listen", _session(mgr), confirmed=True, mac="02:11:22:33:44:55")
+    mgr.set_torque(True, session=_session(mgr))
+    mgr.follower_control("follow", _session(mgr), confirmed=True)
     mgr.config_path.write_text('{"sync_mode":"pc"}', encoding="utf-8")
+    mgr.reload_config_limits()
     dev = buses["SIM_F"]
-    dev.torque = False
     with TestClient(create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=None)) as api:
-        assert api.post("/api/motion/jog", json={"ticks": dev.positions}).status_code == 409
-        assert api.post("/api/motion/torque", json={"enable": True}).status_code == 409
-        assert not dev.torque and not dev.written_goals
+        assert mgr.get_snapshot()["sync_mode"] == "espnow"
+        assert api.post("/api/motion/jog", headers=_headers(mgr), json={"ticks": dev.positions}).status_code == 409
+        payload = {"enable": True, "session": _session(mgr)}
+        assert api.post("/api/motion/torque", json=payload).status_code == 409
+        assert dev.board_mode == 5 and not dev.written_goals
 
 
-def test_estop_during_external_launch_prevents_process_and_reconnect(tmp_path, monkeypatch):
+def test_external_arm_jobs_never_launch_or_take_serial(tmp_path, monkeypatch):
     mgr, buses = _make_manager(tmp_path)
     monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
-    mgr.connect("SIM_F", "SIM_L", confirmed_pc=True)
-    held, release = Event(), Event()
-    acquire = mgr.acquire_for_external_job
+    monkeypatch.setattr("backend.server.subprocess.Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    _connect_pc(mgr)
+    dev = buses["SIM_F"]
+    commands = dev.commands.copy()
+    with TestClient(create_app(mgr, auto_connect_on_startup=False, audit_log_path=None)) as api:
+        for kind in ("teleop", "record", "rollout", "jade_sorting", "test_leader"):
+            assert 400 <= api.post("/api/jobs/start", json={"kind": kind}).status_code < 500
+        req = {"profile": "two_axis", "target": "leader"}
+        assert 400 <= api.post("/api/motion/test-arm", headers=_headers(mgr), json=req).status_code < 500
+        assert not api.get("/api/jobs/status").json()["running"]
+        assert buses == {"SIM_F": dev} and dev.connected and dev.commands == commands
+        assert dev.authorized and not dev.written_goals
 
-    def hold_after_disconnect(label):
-        acquire(label)
+
+def test_estop_during_visual_job_launch_prevents_process_and_reconnect(tmp_path, monkeypatch):
+    mgr, buses = _make_manager(tmp_path)
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
+    _connect_pc(mgr)
+    dev = buses["SIM_F"]
+    held, release = Event(), Event()
+
+    def hold_camera_release(pool):
         held.set()
         assert release.wait(3)
 
-    monkeypatch.setattr(mgr, "acquire_for_external_job", hold_after_disconnect)
+    monkeypatch.setattr("backend.server.CameraPool.release", hold_camera_release)
     monkeypatch.setattr("backend.server.subprocess.Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
     app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=None)
     with TestClient(app) as api, ThreadPoolExecutor(max_workers=1) as pool:
-        result = pool.submit(api.post, "/api/jobs/start", json={"kind": "teleop", "params": {}})
+        req = {"kind": "jade_sorting", "params": {"vision_only": True}}
+        result = pool.submit(api.post, "/api/jobs/start", json=req)
         try:
             assert held.wait(3)
             assert api.post("/api/motion/estop").json()["estop"]
@@ -807,26 +895,26 @@ def test_estop_during_external_launch_prevents_process_and_reconnect(tmp_path, m
         finally:
             release.set()
         assert result.result().status_code == 409
-        assert mgr.get_snapshot()["estop"]
-        assert not buses["SIM_F"].connected
-        assert not api.post("/api/motion/reset-estop").json()["follower_connected"]
+        assert not api.get("/api/jobs/status").json()["running"]
+        assert mgr.get_snapshot()["estop"] and dev.board_mode == 0
+        assert buses["SIM_F"] is dev and dev.connected
 
 
 def test_release_during_motion_and_torque_after_stop_are_rejected(tmp_path, monkeypatch):
     mgr, buses = _make_manager(tmp_path)
     monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
-    mgr.connect("SIM_F", "SIM_L", confirmed_pc=True)
+    _connect_pc(mgr)
     dev = buses["SIM_F"]
     called = []
     monkeypatch.setattr(dev, "set_torque", called.append)
     with mgr._serial_lock:
         mgr.jog_to(dev.positions)
         with pytest.raises(RuntimeError):
-            mgr.switch_sync_mode("espnow", confirmed=True)
+            mgr.follower_control("idle", _session(mgr), confirmed=True)
         mgr.estop()
     mgr._motion_thread.join(2)
     with pytest.raises(RuntimeError):
-        mgr.switch_sync_mode("off", confirmed=True)
+        mgr.set_torque(True, session=_session(mgr))
     assert not called and not dev.written_goals
     mgr.shutdown()
 
@@ -840,23 +928,24 @@ def test_leader_lifted_test_pose_reaches_horizontal():
     assert lifted[2] >= desk_leader[2] + 160
 
 
-def test_estop_persists_across_reconnect_and_external_job_release(tmp_path: Path):
-    """A2: E-Stop latch must NOT be silently cleared by connect() or release_from_external_job()."""
+def test_estop_persists_across_connect_and_disconnect(tmp_path: Path):
+    """A reconnect attempt and a disconnect must preserve the local latch."""
     mgr, _buses = _make_manager(tmp_path)
     try:
-        mgr.connect("COM4", confirmed_pc=True)
+        mgr.connect("COM4")
         mgr.estop()
         assert mgr.get_snapshot()["estop"] is True
 
         # Reconnecting must preserve ESTOP latch
         with pytest.raises(RuntimeError, match="急停"):
-            mgr.connect("COM4", confirmed_pc=True)
+            mgr.connect("COM4")
         snap_reconn = mgr.get_snapshot()
         assert snap_reconn["estop"] is True
         assert snap_reconn["state"] == "ESTOP"
 
-        # External job release must preserve ESTOP latch
-        mgr.release_from_external_job(auto_reconnect=True)
+        with pytest.raises(RuntimeError):
+            mgr.reset_estop()
+        mgr.disconnect()
         assert mgr.get_snapshot()["estop"] is True
 
         # Motion remains blocked until explicit reset_estop()
@@ -865,13 +954,13 @@ def test_estop_persists_across_reconnect_and_external_job_release(tmp_path: Path
 
         reset = mgr.reset_estop()
         assert reset["estop"] is False
-        assert reset["state"] == "IDLE_MONITOR"
+        assert reset["state"] == "DISCONNECTED"
     finally:
         mgr.shutdown()
 
 
 def test_external_job_popen_failure_rolls_back_state_and_preview_caps_at_180(tmp_path: Path):
-    """A3 + C2 + C5: Popen failure rolls back EXTERNAL_TASK; 479-frame preview returns <= 180 frames; CORS restricts origins."""
+    """Training spawn failure preserves the V1 session. Preview and CORS remain bounded."""
     from unittest.mock import patch
 
     mgr, _buses = _make_manager(tmp_path)
@@ -891,7 +980,8 @@ def test_external_job_popen_failure_rolls_back_state_and_preview_caps_at_180(tmp
         ),
         encoding="utf-8",
     )
-    mgr.connect("COM4", confirmed_pc=True)
+    mgr.connect("COM4")
+    session = _session(mgr)
     app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=tmp_path / "audit.jsonl")
 
     with TestClient(app) as client:
@@ -903,12 +993,16 @@ def test_external_job_popen_failure_rolls_back_state_and_preview_caps_at_180(tmp
         assert prev_body["sampled_ticks"][0] == frames_479[0]
         assert prev_body["sampled_ticks"][-1] == frames_479[-1]
 
-        # A3: Popen failure must roll back bus out of EXTERNAL_TASK
-        with patch("backend.server.subprocess.Popen", side_effect=OSError("spawn failed")):
-            r_fail = client.post("/api/jobs/start", json={"kind": "teleop", "params": {}})
-            assert r_fail.status_code == 409
-        assert client.get("/api/jobs/status").json()["running"] is False
-        assert client.get("/api/telemetry").json()["state"] != "EXTERNAL_TASK"
+        # Training and vision-only jobs may launch but never take the serial connection.
+        for kind, params in (("train", {}), ("jade_sorting", {"vision_only": True})):
+            with patch("backend.server.subprocess.Popen", side_effect=OSError("spawn failed")) as popen:
+                r_fail = client.post("/api/jobs/start", json={"kind": kind, "params": params})
+                assert r_fail.status_code == 409 and "spawn failed" in r_fail.json()["detail"]
+                popen.assert_called_once()
+                if kind == "jade_sorting":
+                    assert "--vision-only" in popen.call_args.args[0]
+            assert client.get("/api/jobs/status").json()["running"] is False
+            assert _session(mgr) == session and _buses["COM4"].connected
 
         # C5: CORS allows local origin and rejects untrusted external origin
         r_local = client.options(
@@ -924,6 +1018,7 @@ def test_external_job_popen_failure_rolls_back_state_and_preview_caps_at_180(tmp
         assert r_ext.headers.get("access-control-allow-origin") is None
 
 
+@pytest.mark.usefixtures("live_page")
 def test_studio_follower_test_separates_commanded_vs_actual_and_catches_j2_stall(tmp_path: Path):
     """Studio self-test must NOT overwrite follower_ticks with commanded target and must fail Stage 1 if J2 stalls."""
     from unittest.mock import patch
@@ -970,7 +1065,7 @@ def test_studio_follower_test_separates_commanded_vs_actual_and_catches_j2_stall
 
     mgr._refresh_commanded_unlocked = _spy_cmd  # type: ignore[method-assign]
     try:
-        mgr.connect("COM3", confirmed_pc=True)
+        _connect_pc(mgr, "COM3")
         with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
             mgr.test_follower_gentle(amplitude=180, lift_ticks=260)
             assert mgr._motion_thread is not None
@@ -994,6 +1089,7 @@ def test_studio_follower_test_separates_commanded_vs_actual_and_catches_j2_stall
         mgr.shutdown()
 
 
+@pytest.mark.usefixtures("live_page")
 def test_studio_follower_test_mid_motion_estop_zero_post_writes_and_latched(tmp_path: Path):
     """Scenario (h): mid-test E-Stop aborts immediately with ZERO write_positions after E-Stop."""
     from unittest.mock import patch
@@ -1028,7 +1124,7 @@ def test_studio_follower_test_mid_motion_estop_zero_post_writes_and_latched(tmp_
     )
     mgr_holder["mgr"] = mgr
     try:
-        mgr.connect("COM3", confirmed_pc=True)
+        _connect_pc(mgr, "COM3")
         with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
             mgr.test_follower_gentle(amplitude=180, lift_ticks=260)
             assert mgr._motion_thread is not None
@@ -1046,6 +1142,7 @@ def test_studio_follower_test_mid_motion_estop_zero_post_writes_and_latched(tmp_
         mgr.shutdown()
 
 
+@pytest.mark.usefixtures("live_page")
 def test_studio_jog_zero_displacement_fails_honestly_and_missing_profile_rejected_with_audit(tmp_path: Path):
     """Reproduce 14:14:44 jog false-pass & stale-tab missing-profile request: both must fail honestly and audit."""
     from unittest.mock import patch
@@ -1078,12 +1175,14 @@ def test_studio_jog_zero_displacement_fails_honestly_and_missing_profile_rejecte
         bus_factory=_factory,
         log_callback=lambda msg, lvl="info": logs_seen.append((lvl, msg)),
     )
-    mgr.connect("COM3", confirmed_pc=True)
+    _connect_pc(mgr, "COM3")
     app = create_app(bus_manager=mgr, auto_connect_on_startup=False, audit_log_path=audit_path)
 
     with TestClient(app) as client:
         # 1. Missing profile (old cached Edge tab) MUST be rejected with 400 and persisted in audit log
-        r_old = client.post("/api/motion/test-arm", json={"target": "follower", "amplitude": 180, "lift": 260})
+        r_old = client.post(
+            "/api/motion/test-arm", headers=_headers(mgr), json={"target": "follower", "amplitude": 180, "lift": 260}
+        )
         assert r_old.status_code == 400
         assert "profile" in r_old.json()["detail"]
 
@@ -1091,7 +1190,9 @@ def test_studio_jog_zero_displacement_fails_honestly_and_missing_profile_rejecte
         target = list(baseline)
         target[2] = 1047
         with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
-            r_jog = client.post("/api/motion/jog", json={"ticks": target, "duration_s": 0.1})
+            r_jog = client.post(
+                "/api/motion/jog", headers=_headers(mgr), json={"ticks": target, "duration_s": 0.1}
+            )
             assert r_jog.status_code == 200
             if mgr._motion_thread is not None:
                 mgr._motion_thread.join(timeout=5.0)
@@ -1181,6 +1282,7 @@ def test_lightbox_config_defaults_and_calibration_persistence(tmp_path: Path):
         assert r2.json()["calibrated"] is False
 
 
+@pytest.mark.usefixtures("live_page")
 def test_studio_jog_plus15_and_plus14_and_playback_synchronized_slowdown(tmp_path: Path):
     """Studio jog +15->+14 passes, +14->+0 is unverified, and lagging playback slows synchronously."""
     from unittest.mock import patch
@@ -1243,7 +1345,7 @@ def test_studio_jog_plus15_and_plus14_and_playback_synchronized_slowdown(tmp_pat
         bus_factory=_factory,
     )
     try:
-        mgr.connect("COM3", confirmed_pc=True)
+        _connect_pc(mgr, "COM3")
         with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
             # Case 3: jog +15, actual +14 -> passed with 1 tick residual
             buses["COM3"].mode = "plus14_for_plus15"
@@ -1278,6 +1380,7 @@ def test_studio_jog_plus15_and_plus14_and_playback_synchronized_slowdown(tmp_pat
         mgr.shutdown()
 
 
+@pytest.mark.usefixtures("live_page")
 def test_studio_follower_self_test_uses_mujoco_physics_and_completes_smoothly(tmp_path: Path):
     """Follower self-test plans collision-free trajectories via MuJoCo and streams 20Hz macro-steps smoothly."""
     from unittest.mock import patch
@@ -1315,7 +1418,7 @@ def test_studio_follower_self_test_uses_mujoco_physics_and_completes_smoothly(tm
         log_callback=lambda msg, lvl="info": logs_seen.append((lvl, msg)),
     )
     try:
-        mgr.connect("COM3", confirmed_pc=True)
+        _connect_pc(mgr, "COM3")
         with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
             mgr.test_follower_gentle(profile="full", include_base=False)
             assert mgr._motion_thread is not None
@@ -1330,6 +1433,7 @@ def test_studio_follower_self_test_uses_mujoco_physics_and_completes_smoothly(tm
         mgr.shutdown()
 
 
+@pytest.mark.usefixtures("live_page")
 def test_studio_follower_self_test_tolerates_gravity_sag_plus18_on_j3_probe(tmp_path: Path):
     """Reproduce COM10 15:33:41: J3 moving +18 (1126->1144) on +80 probe must NOT falsely stop self-test."""
     from unittest.mock import patch
@@ -1359,7 +1463,7 @@ def test_studio_follower_self_test_tolerates_gravity_sag_plus18_on_j3_probe(tmp_
         bus_factory=lambda port, **kw: _GravitySagBus(port),
     )
     try:
-        mgr.connect("SIM_F", "SIM_L", confirmed_pc=True)
+        _connect_pc(mgr)
         with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
             mgr.test_follower_gentle(profile="two_axis", include_base=False)
             assert mgr._motion_thread is not None
@@ -1372,6 +1476,7 @@ def test_studio_follower_self_test_tolerates_gravity_sag_plus18_on_j3_probe(tmp_
         mgr.shutdown()
 
 
+@pytest.mark.usefixtures("live_page")
 def test_self_test_never_emits_error_or_warn_logs_or_ui_error(tmp_path: Path):
     """Competition rule: self-test issues log in neutral grey 'info' only, never err/warn or snapshot.error."""
     from unittest.mock import patch
@@ -1404,7 +1509,7 @@ def test_self_test_never_emits_error_or_warn_logs_or_ui_error(tmp_path: Path):
         log_callback=lambda msg, lvl="info": logs_seen.append((lvl, msg)),
     )
     try:
-        mgr.connect("SIM_F", "SIM_L", confirmed_pc=True)
+        _connect_pc(mgr)
         logs_seen.clear()
         with patch("backend.bus_manager.time.sleep"), patch("backend.bus_manager.qt.time.sleep"):
             mgr.test_follower_gentle(profile="two_axis", include_base=False)
