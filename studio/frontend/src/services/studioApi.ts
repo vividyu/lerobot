@@ -1,5 +1,6 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import type {
+  FirmwareAction,
   HealthPayload,
   JobStatus,
   LightboxConfig,
@@ -13,11 +14,21 @@ import type {
   UrdfCalibration,
 } from '../types/studio'
 
+let followerSession: number | undefined
+
+export function setFollowerSession(session: number | undefined) {
+  followerSession = session
+}
+
 export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    ...init,
-  })
+  const headers = new Headers(init?.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  // Bind all local writes, including photo plans and trajectory execution, to
+  // the V1 owner that issued them. Never retry a stale request with a new ID.
+  if (followerSession !== undefined && url.startsWith('/api/') && init?.method?.toUpperCase() === 'POST') {
+    headers.set('X-NexArm-Session', String(followerSession))
+  }
+  const res = await fetch(url, { ...init, headers })
   const text = await res.text()
   let data: unknown = {}
   if (text) {
@@ -39,10 +50,21 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
 
 export const studioApi = {
   health: () => requestJson<HealthPayload>('/api/health'),
-  connect: (payload: { follower_port?: string; leader_port?: string; connect_leader?: boolean }) =>
+  connect: (payload: { follower_port?: string; leader_port?: string; connect_leader?: boolean; firmware_v1?: boolean }) =>
     requestJson<TelemetrySnapshot>('/api/connect', {
       method: 'POST',
-      body: JSON.stringify({ ...payload, confirmed_pc: true }),
+      body: JSON.stringify(payload.firmware_v1 ? payload : { ...payload, confirmed_pc: true }),
+    }),
+  controlFollower: (action: FirmwareAction, session: number, mac?: string) =>
+    requestJson<TelemetrySnapshot>('/api/follower/control', {
+      method: 'POST',
+      body: JSON.stringify({ action, session, mac, confirmed: true }),
+    }),
+  pulse: (session: number, signal: AbortSignal) =>
+    requestJson<{ ok: boolean }>('/api/follower/pulse', {
+      method: 'POST',
+      body: JSON.stringify({ session }),
+      signal,
     }),
   disconnect: () => requestJson<TelemetrySnapshot>('/api/disconnect', { method: 'POST' }),
   probePorts: () => requestJson<{ ports: PortProbeItem[] }>('/api/ports/probe', { method: 'POST' }),
@@ -73,10 +95,10 @@ export const studioApi = {
       method: 'POST',
       body: JSON.stringify({ action, session_id, confirmed }),
     }),
-  setTorque: (enable: boolean) =>
+  setTorque: (enable: boolean, session?: number) =>
     requestJson<TelemetrySnapshot>('/api/motion/torque', {
       method: 'POST',
-      body: JSON.stringify({ enable }),
+      body: JSON.stringify({ enable, session }),
     }),
   jogTo: (ticks: number[], duration_s = 0.0) =>
     requestJson<TelemetrySnapshot>('/api/motion/jog', {

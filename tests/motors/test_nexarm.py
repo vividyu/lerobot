@@ -561,6 +561,169 @@ class TestNexArmMotorsBus:
         assert parsed2 is not None and parsed2[0] == CMD_READ_POS
 
 
+class TestNexArmV1:
+    """Exercise the real driver against a scripted byte stream, never a COM port."""
+
+    status = bytes.fromhex("01 00 00 08 01 02 11 22 33 44")
+    positions = [1, 4094, 1060, 2013, 2120, 2597]
+    ticks = struct.pack("<6h", *positions)
+
+    @staticmethod
+    def _bus() -> tuple[NexArmMotorsBus, MagicMock]:
+        port = _make_mock_serial()
+        port.write.side_effect = len
+        bus = NexArmMotorsBus("SIM")
+        bus._serial = port
+        return bus, port
+
+    @staticmethod
+    def _reply(port: MagicMock, *chunks: bytes) -> None:
+        parts = list(chunks)
+        port.in_waiting = len(parts[0])
+
+        def read(_: int) -> bytes:
+            data = parts.pop(0)
+            port.in_waiting = len(parts[0]) if parts else 0
+            return data
+
+        port.read.side_effect = read
+
+    def _active(self) -> tuple[NexArmMotorsBus, MagicMock]:
+        bus, port = self._bus()
+        self._reply(port, build_frame(SYSTEM_ID, 0xE0, self.status))
+        assert bus.v1_command(0xE0) == self.status
+        port.write.assert_called_once_with(build_frame(SYSTEM_ID, 0xE0))
+        port.write.reset_mock()
+        return bus, port
+
+    @pytest.mark.parametrize(
+        "cmd,data", [(0xE0, b""), (0xE1, b""), (0xE2, b"1234"), (0xE3, b"ABCDEF"), (0xE4, b""), (0xE5, b"")]
+    )
+    def test_split_status_and_first_matching_reply(self, cmd: int, data: bytes) -> None:
+        bus, port = self._active()
+        reply = build_frame(SYSTEM_ID, cmd, self.status)
+        different = build_frame(SYSTEM_ID, cmd, bytes([1]) + bytes(9))
+        unrelated = build_frame(SYSTEM_ID, 0xE4 if cmd != 0xE4 else 0xE5, self.status)
+        self._reply(port, b"noise" + unrelated + reply[:1], reply[1:6], reply[6:] + different)
+        assert bus.v1_command(cmd, data) == self.status
+        port.write.assert_called_once_with(build_frame(SYSTEM_ID, cmd, data))
+
+    @pytest.mark.parametrize(
+        "cmd,data", [(97, bytes(12)), (0xE6, b""), (0xE2, bytes(3)), (0xE0, b"\x00"), (68, b"\x02")]
+    )
+    def test_invalid_command_never_sent(self, cmd: int, data: bytes) -> None:
+        bus, port = self._bus()
+        with pytest.raises(RuntimeError):
+            bus.v1_command(cmd, data)
+        port.write.assert_not_called()
+
+    @pytest.mark.parametrize("error", ["short", "id", "command", "version", "length", "timeout"])
+    def test_invalid_probe_does_not_activate_strict_mode(self, error: str) -> None:
+        bus, port = self._bus()
+        payload = {"version": b"\x02" + self.status[1:], "length": self.status[:-1]}.get(error, self.status)
+        reply = build_frame(5 if error == "id" else SYSTEM_ID, 0xE1 if error == "command" else 0xE0, payload)
+        if error == "short":
+            reply = reply[:-1] + bytes([~sum(reply[2:5]) & 0xFF])
+        if error != "timeout":
+            self._reply(port, reply)
+        with pytest.raises((RuntimeError, TimeoutError)):
+            bus.v1_command(0xE0)
+        bus.write_positions([0] * 6)  # factory clamping still applies
+        assert port.write.call_count == 2
+
+    def test_foreign_envelope_cannot_acknowledge_a_stop(self) -> None:
+        bus, port = self._active()
+        nested = build_frame(1, 11, build_frame(SYSTEM_ID, 0xE1, self.status))
+        self._reply(port, nested)
+        with pytest.raises(TimeoutError):
+            bus.v1_command(0xE1)
+
+    def test_bridge_requires_exact_echo(self) -> None:
+        bus, port = self._active()
+        self._reply(port, build_frame(SYSTEM_ID, 68, b"\x01"))
+        bus.enter_lerobot_mode()
+        for bad in [b"\x01", b"", b"\x00\x00"]:
+            self._reply(port, build_frame(SYSTEM_ID, 68, bad))
+            with pytest.raises(RuntimeError, match="echo"):
+                bus.exit_lerobot_mode()
+
+    def test_v1_positions_and_busy_are_single_requests(self) -> None:
+        bus, port = self._active()
+        self._reply(port, build_frame(SYSTEM_ID, CMD_READ_POS, self.ticks))
+        assert bus.read_positions() == self.positions
+        busy = b"\x01\x04\x09" + bytes(7)
+        self._reply(port, build_frame(SYSTEM_ID, 0xE0, busy))
+        with patch("lerobot.motors.nexarm.nexarm.time.sleep") as sleep, pytest.raises(RuntimeError, match="busy"):
+            bus.read_positions()
+        sleep.assert_not_called()
+        assert port.write.call_count == 2
+
+    @pytest.mark.parametrize("error", ["id", "short", "small", "long", "min", "max", "negative", "timeout"])
+    def test_v1_rejects_invalid_position_replies(self, error: str) -> None:
+        bus, port = self._active()
+        args = {
+            "small": self.ticks[:-1],
+            "long": self.ticks + b"\x01",
+            "min": bytes(2) + self.ticks[2:],
+            "max": b"\xff\x0f" + self.ticks[2:],
+            "negative": b"\xff\xff" + self.ticks[2:],
+        }.get(error, self.ticks)
+        reply = build_frame(1 if error == "id" else SYSTEM_ID, CMD_READ_POS, args)
+        if error == "short":
+            reply = reply[:-1] + bytes([~sum(reply[2:5]) & 0xFF])
+        if error != "timeout":
+            self._reply(port, reply)
+        with pytest.raises((RuntimeError, TimeoutError)):
+            bus.read_positions()
+        port.write.assert_called_once_with(build_frame(SYSTEM_ID, CMD_READ_POS))
+
+    def test_v1_validates_writes_and_never_waits_after_torque(self) -> None:
+        bus, port = self._active()
+        for bad in (True, 0, 4095, 7000, float("inf"), float("nan"), "50"):
+            with pytest.raises(ValueError):
+                bus.write_positions([bad, *self.positions[1:]])
+        for invalid in (1, None, "False"):
+            with pytest.raises(ValueError):
+                bus.set_torque(invalid)
+        port.write.assert_not_called()
+        with patch("lerobot.motors.nexarm.nexarm.time.sleep") as sleep:
+            bus.set_torque(True)
+            bus.set_torque(False)
+            bus.write_positions(self.positions)
+        sleep.assert_not_called()
+        assert [entry.args[0] for entry in port.write.call_args_list] == [
+            build_frame(SYSTEM_ID, CMD_TORQUE, b"\x01"),
+            build_frame(SYSTEM_ID, CMD_TORQUE, b"\x00"),
+            build_frame(SYSTEM_ID, CMD_WRITE_POS, self.ticks),
+        ]
+
+    def test_short_writes_are_errors_even_on_probe(self) -> None:
+        bus, port = self._bus()
+        port.write.side_effect = lambda frame: len(frame) - 1
+        with pytest.raises(RuntimeError, match="short write"):
+            bus.v1_command(0xE0)
+        bus, port = self._active()
+        port.write.side_effect = lambda frame: len(frame) - 1
+        with pytest.raises(RuntimeError, match="short write"):
+            bus.write_positions(self.positions)
+        with pytest.raises(RuntimeError, match="short write"):
+            bus.set_torque(True)
+        with pytest.raises(RuntimeError, match="short write"):
+            bus.read_positions()
+
+    def test_reconnect_clears_v1_and_never_probes(self) -> None:
+        bus, _ = self._active()
+        bus.disconnect()
+        port = _make_mock_serial()
+        with patch("lerobot.motors.nexarm.nexarm.serial.Serial", return_value=port):
+            bus.connect()
+        port.write.assert_not_called()
+        reply = build_frame(SYSTEM_ID, CMD_READ_POS, self.ticks)
+        short = reply[:-1] + bytes([~sum(reply[2:5]) & 0xFF])
+        self._reply(port, short)
+        assert bus.read_positions() == self.positions
+
+
 # ── Constant / naming tests ───────────────────────────────────────────
 
 
