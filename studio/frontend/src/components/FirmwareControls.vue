@@ -42,8 +42,13 @@ const computer = computed(() => !!props.board && ['pc', 'idle', 'locked'].includ
       ><Radio />主从控制</button>
     </div>
     <div role="status" class="control-state" :class="state.tone">
-      <strong data-testid="control-title"><LoaderCircle v-if="switching" class="animate-spin" />{{ state.title }}</strong>
+      <strong data-testid="control-title">
+        <LoaderCircle v-if="switching || (following && board?.aligning)" class="animate-spin" />{{ state.title }}
+      </strong>
       <p data-testid="control-note">{{ state.note }}</p>
+      <p v-if="board && !board.gradual_supported && board.mode !== 'unknown'" data-testid="upgrade-note">
+        当前仅支持小幅偏差（±80 ticks）。升级从臂固件后可平滑对齐更大差距。
+      </p>
       <button v-if="board?.mode === 'locked'" class="unlock" data-testid="unlock"
         :disabled="disabled" @click="$emit('unlock')"><LockKeyholeOpen />解除锁定</button>
       <button v-else-if="following" data-testid="stop-follow" :disabled="disabled"

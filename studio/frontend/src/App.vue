@@ -423,15 +423,18 @@ async function changeControl(follow: boolean) {
   const start = firmware.value
   if (!start || (follow ? !canFollow.value : firmwareBlocked.value || start.mode !== 'following')) return
   const mac = pairedMac.value
+  const followPrompt = start.gradual_supported
+    ? '确认后，工控台会在上电前和接管前各检查一次对齐路径，仅检查机械臂自身和桌面。请移开周围障碍物，确保无人接触。J1-J5 各关节初始偏差须在 ±512 ticks 内，夹爪（J6）单独限速。对齐完成前请保持主臂稳定。'
+    : '确认后将请求上电并检查两臂姿态。请先将两臂偏差调至 ±80 ticks 内，保持主臂稳定，确保活动范围内无人接触。升级从臂固件后可平滑对齐更大差距。'
   const accepted = follow
-    ? await confirmControl('确认后将退出电脑控制。主臂信号正常、从臂位置有效时会请求上电。两臂姿态检查通过后，从臂会跟着主臂动。请先确认活动范围内无人接触。', '上电并开始跟随', '切换到主从控制')
-    : await confirmControl('确认前从臂仍在跟随。确认后将停止跟随，同步从臂当前位置，再请求上电。滑块回到 3D 预演，不会自动回中。', '切回电脑并重新上电', '切回电脑控制')
+    ? await confirmControl(followPrompt, '上电并开始跟随', '切换到主从控制')
+    : await confirmControl('确认前从臂可能继续对齐或跟随。确认后将停止跟随，同步从臂当前位置，再请求上电。滑块回到 3D 预演，不会自动回中。', '切回电脑并重新上电', '切回电脑控制')
   if (!accepted || start.session !== firmware.value?.session || mac !== pairedMac.value ||
       (follow ? !canFollow.value : firmwareBlocked.value)) return
   ghostMode.value = 'preview'
   await runAction(async () => {
     await arm.switchMode(start, follow ? mac : undefined)
-  }, follow ? '已开始跟随主臂' : '已切回电脑控制，滑块仅用于 3D 预演')
+  }, follow ? '已切换到主从控制' : '已切回电脑控制，滑块仅用于 3D 预演')
 }
 
 async function stopFollowing() {
@@ -681,12 +684,20 @@ const modeLabel = computed(() => {
   const board = firmware.value
   if (!connected.value || !board) return '状态未确认'
   if (stopPending.value) return '急停待确认'
+  if (board.mode === 'following' && board.aligning) return '正在平滑对齐'
   if (switching.value && !['locked', 'unknown'].includes(board.mode)) return '正在切换'
   if (board.mode === 'pc' && !board.authorized) return '电脑控制 · 待上电'
   return firmwareModes[board.mode]
 })
 function describe(title: string, note: string, tone: 'normal' | 'attention' | 'danger' | 'ready' = 'normal') {
   return { title, note, tone }
+}
+// An abort acknowledgement can arrive after the actual failure. Keep both
+// channels' diagnostics, using the cancellation text only as a fallback.
+function switchDetail(primary: string, secondary: string, fallback = '') {
+  const messages = [...new Set([primary, secondary].map(s => s?.trim().replace(/[。！]+$/, '')).filter(Boolean))]
+  const details = messages.filter(s => s !== '已取消切换，请核对当前控制方式' && s !== '切换已中止，请核对从臂状态')
+  return details.join('。') || fallback || messages[0] || ''
 }
 const controlState = computed(() => {
   const snap = telemetry.value
@@ -700,21 +711,28 @@ const controlState = computed(() => {
       ? '请点顶栏「连接从臂」。如果换过 USB 接口，请先点「智能探测」。'
       : '请点顶栏「智能探测」，或在设置中手动选择端口。')
   }
-  if (board.mode === 'unknown' || stopPending.value)
-    return describe('急停未确认', '请现场确认机械臂是否静止，检查连接并重发急停。', 'danger')
-  if (board.mode === 'locked' || snap.estop) {
-    const reason = ({ 2: '无线模块未就绪', 4: '两臂姿态差距过大', 5: '通信超时', 6: '数据异常', 7: '通信异常' } as Record<number,string>)[board.fault]
-    const detail = (reason || snap.error || switchFailure.value || '').replace(/[。！]+$/, '')
+  if (board.mode === 'unknown' || stopPending.value || board.mode === 'locked' || snap.estop) {
+    const fault = ({ 2: '无线模块未就绪', 4: '两臂姿态差距过大', 5: '通信超时', 6: '数据异常', 7: '通信异常' } as Record<number,string>)[board.fault]
+    const detail = switchDetail(snap.error, switchFailure.value, fault)
+    if (board.mode === 'unknown' || stopPending.value) {
+      return describe('急停未确认', '请现场确认机械臂是否静止，检查连接并重发急停。' + detail, 'danger')
+    }
     return describe('从臂已锁定', (detail ? detail + '。' : '') + '请先确认机械臂已静止、急停原因已排除。', 'attention')
   }
-  if (switching.value) return describe(switching.value, '切换完成前请保持页面在线。需要中止时请按急停。')
+  if (switching.value) return describe(switching.value, '请保持主臂稳定、页面在线。需要中止时请按急停。')
   if (snap.handover_pending) return describe('正在切换控制方式', '请等待切换完成，不要重复操作。')
   if (snap.pulse_owner === false) return describe('其他窗口正在控制', '请回到原来的控制窗口操作。', 'attention')
   if (pulseError.value && board.authorized) return describe('连接不稳定', '请检查网关连接，并确认从臂状态。', 'attention')
-  if (board.mode === 'following') return describe('正在跟随主臂',
-    fresh.value ? '要用电脑操作，请点「电脑控制」。也可以只停止跟随。' : '从臂位置未更新。请先停止跟随，检查供电和连接。', fresh.value ? 'ready' : 'attention')
-  if (board.mode === 'verifying') return describe(modeLabel.value, '正在检查两臂位置，请等待从臂确认。')
-  if (board.mode === 'listening') return describe('未开始跟随', switchFailure.value || snap.error || '本次切换未完成，请返回电脑控制后重试。', 'attention')
+  if (board.mode === 'following') {
+    if (!fresh.value) return describe(modeLabel.value, '从臂位置未更新。请先停止跟随，检查供电和连接。', 'attention')
+    if (board.aligning) return describe(modeLabel.value, '请保持主臂稳定，等对齐完成后再移动。夹爪会单独限速。')
+    return describe(modeLabel.value, '要用电脑操作，请点「电脑控制」。也可以只停止跟随。', 'ready')
+  }
+  if (board.mode === 'verifying') return describe(modeLabel.value, '正在检查两臂位置，请保持主臂稳定。')
+  if (board.mode === 'listening') {
+    const detail = switchDetail(switchFailure.value, snap.error)
+    return describe('未开始跟随', detail || '本次切换未完成，请返回电脑控制后重试。', 'attention')
+  }
   if (!fresh.value) return describe('从臂位置未更新', '请检查舵机供电和连接，再点「读取位置」。', 'attention')
   if (jobStatus.value.running) return describe('有任务正在运行', '请等任务结束或先停止任务，再切换控制方式。')
   if (returnWorking.value || returnPending.value) return describe('正在规划或执行动作', '请等待完成或先取消当前操作。')
