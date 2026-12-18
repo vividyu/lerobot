@@ -67,7 +67,7 @@ function cancel() {
           <p>打开原厂 NexArm 上位机，连接 {{ session.port }}，按手册摆好中位后点击「校准中位」。完成后断开原厂连接。</p>
           <p class="warning">工控台不会自动重连，当前无法通过工控台急停。</p>
           <label class="flex items-center gap-2">
-            <input v-model="disconnected" type="checkbox" /> 已完成校准且原厂上位机已断开
+            <input v-model="disconnected" type="checkbox" /> 已校准并断开原厂工具，确认板端为 WiFi AP、无线跟随已关闭
           </label>
           <button class="btn-industrial" :disabled="busy || estop || !disconnected" @click="emit('step', 'reconnect', true)">
             4 / 5 · 重连 {{ session.port }} 并读取位置

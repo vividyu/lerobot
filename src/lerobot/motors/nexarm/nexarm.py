@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import re
 import struct
 import threading
 import time
@@ -143,15 +144,54 @@ class NexArmMotorsBus:
     def connect(self) -> None:
         if self.is_connected:
             return
-        self._serial = serial.Serial(
-            port=self.port,
+        # Configure the control lines before opening the device. Do not pulse
+        # the ESP32 reset/boot pins as part of a telemetry connection.
+        device = serial.Serial(
+            port=None,
             baudrate=self.baudrate,
             timeout=self.timeout,
             write_timeout=self.timeout,
         )
-        time.sleep(0.1)
-        self._serial.reset_input_buffer()
+        device.dtr = False
+        device.rts = False
+        device.port = self.port
+        try:
+            device.open()
+            time.sleep(0.1)
+            device.reset_input_buffer()
+        except Exception:
+            device.close()
+            raise
+        self._serial = device
         logger.info(f"NexArmMotorsBus connected on {self.port}")
+
+    def listen_identity(self, timeout: float = 1.6) -> tuple[str, list[int] | None]:
+        """Recognize unsolicited leader logs or full follower telemetry without writing to USB."""
+        with self._lock:
+            if self._serial is None:
+                raise ConnectionError("Serial port not open")
+            deadline = time.monotonic() + timeout
+            buf = bytearray()
+            while time.monotonic() < deadline:
+                chunk = self._serial.read(max(1, min(1024, self._serial.in_waiting)))
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                del buf[:-2048]
+                match = re.search(rb"\[POS\]((?: +[0-9]{1,4}){6})\r?\n", buf)
+                if match:
+                    pos = list(map(int, match[1].split()))
+                    if all(0 < v < 4095 for v in pos):
+                        return "leader", pos
+                # CMD 11 also has a short coordinates-only response. Require the
+                # 24-byte payload and the full checksum, including servo positions.
+                for start in range(max(0, len(buf) - len(chunk) - 29), len(buf) - 29):
+                    if not buf.startswith(b"\xff\xff\xff\x1a\x0b", start):
+                        continue
+                    frame = buf[start:start + 30]
+                    if sum(frame[2:]) & 0xFF == 0xFF:
+                        return "follower", list(struct.unpack_from("<6h", frame, 17))
+            return "unknown", None
 
     def disconnect(self) -> None:
         if self._serial is not None:

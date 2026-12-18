@@ -30,6 +30,9 @@ class _FakeBus:
         self.fail_on_write_idx = fail_on_write_idx
         self.read_count = 0
 
+    def listen_identity(self):
+        return "leader", None
+
     def connect(self) -> None:
         self.connected = True
 
@@ -527,31 +530,6 @@ class TestTrajectoryRecordAndReplay:
         assert rc_guard == 3
         assert bus_at_end.writes == []
 
-    def test_disable_sync_auto_uses_rts_when_in_bridge_and_verifies_reboot(self, tmp_path):
-        # First bus is already in bridge mode (read succeeds), post-reset bus is fresh (first read fails, then succeeds after enter_lerobot_mode)
-        bus1 = _FakeBus([1023, 3146, 1020, 2059, 2009, 2599])
-        bus2 = _FakeBus([1023, 3146, 1020, 2059, 2009, 2599])
-
-        def _bus2_read(retries: int = 3) -> list[int]:
-            if not bus2.in_bridge:
-                raise TimeoutError("not bridged yet (freshly rebooted!)")
-            return list(bus2.current_pose)
-
-        bus2.read_positions = _bus2_read  # type: ignore[method-assign]
-
-        with (
-            patch.object(quick_test, "NexArmMotorsBus", side_effect=[bus1, bus2]),
-            patch.object(quick_test, "_pulse_esp32_rts_reset") as mock_rts,
-            patch.object(quick_test.time, "sleep"),
-        ):
-            rc = quick_test.main(
-                ["--config", str(tmp_path / "sorting.json"), "disable-sync", "--port", "COM4", "--wait-seconds", "1.0"]
-            )
-
-        assert rc == 0
-        mock_rts.assert_called_once()
-        assert bus2.in_bridge is True
-
     def test_resample_trajectory_upsamples_30hz_to_100hz_smoothly(self):
         # 31 frames at 30Hz = 1.0s duration -> 100Hz should yield ~101 smooth steps
         frames = [
@@ -573,135 +551,20 @@ class TestTrajectoryRecordAndReplay:
         assert fast[0] == frames_100[0]
         assert fast[-1] == frames_100[-1]
 
-    def test_sync_mode_espnow_sends_128_129_33_and_saves_mode(self, tmp_path):
-        cfg_path = tmp_path / "sorting.json"
-        bus1 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
-        bus2 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
-        sent_cmds: list[tuple[int, bytes]] = []
-
-        def _bus2_read(retries: int = 3) -> list[int]:
-            # After RTS reboot, Follower is no longer in bridge mode so CMD 96 times out
-            raise TimeoutError("not in bridge mode")
-
-        def _bus2_send(frame: bytes, expect_reply: bool = True, reply_timeout: float = 0.15, expected_cmd: int | None = None):
-            cmd = frame[4]
-            args = frame[5:-1]
-            sent_cmds.append((cmd, args))
-            if expect_reply:
-                return (cmd, b"\x01")
-            return None
-
-        bus2.read_positions = _bus2_read  # type: ignore[method-assign]
-        bus2._send = _bus2_send  # type: ignore[attr-defined]
-
-        with (
-            patch.object(quick_test, "NexArmMotorsBus", side_effect=[bus1, bus2]),
-            patch.object(quick_test, "_read_arm_snapshot", return_value=(None, "离线")),
-            patch.object(quick_test, "_pulse_esp32_rts_reset") as mock_rts,
-            patch.object(quick_test.time, "sleep"),
-        ):
-            rc = quick_test.main(
-                ["--config", str(cfg_path), "sync-mode", "--mode", "espnow", "--port", "COM4", "--wait-seconds", "1.0"]
-            )
-
-        assert rc == 0
-        mock_rts.assert_called_once()
-        # 必须先恢复默认加速度 (56=0)，再 CMD 129 等 AT32 复位彻底完成，最后仅发 CMD 33=1（严禁在 33=1 后发 56 撞包）
-        assert sent_cmds == [(128, b""), (56, b"\x00"), (129, b""), (33, b"\x01")]
-        saved = quick_test.load_sorting_config(cfg_path)
-        assert saved["sync_mode"] == "espnow"
-
-    def test_sync_mode_espnow_gentle_prealign_uses_cmd69_before_cmd33(self, tmp_path):
-        """When leader USB is online, must glide follower to leader via CMD 69 (speed=450) AFTER CMD 129 and BEFORE CMD 33=1."""
-        import struct
-
-        cfg_path = tmp_path / "sorting.json"
-        bus1 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
-        bus2 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
-        sent_cmds: list[tuple[int, bytes]] = []
-        sleeps: list[float] = []
-
-        def _bus2_read(retries: int = 3) -> list[int]:
-            raise TimeoutError("not in bridge mode")
-
-        def _bus2_send(frame: bytes, expect_reply: bool = True, reply_timeout: float = 0.15, expected_cmd: int | None = None):
-            cmd = frame[4]
-            args = frame[5:-1]
-            sent_cmds.append((cmd, args))
-            if expect_reply:
-                return (cmd, b"\x01")
-            return None
-
-        bus2.read_positions = _bus2_read  # type: ignore[method-assign]
-        bus2._send = _bus2_send  # type: ignore[attr-defined]
-        leader_pose = [1000, 950, 1100, 2040, 2048, 2000]
-
-        with (
-            patch.object(quick_test, "NexArmMotorsBus", side_effect=[bus1, bus2]),
-            patch.object(quick_test, "_read_arm_snapshot", return_value=(leader_pose, "在线")),
-            patch.object(quick_test, "_pulse_esp32_rts_reset"),
-            patch.object(quick_test.time, "sleep", side_effect=lambda s: sleeps.append(float(s))),
-        ):
-            rc = quick_test.main(
-                [
-                    "--config",
-                    str(cfg_path),
-                    "sync-mode",
-                    "--mode",
-                    "espnow",
-                    "--port",
-                    "COM10",
-                    "--leader-port",
-                    "COM11",
-                    "--wait-seconds",
-                    "1.0",
-                ]
-            )
-
-        assert rc == 0
-        expected_p69 = struct.pack("<6hh", *leader_pose, 450)
-        assert sent_cmds == [
-            (128, b""),
-            (56, b"\x00"),
-            (129, b""),
-            (69, expected_p69),
-            (69, expected_p69),
-            (33, b"\x01"),
-        ]
-        # Must wait >= 1.2s after CMD 129 so AT32 finishes arm.move(200,0,200,1000) before any servo/ESP-NOW traffic
-        assert any(s >= 1.2 for s in sleeps)
-
-    def test_sync_mode_espnow_aborts_when_cmd128_rejected(self, tmp_path):
-        """A5: if firmware rejects CMD 128 with payload 0x00, must abort and NOT write sync_mode=espnow."""
-        cfg_path = tmp_path / "sorting.json"
-        cfg_path.write_text(json.dumps({"sync_mode": "pc"}), encoding="utf-8")
-        bus1 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
-        bus2 = _FakeBus([1014, 3141, 1025, 2053, 2011, 2594])
-
-        def _bus2_read(retries: int = 3) -> list[int]:
-            raise TimeoutError("not in bridge mode")
-
-        def _bus2_send(frame: bytes, expect_reply: bool = True, reply_timeout: float = 0.15, expected_cmd: int | None = None):
-            cmd = frame[4]
-            if cmd == 128:
-                return (128, b"\x00")
-            return None
-
-        bus2.read_positions = _bus2_read  # type: ignore[method-assign]
-        bus2._send = _bus2_send  # type: ignore[attr-defined]
-
-        with (
-            patch.object(quick_test, "NexArmMotorsBus", side_effect=[bus1, bus2]),
-            patch.object(quick_test, "_read_arm_snapshot", return_value=(None, "离线")),
-            patch.object(quick_test, "_pulse_esp32_rts_reset"),
-            patch.object(quick_test.time, "sleep"),
-        ):
-            rc = quick_test.main(
-                ["--config", str(cfg_path), "sync-mode", "--mode", "espnow", "--port", "COM4", "--wait-seconds", "1.0"]
-            )
-
-        assert rc == 2
-        assert quick_test.load_sorting_config(cfg_path).get("sync_mode") == "pc"
+    @pytest.mark.parametrize("args", [
+        ["disable-sync"], ["disable-sync", "--method", "rts"], ["disable-sync", "--method", "cmd33"],
+        ["disable-sync", "--method", "cmd68"], ["sync-mode", "--mode", "off"],
+        ["sync-mode", "--mode", "espnow"], ["sync-mode", "--mode", "espnow", "--no-prealign"],
+    ])
+    def test_legacy_sync_never_opens_ports_or_changes_config(self, tmp_path, args, capsys):
+        cfg = tmp_path / "sorting.json"
+        cfg.write_text('{"sync_mode":"pc"}', encoding="utf-8")
+        before = cfg.read_bytes()
+        with patch.object(quick_test, "NexArmMotorsBus") as bus:
+            assert quick_test.main(["--config", str(cfg), *args]) == 2
+            bus.assert_not_called()
+        assert cfg.read_bytes() == before
+        assert "不支持" in capsys.readouterr().out
 
 
 class _SimFollowerBus:
@@ -736,6 +599,9 @@ class _SimFollowerBus:
         self.return_bias = dict(return_bias or {})
         self.block_id2_return = block_id2_return
         self._id2_reached_peak = False
+
+    def listen_identity(self):
+        return "leader", None
 
     def connect(self) -> None:
         self.connected = True
@@ -1115,8 +981,8 @@ class TestFollowerClosedLoopVerification:
         assert rc == 1
         assert bus.writes == []
 
-    def test_i_high_latency_follower_stays_ambiguous_not_leader(self):
-        """Scenario (i): reply68=None with avg_ms=25ms must stay 'ambiguous', never 'leader'."""
+    def test_passive_probe_without_identity_stays_ambiguous(self):
+        """Silence cannot identify a port as either arm."""
         import io
         import sys
         import types
@@ -1133,7 +999,7 @@ class TestFollowerClosedLoopVerification:
 
         def _fake_subproc_run(cmd, **kwargs):
             captured_code.append(cmd[2])
-            # Execute the exact probe script in-process with a mocked high-latency Follower on COM3
+            # Execute the actual probe with a silent port.
             fake_comport = types.SimpleNamespace(device="COM3", description="USB-SERIAL CH340", hwid="USB VID:PID=1A86:7523")
 
             class _SlowFollowerBus:
@@ -1146,15 +1012,9 @@ class TestFollowerClosedLoopVerification:
                 def disconnect(self) -> None:
                     pass
 
-                def read_positions(self, retries: int = 1) -> list[int]:
-                    return list(BASELINE_COM3)
+                def listen_identity(self):
+                    return "unknown", None
 
-                def _send(self, frame: bytes, expect_reply: bool = False, **kw):
-                    return None  # Follower in bridge mode does not reply to CMD 68=1
-
-            # Mock perf_counter to yield 25.0 ms per read_positions timing measurement
-            ticks = iter([0.0, 0.025, 1.0, 1.025, 2.0, 2.025])
-            fake_time = types.SimpleNamespace(perf_counter=lambda: next(ticks, 3.0), sleep=lambda _s: None)
             fake_serial_mod = types.ModuleType("serial")
             fake_tools_mod = types.ModuleType("serial.tools")
             fake_lp_mod = types.ModuleType("serial.tools.list_ports")
@@ -1183,8 +1043,6 @@ class TestFollowerClosedLoopVerification:
                         "lerobot.motors.nexarm.nexarm": fake_nexarm_motor_mod,
                     },
                 ),
-                patch("time.perf_counter", fake_time.perf_counter),
-                patch("time.sleep", fake_time.sleep),
                 redirect_stdout(buf),
             ):
                 exec(compile(cmd[2], "<probe_code>", "exec"), {})
@@ -1198,7 +1056,7 @@ class TestFollowerClosedLoopVerification:
         assert len(captured_code) == 1
         assert len(rows) == 1
         assert rows[0]["port"] == "COM3"
-        assert rows[0]["avg_ms"] == 25.0
+        assert rows[0]["avg_ms"] is None
         assert rows[0]["role"] == "ambiguous"
         assert rows[0]["role"] != "leader"
 

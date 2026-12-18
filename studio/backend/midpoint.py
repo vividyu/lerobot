@@ -81,7 +81,7 @@ class MidpointWizard:
             # Exactly one explicit attempt, never probe ports or fall back to a different arm.
             try:
                 snap = self.bus.connect(session["port"], session["leader_port"],
-                                        connect_leader=session["leader_connected"])
+                                        connect_leader=session["leader_connected"], confirmed_pc=True)
                 if not snap["follower_connected"]:
                     raise RuntimeError(snap["error"] or "从臂未连接")
                 sample = self.bus.read_position()
