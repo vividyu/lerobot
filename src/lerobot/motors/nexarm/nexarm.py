@@ -25,6 +25,7 @@ Supported commands:
     CMD 96  — Read 6 servo positions (reply: 12 bytes, 6 × int16 LE)
     CMD 97  — Write 6 servo positions (12 bytes, sync-write, no reply)
     CMD 98  — Enable/disable torque on all 6 servos
+    CMD E0–E5 — Explicit v1 follower control and status (no automatic probing)
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ import re
 import struct
 import threading
 import time
+from numbers import Real
 
 import serial
 
@@ -64,6 +66,9 @@ POSITION_MAX = 4095
 DEFAULT_BAUDRATE = 1_000_000
 DEFAULT_TIMEOUT = 0.05
 REPLY_TIMEOUT = 0.15
+_V1_TIMEOUT = 0.08
+_V1_STATUS = 0xE0
+_V1_REQUEST_SIZE = {CMD_LEROBOT_MODE: 1, _V1_STATUS: 0, 0xE1: 0, 0xE2: 4, 0xE3: 6, 0xE4: 0, 0xE5: 0}
 
 
 def build_frame(device_id: int, cmd: int, args: bytes = b"") -> bytes:
@@ -73,10 +78,10 @@ def build_frame(device_id: int, cmd: int, args: bytes = b"") -> bytes:
     return b"\xFF\xFF" + data_raw + bytes([checksum])
 
 
-def parse_frame(data: bytes) -> tuple[int, int, bytes] | None:
+def parse_frame(data: bytes, *, strict: bool = False) -> tuple[int, int, bytes] | None:
     """Parse a CommProtocol frame. Returns (id, cmd, args) or None.
 
-    Accepts both the correct full-range checksum and the buggy short checksum
+    Unless strict, accepts both the full-range checksum and the buggy short checksum
     from the master firmware (tx_packet_complete uses rx_packet.elements.length
     instead of tx_packet.elements.length).
     """
@@ -95,7 +100,9 @@ def parse_frame(data: bytes) -> tuple[int, int, bytes] | None:
     checksum_byte = data[total - 1]
     expected_full = (~sum(data[2 : total - 1])) & 0xFF
     expected_short = (~sum(data[2:5])) & 0xFF
-    if checksum_byte != expected_full and checksum_byte != expected_short:
+    if strict and device_id != SYSTEM_ID:
+        return None
+    if checksum_byte != expected_full and (strict or checksum_byte != expected_short):
         return None
     return (device_id, cmd, bytes(args))
 
@@ -135,15 +142,21 @@ class NexArmMotorsBus:
         self.baudrate = baudrate
         self.timeout = timeout
         self._serial: serial.Serial | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._v1 = False
 
     @property
     def is_connected(self) -> bool:
         return self._serial is not None and self._serial.is_open
 
     def connect(self) -> None:
+        with self._lock:
+            self._connect()
+
+    def _connect(self) -> None:
         if self.is_connected:
             return
+        self._v1 = False
         # Configure the control lines before opening the device. Do not pulse
         # the ESP32 reset/boot pins as part of a telemetry connection.
         device = serial.Serial(
@@ -194,11 +207,38 @@ class NexArmMotorsBus:
             return "unknown", None
 
     def disconnect(self) -> None:
-        if self._serial is not None:
-            with contextlib.suppress(Exception):
-                self._serial.close()
-            self._serial = None
-            logger.info(f"NexArmMotorsBus disconnected from {self.port}")
+        with self._lock:
+            self._v1 = False
+            if self._serial is not None:
+                with contextlib.suppress(Exception):
+                    self._serial.close()
+                self._serial = None
+                logger.info(f"NexArmMotorsBus disconnected from {self.port}")
+
+    def v1_command(self, cmd: int, data: bytes = b"") -> bytes:
+        """Send one explicit v1 request. Return the first matching payload, including rejection statuses."""
+        if not isinstance(cmd, int) or not isinstance(data, bytes) or _V1_REQUEST_SIZE.get(cmd) != len(data):
+            raise RuntimeError("Invalid NexArm v1 command or payload length")
+        if cmd == CMD_LEROBOT_MODE and data[0] not in (0, 1):
+            raise RuntimeError("Invalid NexArm v1 bridge selector")
+        with self._lock:
+            try:
+                result = self._send(
+                    build_frame(SYSTEM_ID, cmd, data), expected_cmd=cmd, reply_timeout=_V1_TIMEOUT, strict=True
+                )
+            except OSError as exc:
+                raise RuntimeError(f"NexArm v1 serial error: {exc}") from exc
+            if result is None:
+                raise TimeoutError(f"No valid NexArm v1 reply for CMD 0x{cmd:02X}")
+            payload = result[1]
+            if cmd == CMD_LEROBOT_MODE:
+                if payload != data:
+                    raise RuntimeError("NexArm v1 bridge echo mismatch")
+            elif len(payload) != 10 or payload[0] != 1:
+                raise RuntimeError("Invalid NexArm v1 status length or version")
+            if cmd == _V1_STATUS:
+                self._v1 = True
+            return payload
 
     def _send(
         self,
@@ -206,17 +246,23 @@ class NexArmMotorsBus:
         expect_reply: bool = True,
         reply_timeout: float = REPLY_TIMEOUT,
         expected_cmd: int | None = None,
+        strict: bool = False,
     ) -> tuple[int, bytes] | None:
-        if self._serial is None:
-            raise ConnectionError("Serial port not open")
         with self._lock:
+            if self._serial is None:
+                raise ConnectionError("Serial port not open")
+            strict = strict or self._v1
             self._serial.reset_input_buffer()
-            self._serial.write(frame)
+            written = self._serial.write(frame)
+            if strict and written != len(frame):
+                raise RuntimeError(f"NexArm v1 short write: {written}/{len(frame)} bytes")
             if not expect_reply:
                 return None
-            return self._read_reply(reply_timeout, expected_cmd=expected_cmd)
+            return self._read_reply(reply_timeout, expected_cmd=expected_cmd, strict=strict)
 
-    def _read_reply(self, timeout: float, expected_cmd: int | None = None) -> tuple[int, bytes] | None:
+    def _read_reply(
+        self, timeout: float, expected_cmd: int | None = None, *, strict: bool = False
+    ) -> tuple[int, bytes] | None:
         buf = bytearray()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -224,16 +270,23 @@ class NexArmMotorsBus:
             if avail:
                 buf.extend(self._serial.read(avail))
                 while True:
-                    result = self._try_parse(buf)
+                    result = self._try_parse(buf, strict=strict)
                     if result is None:
                         break
+                    if strict and expected_cmd == CMD_READ_POS and result[0] == _V1_STATUS:
+                        status = result[1]
+                        if len(status) == 10 and status[0] == 1:
+                            if status[2] == 9:
+                                raise RuntimeError("NexArm v1 position read busy")
+                            if status[2]:
+                                raise RuntimeError(f"NexArm v1 position read failed: result {status[2]}")
                     if expected_cmd is None or result[0] == expected_cmd:
                         return result
             else:
                 time.sleep(0.001)
         return None
 
-    def _try_parse(self, buf: bytearray) -> tuple[int, bytes] | None:
+    def _try_parse(self, buf: bytearray, *, strict: bool = False) -> tuple[int, bytes] | None:
         max_buf_bytes = 1024
         if len(buf) > max_buf_bytes:
             del buf[: len(buf) - max_buf_bytes]
@@ -258,12 +311,12 @@ class NexArmMotorsBus:
             total = 4 + length
             if len(buf) < total:
                 return None
-            parsed = parse_frame(bytes(buf[:total]))
+            parsed = parse_frame(bytes(buf[:total]), strict=strict)
             if parsed is not None:
                 del buf[:total]
                 return (parsed[1], parsed[2])
-            else:
-                del buf[:1]
+            # Never reinterpret a foreign or corrupt v1 packet's payload as an ACK.
+            del buf[:total if strict else 1]
         return None
 
     def read_positions(self, retries: int = 3) -> list[int]:
@@ -272,9 +325,22 @@ class NexArmMotorsBus:
         Retries on timeout to handle firmware debug prints that corrupt the stream,
         and ignores unrelated telemetry frames (such as CMD 11) in the buffer.
         """
+        frame = build_frame(SYSTEM_ID, CMD_READ_POS)
         for attempt in range(retries):
-            frame = build_frame(SYSTEM_ID, CMD_READ_POS)
-            result = self._send(frame, reply_timeout=REPLY_TIMEOUT, expected_cmd=CMD_READ_POS)
+            with self._lock:
+                result = self._send(
+                    frame, reply_timeout=_V1_TIMEOUT if self._v1 else REPLY_TIMEOUT, expected_cmd=CMD_READ_POS
+                )
+                if self._v1:
+                    # No unsolicited retry while AT32 may still be draining the previous request.
+                    if result is None:
+                        raise TimeoutError("No position reply from NexArm v1")
+                    if len(result[1]) != JOINT_COUNT * 2:
+                        raise RuntimeError("Invalid NexArm v1 position length")
+                    positions = list(struct.unpack("<6h", result[1]))
+                    if not all(POSITION_MIN < p < POSITION_MAX for p in positions):
+                        raise RuntimeError("NexArm v1 position out of range")
+                    return positions
             if result is not None:
                 cmd, args = result
                 if cmd == CMD_READ_POS and len(args) >= JOINT_COUNT * 2:
@@ -290,30 +356,43 @@ class NexArmMotorsBus:
         """Write 6 servo positions via CMD 97 (no reply)."""
         if len(positions) != JOINT_COUNT:
             raise ValueError(f"Expected exactly {JOINT_COUNT} joint positions, got {len(positions)}")
-        args = b""
-        for idx, p in enumerate(positions):
-            fp = float(p)
-            if not math.isfinite(fp):
-                raise ValueError(f"Non-finite joint position at index {idx}: {p}")
-            args += struct.pack("<h", max(POSITION_MIN, min(POSITION_MAX, int(round(fp)))))
-        frame = build_frame(SYSTEM_ID, CMD_WRITE_POS, args)
-        self._send(frame, expect_reply=False)
+        with self._lock:
+            args = b""
+            for idx, p in enumerate(positions):
+                if self._v1 and (isinstance(p, bool) or not isinstance(p, Real) or not 1 <= p <= 4094):
+                    raise ValueError(f"Invalid NexArm v1 joint position at index {idx}: {p}")
+                fp = float(p)
+                if not math.isfinite(fp):
+                    raise ValueError(f"Non-finite joint position at index {idx}: {p}")
+                args += struct.pack("<h", max(POSITION_MIN, min(POSITION_MAX, int(round(fp)))))
+            frame = build_frame(SYSTEM_ID, CMD_WRITE_POS, args)
+            self._send(frame, expect_reply=False)
 
     def set_torque(self, enable: bool) -> None:
         """Enable/disable torque on all 6 servos."""
-        frame = build_frame(SYSTEM_ID, CMD_TORQUE, bytes([1 if enable else 0]))
-        self._send(frame, expect_reply=False)
+        with self._lock:
+            if self._v1 and not isinstance(enable, bool):
+                raise ValueError("NexArm v1 torque requires a boolean")
+            frame = build_frame(SYSTEM_ID, CMD_TORQUE, bytes([1 if enable else 0]))
+            self._send(frame, expect_reply=False)
+            if self._v1:
+                return
         # Allow AT32 co-processor time to finish updating all 6 bus servos.
         time.sleep(0.1)
 
     def enter_lerobot_mode(self) -> None:
         """Enter LeRobot bridge mode on slave ESP32 (CMD 68)."""
-        frame = build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([1]))
-        self._send(frame, expect_reply=False)
-        time.sleep(0.1)
+        self._set_bridge(True)
 
     def exit_lerobot_mode(self) -> None:
         """Exit LeRobot bridge mode on slave ESP32 (CMD 68)."""
-        frame = build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, bytes([0]))
-        self._send(frame, expect_reply=False)
+        self._set_bridge(False)
+
+    def _set_bridge(self, enable: bool) -> None:
+        data = bytes([int(enable)])
+        with self._lock:
+            if self._v1:
+                self.v1_command(CMD_LEROBOT_MODE, data)
+                return
+            self._send(build_frame(SYSTEM_ID, CMD_LEROBOT_MODE, data), expect_reply=False)
         time.sleep(0.1)

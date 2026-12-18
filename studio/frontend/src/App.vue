@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   AlertOctagon,
   Camera,
@@ -27,11 +27,14 @@ import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
 import TelemetryDock from './components/TelemetryDock.vue'
 import ServoControls from './components/ServoControls.vue'
+import FirmwareControls from './components/FirmwareControls.vue'
 import MidpointWizard from './components/MidpointWizard.vue'
 import BottomAnalyticsDrawer from './components/BottomAnalyticsDrawer.vue'
-import { studioApi, useLogSocket, useTelemetrySocket } from './services/studioApi'
+import { setFollowerSession, studioApi, useLogSocket, useTelemetrySocket } from './services/studioApi'
 import {
   axisValue,
+  firmwareModes,
+  type FirmwareAction,
   JOINT_META,
   type Workspace,
   type SortingBin,
@@ -116,6 +119,23 @@ const ghostMode = ref<'preview' | 'live'>('preview')
 const ghostTicks = ref<number[]>([...referenceTicks])
 const ghostDirty = ref(false)
 const busy = ref(false)
+const firmware = computed(() => telemetry.value.firmware)
+watch(() => firmware.value?.session, setFollowerSession, { immediate: true, flush: 'sync' })
+const useV1 = ref(false)
+const pulseError = ref(false)
+const question = shallowRef<{ text: string; resolve: (answer: boolean) => void }>()
+
+// A native confirm pauses the renderer and starves the UI keepalive. The
+// top-bar stop button must also stay usable while a V1 confirmation is open.
+function confirmControl(text: string): Promise<boolean> {
+  if (!firmware.value) return Promise.resolve(window.confirm(text))
+  if (question.value) return Promise.resolve(false)
+  return new Promise((resolve) => { question.value = { text, resolve } })
+}
+function answerControl(accepted: boolean) {
+  question.value?.resolve(accepted)
+  question.value = undefined
+}
 
 // 断开串口（ESP-NOW / 外部遥操 / 手动断开 / 遥测超时）时严格冻结并保留断开前最后实机姿态
 const hasLastRealPose = ref(false)
@@ -294,16 +314,22 @@ function confirmPcControl(port: string) {
 }
 
 async function handleConnect(p: { follower_port: string; leader_port: string; connect_leader: boolean }) {
-  if (handoffBlocked.value || !confirmPcControl(p.follower_port)) return
+  if (handoffBlocked.value || firmware.value) return
+  const v1 = useV1.value
+  if (!v1 && !confirmPcControl(p.follower_port)) return
+  if (v1 && (!p.follower_port.trim() || telemetry.value.follower_connected)) return
   ghostMode.value = 'preview'
   await runAction(async () => {
-    const snap = await studioApi.connect(p)
+    const snap = await studioApi.connect(v1 ? { ...p, firmware_v1: true } : p)
+    if (v1 && snap.firmware?.version !== 1) throw new Error('没有收到从臂 V1 协议确认')
+    if (v1 && firmware.value && firmware.value.session !== snap.firmware?.session) return
     syncSample(snap)
-  }, `已接管从臂 ${p.follower_port} · 板端模式由操作员确认`)
+    if (v1) navigate('control')
+  }, v1 ? `从臂 ${p.follower_port} 已连接 · V1 握手成功` : `已接管从臂 ${p.follower_port} · 板端模式由操作员确认`)
 }
 
 async function handleHandoff() {
-  if (handoffBlocked.value) return
+  if (handoffBlocked.value || firmware.value || useV1.value) return
   const release = telemetry.value.sync_mode === 'pc' && telemetry.value.follower_connected
   if (release) {
     if (!window.confirm(
@@ -318,16 +344,62 @@ async function handleHandoff() {
   }, release ? '已释放 PC 控制 · 无线状态未确认' : '已接管 PC 控制 · 板端模式由操作员确认')
 }
 
+async function handleDisconnect() {
+  const board = firmware.value
+  if (board && !await confirmControl('断开前将请求从臂锁存，断开后请现场核实状态。下次连接前须先复位本地急停，重新连接不会自动解锁。')) return
+  if (board?.session !== firmware.value?.session) return
+  await runAction(async () => {
+    telemetry.value = await studioApi.disconnect()
+  }, board ? '已释放串口 · 请确认机械臂已停止' : '已断开并释放串口')
+}
+
+async function handleFirmwareAction(action: FirmwareAction, mac?: string) {
+  const board = firmware.value
+  if (!board || firmwareBlocked.value || !connected.value) return
+  const prompts = {
+    unlock: '请确认机械臂已经静止，急停原因已排除。解锁后仅进入空闲，不会恢复上次动作。',
+    listen: `确认监听主臂 ${mac}？此前的写入授权会失效，监听不会自动上电或启动跟随。`,
+    follow: `确认跟随主臂 ${board.mac}？核验通过后从臂将开始运动。请先对齐两臂姿态，清空工作区，并保持工控台在线。`,
+  }
+  if (action === 'follow' && (!board.fresh || !board.authorized)) return
+  if (action !== 'pc' && action !== 'idle' && !await confirmControl(prompts[action])) return
+  if (firmwareBlocked.value || board.session !== firmware.value?.session || board.mode !== firmware.value.mode) return
+  if (action === 'follow' && (!firmware.value.fresh || !firmware.value.authorized || !fresh.value)) return
+  ghostMode.value = 'preview'
+  await runAction(async () => {
+    const snap = await studioApi.controlFollower(action, board.session, mac)
+    // WebSocket is authoritative. Never restore an old owner from a delayed HTTP response.
+    if (snap.firmware && !snap.estop && !stopPending.value) {
+      notify(`从臂 V1 · ${firmwareModes[snap.firmware.mode]}`)
+    }
+  })
+}
+
+const stopPending = ref(false)
 async function handleEstopToggle() {
-  if (telemetry.value.estop) {
+  answerControl(false)
+  if (telemetry.value.estop && !firmware.value) {
+    if (useV1.value && !window.confirm('这只会复位工控台本地急停，不会解锁从臂。请先核实机械臂已静止。')) return
     await runAction(async () => { telemetry.value = await studioApi.resetEstop() }, '已复位 PC 急停，旧任务不会恢复')
   } else {
     try {
+      stopPending.value = true
       ghostMode.value = 'preview'
       telemetry.value = await studioApi.estop()
-      notify('PC 急停已锁存 · 无法停止板端无线指令，请确认设备已静止', 'err')
+      stopPending.value = false
+      notify(
+        firmware.value
+          ? firmware.value.mode === 'locked'
+            ? '从臂已确认锁存 · 已发动作无法撤回，请核实机械臂已停止'
+            : '板端急停未确认，请重发急停并现场检查'
+          : 'PC 急停已锁存 · 无法停止板端无线指令，请确认设备已静止',
+        'err',
+      )
     } catch (err) {
-      notify(String(err), 'err')
+      // Do not renew V1 after a lost E1 response. Keep the emergency button
+      // usable until telemetry confirms the lock or a retry succeeds.
+      stopPending.value = !!firmware.value && !telemetry.value.estop
+      notify(stopPending.value ? '急停请求未确认，请重发急停并现场检查' : String(err), 'err')
     }
   }
 }
@@ -354,19 +426,25 @@ function handleReadPosition() {
   if (!canRead.value) return
   runAction(async () => {
     const sample = await studioApi.readPosition()
-    if (telemetry.value.follower_port !== sample.follower_port || !connected.value || telemetry.value.midpoint) {
+    if (telemetry.value.follower_port !== sample.follower_port || !connected.value || telemetry.value.midpoint ||
+        firmware.value?.session !== sample.firmware?.session || stopPending.value) {
       throw new Error('连接已变化，请重新读取位置')
     }
     syncSample({ ...telemetry.value, ...sample, estop: telemetry.value.estop || sample.estop })
   }, '已读取从臂六轴位置并同步预演')
 }
 
-function handleTorque(enable: boolean) {
-  if (enable ? !canOperate.value : !canRead.value || !fresh.value) return
+async function handleTorque(enable: boolean) {
+  const board = firmware.value
+  if (enable ? !canPower.value : !canRelease.value) return
+  if (enable && board) {
+    if (!await confirmControl('将向从臂六轴请求上力矩，舵机可能受力。请确认机械臂姿态稳定，周围无人接触。')) return
+  } else if (!enable && !await confirmControl('请先托住机械臂。全部掉电将释放从臂六轴力矩，机械臂可能下落。确认已托稳并继续？')) return
+  if (board?.session !== firmware.value?.session || (enable ? !canPower.value : !canRelease.value)) return
   ghostMode.value = 'preview'
   runAction(async () => {
-    const snap = await studioApi.setTorque(enable)
-    if (connected.value && telemetry.value.follower_port === snap.follower_port) {
+    const snap = await studioApi.setTorque(enable, board?.session)
+    if (!board && connected.value && telemetry.value.follower_port === snap.follower_port) {
       telemetry.value.torque_enabled = snap.torque_enabled
       telemetry.value.torque_requested = snap.torque_requested
       telemetry.value.torque_verified = snap.torque_verified
@@ -375,7 +453,7 @@ function handleTorque(enable: boolean) {
 }
 
 function handleMidpoint(action: MidpointAction, confirmed = false) {
-  if (busy.value || (action === 'begin' && !canOperate.value)) return
+  if (firmware.value || busy.value || (action === 'begin' && !canOperate.value)) return
   runAction(async () => {
     const snap = await studioApi.midpoint(action, telemetry.value.midpoint?.session_id, confirmed)
     if (action === 'begin' || action === 'reconnect') syncSample(snap)
@@ -453,8 +531,15 @@ const connected = computed(
   () => wsConnected.value && !timedOut.value && !!lastSeen.value && telemetry.value.follower_connected,
 )
 const fresh = computed(() => connected.value && !telemetry.value.telemetry_stale)
+const firmwareBlocked = computed(() =>
+  !connected.value || busy.value || stopPending.value || !!question.value || jobStatus.value.running ||
+  !['IDLE_MONITOR', 'ESTOP'].includes(telemetry.value.state) ||
+  !!telemetry.value.midpoint || returnWorking.value || !!returnPending.value ||
+  (!!firmware.value && telemetry.value.estop && firmware.value.mode !== 'locked'),
+)
 const canMove = computed(() =>
-  fresh.value && !telemetry.value.estop && !busy.value && !telemetry.value.midpoint &&
+  fresh.value && !telemetry.value.estop && !busy.value && !question.value && !stopPending.value && !telemetry.value.midpoint &&
+  (!firmware.value || (firmware.value.mode === 'pc' && firmware.value.authorized)) &&
   telemetry.value.sync_mode === 'pc' && !jobStatus.value.running,
 )
 const canJog = computed(
@@ -480,6 +565,8 @@ const displayTicks = computed(() => {
 const displayTcp = computed(() => (fresh.value ? telemetry.value.tcp : lastRealTcp.value))
 const poseDisabledReason = computed(() => {
   if (!wsConnected.value || timedOut.value) return '网关离线 · 实机姿态已禁用'
+  if (firmware.value && !firmware.value.authorized) return '从臂 V1 · 请在控制页接管 PC 并上电'
+  if (firmware.value?.mode === 'following') return '从臂 V1 · 正在跟随主臂'
   if (telemetry.value.sync_mode === 'released') return 'PC 已释放 · 板端无线状态未知'
   if (telemetry.value.sync_mode !== 'pc') return '请在顶栏确认接管 PC 控制'
   if (telemetry.value.state === 'EXTERNAL_TASK' || jobStatus.value.running) return '外部任务/遥操占用串口 · 实机姿态已冻结'
@@ -522,10 +609,21 @@ watch(wsConnected, (online) => {
     waiting.value = false
   }
 })
+watch([connected, () => firmware.value?.mode, () => firmware.value?.session, () => telemetry.value.estop], () => {
+  if (telemetry.value.estop || !firmware.value) stopPending.value = false
+  answerControl(false)
+  if (firmware.value) useV1.value = true
+  ghostMode.value = 'preview'
+  if (firmware.value) {
+    handleSyncGhostToReal()
+    previewTrajectory.value = null
+  }
+})
 watch([inControl, fresh, () => telemetry.value.estop], () => {
   if (!inControl.value || !fresh.value || telemetry.value.estop) ghostMode.value = 'preview'
 })
 function navigate(id: Workspace) {
+  answerControl(false)
   workspace.value = id
   panel.value = true
   selection.value = -1
@@ -552,11 +650,18 @@ const handoffBlocked = computed(() =>
   !['DISCONNECTED', 'IDLE_MONITOR'].includes(telemetry.value.state),
 )
 const canRead = computed(() =>
-  connected.value && !busy.value && !telemetry.value.midpoint && !jobStatus.value.running &&
-  !returnWorking.value && !returnPending.value && telemetry.value.sync_mode === 'pc' &&
+  connected.value && !busy.value && !question.value && !stopPending.value && !telemetry.value.midpoint && !jobStatus.value.running &&
+  !returnWorking.value && !returnPending.value &&
+  (firmware.value ? !['unknown', 'verifying'].includes(firmware.value.mode) : telemetry.value.sync_mode === 'pc') &&
   ['IDLE_MONITOR', 'ESTOP'].includes(telemetry.value.state),
 )
 const canOperate = computed(() => canRead.value && canMove.value && telemetry.value.state === 'IDLE_MONITOR')
+const canPower = computed(() => firmware.value
+  ? canRead.value && fresh.value && !telemetry.value.estop && !firmware.value.authorized &&
+    (firmware.value.mode === 'pc' || (firmware.value.mode === 'listening' && firmware.value.fresh))
+  : canOperate.value,
+)
+const canRelease = computed(() => canRead.value && (fresh.value || !!firmware.value))
 const returnDanger = computed(() => String(visionRef.value?.danger ?? ''))
 const returnMessage = computed(() => String(visionRef.value?.message ?? ''))
 function setMode(mode: 'preview' | 'live') {
@@ -582,14 +687,47 @@ function onFullscreenChange() {
   if (!document.fullscreenElement) presenting.value = false
 }
 function onKey(e: KeyboardEvent) {
-  if (e.key === 'Escape') presenting.value = false
+  if (e.key === 'Escape') {
+    answerControl(false)
+    presenting.value = false
+  }
 }
 watch(presenting, (show) => {
+  answerControl(false)
   pip.value = ''
   if (!show && document.fullscreenElement) void document.exitFullscreen()
 })
+// Pulse independently of long-running UI actions. A frozen WS or an emergency
+// must stop renewal. Never replay an outstanding request after reconnection.
+let pulseTimer = 0
+let pendingPulse: AbortController | undefined
+async function pulse() {
+  const board = firmware.value
+  if (!board || !connected.value || telemetry.value.estop || stopPending.value ||
+      performance.now() - lastSeen.value > 600 || pendingPulse) return
+  const request = new AbortController()
+  pendingPulse = request
+  const timer = window.setTimeout(() => request.abort(), 500)
+  try {
+    const result = await studioApi.pulse(board.session, request.signal)
+    if (pendingPulse === request) pulseError.value = !result.ok
+  } catch {
+    if (pendingPulse === request) pulseError.value = true
+  } finally {
+    clearTimeout(timer)
+    if (pendingPulse === request) pendingPulse = undefined
+  }
+}
+watch([() => firmware.value?.session, () => telemetry.value.estop, connected, stopPending], () => {
+  pendingPulse?.abort()
+  pendingPulse = undefined
+  pulseError.value = false
+  void pulse()
+})
+
 onMounted(() => {
   refreshInitialState()
+  pulseTimer = window.setInterval(pulse, 300)
   document.addEventListener('fullscreenchange', onFullscreenChange)
   window.addEventListener('keydown', onKey)
   watchdog = window.setInterval(() => {
@@ -600,6 +738,10 @@ onMounted(() => {
   }, 500)
 })
 onBeforeUnmount(() => {
+  setFollowerSession(undefined)
+  answerControl(false)
+  clearInterval(pulseTimer)
+  pendingPulse?.abort()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('keydown', onKey)
   clearInterval(watchdog)
@@ -651,8 +793,30 @@ onBeforeUnmount(() => {
         >
       </div>
       <div class="top-actions">
+        <select
+          v-if="!presenting && !telemetry.follower_connected && !firmware"
+          v-model="useV1"
+          aria-label="从臂固件"
+          :disabled="handoffBlocked"
+          class="firmware-select"
+        >
+          <option :value="false">原厂固件</option>
+          <option :value="true">独立固件 V1</option>
+        </select>
         <button
-          v-if="!presenting"
+          v-if="firmware"
+          :class="{ warn: telemetry.estop }"
+          title="打开从臂控制权面板"
+          @click="presenting = false; navigate('control')"
+        ><Radio /> V1 · {{ connected ? firmwareModes[firmware.mode] : '状态未知' }}</button>
+        <button
+          v-else-if="!presenting && useV1"
+          :disabled="handoffBlocked || !telemetry.follower_port"
+          title="仅与已安装独立固件的从臂进行 V1 握手"
+          @click="handleConnect({ follower_port: telemetry.follower_port, leader_port: telemetry.leader_port, connect_leader: false })"
+        ><Laptop /> 连接 V1</button>
+        <button
+          v-else-if="!presenting"
           :disabled="handoffBlocked"
           title="ESP-NOW 交接仅释放或接管 PC 串口，需单独确认板端模式"
           @click="handleHandoff"
@@ -664,12 +828,12 @@ onBeforeUnmount(() => {
         <button :class="{ active: presenting }" @click="presenting = !presenting">
           <MonitorPlay />{{ presenting ? '退出演示' : '演示模式' }}
         </button>
-        <button v-if="telemetry.estop" class="reset" :disabled="busy || jobStatus.running" @click="handleEstopToggle"><RotateCw />复位急停</button>
-        <button v-else class="stop" @click="handleEstopToggle"><AlertOctagon />急停 E-STOP</button>
+        <button v-if="telemetry.estop && !firmware" class="reset" :disabled="busy || jobStatus.running" @click="handleEstopToggle"><RotateCw />{{ useV1 ? '复位本地急停' : '复位急停' }}</button>
+        <button v-else class="stop" @click="handleEstopToggle"><AlertOctagon />{{ firmware?.mode === 'unknown' || (stopPending && firmware) ? '重发急停' : '急停 E-STOP' }}</button>
       </div>
     </header>
 
-    <main class="workspace">
+    <main class="workspace" :inert="!!question">
       <nav v-show="!presenting" aria-label="工作模块">
         <button
           v-for="m in modules"
@@ -685,6 +849,8 @@ onBeforeUnmount(() => {
       <div class="stage">
         <VisionWorkspace
           ref="visionRef"
+          :confirm-control="confirmControl"
+          :stop-pending="stopPending"
           v-slot="{ photo, plan, reviewed, reference: sample, armVisible }"
           :workspace="workspace"
           :presenting="presenting"
@@ -778,8 +944,22 @@ onBeforeUnmount(() => {
           >
             中位校准进行中 · 返回向导
           </button>
+          <FirmwareControls
+            v-if="firmware && workspace === 'control'"
+            :board="firmware"
+            :online="connected"
+            :stop-pending="stopPending"
+            :disabled="firmwareBlocked"
+            :fresh="fresh"
+            :pulse-error="pulseError"
+            @action="handleFirmwareAction"
+            @power="handleTorque(true)"
+          />
+          <p v-if="workspace === 'calibration' && firmware" class="meta py-3">
+            从臂 V1 不支持原厂中位校准。URDF 和灯箱标定仍可使用。
+          </p>
           <MidpointWizard
-            v-if="workspace === 'calibration'"
+            v-else-if="workspace === 'calibration'"
             :session="telemetry.midpoint"
             :can-begin="canOperate"
             :busy="busy || !wsConnected || timedOut"
@@ -792,7 +972,8 @@ onBeforeUnmount(() => {
             :fresh="fresh"
             :can-read="canRead"
             :can-operate="canOperate"
-            :can-release="canRead && fresh"
+            :can-power="canPower && firmware?.mode !== 'listening'"
+            :can-release="canRelease"
             @read="handleReadPosition"
             @torque="handleTorque"
             @home="planReturn('home')"
@@ -833,6 +1014,7 @@ onBeforeUnmount(() => {
           />
           <ControlSidebar
             ref="sidebarRef"
+            v-model:use-v1="useV1"
             :workspace="workspace"
             :fresh="fresh"
             :pose-disabled-reason="poseDisabledReason"
@@ -847,7 +1029,7 @@ onBeforeUnmount(() => {
             :policies="policies"
             :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
-            :busy="busy || !!telemetry.midpoint"
+            :busy="busy || !!telemetry.midpoint || stopPending"
             @refresh-trajectories="refreshTrajectories"
             @preview-trajectory="handlePreviewTrajectory"
             @play-trajectory="handlePlayTrajectory"
@@ -871,7 +1053,7 @@ onBeforeUnmount(() => {
                 )
             "
             @connect="handleConnect"
-            @disconnect="() => runAction(() => studioApi.disconnect(), '已断开并释放串口')"
+            @disconnect="handleDisconnect"
             @probe-ports="handleProbePorts"
             @save-hardware="
               (p) =>
@@ -900,5 +1082,50 @@ onBeforeUnmount(() => {
     <button v-if="toast" role="status" class="notice" :class="toast.kind" @click="toast = null">
       {{ toast.text }}<X />
     </button>
+    <div v-if="question" class="control-confirm" @click.self="answerControl(false)">
+      <section role="dialog" aria-labelledby="operation-title" aria-describedby="operation-prompt">
+        <h2 id="operation-title">从臂 V1 · 操作确认</h2>
+        <p id="operation-prompt">{{ question.text }}</p>
+        <div class="flex justify-end gap-2">
+          <button @click="answerControl(false)">取消</button>
+          <button class="active" @click="answerControl(true)">确认继续</button>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
+
+<style scoped>
+.firmware-select {
+  border: 1px solid var(--line);
+  height: 34px;
+  padding: 0 6px;
+}
+.control-confirm {
+  position: fixed;
+  inset: 56px 0 0;
+  display: grid;
+  place-items: center;
+  background: #05080da6;
+  z-index: 10;
+}
+.control-confirm section {
+  width: min(400px, 94vw);
+  background: var(--panel);
+  border: 1px solid #445060;
+  border-radius: 10px;
+  padding: 20px;
+}
+.control-confirm h2 {
+  font-weight: 600;
+  font-size: 15px;
+}
+.control-confirm p {
+  line-height: 1.7;
+  margin: 12px 0 18px;
+  color: #c9d2df;
+}
+@media (max-width: 890px) {
+  .firmware-select { display: none; }
+}
+</style>

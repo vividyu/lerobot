@@ -47,6 +47,8 @@ type PhotoInfo = {
   pose: null | { ticks: number[]; tcp: TcpPose; saved_at: string; calibration: string }
 }
 const props = defineProps<{
+  confirmControl: (message: string) => Promise<boolean>
+  stopPending: boolean
   workspace: Workspace
   presenting: boolean
   fresh: boolean
@@ -72,9 +74,11 @@ const locked = computed(() => props.job.running && props.job.uses_camera)
 const idle = computed(
   () =>
     props.fresh &&
+    !props.stopPending &&
     !props.telemetry.midpoint &&
     !props.telemetry.estop &&
     props.telemetry.state === 'IDLE_MONITOR' &&
+    (!props.telemetry.firmware || props.telemetry.firmware.authorized) &&
     props.telemetry.sync_mode === 'pc',
 )
 const result = ref<Result>()
@@ -193,9 +197,14 @@ watch(
 watch([() => props.calibration, () => props.lamp], () => {
   if (!working.value) plan.value = undefined
 })
-function save() {
+watch(() => props.telemetry.firmware?.session, () => {
+  reviewedId.value = ''
+  if (!working.value) plan.value = undefined
+})
+async function save() {
   if (active.value) zoom.value = 1
-  if (info.value?.pose && !window.confirm('用当前从臂实测姿态覆盖独立拍照位？')) return
+  if (info.value?.pose && !await props.confirmControl('用当前从臂实测姿态覆盖独立拍照位？')) return
+  if (!idle.value) return
   action('save', async () => {
     info.value = await post<PhotoInfo>('/api/photo-pose/save')
     plan.value = undefined
@@ -246,11 +255,13 @@ function cancel() {
   if (active.value) zoom.value = 1
   action('cancel', async () => track(await post('/api/photo-pose/cancel', { plan_id: plan.value?.plan_id })))
 }
-function execute() {
+async function execute() {
   if (active.value) zoom.value = 1
+  const planId = plan.value?.plan_id
   if (
     !executable.value ||
-    !window.confirm(`规划未包含原石或临时物品。确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至${destination.value}。`)
+    !await props.confirmControl(`规划未包含原石或临时物品。确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至${destination.value}。`) ||
+    !executable.value || planId !== plan.value?.plan_id
   )
     return
   action('execute', async () => {

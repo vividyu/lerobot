@@ -73,12 +73,38 @@ export interface PositionSample extends TelemetrySnapshot {
   gripper_open_pct: number
 }
 
+export type FirmwareAction = 'unlock' | 'pc' | 'idle' | 'listen' | 'follow'
+
+export interface FollowerFirmware {
+  version: 1
+  mode: 'locked' | 'idle' | 'pc' | 'listening' | 'verifying' | 'following' | 'unknown'
+  fault: number
+  radio_ready: boolean
+  fresh: boolean
+  authorized: boolean
+  channel: number
+  mac: string
+  heartbeat_age_ms: number | null
+  session: number
+}
+
+export const firmwareModes: Record<FollowerFirmware['mode'], string> = {
+  locked: '已锁存',
+  idle: '空闲',
+  pc: 'PC 控制',
+  listening: '无线监听',
+  verifying: '姿态核验中',
+  following: 'ESP-NOW 跟随',
+  unknown: '状态未知',
+}
+
 export interface TelemetrySnapshot {
+  firmware?: FollowerFirmware | null
   midpoint?: MidpointSession | null
   torque_requested?: boolean | null
   ts: number
   state: RobotState
-  sync_mode: 'unknown' | 'pc' | 'released'
+  sync_mode: 'unknown' | 'pc' | 'released' | 'espnow'
   estop: boolean
   torque_enabled: boolean
   torque_verified?: boolean

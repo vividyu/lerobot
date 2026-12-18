@@ -31,6 +31,7 @@ import {
   type TrajectorySummary,
 } from '../types/studio'
 
+const useV1 = defineModel<boolean>('useV1', { required: true })
 const props = defineProps<{
   workspace: Workspace
   fresh: boolean
@@ -185,8 +186,11 @@ watch(
 )
 
 const isRecording = computed(() => props.telemetry.state === 'TELEOP_RECORD')
+const hasFirmware = computed(() => !!props.telemetry.firmware)
+const externalBlocked = computed(() => props.jobStatus.running || props.busy || props.telemetry.estop || hasFirmware.value)
 const canCommandMotion = computed(() =>
   props.fresh && !props.telemetry.estop && !props.busy && !props.telemetry.midpoint &&
+  (!hasFirmware.value || props.telemetry.firmware?.authorized) &&
   props.telemetry.state === 'IDLE_MONITOR' && props.telemetry.sync_mode === 'pc' && !props.jobStatus.running,
 )
 
@@ -330,7 +334,7 @@ defineExpose({ setProbedPorts })
             class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none disabled:opacity-50"
           >
             <option value="teleop">主从同步</option>
-            <option value="follower">手掰从臂</option>
+            <option value="follower" :disabled="hasFirmware">手掰从臂{{ hasFirmware ? ' (V1 不支持)' : '' }}</option>
             <option value="leader">仅录主臂</option>
           </select>
         </div>
@@ -349,7 +353,7 @@ defineExpose({ setProbedPorts })
           <button
             v-if="!isRecording"
             class="btn-industrial caution"
-            :disabled="!canCommandMotion || !recName.trim()"
+            :disabled="!canCommandMotion || !recName.trim() || (hasFirmware && recMode === 'follower')"
             @click="emit('start-record', { name: recName.trim(), mode: recMode, fps: recFps })"
           >
             <Video class="w-3.5 h-3.5" /> 开始录制
@@ -366,12 +370,15 @@ defineExpose({ setProbedPorts })
     <datalist id="policies">
       <option v-for="p in policies" :key="p.path" :value="p.path">{{ p.label }}</option>
     </datalist>
+    <p v-if="hasFirmware && ['capture', 'inference', 'sorting'].includes(workspace)" class="meta pt-3">
+      从臂 V1 已连接，无法将串口交给外部控制程序。
+    </p>
     <template v-if="workspace === 'capture'">
       <section>
         <div class="text-xs font-semibold text-sky-300">LeRobot 遥操作与数据采集</div>
         <button
           class="btn-industrial w-full"
-          :disabled="jobStatus.running || busy || telemetry.estop"
+          :disabled="externalBlocked"
           @click="emit('start-job', { kind: 'teleop', params: { display_data: false } })"
         >
           <Radio class="w-3.5 h-3.5 text-sky-400" /> 启动 LeRobot 主从遥操作
@@ -408,7 +415,7 @@ defineExpose({ setProbedPorts })
           <label class="field">任务描述<input v-model="taskPrompt" type="text" placeholder="任务描述" /></label>
           <button
             class="btn-industrial w-full primary"
-            :disabled="jobStatus.running || busy || telemetry.estop"
+            :disabled="externalBlocked"
             @click="
               emit('start-job', {
                 kind: 'record',
@@ -475,7 +482,7 @@ defineExpose({ setProbedPorts })
         <p class="meta">相对目标限幅 200 Ticks · 启动后将控制实机</p>
         <button
           class="btn-industrial w-full caution"
-          :disabled="jobStatus.running || busy || telemetry.estop"
+          :disabled="externalBlocked"
           @click="
             emit('start-job', {
               kind: 'rollout',
@@ -499,7 +506,7 @@ defineExpose({ setProbedPorts })
         </label>
         <button
           class="btn-industrial w-full"
-          :disabled="jobStatus.running || busy || telemetry.estop"
+          :disabled="jobStatus.running || busy || telemetry.estop || (hasFirmware && !jadeDryRun)"
           @click="
             emit('start-job', {
               kind: 'jade_sorting',
@@ -528,8 +535,15 @@ defineExpose({ setProbedPorts })
     <template v-if="workspace === 'settings'">
       <section>
         <div class="text-xs font-semibold text-sky-300">串口连接与智能探测</div>
-        <p class="text-xs text-slate-400">仅监听身份帧。两臂均确认后更新端口，不自动重连。板端无线须单独关闭。</p>
-        <button class="btn-industrial w-full primary" :disabled="busy || telemetry.estop || telemetry.state !== 'DISCONNECTED' || telemetry.sync_mode === 'released'" @click="emit('probe-ports')">
+        <label>从臂固件
+          <select v-model="useV1" :disabled="busy || telemetry.follower_connected || telemetry.estop || jobStatus.running">
+            <option :value="false">原厂固件</option>
+            <option :value="true">独立固件 V1</option>
+          </select>
+        </label>
+        <p v-if="useV1" class="meta">请核对从臂串口 {{ hwFollowerPort }}。V1 连接时只读握手，解锁和无线跟随请前往控制页。</p>
+        <p v-else class="text-xs text-slate-400">仅监听身份帧。两臂均确认后更新端口，不自动重连。板端无线须单独关闭。</p>
+        <button v-if="!useV1" class="btn-industrial w-full primary" :disabled="busy || telemetry.estop || telemetry.state !== 'DISCONNECTED' || telemetry.sync_mode === 'released'" @click="emit('probe-ports')">
           <Search class="w-3.5 h-3.5" /> 被动识别主从串口
         </button>
         <div
@@ -548,13 +562,13 @@ defineExpose({ setProbedPorts })
           </div>
         </div>
         <label class="flex items-center gap-2 text-xs text-slate-400 pt-1">
-          <input v-model="connectLeaderAlso" type="checkbox" class="rounded bg-slate-900 border-slate-600" />
+          <input v-model="connectLeaderAlso" type="checkbox" :disabled="hasFirmware" class="rounded bg-slate-900 border-slate-600" />
           同时连接主臂 ({{ hwLeaderPort }}) 遥测
         </label>
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial primary"
-            :disabled="busy || telemetry.estop || jobStatus.running"
+            :disabled="busy || telemetry.estop || jobStatus.running || hasFirmware || !hwFollowerPort.trim()"
             @click="
               emit('connect', {
                 follower_port: hwFollowerPort,
@@ -563,7 +577,7 @@ defineExpose({ setProbedPorts })
               })
             "
           >
-            <Plug class="w-3.5 h-3.5" /> 连接机械臂
+            <Plug class="w-3.5 h-3.5" /> {{ useV1 ? '连接 V1' : '连接机械臂' }}
           </button>
           <button class="btn-industrial" :disabled="busy || !telemetry.follower_connected" @click="emit('disconnect')">
             <Unplug class="w-3.5 h-3.5" /> 断开释放
@@ -621,7 +635,7 @@ defineExpose({ setProbedPorts })
         </div>
         <button
           class="btn-industrial w-full primary"
-          :disabled="busy"
+          :disabled="busy || hasFirmware"
           @click="
             emit('save-hardware', {
               follower_port: hwFollowerPort,
@@ -692,7 +706,7 @@ defineExpose({ setProbedPorts })
           </button>
           <button
             class="btn-industrial"
-            :disabled="jobStatus.running || busy || telemetry.estop"
+            :disabled="externalBlocked"
             @click="
               emit('test-arm', {
                 target: 'leader',

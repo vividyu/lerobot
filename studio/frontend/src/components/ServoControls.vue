@@ -6,6 +6,7 @@ defineProps<{
   telemetry: TelemetrySnapshot
   fresh: boolean
   canRead: boolean
+  canPower: boolean
   canOperate: boolean
   canRelease: boolean
   returnPlan?: PhotoPlan
@@ -24,11 +25,6 @@ const emit = defineEmits<{
   (e: 'cancel-return'): void
 }>()
 
-function releaseTorque() {
-  if (window.confirm('请先托住机械臂。全部掉电将释放从臂六轴力矩，机械臂可能下落。确认已托稳并继续？')) {
-    emit('torque', false)
-  }
-}
 </script>
 
 <template>
@@ -41,10 +37,10 @@ function releaseTorque() {
         </span>
       </h3>
       <div class="grid grid-cols-2 gap-1.5">
-        <button class="btn-industrial" :disabled="!canOperate" @click="emit('torque', true)">
+        <button class="btn-industrial" :disabled="!canPower" @click="emit('torque', true)">
           <Power class="w-3.5 h-3.5 text-emerald-400" /> 全部上电
         </button>
-        <button class="btn-industrial" :disabled="!canRelease" @click="releaseTorque">
+        <button class="btn-industrial" :disabled="!canRelease" @click="emit('torque', false)">
           <PowerOff class="w-3.5 h-3.5 text-amber-400" /> 全部掉电
         </button>
         <button class="btn-industrial" :disabled="!canRead" @click="emit('read')">
