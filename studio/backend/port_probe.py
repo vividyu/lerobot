@@ -36,7 +36,8 @@ def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
                     row.update(role=role, positions=pos, mapped=map_leader_to_follower(pos),
                                detail="已收到主臂位置日志")
                 elif role == "follower":
-                    row.update(role=role, firmware="factory", positions=pos, detail="原厂从臂 · CMD 11 遥测")
+                    row.update(role="unsupported", firmware="factory", positions=pos,
+                               detail="检测到原厂从臂，比赛版仅支持 V1，未接管")
                 elif role == "silent" and query_status and ch340:
                     silent.append((row, bus))
                     row["detail"] = "静默设备，候选不唯一或其他端口未确认，未查询状态"

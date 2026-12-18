@@ -16,6 +16,7 @@ import {
 import { requestJson } from '../services/studioApi'
 import {
   axisValue,
+  canDriveFollower,
   type Workspace,
   type PhotoPlan,
   type JobStatus,
@@ -75,11 +76,8 @@ const idle = computed(
   () =>
     props.fresh &&
     !props.stopPending &&
-    !props.telemetry.midpoint &&
-    !props.telemetry.estop &&
     props.telemetry.state === 'IDLE_MONITOR' &&
-    (!props.telemetry.firmware || props.telemetry.firmware.authorized) &&
-    props.telemetry.sync_mode === 'pc',
+    canDriveFollower(props.telemetry),
 )
 const result = ref<Result>()
 const health = ref<{ available: boolean; loaded: boolean; device: string }>()
@@ -276,14 +274,6 @@ async function execute() {
     }
   })
 }
-watch(() => props.telemetry.midpoint?.session_id, (id) => {
-  if (!id) return
-  window.clearTimeout(timer)
-  plan.value = undefined
-  reviewedId.value = ''
-  danger.value = ''
-  message.value = ''
-})
 defineExpose({ calculate, execute, cancel, plan, executable, working, pending, danger, message })
 </script>
 <template>

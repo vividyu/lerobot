@@ -1,6 +1,8 @@
-# NexArm 6-DOF 机械臂 — LeRobot 完整使用指南
+# NexArm 工控台 · V1 比赛版
 
-NexArm 是一款基于 ESP32 + AT32F421 协处理器的高性能 6 自由度桌面机械臂，采用 HX-30HM 高性能串行总线舵机，具备 12 位精度与 1 Mbps 高速通信，响应迅速、扭矩强劲。本文档涵盖从硬件连接、遥操作测试、数据采集、模型训练到策略推理的完整流程。
+运行 `python nexarm.py` 启动 Studio。比赛版只接受通过 V1 握手的从臂，主臂仍使用原装示教器。重新插拔 USB 后可在工控台智能探测，无需选择固件。PC 控制与 ESP-NOW 跟随均由同一套 V1 固件处理。
+
+与比赛无关的原厂从臂接管、硬件中位校准向导、直接驱动舵机的外部命令和旧版 Tk 界面已停用。双协议版本保存在 Git 分支 `codex/nexarm-dual-20261218`。切换软件版本不会更换板上的固件。
 
 ---
 
@@ -52,7 +54,9 @@ NexArm 使用自定义 CommProtocol 通过 USB 串口通信：
 
 | 命令 | 功能 | 方向 |
 |------|------|------|
-| CMD 68 | 进入/退出 LeRobot 桥接模式（仅从臂） | 主机 → 从臂 |
+| E0 / E1 / E2 | 状态查询、急停锁存、确认解锁 | 主机 ↔ V1 从臂 |
+| E3 / E4 / E5 | 无线监听、确认跟随、心跳 | 主机 ↔ V1 从臂 |
+| CMD 68 | V1 会话内请求 PC 控制或空闲，校验回显和状态 | 主机 ↔ V1 从臂 |
 | CMD 96 | 读取 6 个舵机位置（回复：12 字节） | 主机 → 设备 → 主机 |
 | CMD 97 | 写入 6 个舵机位置（12 字节，无回复） | 主机 → 设备 |
 | CMD 98 | 使能/失能力矩 | 主机 → 设备 |
@@ -125,10 +129,10 @@ USB 重插后系统可能重新分配串口号。工控台在启动时读取上�
 
 1. 稳放两臂、断开舵机电源并保留 USB 连接。退出原厂桥接，释放串口，确认接入的 CH340 设备只有 NexArm。打开串口可能使控制板复位。
 2. 在未连接且本地急停未锁存时，点击顶栏或「设置」里的「智能探测」。无需预选固件。工控台先监听主臂的位置日志及原厂从臂的完整 CMD 11 帧。只有一个静默 CH340 单独存在或与已确认的主臂同时存在时，才会向它发送一次 E0 查询并校验 V1 状态。
-3. 唯一主从组合会同步到 teleoperate.yaml、record.yaml 和 inference.yaml 的对应端口字段。只识别到从臂时可供本次连接使用。若端口被占用、身份冲突或回包异常，则保留原配置，查看「设置」里的逐端口提示。
-4. 核对结果后单独点击连接。未探测时默认使用 V1 握手。原厂从臂需要确认 PC 接管。探测不会解锁、上力矩、发送运动目标或自动恢复跟随。
+3. 唯一的主臂和 V1 从臂组合会同步到 teleoperate.yaml、record.yaml 和 inference.yaml 的对应端口字段。只识别到从臂时可供本次连接使用。若端口被占用、身份冲突或回包异常，则保留原配置，查看「设置」里的逐端口提示。
+4. 核对结果后单独点击连接。连接时会再次校验 V1 状态。原厂从臂只显示不受支持，不能写入自动识别结果。探测不会解锁、上力矩、发送运动目标或自动恢复跟随。
 
-也可以使用 `nexarm.py` 的交互菜单 [1] 探测。需要通过拔插查找端口时可用以下工具。
+也可以使用 `python nexarm.py --tui` 的交互菜单 [1] 探测。需要通过拔插查找端口时可用以下工具。
 
 ```bash
 python -m lerobot.scripts.lerobot_find_port
@@ -180,79 +184,14 @@ for i in range(10):
 
 ## 第三步：遥操作测试
 
-验证主臂-从臂的遥操作链路是否正常。主臂力矩关闭，操作者自由拖动主臂，从臂实时镜像跟随。
-
-### 方式一：使用配置文件
-
-先根据你的实际情况修改 `examples/nexarm/teleoperate.yaml` 中的串口和摄像头索引，然后运行：
-
-```bash
-python -m lerobot.scripts.lerobot_teleoperate --config_path=examples/nexarm/teleoperate.yaml
-```
-
-### 方式二：使用命令行参数
-
-```bash
-python -m lerobot.scripts.lerobot_teleoperate --robot.type=nexarm_follower --robot.port=COM19 --teleop.type=nexarm_leader --teleop.port=COM18 --fps=30
-```
-
-### 验证要点
-
-- 拖动主臂时从臂应该实时跟随
-- 各个关节方向应一致（shoulder_lift 自动镜像）
-- 夹爪开合应该正常映射
-
-> **提示：** 如果遥操作感觉卡顿，检查是否有其他程序（如 Arduino IDE 串口监视器）占用了 COM 端口。
-
----
+- 在「控制」页核对 V1 状态、从臂端口和六轴位置。连接只查询状态与位置。未确认 V1 时无法接管或改变力矩。软件急停锁存不会自动卸力，无法撤销已经发给舵机的命令。
+- 选择 PC 控制前请先确认设备静止、现场可急停。解锁后进入空闲，接管 PC 和请求上电需要分别操作。运动期间保持授权页面在线。
+- 使用无线跟随时，请核对主臂 MAC。先监听并等待连续有效样本，核对姿态、确认净空后再分别申请上电和跟随。结束时使用「停止跟随」。
+- 重连不会恢复旧授权。复位本地急停不会解锁控制板。失联或收到异常状态时请先排除原因，再单独确认解锁。
 
 ## 第四步：采集数据集
 
-通过遥操作录制示范数据，用于后续模仿学习训练。操作者拖动主臂执行任务，从臂跟随执行，同时录制摄像头画面和关节位置。
-
-### 运行采集
-
-先修改 `examples/nexarm/record.yaml` 中的配置（串口、摄像头、数据集名称等），然后运行：
-
-```bash
-python -m lerobot.scripts.lerobot_record --config_path=examples/nexarm/record.yaml
-```
-
-### 关键参数说明
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `dataset.repo_id` | `local/nexarm_pick` | 数据集名称（本地保存） |
-| `dataset.num_episodes` | 50 | 录制的 episode 数量 |
-| `dataset.episode_time_s` | 10 | 每个 episode 的时长（秒） |
-| `dataset.reset_time_s` | 10 | episode 之间用于重置场景的等待时间 |
-| `dataset.fps` | 30 | 录制帧率 |
-| `dataset.push_to_hub` | false | 是否上传到 HuggingFace Hub |
-
-### 采集流程
-
-1. 脚本启动后自动连接双臂和摄像头
-2. 每个 episode：
-   - 按 Enter 开始录制
-   - 拖动主臂执行任务（如抓取物体）
-   - 到达 `episode_time_s` 后自动结束录制
-   - 在 `reset_time_s` 内将物体重置到初始位置
-3. 全部 episode 录完后，数据集保存到本地并可选上传到 HuggingFace Hub
-
-### 仅本地保存（不上传）
-
-```bash
-python -m lerobot.scripts.lerobot_record --config_path=examples/nexarm/record.yaml --dataset.repo_id=local/nexarm_pick --dataset.push_to_hub=false
-```
-
-### 数据质量建议
-
-- **至少录制 50 个 episode** 才能获得可用的训练效果
-- 每次录制保持动作一致性（相同的起始位置、相似的运动轨迹）
-- 确保摄像头画面清晰、光照稳定
-- 录制完成后可用 `lerobot_dataset_viz` 查看数据集质量
-
----
+比赛版在 Studio 的「轨迹」页保留主臂示教和主从联动录制，支持预览和回放。仅主臂录制不向从臂下发目标。外部 `lerobot_record`、`lerobot_teleoperate` 及从臂卸力录制不用于比赛。离线训练使用已有数据集。
 
 ## 第五步：训练策略模型
 
@@ -305,42 +244,7 @@ outputs/train/nexarm_act/checkpoints/last/pretrained_model/
 
 ## 第六步：策略推理部署
 
-将训练好的策略部署到真实机器人上。从臂自主执行模型预测的动作，无需主臂。
-
-### 运行推理
-
-```bash
-python -m lerobot.scripts.lerobot_rollout --config_path=examples/nexarm/inference.yaml --policy.path=outputs/train/nexarm_act/checkpoints/last/pretrained_model
-```
-
-### 重要说明
-
-- **不需要传 `--teleop` 参数** — 策略替代人类操作者
-- 数据集名称必须以 `rollout_` 开头（配置文件中已设置为 `rollout_nexarm_pick`）
-- 每次推理会自动在 repo_id 后追加时间戳，生成唯一目录，不会冲突
-- 推理结果会录制成数据集，方便后续分析评估
-- 配置文件中 `device: cuda`，有 GPU 时使用 GPU 推理；无 GPU 时系统自动退回 CPU
-- 推理结束后机械臂会回到初始位置并保持力矩（不掉电）
-
-### 推理性能参考
-
-| 设备 | 大约帧率 | 说明 |
-|------|----------|------|
-| NVIDIA GPU | 30 Hz | 满速实时控制 |
-| CPU (i7/i5) | 20–30 Hz | ACT 策略利用 action chunking，模型每 100 帧推理一次，其余帧从队列弹出，CPU 也能实时 |
-
-> **ACT 策略在 CPU 上可以正常实时运行。** chunk_size=100 意味着模型推理（~700ms）只在队列为空时触发，其余 99 帧只需 ~1ms 弹出动作，整体帧率可达 20-30 Hz。
-
-### 不同策略模式
-
-| 策略 | 命令 | 说明 |
-|------|------|------|
-| `base` | `--strategy.type=base` | 仅推理，不录制 |
-| `sentry` | `--strategy.type=sentry` | 连续录制 + 自动保存（推荐用于评估） |
-| `highlight` | `--strategy.type=highlight` | 环形缓冲区，按键保存精彩片段 |
-| `dagger` | `--strategy.type=dagger` | 人机协作，需要主臂 |
-
----
+比赛版保留相机判类、分拣视觉演练和离线训练。命令行可运行 `python nexarm.py sort run --vision-only --once` 进行单次视觉演练。外部实机推理、自动抓取、独立主臂自检和通过 `quick_test.py` 直接运动均已禁用。拍照与返程继续使用 Studio 的规划、预演、确认和会话校验。
 
 ## 代码架构说明
 
@@ -355,7 +259,7 @@ src/lerobot/
 ├── robots/nexarm_follower/                 # 从臂机器人
 │   ├── __init__.py                         # 导出 NexArmFollower, NexArmFollowerConfig
 │   ├── config_nexarm_follower.py           # RobotConfig 子类（端口、摄像头、波特率）
-│   └── nexarm_follower.py                  # Robot 子类（连接、观测、动作执行）
+│   └── nexarm_follower.py                  # Robot 子类（V1 只读观测、动作预览）
 └── teleoperators/nexarm_leader/            # 主臂遥操作
     ├── __init__.py                         # 导出 NexArmLeader, NexArmLeaderConfig
     ├── config_nexarm_leader.py             # TeleoperatorConfig 子类（端口、波特率）
@@ -378,15 +282,9 @@ src/lerobot/
 
 ### 数据流向
 
-```
-遥操作模式:
-  主臂 → read_positions() → map_leader_to_follower() → write_positions() → 从臂
-
-策略推理模式:
-  摄像头 + 从臂关节位置 → ACT 模型推理 → 预测动作 → write_positions() → 从臂
-```
-
----
+- PC 控制时，Studio 校验页面、会话、心跳及力矩授权，再经串口向 V1 从臂下发目标。
+- 无线跟随时，V1 从臂核验指定主臂发来的 ESP-NOW 数据，Studio 继续维护控制会话。
+- 独立 LeRobot 从臂适配器只提供观测和动作预览，不持有控制权。
 
 ## PR 提交指南
 
@@ -473,8 +371,8 @@ sudo usermod -a -G dialout $USER
 ### 遥操作时从臂不动
 
 1. 检查从臂的 COM 端口是否正确
-2. 确认从臂 ESP32 固件支持 CMD 68（LeRobot 桥接模式）
-3. 尝试重新给从臂上电
+2. 核实 V1 状态和六轴读数，检查是否仍在锁存、空闲或监听阶段。
+3. 确认使用本轮申请上电的控制页面，查看心跳和板端故障提示。
 
 ### 采集数据时主臂报 TimeoutError
 

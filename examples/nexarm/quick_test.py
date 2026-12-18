@@ -2655,7 +2655,7 @@ def cmd_read_joints(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="NexArm 快速测试、点位移动与轨迹录制/回放工具 ([T] 菜单后端)")
+    parser = argparse.ArgumentParser(description="比赛版仅支持 list-traj。所有实机控制请使用 V1 Studio。")
     parser.add_argument("--config", type=Path, default=DEFAULT_SORTING_CONFIG, help="sorting_bins.json 路径")
     parser.add_argument("--traj-dir", type=Path, default=DEFAULT_TRAJ_DIR, help="完整轨迹保存目录")
     parser.add_argument("--teleop-config", type=Path, default=DEFAULT_TELEOP_YAML, help="teleoperate.yaml 路径")
@@ -2782,33 +2782,10 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
     args = build_parser().parse_args(argv)
-    if args.subcommand == "test-leader":
-        return cmd_test_leader(args)
-    if args.subcommand == "test-follower":
-        return cmd_test_follower(args)
-    if args.subcommand == "move-pose":
-        return cmd_move_pose(args)
-    if args.subcommand == "record-traj":
-        return cmd_record_traj(args)
-    if args.subcommand == "play-traj":
-        return cmd_play_traj(args)
     if args.subcommand == "list-traj":
         return cmd_list_traj(args)
-    if args.subcommand == "teach-quick-pose":
-        return cmd_teach_quick_pose(args)
-    if args.subcommand == "gripper":
-        return cmd_gripper(args)
-    if args.subcommand == "read-joints":
-        return cmd_read_joints(args)
-    if args.subcommand == "disable-sync":
-        return cmd_disable_sync(args)
-    if args.subcommand == "sync-mode":
-        return cmd_sync_mode(args)
-    if args.subcommand == "torque":
-        return cmd_torque(args)
-    if args.subcommand == "save-current-pose":
-        return cmd_save_current_pose(args)
-    return 1
+    print("比赛版不支持独立串口操作，请通过 NexArm Studio 的 V1 会话操作。")
+    return 2
 
 
 if __name__ == "__main__":

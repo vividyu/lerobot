@@ -57,7 +57,8 @@ def _make_bus_mock(positions: list[int] | None = None) -> MagicMock:
     bus.read_positions.return_value = list(positions)
     bus.write_positions.return_value = None
     bus.set_torque.return_value = None
-    bus.enter_lerobot_mode.return_value = None
+    bus.v1_command.return_value = bytes.fromhex("01 00 00 08 01 02 01 02 03 04")
+    bus.listen_identity.return_value = ("leader", list(positions))
     bus.exit_lerobot_mode.return_value = None
 
     return bus
@@ -112,15 +113,24 @@ class TestConnectDisconnect:
         assert not follower.is_connected
 
     def test_supports_position_hold(self, follower):
-        assert follower.supports_position_hold is True
+        assert follower.supports_position_hold is False
 
     def test_connect(self, follower):
         follower.connect()
         assert follower.is_connected
 
-    def test_connect_calls_enter_lerobot_mode(self, follower):
+    def test_connect_observes_v1_without_handoff(self, follower):
         follower.connect()
-        follower._bus_mock.enter_lerobot_mode.assert_called_once()
+        follower._bus_mock.v1_command.assert_called_once_with(0xE0)
+        follower._bus_mock.enter_lerobot_mode.assert_not_called()
+
+    def test_legacy_cannot_connect(self, follower):
+        follower._bus_mock.v1_command.side_effect = TimeoutError("no E0")
+        with pytest.raises(TimeoutError):
+            follower.connect()
+        assert not follower.is_connected
+        follower._bus_mock.enter_lerobot_mode.assert_not_called()
+        follower._bus_mock.set_torque.assert_not_called()
 
     def test_disconnect(self, follower):
         follower.connect()
@@ -180,23 +190,20 @@ class TestGetObservation:
 class TestSendAction:
     """Tests for NexArmFollower.send_action()."""
 
-    def test_calls_write_positions_without_extra_read(self, follower):
+    def test_standalone_action_does_not_bypass_studio(self, follower):
         follower.connect()
-        action = {f"{name}.pos": 2048.0 for name in JOINT_NAMES}
-        result = follower.send_action(action)
-
-        follower._bus_mock.write_positions.assert_called_once_with([2048] * 6)
+        with pytest.raises(RuntimeError, match="V1"):
+            follower.send_action({f"{name}.pos": 2048.0 for name in JOINT_NAMES})
+        follower._bus_mock.write_positions.assert_not_called()
         follower._bus_mock.read_positions.assert_not_called()
-        assert result == action
 
     def test_passes_correct_values(self, follower):
         follower.connect()
         values = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0]
         action = {f"{name}.pos": val for name, val in zip(JOINT_NAMES, values, strict=True)}
-        result = follower.send_action(action)
+        result = follower.preview_action(action)
 
-        expected_ints = [100, 200, 300, 400, 500, 600]
-        follower._bus_mock.write_positions.assert_called_once_with(expected_ints)
+        follower._bus_mock.write_positions.assert_not_called()
         assert result == action
 
     def test_clamps_out_of_range(self, follower):
@@ -209,9 +216,10 @@ class TestSendAction:
             "wrist_roll.pos": 2048.0,
             "gripper.pos": 2048.0,
         }
-        result = follower.send_action(action)
+        result = follower.preview_action(action)
 
-        written = follower._bus_mock.write_positions.call_args[0][0]
+        written = [result[f"{name}.pos"] for name in JOINT_NAMES]
+        follower._bus_mock.write_positions.assert_not_called()
         assert written[0] == 0
         assert written[1] == 4095
         assert result["shoulder_pan.pos"] == 0.0
@@ -220,9 +228,10 @@ class TestSendAction:
     def test_rounds_float_values(self, follower):
         follower.connect()
         action = {f"{name}.pos": 2048.7 for name in JOINT_NAMES}
-        result = follower.send_action(action)
+        result = follower.preview_action(action)
 
-        written = follower._bus_mock.write_positions.call_args[0][0]
+        written = [result[f"{name}.pos"] for name in JOINT_NAMES]
+        follower._bus_mock.write_positions.assert_not_called()
         assert all(v == 2049 for v in written)
         assert all(result[f"{name}.pos"] == 2049.0 for name in JOINT_NAMES)
 
@@ -251,10 +260,11 @@ class TestSendAction:
                 "wrist_roll.pos": 2000.0,
                 "gripper.pos": 2000.0,
             }
-            result = robot.send_action(action)
+            result = robot.preview_action(action)
 
             bus_mock.read_positions.assert_called_once()
-            written = bus_mock.write_positions.call_args[0][0]
+            written = [result[f"{name}.pos"] for name in JOINT_NAMES]
+            bus_mock.write_positions.assert_not_called()
             assert written == [2150, 1850, 2050, 2000, 2000, 2000]
             assert result["shoulder_pan.pos"] == 2150.0
             assert result["shoulder_lift.pos"] == 1850.0
