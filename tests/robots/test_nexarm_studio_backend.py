@@ -238,8 +238,10 @@ def test_servo_controls_single_request_and_read_only_feedback(tmp_path, monkeypa
         assert snap["torque_requested"] is False
         bus.positions[2] = 4095
         failed = client.post(read)
-        assert failed.status_code == 409 and "CMD 96" in failed.json()["detail"]
-        assert client.get("/api/telemetry").json()["follower_ticks"] == snap["follower_ticks"]
+        assert failed.status_code == 409 and "读取位置失败" in failed.json()["detail"]
+        assert "CMD 96" not in failed.json()["detail"]
+        stale = client.get("/api/telemetry").json()
+        assert stale["telemetry_stale"] and stale["follower_ticks"] == snap["follower_ticks"]
         client.post("/api/motion/estop")
         assert power(True).status_code == 409
         assert power(False).json()["estop"]
@@ -284,7 +286,8 @@ def test_busy_port_retries_only_on_explicit_connect(tmp_path, monkeypatch):
     with TestClient(app) as client:
         request = {"follower_port": "SIM_F"}
         failed = client.post("/api/connect", json=request)
-        assert failed.status_code == 409 and "port busy" in failed.json()["detail"]
+        assert failed.status_code == 409 and "SIM_F" in failed.json()["detail"]
+        assert "串口被占用" in failed.json()["detail"] and "port busy" not in failed.json()["detail"]
         assert attempts == ["SIM_F"] and not mgr.get_snapshot()["follower_connected"]
         assert client.post("/api/connect", json=request).json()["follower_connected"]
         assert attempts == ["SIM_F", "SIM_F"] and buses["SIM_F"].commands == [0xE0]

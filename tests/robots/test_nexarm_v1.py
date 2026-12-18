@@ -137,7 +137,8 @@ def rig(tmp_path, monkeypatch):
     )
     mgr.start_background_poll = lambda: None
     try:
-        with TestClient(create_app(mgr, auto_connect_on_startup=False, audit_log_path=None)) as api:
+        app = create_app(mgr, auto_connect_on_startup=False, audit_log_path=None, pairing_path=tmp_path / "pair.json")
+        with TestClient(app) as api:
             yield api, mgr, sim
     finally:
         sim.resume.set()
@@ -214,6 +215,9 @@ def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, c
     assert sorted(closed) == sorted(set(devices) - {"other"})
     assert "challenge" not in json.dumps(rows)
     for row, name in zip(rows, devices):
+        assert all(word not in row["detail"].lower() for word in ("v1", "空闲", "监听"))
+        if name == "busy":
+            assert "串口被占用" in row["detail"]
         expected = {"follower": "v1", "unsupported": "factory"}.get(row["role"])
         assert row["firmware"] == expected
         if name == "v1":
@@ -418,6 +422,81 @@ def test_v1_estop_no_ack_requires_new_stop(rig):
     assert out["firmware"]["mode"] == "locked"
     assert control(api, mgr, "unlock").json()["firmware"]["mode"] == "idle"
     assert sim.step("STEP 1000")["moves"] == 0
+
+
+@pytest.mark.parametrize("gap", [80, 81])
+@pytest.mark.parametrize("second_check", [False, True])
+def test_v1_handoff_alignment_boundary(rig, monkeypatch, gap, second_check):
+    """Change only J3 before the first or the second alignment sample."""
+    api, mgr, sim = rig
+    shifted = LEADER.replace("1080", str(1060 + gap))
+    listen(rig, LEADER if second_check else shifted)
+    if second_check:
+        original = sim.write
+
+        def change_after_first_sample(frame):
+            length = original(frame)
+            if frame[4] == 0xE4:
+                assert sim.step(shifted)["mode"] == 4
+            return length
+
+        monkeypatch.setattr(sim, "write", change_after_first_sample)
+    response = control(api, mgr, "follow")
+    assert sim.history.count(0xE4) == 1 and 97 not in sim.history
+    state = sim.step("STEP 60")
+    assert state["on"] == 1 and not state["off"]
+    if gap == 80:
+        assert response.status_code == 200 and state["mode"] == 5 and state["moves"] > 0
+    else:
+        assert response.status_code == 409 and not state["moves"]
+        assert state["mode"] == 0 and mgr.get_snapshot()["estop"]
+
+
+@pytest.mark.parametrize(("samples", "age", "fresh"), [(2, 0, False), (3, 0, True), (3, 119, True), (3, 120, False)])
+def test_v1_handoff_radio_boundary(rig, samples, age, fresh):
+    api, mgr, sim = rig
+    connect(rig)
+    assert control(api, mgr, "listen", mac=MAC).status_code == 200
+    sim.step(LEADER)
+    sim.step(f"STEP {samples * 4}")
+    sim.step("OFF")
+    sim.step(f"STEP {age}")
+    # The simulator takes a status snapshot before advancing the next 4 ms.
+    assert BoardStatus.read(mgr._follower_bus).fresh is fresh
+    assert not {0xE4, 98, 97}.intersection(sim.history)
+
+
+@pytest.mark.parametrize("failure", ["busy", "timeout", "invalid"])
+def test_v1_handoff_ignores_old_position_when_new_read_fails(rig, monkeypatch, failure):
+    api, mgr, sim = rig
+    follow(rig)
+    assert control(api, mgr, "pc").status_code == 200
+    last = mgr.get_snapshot()["follower_ticks"]
+    # Stale but plausible buffer contents must not replace the previous good sample.
+    sim.rx.extend(build_frame(SYSTEM_ID, 96, struct.pack("<6h", 978, 3144, 1500, 2013, 2120, 2597)))
+    start = len(sim.history)
+    original = sim.write
+
+    def interrupt(frame):
+        length = original(frame)
+        assert frame[4] == 96
+        sim.rx.clear()
+        if failure == "busy":
+            sim.rx.extend(build_frame(SYSTEM_ID, 0xE0, bytes([1, 2, 9, 0, 1, 2, 0, 0, 0, 0])))
+        if failure == "invalid":
+            sim.rx.extend(build_frame(SYSTEM_ID, 96, struct.pack("<6h", *([-1] * 6))))
+        return length
+
+    monkeypatch.setattr(sim, "write", interrupt)
+    assert api.post("/api/motion/read-position").status_code == 409
+    snap = mgr.get_snapshot()
+    assert snap["follower_ticks"] == last and snap["telemetry_stale"]
+    assert sim.history[start:] == [96] and not snap["firmware"]["authorized"]
+    monkeypatch.setattr(sim, "write", original)
+    sim.step("STEP 80")
+    fresh = api.post("/api/motion/read-position").json()
+    assert not fresh["telemetry_stale"] and fresh["follower_ticks"] == sim.step("STEP 0")["pos"]
+    assert sim.history[start:] == [96, 96]
 
 
 def test_v1_alignment_mismatch(rig):
