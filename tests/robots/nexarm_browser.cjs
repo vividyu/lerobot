@@ -63,7 +63,7 @@ async function routeHttp(route) {
       assert.equal(request.headers()['x-nexarm-page'], owner)
       assert.equal(request.headers()['x-nexarm-session'], String(current.firmware.session))
       assert.equal(data.ticks.length, 6)
-      assert(data.ticks[2] > 1060 && data.ticks[2] < 1140)
+      assert(data.ticks[2] > 1160 && data.ticks[2] < 1240)
       record({ sliderTarget: data.ticks })
     }
     if (action === 'torque' || action === 'follow') {
@@ -146,7 +146,7 @@ async function run(ctx) {
     if (r.status() >= 400 && r.request().method() === 'POST') {
       const endpoint = new URL(r.url()).pathname
       record({ rejected: endpoint, status: r.status() })
-      if (phase !== 'interrupt' || endpoint !== '/api/motion/torque') errors.push(endpoint + ' ' + r.status())
+      if (!['interrupt', 'over limit'].includes(phase) || endpoint !== '/api/motion/torque') errors.push(endpoint + ' ' + r.status())
     }
   })
   await page.goto(origin, { waitUntil: 'domcontentloaded' })
@@ -215,7 +215,7 @@ async function run(ctx) {
   await page.mouse.move(x + dx, y)
   await page.mouse.up()
   await until(() => current.state === 'JOG_CONTROL', 'jog running')
-  await until(() => current.state === 'IDLE_MONITOR' && current.follower_ticks[2] > 1060, 'jog feedback')
+  await until(() => current.state === 'IDLE_MONITOR' && current.follower_ticks[2] > 1160, 'jog feedback')
   assert.equal(Number(await joint.inputValue()), current.follower_ticks[2])
   expect(i, 'jog')
   i = start('read')
@@ -257,7 +257,13 @@ async function run(ctx) {
     const index = start(label)
     await confirm('mode-follow', choice)
     await mode('following authorized')
+    if (choice === 'double-click') {
+      await title('正在平滑对齐')
+      assert(current.firmware.gradual_supported && current.firmware.aligning)
+      await shot('aligning')
+    }
     await title('正在跟随主臂')
+    assert(!current.firmware.aligning)
     expect(index, 'listen', 'read-position', 'torque', 'follow')
   }
 
@@ -362,7 +368,23 @@ async function run(ctx) {
   expect(i)
   await page.bringToFront()
   await title('从臂已锁定')
+  assert.match(current.error, /控制页面已失去响应/)
   await shot('latched')
+
+  await confirm('unlock')
+  await mode('pc')
+  await title('电脑控制 · 待上电')
+  i = start('over limit')
+  await confirm('mode-follow')
+  await mode('locked')
+  await title('从臂已锁定')
+  await until(async () => /J3 偏差 \+513 ticks，允许 ±512 ticks/.test(
+    await button('control-note').innerText()), 'joint detail and allowed range')
+  assert(!actions.slice(i).includes('follow') && !current.firmware.authorized)
+  const note = await button('control-note').innerText()
+  assert.equal(note.split('J3 偏差').length, 2)
+  assert.match(note, /接管检查未通过/)
+  await shot('over-limit')
 }
 
 async function main() {

@@ -169,7 +169,8 @@ const stateBadge = computed(() => {
   const s = props.telemetry.state
   switch (s) {
     case 'IDLE_MONITOR':
-      return props.telemetry.firmware?.mode === 'following' ? '正在跟随主臂' : '实时位置'
+      if (props.telemetry.firmware?.mode !== 'following') return '实时位置'
+      return props.telemetry.firmware.aligning ? '正在平滑对齐' : '正在跟随主臂'
     case 'JOG_CONTROL':
       return '实机调整中'
     case 'TELEOP_RECORD':

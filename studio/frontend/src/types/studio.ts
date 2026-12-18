@@ -70,6 +70,8 @@ export interface FollowerFirmware {
   mode: 'locked' | 'idle' | 'pc' | 'listening' | 'verifying' | 'following' | 'unknown'
   fault: number
   radio_ready: boolean
+  gradual_supported?: boolean
+  aligning?: boolean
   fresh: boolean
   authorized: boolean
   channel: number

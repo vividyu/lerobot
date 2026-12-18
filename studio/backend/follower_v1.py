@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import struct
 import threading
 import time
 from collections import deque
@@ -11,7 +12,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-STATUS, STOP, RESET, PREPARE, CONFIRM, HEARTBEAT = range(0xE0, 0xE6)
+STATUS, STOP, RESET, PREPARE, CONFIRM, HEARTBEAT, LEADER_POSE, FAULT_DETAIL = range(0xE0, 0xE8)
+GRADUAL_SUPPORTED, ALIGNING = 0x40, 0x20
+START_LIMITS = (512, 512, 512, 512, 512, 2833 - 1195)
+GAP_REASONS = ("", "初始姿态", "从臂读数变化", "主臂跳变", "跟踪误差", "主臂偏离预检目标", "从臂偏离预检起点")
 MODES = ("locked", "idle", "pc", "listening", "verifying", "following")
 MODE_LABELS = dict(zip(MODES, ("已锁定", "已解锁", "电脑控制", "等待主臂", "正在核对姿态", "主从控制"), strict=True))
 REASONS = (
@@ -108,6 +112,36 @@ def parse_mac(value: str) -> bytes:
     return raw
 
 
+def gap_message(kind: int, joint: int, delta: int, limit: int) -> str:
+    return f"{GAP_REASONS[kind]} · J{joint} 偏差 {delta:+d} ticks，允许 ±{limit} ticks"
+
+
+def read_gap_detail(device: Any) -> str:
+    """Best effort only after the board has locked. Preserve the original fault if E7 fails."""
+    try:
+        kind, joint, delta, limit = struct.unpack("<BBhh", device.v1_command(FAULT_DETAIL, b""))
+    except Exception:
+        return ""
+    if 0 < kind < len(GAP_REASONS) and 1 <= joint <= 6 and 0 < limit < abs(delta) <= 4094:
+        return gap_message(kind, joint, delta, limit)
+    return ""
+
+
+def takeover_target(device: Any, start: list[int]) -> list[int]:
+    """E6 returns calibrated protocol ticks, already including J2 inversion and claw mapping."""
+    target = list(struct.unpack("<6h", device.v1_command(LEADER_POSE, b"")))
+    if not all(0 < value < 4095 for value in target) or not 1195 <= target[5] <= 2833:
+        raise RuntimeError("主臂映射目标无效，已取消接管")
+    errors = [
+        gap_message(1, i, end - begin, limit)
+        for i, (begin, end, limit) in enumerate(zip(start, target, START_LIMITS, strict=True), 1)
+        if abs(end - begin) > limit
+    ]
+    if errors:
+        raise RuntimeError("，".join(errors))
+    return target
+
+
 @dataclass(frozen=True)
 class BoardStatus:
     mode: str
@@ -117,6 +151,9 @@ class BoardStatus:
     authorized: bool
     channel: int
     challenge: bytes = field(repr=False)
+    gradual_supported: bool = False
+    aligning: bool = False
+    detail: str = ""
 
     @classmethod
     def read(cls, device: Any, cmd: int = STATUS, data: bytes = b"") -> BoardStatus:
@@ -128,13 +165,16 @@ class BoardStatus:
             mode >= len(MODES)
             or result >= len(REASONS)
             or fault >= len(REASONS)
-            or flags & ~7
+            or flags & ~(7 | GRADUAL_SUPPORTED | ALIGNING)
+            or (flags & ALIGNING and (mode != 5 or not flags & GRADUAL_SUPPORTED))
             or channel != 2
             or (mode != 0 and any(raw[6:]))
             or (mode in (0, 1) and flags & 4)
             or (mode in (4, 5) and not flags & 4)
         ):
             raise RuntimeError("从臂返回的状态异常，请检查连接")
+        supported = bool(flags & GRADUAL_SUPPORTED)
+        detail = read_gap_detail(device) if mode == 0 and supported and fault in (4, 6) else ""
         # An expired lease can reject E5 with a valid locked state. Preserve
         # its original fault instead of masking it with another STOP.
         if (
@@ -142,12 +182,15 @@ class BoardStatus:
             and not (cmd == CONFIRM and result == 10 and mode == 4)
             and not (cmd == HEARTBEAT and mode == 0 and result == 1)
         ):
-            raise RuntimeError(f"从臂拒绝操作 · {REASONS[result]}")
-        return cls(MODES[mode], fault, bool(flags & 1), bool(flags & 2), bool(flags & 4), channel, raw[6:])
+            raise RuntimeError(f"从臂拒绝操作 · {detail or REASONS[result]}")
+        return cls(
+            MODES[mode], fault, bool(flags & 1), bool(flags & 2), bool(flags & 4),
+            channel, raw[6:], supported, bool(flags & ALIGNING), detail,
+        )
 
     def expect(self, mode: str, authorized: bool = False) -> None:
         if self.mode != mode or self.authorized != authorized:
-            detail = f" · {REASONS[self.fault]}" if self.fault else ""
+            detail = f" · {self.detail or REASONS[self.fault]}" if self.fault else ""
             raise RuntimeError(f"从臂未完成切换，当前状态为{MODE_LABELS.get(self.mode, '未知')}{detail}")
 
 
@@ -170,6 +213,8 @@ class FollowerLink:
         return {
             "version": 1,
             "mode": s.mode,
+            "gradual_supported": s.gradual_supported,
+            "aligning": s.aligning,
             "fault": s.fault,
             "radio_ready": s.radio_ready,
             "fresh": s.fresh,
@@ -188,11 +233,16 @@ class FollowerLink:
     def check(self, device: Any) -> BoardStatus:
         latest = BoardStatus.read(device)
         latest.expect(self.status.mode, self.status.authorized)
+        if latest.gradual_supported != self.status.gradual_supported:
+            raise RuntimeError("从臂固件能力已变化，请重新连接")
         if latest.challenge != self.status.challenge:
             raise RuntimeError("从臂锁定状态已变化，请重新确认")
         return latest
 
-    def change(self, device: Any, action: str, peer: bytes, guard: Callable[[], None]) -> BoardStatus:
+    def change(
+        self, device: Any, action: str, peer: bytes, guard: Callable[[], None],
+        *, preflight: Callable[[], bytes] | None = None,
+    ) -> BoardStatus:
         # Never reuse an unlock value after a reset, new stop or power cycle.
         current = self.check(device)
         guard()
@@ -212,7 +262,15 @@ class FollowerLink:
         else:
             if action != "follow" or not current.fresh or not current.authorized:
                 raise RuntimeError("主臂数据已过期或尚未上力矩")
-            status = BoardStatus.read(device, CONFIRM)
+            approval = b""
+            if current.gradual_supported:
+                if preflight is None:
+                    raise RuntimeError("缺少接管路径检查")
+                approval = preflight()
+                if len(approval) != 24:
+                    raise RuntimeError("接管路径数据不完整")
+                guard()
+            status = BoardStatus.read(device, CONFIRM, approval)
             # E4 first returns Pending. A coalesced final E4 can be lost during
             # the next request, so confirm using fresh E0 replies.
             deadline = time.monotonic() + 0.25

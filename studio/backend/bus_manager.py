@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import struct
 import threading
 import time
 from collections import deque
@@ -34,7 +35,7 @@ from lerobot.motors.nexarm.nexarm import (
 
 from .follower_v1 import (
     HANDOVER_TIMEOUT, HEARTBEAT, HEARTBEAT_INTERVAL, MODE_LABELS, REASONS, STOP,
-    BoardStatus, FollowerLink, Handover, PulseWindow, device_error, parse_mac,
+    BoardStatus, FollowerLink, Handover, PulseWindow, device_error, parse_mac, takeover_target,
 )
 
 STUDIO_ROOT = Path(__file__).resolve().parents[1]
@@ -814,6 +815,15 @@ class NexArmBusManager:
                         self._snapshot.error = f"连接 {l_port if l_bus is not None else f_port} 失败 · {device_error(exc)}"
                     self._emit_log(self._snapshot.error, "err")
                     return self.get_snapshot()
+            if board.gradual_supported:
+                # Warm the model once outside the serial lock and before accepting a
+                # handover. Cold MuJoCo compilation can exceed the UI receipt lease.
+                try:
+                    from .takeover import warmup_takeover
+
+                    warmup_takeover(self.get_calibration())
+                except Exception as exc:
+                    self._emit_log(f"暂时无法检查主从接管路径 · {device_error(exc)}", "warn")
             self.start_background_poll()
             self._emit_log(f"已连接从臂 {f_port}，已核对设备，未改变控制方式或力矩。", "ok")
             return self.get_snapshot()
@@ -885,7 +895,9 @@ class NexArmBusManager:
         self._refresh_commanded_unlocked(None)
         if snap.estop:
             self._estop_requested.set()
-            snap.motion_label = ("从臂已锁定 · " + REASONS[status.fault] if status.mode == "locked"
+            if status.detail:
+                snap.error = status.detail
+            snap.motion_label = ("从臂已锁定 · " + (status.detail or REASONS[status.fault]) if status.mode == "locked"
                                  else "本地已停止发送命令，从臂未确认急停")
         else:
             self._estop_requested.clear()
@@ -959,11 +971,28 @@ class NexArmBusManager:
                 if link is self._v1 and not self._estop_requested.is_set():
                     self._v1_fail(exc)
 
-    def _v1_fail(self, exc: Exception) -> None:
+    def _v1_fail(self, exc: Exception, context: str = "从臂操作失败") -> None:
         self.estop()
         with self._lock:
-            self._snapshot.error = f"从臂操作失败 · {device_error(exc)}"
+            self._snapshot.error = f"{context} · {device_error(exc)}"
         self._emit_log(self._snapshot.error, "err")
+
+    def _takeover_preflight(self, device: Any, measured: list[int] | None = None) -> bytes:
+        """Only approve the measured endpoints. The ESP32 independently rechecks both before moving."""
+        from .takeover import validate_takeover_path
+
+        start = device.read_positions(retries=1) if measured is None else measured
+        if start is None or not qt.is_pose_sane(start):
+            raise RuntimeError("接管前未取得有效从臂位置")
+        target = takeover_target(device, start)
+        with self._lock:
+            calibration = dict(self._calibration)
+            limits = [tuple(p) for p in self._snapshot.joint_limits]
+        validate_takeover_path(start, target, calibration, limits=limits)
+        with self._lock:
+            if calibration != self._calibration or limits != [tuple(p) for p in self._snapshot.joint_limits]:
+                raise RuntimeError("标定或关节限位已变化，请重新确认接管")
+        return struct.pack("<12h", *start, *target)
 
     def follower_control(
         self, action: str, session: int, *, confirmed: bool, mac: str = "",
@@ -1017,7 +1046,9 @@ class NexArmBusManager:
                     if operation:
                         with self._lock:
                             self._check_page_frame(link, page_id, pulse_token)
-                    result = link.change(device, action, peer, guard)
+                    result = link.change(
+                        device, action, peer, guard, preflight=lambda: self._takeover_preflight(device)
+                    )
                     with self._lock:
                         guard()
                         self._motion_gen += 1
@@ -1030,9 +1061,10 @@ class NexArmBusManager:
                             self._snapshot.error = ""
                 except Exception as exc:
                     if generation == self._motion_gen and link is self._v1:
-                        self._v1_fail(exc)
+                        self._v1_fail(exc, "切换失败")
                     raise RuntimeError(f"切换失败 · {device_error(exc)}") from exc
-            self._emit_log(f"从臂已确认 · {MODE_LABELS[result.mode]}", "ok")
+            label = "正在平滑对齐，请保持主臂稳定" if result.aligning else MODE_LABELS[result.mode]
+            self._emit_log(f"从臂已确认 · {label}", "ok")
             return self.get_snapshot()
         finally:
             self._link_lock.release()
@@ -1269,6 +1301,7 @@ class NexArmBusManager:
                 )
                 if enable and not operation:
                     self._check_page_frame(link, page_id, pulse_token)
+            context = "力矩状态确认失败"
             try:
                 if enable:
                     # E0 confirms ESP32 state only. Require live AT32 feedback,
@@ -1277,8 +1310,15 @@ class NexArmBusManager:
                     if not qt.is_pose_sane(measured):
                         raise RuntimeError("上力矩前从臂读位异常")
                     current = link.check(device)
-                    if current.mode == "listening" and not current.fresh:
-                        raise RuntimeError("主臂数据已过期")
+                    if current.mode == "listening":
+                        if not current.fresh:
+                            raise RuntimeError("主臂数据已过期")
+                        if current.gradual_supported:
+                            # Reject impossible paths before power, then sample both
+                            # endpoints again after power for the actual approval.
+                            context = "接管检查未通过"
+                            self._takeover_preflight(device, measured)
+                            context = "力矩状态确认失败"
                 with self._lock:
                     self._check_handover(operation, link)
                     if generation != self._motion_gen or (enable and self._estop_requested.is_set()):
@@ -1305,8 +1345,8 @@ class NexArmBusManager:
                             self._finish_handover()
             except Exception as exc:
                 if generation == self._motion_gen and link is self._v1:
-                    self._v1_fail(exc)
-                raise RuntimeError(f"力矩状态确认失败 · {device_error(exc)}") from exc
+                    self._v1_fail(exc, context)
+                raise RuntimeError(f"{context} · {device_error(exc)}") from exc
         self._emit_log(f"从臂已请求{'上电' if enable else '掉电'}，舵机实际力矩未经核实。", "info")
         return self.get_snapshot()
 

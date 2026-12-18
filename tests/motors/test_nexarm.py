@@ -516,7 +516,7 @@ class TestNexArmV1:
         return bus, port
 
     @pytest.mark.parametrize(
-        "cmd,data", [(0xE0, b""), (0xE1, b""), (0xE2, b"1234"), (0xE3, b"ABCDEF"), (0xE4, b""), (0xE5, b"")]
+        "cmd,data", [(0xE0, b""), (0xE1, b""), (0xE2, b"1234"), (0xE3, b"ABCDEF"), (0xE4, b""), (0xE4, bytes(24)), (0xE5, b"")]
     )
     def test_split_status_and_first_matching_reply(self, cmd: int, data: bytes) -> None:
         bus, port = self._active()
@@ -527,11 +527,22 @@ class TestNexArmV1:
         assert bus.v1_command(cmd, data) == self.status
         port.write.assert_called_once_with(build_frame(SYSTEM_ID, cmd, data))
 
+    @pytest.mark.parametrize(("cmd", "size"), [(0xE6, 12), (0xE7, 6)])
+    def test_takeover_binary_reply(self, cmd: int, size: int) -> None:
+        bus, port = self._active()
+        raw = bytes(range(size))
+        self._reply(port, build_frame(SYSTEM_ID, cmd, raw))
+        assert bus.v1_command(cmd) == raw
+        port.write.assert_called_once_with(build_frame(SYSTEM_ID, cmd))
+        self._reply(port, build_frame(SYSTEM_ID, cmd, self.status))
+        with pytest.raises(RuntimeError):
+            bus.v1_command(cmd)
+
     @pytest.mark.parametrize(
-        "cmd,data", [(97, bytes(12)), (0xE6, b""), (0xE2, bytes(3)), (0xE0, b"\x00"), (68, b"\x02")]
+        "cmd,data", [(97, bytes(12)), (0xE6, b"x"), (0xE4, bytes(23)), (0xE4, bytes(25)), (0xE7, b"x"), (0xE2, bytes(3)), (0xE0, b"\x00"), (68, b"\x02")]
     )
     def test_invalid_command_never_sent(self, cmd: int, data: bytes) -> None:
-        bus, port = self._bus()
+        bus, port = self._active()
         with pytest.raises(RuntimeError):
             bus.v1_command(cmd, data)
         port.write.assert_not_called()
