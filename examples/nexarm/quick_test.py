@@ -286,8 +286,8 @@ def resolve_ports_from_yaml(
     inference_yaml: Path = DEFAULT_INFERENCE_YAML,
 ) -> dict[str, Any]:
     info: dict[str, Any] = {
-        "follower_port": "COM4",
-        "leader_port": "COM6",
+        "follower_port": "",
+        "leader_port": "",
         "baudrate": 1_000_000,
     }
     for path in (inference_yaml, teleop_yaml):

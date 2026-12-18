@@ -2,7 +2,7 @@
 """NexArm Industrial Studio 单宿主硬件总线管理器与运动学引擎。
 
 核心职责：
-1. 独占管理从臂 (COM4) 与可选主臂 (COM6) 串口连接，彻底消除多子进程抢占串口冲突；
+1. 独占管理从臂与可选主臂的串口连接，避免多子进程抢占串口；
 2. 维护工业级状态机（DISCONNECTED / IDLE_MONITOR / JOG_CONTROL / TELEOP_RECORD /
    TRAJ_PLAYBACK / EXTERNAL_TASK / ESTOP），支持毫秒级急停（急停保持从臂力矩不掉臂）；
 3. 常驻 40Hz 后台遥测循环，实时计算 URDF 关节弧度、对称双指行程与末端 TCP(x,y,z,rpy)；
@@ -364,8 +364,8 @@ class TelemetrySnapshot:
     torque_requested: bool | None = None
     follower_connected: bool = False
     leader_connected: bool = False
-    follower_port: str = "COM4"
-    leader_port: str = "COM6"
+    follower_port: str = ""
+    leader_port: str = ""
     poll_hz: float = 0.0
     latency_ms: float = 0.0
     follower_ticks: list[int] = field(default_factory=lambda: [1024, 3120, 1024, 2048, 2048, 2600])
@@ -570,6 +570,14 @@ class NexArmBusManager:
             self._snapshot.joint_limits = [list(p) for p in limits]
         return limits
 
+    def begin_port_probe(self) -> None:
+        with self._lock:
+            if (self._snapshot.state != "DISCONNECTED" or self._snapshot.sync_mode == "released"
+                    or self._estop_requested.is_set() or self._shutdown_event.is_set()):
+                raise RuntimeError("请在未急停、未交给无线且串口已断开的状态下识别")
+            # A recycled COM number no longer proves a previously verified bridge.
+            self._verified_bridge = None
+
     def update_ports(self, follower_port: str | None = None, leader_port: str | None = None) -> tuple[str, str]:
         """Update configured follower/leader COM ports in manager state."""
         with self._lock:
@@ -627,9 +635,11 @@ class NexArmBusManager:
                     raise RuntimeError("请先断开当前 v1 连接")
                 if not confirmed_pc and not firmware_v1:
                     raise RuntimeError("请先确认从臂已处于 WiFi AP 模式且无线跟随已关闭")
-                f_port = (follower_port or self._snapshot.follower_port).strip()
-                l_port = (leader_port or self._snapshot.leader_port).strip()
-                if not f_port or f_port.upper() == l_port.upper():
+                f_port = (self._snapshot.follower_port if follower_port is None else follower_port).strip()
+                l_port = (self._snapshot.leader_port if leader_port is None else leader_port).strip()
+                if not f_port or (connect_leader and not l_port):
+                    raise RuntimeError("缺少连接端口，请先智能探测或手动指定串口")
+                if f_port.upper() == l_port.upper():
                     raise RuntimeError("请检查主从串口，两个端口不能相同")
                 generation = self._motion_gen
             self.disconnect()

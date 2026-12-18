@@ -18,6 +18,13 @@ quick_test = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(quick_test)
 
 
+def test_missing_yaml_does_not_guess_ports(tmp_path):
+    ports = quick_test.resolve_ports_from_yaml(tmp_path / "teleop.yaml", tmp_path / "inference.yaml")
+    assert ports["follower_port"] == ports["leader_port"] == ""
+    with pytest.raises(ValueError, match="串口"):
+        quick_test.NexArmMotorsBus(port=ports["follower_port"]).connect()
+
+
 class _FakeBus:
     """In-memory mock of NexArmMotorsBus recording all commands."""
 

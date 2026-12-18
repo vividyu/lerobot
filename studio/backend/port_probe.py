@@ -1,0 +1,61 @@
+"""NexArm USB discovery. Run in the target Python environment, outside the live bus."""
+
+from contextlib import ExitStack
+from typing import Any
+
+from .follower_v1 import BoardStatus
+
+
+def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
+    from serial.tools import list_ports
+
+    from lerobot.motors.nexarm.nexarm import NexArmMotorsBus, map_leader_to_follower
+
+    rows: list[dict[str, Any]] = []
+    silent = []
+    # Keep each candidate open until identification is complete. Reopening a
+    # COM number after enumeration could reset the board or target a new device.
+    with ExitStack() as opened:
+        for port in list_ports.comports():
+            desc = port.description or ""
+            ch340 = (getattr(port, "vid", None), getattr(port, "pid", None)) == (0x1A86, 0x7523)
+            if not ch340 and "1a86:7523" not in (port.hwid or "").lower() and "ch340" not in desc.lower():
+                continue
+            row = dict(port=port.device, description=desc, role="ambiguous", firmware=None,
+                       positions=None, mapped=None, avg_ms=None, detail="未收到有效身份帧")
+            rows.append(row)
+            try:
+                bus = NexArmMotorsBus(port=port.device)
+                opened.callback(bus.disconnect)
+                bus.connect()
+                if query_status and ch340:
+                    role, pos = bus.listen_identity(distinguish_silence=True)
+                else:
+                    role, pos = bus.listen_identity()
+                if role == "leader":
+                    row.update(role=role, positions=pos, mapped=map_leader_to_follower(pos),
+                               detail="已收到主臂位置日志")
+                elif role == "follower":
+                    row.update(role=role, firmware="factory", positions=pos, detail="原厂从臂 · CMD 11 遥测")
+                elif role == "silent" and query_status and ch340:
+                    silent.append((row, bus))
+                    row["detail"] = "静默设备，候选不唯一或其他端口未确认，未查询状态"
+                elif query_status:
+                    row["detail"] = "设备身份不明或数据异常，未查询状态"
+            except Exception as exc:
+                row.update(role="error", detail=f"无法监听串口，请检查占用或连接 · {exc}")
+
+        # Only an explicit smart scan may issue E0, and only for a single
+        # silent CH340 alone or alongside one positively identified leader.
+        paired = len(rows) == 2 and any(r["role"] == "leader" for r in rows)
+        if len(silent) == 1 and (len(rows) == 1 or paired):
+            row, bus = silent[0]
+            try:
+                if bus.has_pending_input:
+                    row["detail"] = "监听结束后又收到数据，未查询状态，请重新探测"
+                else:
+                    BoardStatus.read(bus)
+                    row.update(role="follower", firmware="v1", detail="V1 从臂 · E0 状态已验证")
+            except (RuntimeError, OSError) as exc:
+                row["detail"] = f"未取得有效 V1 状态，请检查连接或原厂桥接状态 · {exc}"
+    return rows

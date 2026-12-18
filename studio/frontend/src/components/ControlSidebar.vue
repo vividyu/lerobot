@@ -26,13 +26,19 @@ import {
   type SortingBin,
   type JobStatus,
   type LightboxConfig,
-  type PortProbeItem,
+  type ArmConnection,
+  type PortProbeResult,
   type TelemetrySnapshot,
   type TrajectorySummary,
 } from '../types/studio'
 
-const useV1 = defineModel<boolean>('useV1', { required: true })
 const props = defineProps<{
+  connection: ArmConnection | null
+  probeResult?: PortProbeResult
+  probeNotice: string
+  canProbe: boolean
+  probing: boolean
+  handoffBlocked: boolean
   workspace: Workspace
   fresh: boolean
   poseDisabledReason: string
@@ -64,7 +70,7 @@ const emit = defineEmits<{
     e: 'test-arm',
     payload: { target: 'follower' | 'leader'; profile: 'two_axis' | 'full'; include_base: boolean },
   ): void
-  (e: 'connect', payload: { follower_port: string; leader_port: string; connect_leader: boolean }): void
+  (e: 'connect', connectLeader: boolean, manual?: ArmConnection): void
   (e: 'disconnect'): void
   (e: 'probe-ports'): void
   (
@@ -115,7 +121,24 @@ const hwFps = ref(props.yamlConfig.fps || 30)
 const hwId2Limit = ref(props.id2MaxLimit || 4095)
 const hwOpenGripper = ref(props.openGripperVal || 1550)
 const connectLeaderAlso = ref(false)
-const probedPorts = ref<PortProbeItem[]>([])
+const manualFollower = ref('')
+const manualLeader = ref('')
+const manualConflict = computed(() =>
+  !!manualFollower.value && manualFollower.value.toUpperCase() === manualLeader.value.toUpperCase(),
+)
+function manualConnect(v1: boolean) {
+  if (!props.canProbe || manualConflict.value || !manualFollower.value) return
+  emit('connect', !!manualLeader.value, {
+    follower_port: manualFollower.value, leader_port: manualLeader.value, firmware_v1: v1,
+  })
+}
+watch(() => props.probing, (scanning) => {
+  if (scanning) {
+    connectLeaderAlso.value = false
+    manualFollower.value = ''
+    manualLeader.value = ''
+  }
+})
 const enclosureFields = {
   frame_left_width_mm: '左门框宽度',
   frame_right_width_mm: '右门框宽度',
@@ -196,15 +219,6 @@ const canCommandMotion = computed(() =>
 
 const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name === selectedTraj.value) ?? null)
 
-function setProbedPorts(ports: PortProbeItem[]) {
-  probedPorts.value = ports
-  const f = ports.find((p) => p.role === 'follower')
-  const l = ports.find((p) => p.role === 'leader')
-  if (f) hwFollowerPort.value = f.port
-  if (l) hwLeaderPort.value = l.port
-}
-
-defineExpose({ setProbedPorts })
 </script>
 
 <template>
@@ -535,54 +549,62 @@ defineExpose({ setProbedPorts })
     <template v-if="workspace === 'settings'">
       <section>
         <div class="text-xs font-semibold text-sky-300">串口连接与智能探测</div>
-        <label>从臂固件
-          <select v-model="useV1" :disabled="busy || telemetry.follower_connected || telemetry.estop || jobStatus.running">
-            <option :value="false">原厂固件</option>
-            <option :value="true">独立固件 V1</option>
-          </select>
-        </label>
-        <p v-if="useV1" class="meta">请核对从臂串口 {{ hwFollowerPort }}。V1 连接时只读握手，解锁和无线跟随请前往控制页。</p>
-        <p v-else class="text-xs text-slate-400">仅监听身份帧。两臂均确认后更新端口，不自动重连。板端无线须单独关闭。</p>
-        <button v-if="!useV1" class="btn-industrial w-full primary" :disabled="busy || telemetry.estop || telemetry.state !== 'DISCONNECTED' || telemetry.sync_mode === 'released'" @click="emit('probe-ports')">
-          <Search class="w-3.5 h-3.5" /> 被动识别主从串口
+        <p v-if="telemetry.follower_connected || telemetry.leader_connected" class="meta">
+          串口已连接。更换 USB 口前请先停止动作并断开连接。
+        </p>
+        <p v-else-if="telemetry.estop" class="meta">本地急停期间暂停探测。复位本地急停不会解锁 V1 控制板。</p>
+        <p v-else-if="telemetry.sync_mode === 'released'" class="meta">串口已交给无线，暂停探测。</p>
+        <p v-else class="meta">换 USB 口后请重新探测。自动识别主从臂和固件，两臂身份唯一时同步配置，不自动连接。</p>
+        <button class="btn-industrial w-full primary" :disabled="!canProbe" @click="emit('probe-ports')">
+          <Search class="w-3.5 h-3.5" /> {{ probing ? '探测中…' : '智能探测' }}
         </button>
-        <div
-          v-if="probedPorts.length"
-          class="space-y-1 text-xs font-mono bg-slate-950/70 p-2 rounded border border-slate-800"
-        >
-          <div v-for="p in probedPorts" :key="p.port" class="flex items-center justify-between">
-            <span class="text-slate-200 font-semibold">{{ p.port }}</span>
-            <span
-              :class="
-                p.role === 'follower' ? 'text-emerald-400' : p.role === 'leader' ? 'text-sky-400' : 'text-slate-500'
-              "
-            >
-              {{ p.role }}
-            </span>
+        <p v-if="probeNotice" role="status" :class="probeResult?.synced ? 'ok' : 'warn'">{{ probeNotice }}</p>
+        <div v-if="probeResult?.ports.length" class="space-y-2 text-xs bg-slate-950/70 p-2 rounded border border-slate-800">
+          <div v-for="port in probeResult.ports" :key="port.port">
+            <div class="flex items-center justify-between">
+              <b class="font-mono">{{ port.port }}</b>
+              <span v-if="port.role === 'follower'" class="ok">
+                从臂 · {{ port.firmware === 'v1' ? 'V1' : port.firmware === 'factory' ? '原厂' : '固件未确认' }}
+              </span>
+              <span v-else-if="port.role === 'leader'" class="blue">主臂</span>
+              <span v-else class="muted">未确认</span>
+            </div>
+            <small v-if="port.detail" class="block break-words">{{ port.detail }}</small>
           </div>
         </div>
-        <label class="flex items-center gap-2 text-xs text-slate-400 pt-1">
-          <input v-model="connectLeaderAlso" type="checkbox" :disabled="hasFirmware" class="rounded bg-slate-900 border-slate-600" />
-          同时连接主臂 ({{ hwLeaderPort }}) 遥测
+        <p v-if="connection?.follower_port" class="meta">
+          {{ telemetry.follower_connected ? '当前从臂' : '待连接从臂' }} {{ connection.follower_port }} ·
+          {{ connection.firmware_v1 ? 'V1 只读握手' : '原厂 · 需确认 PC 接管' }}
+        </p>
+        <label v-if="!telemetry.follower_connected && connection?.leader_port" class="flex items-center gap-2 text-xs text-slate-400">
+          <input v-model="connectLeaderAlso" type="checkbox" :disabled="handoffBlocked" class="rounded bg-slate-900 border-slate-600" />
+          同时连接主臂 ({{ connection.leader_port }}) 遥测
         </label>
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial primary"
-            :disabled="busy || telemetry.estop || jobStatus.running || hasFirmware || !hwFollowerPort.trim()"
-            @click="
-              emit('connect', {
-                follower_port: hwFollowerPort,
-                leader_port: hwLeaderPort,
-                connect_leader: connectLeaderAlso,
-              })
-            "
+            :disabled="handoffBlocked || telemetry.follower_connected || !connection?.follower_port"
+            @click="emit('connect', connectLeaderAlso && !!connection?.leader_port)"
           >
-            <Plug class="w-3.5 h-3.5" /> {{ useV1 ? '连接 V1' : '连接机械臂' }}
+            <Plug class="w-3.5 h-3.5" /> 连接机械臂
           </button>
           <button class="btn-industrial" :disabled="busy || !telemetry.follower_connected" @click="emit('disconnect')">
             <Unplug class="w-3.5 h-3.5" /> 断开释放
           </button>
         </div>
+        <details v-if="!telemetry.follower_connected && telemetry.sync_mode !== 'released'" class="space-y-2">
+          <summary class="cursor-pointer muted">高级 · 手动连接</summary>
+          <p class="meta">仅在已核实端口和固件时使用。填写主臂口将同时连接主臂遥测。</p>
+          <div class="grid grid-cols-2 gap-1.5">
+            <label>从臂串口<input v-model.trim="manualFollower" placeholder="必填" :disabled="!canProbe" /></label>
+            <label>主臂串口<input v-model.trim="manualLeader" placeholder="可留空" :disabled="!canProbe" /></label>
+          </div>
+          <p v-if="manualConflict" class="warn">主从串口不能相同</p>
+          <div class="grid grid-cols-2 gap-1.5">
+            <button class="btn-industrial" :disabled="!canProbe || !manualFollower || manualConflict" @click="manualConnect(true)">连接 V1</button>
+            <button class="btn-industrial" :disabled="!canProbe || !manualFollower || manualConflict" @click="manualConnect(false)">原厂 PC 接管</button>
+          </div>
+        </details>
       </section>
       <!-- YAML & Soft Limits -->
       <section>
@@ -706,7 +728,7 @@ defineExpose({ setProbedPorts })
           </button>
           <button
             class="btn-industrial"
-            :disabled="externalBlocked"
+            :disabled="externalBlocked || !connection?.leader_port"
             @click="
               emit('test-arm', {
                 target: 'leader',

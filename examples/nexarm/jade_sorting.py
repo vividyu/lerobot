@@ -213,8 +213,8 @@ def resolve_target_bin(
 def resolve_hardware_from_yaml(yaml_path: Path) -> dict[str, Any]:
     """Extract follower port, leader port, baudrate, and camera indices from NexArm YAML."""
     info: dict[str, Any] = {
-        "follower_port": "COM4",
-        "leader_port": "COM3",
+        "follower_port": "",
+        "leader_port": "",
         "baudrate": 1_000_000,
         "cameras": {"front": 1, "wrist": 2},
         "camera_specs": {},

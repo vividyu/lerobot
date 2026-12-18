@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,8 +19,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "studio")]
 from backend.bus_manager import NexArmBusManager  # noqa: E402
 from backend.follower_v1 import FRAME_MAX_AGE, UI_TIMEOUT, BoardStatus, parse_mac  # noqa: E402
+from backend.port_probe import scan_ports  # noqa: E402
 from backend.server import create_app  # noqa: E402
-from lerobot.motors.nexarm.nexarm import NexArmMotorsBus  # noqa: E402
+from lerobot.motors.nexarm.nexarm import SYSTEM_ID, NexArmMotorsBus, build_frame  # noqa: E402
 
 SIM = Path(os.getenv("NEXARM_SIMULATOR", ROOT.parents[1] / "firmware/nexarm-follower/.build/simulator.exe"))
 MAC = "02:03:04:05:06:07"
@@ -136,6 +138,73 @@ def rig(tmp_path):
 
 def session(mgr):
     return mgr.get_snapshot()["firmware"]["session"]
+
+
+@pytest.mark.parametrize(
+    "devices,query,roles,commands",
+    [
+        (["v1", "leader"], True, ["follower", "leader"], [0xE0]),
+        (["leader", "factory"], True, ["leader", "follower"], []),
+        (["v1"], True, ["follower"], [0xE0]),
+        (["v1"], False, ["ambiguous"], []),
+        (["no_reply"], True, ["ambiguous"], [0xE0]),
+        (["v1", "silent"], True, ["ambiguous", "ambiguous"], []),
+        (["v1", "factory"], True, ["ambiguous", "follower"], []),
+        (["busy", "v1"], True, ["error", "ambiguous"], []),
+        (["noise"], True, ["ambiguous"], []),
+        (["late", "leader"], True, ["ambiguous", "leader"], []),
+        (["spoof", "other"], True, ["ambiguous"], []),
+    ],
+)
+def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, commands):
+    """Simulate USB enumeration and run the real parser and follower firmware."""
+    _, _, sim = rig
+    ports = []
+    closed = []
+    for i, name in enumerate(devices):
+        ch340 = name not in ("other", "spoof")
+        ports.append(SimpleNamespace(device=f"COM{i + 44}", vid=0x1A86 if ch340 else 0, pid=0x7523,
+                                     description="other" if name == "other" else "USB-SERIAL CH340", hwid=""))
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: ports)
+
+    class FakeUSB(NexArmMotorsBus):
+        def connect(self):
+            self.name = devices[int(self.port[3:]) - 44]
+            if self.name == "busy":
+                raise PermissionError("in use")
+            if self.name in ("v1", "no_reply"):
+                self._serial = sim
+                if self.name == "no_reply":
+                    sim.drop = 0xE0
+                return
+            raw = bytearray({
+                "leader": b"[POS] 978 952 1080 2013 2120 1989\r\n",
+                "factory": build_frame(SYSTEM_ID, 11, bytes(24)),
+                "noise": b"\xff\xff\xff\x1a\x0b",
+            }.get(self.name, b""))
+            self._serial = SimpleNamespace(read=lambda n: bytes([raw.pop(0)]) if raw else b"",
+                                           in_waiting=0, close=lambda: None)
+
+        def listen_identity(self, **kwargs):
+            identity = super().listen_identity(timeout=0.01, **kwargs)
+            if self.name == "late":
+                self._serial.in_waiting = 1
+            return identity
+
+        def disconnect(self):
+            closed.append(self.name)
+            super().disconnect()
+
+    monkeypatch.setattr("lerobot.motors.nexarm.nexarm.NexArmMotorsBus", FakeUSB)
+    rows = scan_ports(query_status=query)
+    assert [row["role"] for row in rows] == roles
+    assert sim.history == commands
+    assert sorted(closed) == sorted(set(devices) - {"other"})
+    assert "challenge" not in json.dumps(rows)
+    for row, name in zip(rows, devices):
+        assert row["firmware"] == (name if row["role"] == "follower" else None)
+        if name == "v1":
+            assert not sim.is_open
 
 
 def control(api, mgr, action, **kwargs):

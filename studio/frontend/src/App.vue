@@ -13,6 +13,7 @@ import {
   Radio,
   RotateCw,
   Route,
+  Search,
   Settings2,
   SlidersHorizontal,
   ScanLine,
@@ -34,6 +35,8 @@ import { setFollowerSession, studioApi, useLogSocket, useTelemetrySocket } from 
 import {
   axisValue,
   firmwareModes,
+  type ArmConnection,
+  type PortProbeResult,
   type FirmwareAction,
   JOINT_META,
   type Workspace,
@@ -54,7 +57,6 @@ import {
   type UrdfCalibration,
 } from './types/studio'
 
-const sidebarRef = ref<InstanceType<typeof ControlSidebar> | null>(null)
 const visionRef = ref<InstanceType<typeof VisionWorkspace> | null>(null)
 
 // Illustrative pose used only while disconnected. Never submit it on reconnect.
@@ -121,7 +123,24 @@ const ghostDirty = ref(false)
 const busy = ref(false)
 const firmware = computed(() => telemetry.value.firmware)
 watch(() => firmware.value?.session, setFollowerSession, { immediate: true, flush: 'sync' })
-const useV1 = ref(false)
+const probing = ref(false)
+const probeResult = shallowRef<PortProbeResult>()
+const probeNotice = ref('')
+// undefined = no scan yet. A failed or ambiguous scan deliberately clears the
+// connection target instead of falling back to the previous USB assignment.
+const selectedPorts = shallowRef<ArmConnection | null>()
+const connection = computed<ArmConnection | null>(() => {
+  const snap = telemetry.value
+  if (!snap.follower_connected && snap.sync_mode !== 'released' && selectedPorts.value !== undefined) {
+    return selectedPorts.value
+  }
+  return {
+    follower_port: snap.follower_port,
+    leader_port: snap.leader_port,
+    firmware_v1: snap.follower_connected ? firmware.value?.version === 1 : snap.sync_mode !== 'released',
+  }
+})
+const useV1 = computed(() => connection.value?.firmware_v1 ?? true)
 const pulseError = ref(false)
 const question = shallowRef<{ text: string; resolve: (answer: boolean) => void }>()
 
@@ -314,35 +333,42 @@ function confirmPcControl(port: string) {
   )
 }
 
-async function handleConnect(p: { follower_port: string; leader_port: string; connect_leader: boolean }) {
-  if (handoffBlocked.value || firmware.value) return
-  const v1 = useV1.value
+async function handleConnect(connectLeader = false, manual?: ArmConnection) {
+  if (handoffBlocked.value || firmware.value || telemetry.value.follower_connected || probing.value) return
+  if (manual && telemetry.value.sync_mode === 'released') return
+  const target = manual ?? connection.value
+  if (!target) return
+  const p = { ...target, follower_port: target.follower_port.trim(), leader_port: target.leader_port.trim() }
+  if (!p.follower_port || (connectLeader && !p.leader_port) || p.follower_port.toUpperCase() === p.leader_port.toUpperCase()) {
+    notify('请检查主从串口，两个端口不能相同', 'warn')
+    return
+  }
+  const v1 = p.firmware_v1
   if (!v1 && !confirmPcControl(p.follower_port)) return
-  if (v1 && (!p.follower_port.trim() || telemetry.value.follower_connected)) return
   ghostMode.value = 'preview'
   await runAction(async () => {
-    const snap = await studioApi.connect(v1 ? { ...p, firmware_v1: true } : p)
+    const snap = await studioApi.connect({ ...p, connect_leader: connectLeader })
     if (v1 && snap.firmware?.version !== 1) throw new Error('没有收到从臂 V1 协议确认')
     if (v1 && firmware.value && firmware.value.session !== snap.firmware?.session) return
+    selectedPorts.value = p
+    if (manual) {
+      probeResult.value = undefined
+      probeNotice.value = ''
+    }
     syncSample(snap)
     if (v1) navigate('control')
   }, v1 ? `从臂 ${p.follower_port} 已连接 · V1 握手成功` : `已接管从臂 ${p.follower_port} · 板端模式由操作员确认`)
 }
 
-async function handleHandoff() {
-  if (handoffBlocked.value || firmware.value || useV1.value) return
-  const release = telemetry.value.sync_mode === 'pc' && telemetry.value.follower_connected
-  if (release) {
-    if (!window.confirm(
-      '交给 ESP-NOW 前将断开主从串口。工控台不会启动无线跟随、回位或改变力矩，断开后也无法急停板端无线运动。确认释放 PC 控制？',
-    )) return
-  } else if (!confirmPcControl(telemetry.value.follower_port)) return
+async function handleReleasePc() {
+  if (handoffBlocked.value || firmware.value || !connected.value || telemetry.value.sync_mode !== 'pc') return
+  if (!window.confirm(
+    '交给 ESP-NOW 前将断开主从串口。工控台不会启动无线跟随、回位或改变力矩，断开后也无法急停板端无线运动。确认释放 PC 控制？',
+  )) return
   ghostMode.value = 'preview'
   await runAction(async () => {
-    const snap = await studioApi.switchSyncMode(release ? 'espnow' : 'off')
-    if (release) telemetry.value = snap
-    else syncSample(snap)
-  }, release ? '已释放 PC 控制 · 无线状态未确认' : '已接管 PC 控制 · 板端模式由操作员确认')
+    telemetry.value = await studioApi.switchSyncMode('espnow')
+  }, '已释放 PC 控制 · 无线状态未确认')
 }
 
 async function handleDisconnect() {
@@ -482,11 +508,41 @@ async function handleLiveJog(ticks: number[]) {
 }
 
 async function handleProbePorts() {
-  await runAction(async () => {
+  if (!canProbe.value) return
+  if (!window.confirm(
+    '打开串口可能复位控制板。请稳放两臂、断开舵机电源，退出原厂桥接并释放串口，确认 CH340 设备只有 NexArm。\n\n仅对唯一静默候选查询一次 E0 状态。识别出唯一主从组合后会同步端口，不自动连接。继续探测？',
+  )) return
+  selectedPorts.value = null
+  probeResult.value = undefined
+  probeNotice.value = ''
+  probing.value = true
+  try {
     const res = await studioApi.probePorts()
-    sidebarRef.value?.setProbedPorts(res.ports)
-    await refreshInitialState()
-  }, '已完成被动识别，未自动连接')
+    if (telemetry.value.estop || telemetry.value.state !== 'DISCONNECTED' || telemetry.value.sync_mode !== 'unknown') {
+      throw new Error('探测期间连接或急停状态已变化，请重新核对串口。')
+    }
+    probeResult.value = res
+    const f = res.follower_port?.trim() ?? ''
+    const l = res.leader_port?.trim() ?? ''
+    if (res.ambiguous || (f && f.toUpperCase() === l.toUpperCase())) {
+      throw new Error('未能唯一识别串口。请检查下方各端口的识别结果。')
+    }
+    if (!f || !['factory', 'v1'].includes(res.follower_firmware ?? '')) {
+      throw new Error(res.ports.length ? '未确认从臂及其固件，请核对下方各端口的识别结果。' : '没有找到候选串口，请检查两臂的 USB 连接和驱动。')
+    }
+    const v1 = res.follower_firmware === 'v1'
+    selectedPorts.value = { follower_port: f, leader_port: l, firmware_v1: v1 }
+    if (res.synced && l) yamlConfig.value = { ...yamlConfig.value, follower_port: f, leader_port: l }
+    const outcome = res.synced && l ? '配置已同步' : '仅本次连接，未更新配置'
+    probeNotice.value = `从臂 ${f}（${v1 ? 'V1' : '原厂'}）· ${l ? '主臂 ' + l : '未确认主臂'} · ${outcome}`
+    notify(probeNotice.value, res.synced ? 'ok' : 'warn')
+  } catch (err) {
+    probeNotice.value = err instanceof Error ? err.message : String(err)
+    notify(probeNotice.value, 'err')
+    navigate('settings')
+  } finally {
+    probing.value = false
+  }
 }
 
 async function handleSaveCalibration(cal: UrdfCalibration) {
@@ -614,7 +670,6 @@ watch(wsConnected, (online) => {
 watch([connected, () => firmware.value?.mode, () => firmware.value?.session, () => telemetry.value.estop], () => {
   if (telemetry.value.estop || !firmware.value) stopPending.value = false
   answerControl(false)
-  if (firmware.value) useV1.value = true
   ghostMode.value = 'preview'
   if (firmware.value) {
     handleSyncGhostToReal()
@@ -647,9 +702,13 @@ const returnExecutable = computed(() => Boolean(visionRef.value?.executable))
 const returnWorking = computed(() => Boolean(visionRef.value?.working))
 const returnPending = computed(() => String(visionRef.value?.pending ?? ''))
 const handoffBlocked = computed(() =>
-  busy.value || !!telemetry.value.midpoint || telemetry.value.estop || !wsConnected.value || timedOut.value ||
+  busy.value || probing.value || stopPending.value || !!telemetry.value.midpoint || telemetry.value.estop || !wsConnected.value || timedOut.value ||
   jobStatus.value.running || returnWorking.value || !!returnPending.value ||
   !['DISCONNECTED', 'IDLE_MONITOR'].includes(telemetry.value.state),
+)
+const canProbe = computed(() =>
+  !handoffBlocked.value && !firmware.value && !question.value && !telemetry.value.follower_connected &&
+  !telemetry.value.leader_connected && telemetry.value.state === 'DISCONNECTED' && telemetry.value.sync_mode === 'unknown',
 )
 const canRead = computed(() =>
   connected.value && !busy.value && !question.value && !stopPending.value && !telemetry.value.midpoint && !jobStatus.value.running &&
@@ -787,7 +846,7 @@ onBeforeUnmount(() => {
           }}
         </span>
         <span :class="{ warn: connected && !fresh }"
-          ><i class="led" :class="{ on: fresh }" /> 从臂 {{ telemetry.follower_port }}
+          ><i class="led" :class="{ on: fresh }" /> 从臂 {{ connection?.follower_port || '待识别' }}
           {{ fresh ? '在线' : connected ? '数据过期' : '离线' }}
         </span>
         <small v-if="fresh" class="performance"
@@ -804,16 +863,13 @@ onBeforeUnmount(() => {
         >
       </div>
       <div class="top-actions">
-        <select
+        <button
           v-if="!presenting && !telemetry.follower_connected && !firmware"
-          v-model="useV1"
-          aria-label="从臂固件"
-          :disabled="handoffBlocked"
-          class="firmware-select"
-        >
-          <option :value="false">原厂固件</option>
-          <option :value="true">独立固件 V1</option>
-        </select>
+          class="probe-action"
+          :disabled="!canProbe"
+          title="识别主从串口及从臂固件，打开端口可能复位控制板"
+          @click="handleProbePorts"
+        ><Search /> {{ probing ? '探测中…' : '智能探测' }}</button>
         <button
           v-if="firmware"
           :class="{ warn: telemetry.estop }"
@@ -821,19 +877,18 @@ onBeforeUnmount(() => {
           @click="presenting = false; navigate('control')"
         ><Radio /> V1 · {{ connected ? firmwareModes[firmware.mode] : '状态未知' }}</button>
         <button
-          v-else-if="!presenting && useV1"
-          :disabled="handoffBlocked || !telemetry.follower_port"
-          title="仅与已安装独立固件的从臂进行 V1 握手"
-          @click="handleConnect({ follower_port: telemetry.follower_port, leader_port: telemetry.leader_port, connect_leader: false })"
-        ><Laptop /> 连接 V1</button>
+          v-else-if="!presenting && !telemetry.follower_connected"
+          :disabled="handoffBlocked || !connection?.follower_port"
+          :title="connection ? (useV1 ? '只读握手 · ' : '确认 PC 接管 · ') + connection.follower_port : '请先智能探测或在设置中手动连接'"
+          @click="handleConnect()"
+        ><Laptop /> {{ !connection ? '等待识别' : useV1 ? '连接 V1' : '接管 PC 控制' }}</button>
         <button
           v-else-if="!presenting"
-          :disabled="handoffBlocked"
-          title="ESP-NOW 交接仅释放或接管 PC 串口，需单独确认板端模式"
-          @click="handleHandoff"
+          :disabled="handoffBlocked || !connected || telemetry.sync_mode !== 'pc'"
+          title="仅释放 PC 串口，需单独确认板端模式"
+          @click="handleReleasePc"
         >
-          <template v-if="telemetry.sync_mode === 'pc' && connected"><Radio />释放 PC 控制</template>
-          <template v-else><Laptop />接管 PC 控制</template>
+          <Radio />释放 PC 控制
         </button>
         <span v-if="!presenting && telemetry.sync_mode === 'released'" class="warn">ESP-NOW 未确认</span>
         <button :class="{ active: presenting }" @click="presenting = !presenting">
@@ -1025,8 +1080,12 @@ onBeforeUnmount(() => {
             "
           />
           <ControlSidebar
-            ref="sidebarRef"
-            v-model:use-v1="useV1"
+            :connection="connection"
+            :probe-result="probeResult"
+            :probe-notice="probeNotice"
+            :can-probe="canProbe"
+            :probing="probing"
+            :handoff-blocked="handoffBlocked"
             :workspace="workspace"
             :fresh="fresh"
             :pose-disabled-reason="poseDisabledReason"
@@ -1041,7 +1100,7 @@ onBeforeUnmount(() => {
             :policies="policies"
             :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
-            :busy="busy || !!telemetry.midpoint || stopPending"
+            :busy="busy || probing || !!telemetry.midpoint || stopPending"
             @refresh-trajectories="refreshTrajectories"
             @preview-trajectory="handlePreviewTrajectory"
             @play-trajectory="handlePlayTrajectory"
@@ -1071,6 +1130,15 @@ onBeforeUnmount(() => {
               (p) =>
                 runAction(async () => {
                   await studioApi.saveHardwareConfig(p)
+                  if (connection && (yamlConfig.follower_port !== p.follower_port || yamlConfig.leader_port !== p.leader_port)) {
+                    selectedPorts = {
+                      follower_port: p.follower_port,
+                      leader_port: p.leader_port,
+                      firmware_v1: connection.follower_port === p.follower_port ? connection.firmware_v1 : true,
+                    }
+                    probeResult = undefined
+                    probeNotice = ''
+                  }
                   await refreshInitialState()
                 }, '已保存硬件配置与软限位')
             "
@@ -1108,10 +1176,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.firmware-select {
-  border: 1px solid var(--line);
-  height: 34px;
-  padding: 0 6px;
+@media (min-width: 720px) {
+  .station .top-actions button.probe-action { display: inline-flex; }
 }
 .control-confirm {
   position: fixed;
@@ -1136,8 +1202,5 @@ onBeforeUnmount(() => {
   line-height: 1.7;
   margin: 12px 0 18px;
   color: #c9d2df;
-}
-@media (max-width: 890px) {
-  .firmware-select { display: none; }
 }
 </style>
