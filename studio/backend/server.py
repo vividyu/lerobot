@@ -63,6 +63,7 @@ DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
 
 
 class ConnectRequest(BaseModel):
+    firmware_v1: bool = Field(False, strict=True)
     confirmed_pc: bool = Field(False, strict=True)
     follower_port: str | None = None
     leader_port: str | None = None
@@ -90,7 +91,18 @@ class SavePoseRequest(BaseModel):
 
 
 class TorqueRequest(BaseModel):
-    enable: bool
+    enable: bool = Field(strict=True)
+    session: int | None = Field(None, strict=True)
+
+
+class FollowerPulse(BaseModel):
+    session: int = Field(strict=True, ge=0)
+
+
+class FollowerControl(FollowerPulse):
+    action: str = Field(pattern="^(unlock|pc|idle|listen|follow)$")
+    confirmed: bool = Field(False, strict=True)
+    mac: str = ""
 
 
 class TestArmRequest(BaseModel):
@@ -260,6 +272,8 @@ class ExternalJobManager:
                 raise RuntimeError(f"已有外部任务正在运行：{self._active_kind}，请先停止。")
             drives_arm = needs_serial or kind == "test_leader"
             snapshot = self.bus.get_snapshot()
+            if drives_arm and snapshot.get("firmware"):
+                raise RuntimeError("v1 控制期间禁止启动独占串口的外部任务或主臂自检")
             if drives_arm and (snapshot["estop"] or snapshot["sync_mode"] != "pc"
                                or snapshot["state"] != "IDLE_MONITOR" or not snapshot["follower_connected"]):
                 raise RuntimeError("请确认 PC 已接管从臂、机械臂空闲且已复位急停")
@@ -522,18 +536,31 @@ def create_app(
     writes = 0
     transitioning = False
     wizard_path = "/api/calibration/midpoint"
+    movement_paths = {
+        "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
+        "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute",
+    }
 
     @app.middleware("http")
     async def guard_control(request, call_next):
         nonlocal writes, transitioning
         path = request.url.path.rstrip("/")
         if request.method in ("GET", "OPTIONS", "HEAD") or path in (
-            "/api/motion/estop", "/api/jobs/stop", "/api/shutdown",
+            "/api/motion/estop", "/api/jobs/stop", "/api/shutdown", "/api/follower/pulse",
         ):
             return await call_next(request)
         reset = path == "/api/motion/reset-estop"
-        exclusive = path in {wizard_path, "/api/sync-mode", "/api/connect", "/api/disconnect",
-                             "/api/ports/probe", "/api/config/hardware"} or reset
+        board = bus.get_snapshot().get("firmware")
+        if path in movement_paths:
+            requested = request.headers.get("X-NexArm-Session")
+            if requested != (str(board["session"]) if board else None):
+                return JSONResponse({"detail": "控制会话已变化，旧动作请求已拒绝"}, status_code=409)
+        if path == wizard_path and board:
+            return JSONResponse({"detail": "v1 控制期间不能交给原厂校准工具"}, status_code=409)
+        exclusive = path in {wizard_path, "/api/sync-mode", "/api/connect", "/api/disconnect", "/api/follower/control",
+                             "/api/ports/probe", "/api/config/hardware"} or reset or (
+                                 board is not None and path == "/api/motion/torque"
+                             )
         if transitioning or (exclusive and writes) or (midpoint.session and path != wizard_path and not reset):
             return JSONResponse({"detail": "串口交接或操作进行中，请等待完成或退出中位校准"}, status_code=409)
         if exclusive and jobs.status()["running"]:
@@ -629,10 +656,12 @@ def create_app(
     def api_connect(req: ConnectRequest) -> dict[str, Any]:
         try:
             result = bus.connect(req.follower_port, req.leader_port,
-                                 connect_leader=req.connect_leader, confirmed_pc=req.confirmed_pc)
+                                 connect_leader=req.connect_leader, confirmed_pc=req.confirmed_pc,
+                                 firmware_v1=req.firmware_v1)
             if not result["follower_connected"]:
                 raise RuntimeError(result["error"] or "从臂连接失败")
-            _record_audit("/api/connect", "accepted", req.model_dump(), "已确认 PC 接管")
+            _record_audit("/api/connect", "accepted", req.model_dump(),
+                          "v1 只读连接" if req.firmware_v1 else "已确认 PC 接管")
             return result
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -737,8 +766,25 @@ def create_app(
     def api_estop() -> dict[str, Any]:
         snap = bus.estop()
         jobs.stop(emergency=True)
-        _record_audit("/api/motion/estop", "accepted", {}, "PC 急停已锁存，无法确认板端无线状态")
+        _record_audit("/api/motion/estop", "accepted", {}, snap["motion_label"])
         return snap
+
+    @app.post("/api/follower/pulse")
+    def api_follower_pulse(req: FollowerPulse) -> dict[str, bool]:
+        return {"ok": bus.follower_pulse(req.session)}
+
+    @app.post("/api/follower/control")
+    def api_follower_control(req: FollowerControl) -> dict[str, Any]:
+        try:
+            with photos.lock:
+                photos.invalidate()
+                result = bus.follower_control(req.action, req.session, confirmed=req.confirmed, mac=req.mac)
+            _record_audit("/api/follower/control", "accepted", {"action": req.action},
+                          f"v1 · {result['firmware']['mode']}")
+            return result
+        except (RuntimeError, ValueError) as exc:
+            _record_audit("/api/follower/control", "rejected", {"action": req.action}, str(exc))
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/motion/reset-estop")
     def api_reset_estop() -> dict[str, Any]:
@@ -767,7 +813,7 @@ def create_app(
     def api_torque(req: TorqueRequest) -> dict[str, Any]:
         payload = {"enable": req.enable}
         try:
-            res = bus.set_torque(req.enable)
+            res = bus.set_torque(req.enable, session=req.session)
             _record_audit("/api/motion/torque", "accepted", payload, "已下发 CMD 98 力矩指令")
             return res
         except Exception as exc:

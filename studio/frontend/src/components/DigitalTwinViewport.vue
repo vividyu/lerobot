@@ -943,7 +943,8 @@ onBeforeUnmount(() => {
         >{{ telemetry.motion_label }} {{ Math.round(telemetry.motion_progress * 100) }}%</span
       >
       <span v-if="telemetry.error && fresh" class="err" :title="telemetry.error">{{ telemetry.error }}</span>
-      <span v-if="telemetry.estop" class="err">已急停 · 确认机械臂静止后再复位</span>
+      <span v-if="telemetry.firmware?.mode === 'unknown'" class="err">急停未确认 · 请现场检查</span>
+      <span v-else-if="telemetry.estop" class="err">已锁存 · 确认机械臂静止后再复位</span>
       <span v-if="telemetry.follower_connected && !fresh" class="warn">遥测过期，当前姿态非实时</span>
       <span v-if="fresh && anyLimitWarning" class="warn">关节接近或达到软限位</span>
       <span v-if="telemetry.last_motion_report && !telemetry.last_motion_report.ok" class="err"
