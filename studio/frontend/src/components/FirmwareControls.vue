@@ -9,6 +9,7 @@ const props = defineProps<{
   disabled: boolean
   fresh: boolean
   pulseError: boolean
+  pulseOwner: boolean
   stopPending: boolean
 }>()
 const emit = defineEmits<{
@@ -57,12 +58,17 @@ const wireless = computed(() => ['listening', 'verifying', 'following'].includes
       <template v-else>
         <div class="flex justify-between text-xs">
           <span :class="board.authorized ? 'ok' : 'muted'">{{ board.authorized ? '本次已授权写入' : '未授权写入' }}</span>
-          <span v-if="pulseError" class="err">网关心跳未确认</span>
-          <span v-else-if="board.heartbeat_age_ms != null" :class="board.heartbeat_age_ms >= 450 ? 'warn' : 'muted'">
-            心跳 {{ Math.round(board.heartbeat_age_ms) }} ms 前
+          <span v-if="board.heartbeat_age_ms != null" :class="board.heartbeat_age_ms >= 450 ? 'warn' : 'muted'">
+            板端心跳 {{ Math.round(board.heartbeat_age_ms) }} ms 前
           </span>
           <span v-else class="muted">暂无板端心跳</span>
         </div>
+        <small v-if="!pulseOwner" class="warn">由其他页面或客户端维持心跳，本页不续期。</small>
+        <small v-else-if="pulseError" class="err">网关未确认页面心跳</small>
+        <small v-else-if="board.page_heartbeat_age_ms != null"
+               :class="board.page_heartbeat_age_ms >= 600 ? 'warn' : 'muted'">
+          页面心跳 {{ board.page_heartbeat_age_ms }} ms 前
+        </small>
         <template v-if="wireless">
           <div class="flex justify-between text-xs text-slate-300">
             <span class="font-mono">CH {{ board.channel }} · {{ board.mac }}</span>
@@ -72,7 +78,7 @@ const wireless = computed(() => ['listening', 'verifying', 'following'].includes
             <button class="btn-industrial" :disabled="disabled || !fresh || !board.fresh || board.authorized" @click="emit('power')">
               <Power /> {{ board.authorized ? '已请求上电' : '从臂上电' }}
             </button>
-            <button class="btn-industrial caution" :disabled="disabled || !fresh || !board.authorized || !board.fresh" @click="emit('action', 'follow')">
+          <button class="btn-industrial caution" :disabled="disabled || !pulseOwner || !fresh || !board.authorized || !board.fresh" @click="emit('action', 'follow')">
               <Radio /> 确认跟随
             </button>
           </div>
