@@ -1,6 +1,7 @@
 """Offline Studio camera, collision and execution interlock regression tests."""
 
 from __future__ import annotations
+import json
 import sys
 import time
 import threading
@@ -232,7 +233,8 @@ def test_save_requires_telemetry(arm, monkeypatch):
     assert api.post("/api/photo-pose/save").status_code == 409
     bus._snapshot.telemetry_stale = False
     assert api.post("/api/photo-pose/save").status_code == 200
-    assert PhotoService(bus, LOG).info()["pose"]["ticks"] == DEMO_GOAL
+    pose = PhotoService(bus, LOG).info()["pose"]
+    assert pose["ticks"] == DEMO_GOAL and "port" not in pose
     assert not dev.writes and bus.config_path.read_bytes() == original
     monkeypatch.setattr(physics, "mj", None)
     assert api.post("/api/photo-pose/plan").status_code == 503
@@ -371,6 +373,66 @@ def test_retired_controls_are_not_accepted(arm):
 RETURN = "/api/photo-pose/plan-return"
 PHOTO_TICKS = [1054, 1660, 1876, 2074, 2046, 2623]
 HOME_TICKS = [962, 3088, 1025, 2057, 2047, 2594]
+
+
+@engine
+@pytest.mark.parametrize("legacy", [True, False])
+def test_photo_pose_survives_port_change_but_plan_does_not(arm, legacy):
+    api, bus, dev = arm
+    bus.update_ports(follower_port="COM10")
+    dev.actual = PHOTO_TICKS.copy()
+    saved = api.post("/api/photo-pose/save").json()["pose"]
+    path = bus.config_path.with_name("photo_pose.json")
+    if legacy:
+        path.write_text(json.dumps(dict(saved, port="COM10")), encoding="utf-8")
+    original = path.read_bytes()
+
+    bus.update_ports(follower_port="COM12")
+    dev.actual = [*PHOTO_TICKS[:3], PHOTO_TICKS[3] + 60, PHOTO_TICKS[4], 2500]
+    target = [*PHOTO_TICKS[:5], dev.actual[5]]
+    bus._snapshot.ts = time.time()
+    pid = api.post("/api/photo-pose/plan").json()["plan_id"]
+    plan = wait(api, pid)
+    assert plan["state"] == "ready" and plan["executable"], plan.get("reasons")
+    assert plan["target_ticks"] == target and plan["min_clearance_mm"] >= 5
+    assert not dev.writes
+    if legacy:
+        bus._snapshot.ts = time.time()
+        assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 200
+        assert wait(api, pid)["state"] == "completed"
+        assert dev.writes[-1] == target
+    else:
+        # Already approved frames belong to the connection used to plan them.
+        bus.update_ports(follower_port="COM13")
+        assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 409
+        assert not dev.writes
+    assert path.read_bytes() == original
+
+
+@engine
+@pytest.mark.parametrize("guard", ["calibration", "collision"])
+def test_photo_port_change_keeps_motion_guards(arm, guard):
+    api, bus, dev = arm
+    dev.actual = PHOTO_TICKS.copy()
+    saved = api.post("/api/photo-pose/save").json()["pose"]
+    saved["port"] = "COM10"
+    if guard == "calibration":
+        saved["calibration"] = "0" * 64
+    else:
+        saved["ticks"] = [3503, 583, 655, 3295, 640, 2415]  # table collision
+    bus.config_path.with_name("photo_pose.json").write_text(json.dumps(saved), encoding="utf-8")
+    bus.update_ports(follower_port="COM12")
+    dev.actual = [*PHOTO_TICKS[:3], PHOTO_TICKS[3] + 60, PHOTO_TICKS[4], 2415]
+    bus._snapshot.ts = time.time()
+    pid = api.post("/api/photo-pose/plan").json()["plan_id"]
+    plan = wait(api, pid)
+    if guard == "calibration":
+        assert plan["state"] == "ready" and plan["reasons"] == ["关节标定已改变，请重新示教拍照位"]
+    else:
+        assert plan["state"] == "failed" and "table" in plan["collision"]
+    assert not plan["executable"]
+    assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 409
+    assert not dev.writes
 
 
 def set_home(bus, ticks):

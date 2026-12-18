@@ -104,6 +104,7 @@ class PhotoService:
         return {
             "cal": self.bus.get_calibration(),
             "lamp": self.bus.get_lightbox_config(),
+            # Only the in-flight plan is connection-specific. USB port names can change.
             "port": self.bus.get_snapshot()["follower_port"],
             "limits": limits,
         }
@@ -149,7 +150,6 @@ class PhotoService:
                     "ticks": ticks,
                     "tcp": compute_tcp_pose(ticks_to_urdf_joints(ticks, env["cal"])),
                     "calibration": fingerprint(env["cal"]),
-                    "port": env["port"],
                     "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 },
             )
@@ -265,8 +265,8 @@ class PhotoService:
             if destination == "photo":
                 if not pose:
                     reasons.append("未示教，使用示例目标")
-                elif pose["calibration"] != fingerprint(env["cal"]) or pose["port"] != env["port"]:
-                    reasons.append("设备或标定已改变，请重新示教")
+                elif pose["calibration"] != fingerprint(env["cal"]):
+                    reasons.append("关节标定已改变，请重新示教拍照位")
                 target = (pose["ticks"] if pose else DEMO_GOAL)[:5] + [start[5]]
             else:
                 target = self._return_target(destination, start[5], env)
