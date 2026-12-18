@@ -68,7 +68,7 @@ DEFAULT_TIMEOUT = 0.05
 REPLY_TIMEOUT = 0.15
 _V1_TIMEOUT = 0.08
 _V1_STATUS = 0xE0
-_V1_REQUEST_SIZE = {CMD_LEROBOT_MODE: 1, _V1_STATUS: 0, 0xE1: 0, 0xE2: 4, 0xE3: 6, 0xE4: 0, 0xE5: 0}
+_V1_REQUEST_SIZE = {CMD_LEROBOT_MODE: 1, _V1_STATUS: 0, 0xE1: 0, 0xE2: 4, 0xE3: 6, 0xE4: 0, 0xE5: 0, 0xE6: 0, 0xE7: 0}
 
 
 def build_frame(device_id: int, cmd: int, args: bytes = b"") -> bytes:
@@ -236,7 +236,11 @@ class NexArmMotorsBus:
 
     def v1_command(self, cmd: int, data: bytes = b"") -> bytes:
         """Send one explicit v1 request. Return the first matching payload, including rejection statuses."""
-        if not isinstance(cmd, int) or not isinstance(data, bytes) or _V1_REQUEST_SIZE.get(cmd) != len(data):
+        if (
+            not isinstance(cmd, int)
+            or not isinstance(data, bytes)
+            or (_V1_REQUEST_SIZE.get(cmd) != len(data) and not (cmd == 0xE4 and len(data) == 24))
+        ):
             raise RuntimeError("Invalid NexArm v1 command or payload length")
         if cmd == CMD_LEROBOT_MODE and data[0] not in (0, 1):
             raise RuntimeError("Invalid NexArm v1 bridge selector")
@@ -255,6 +259,12 @@ class NexArmMotorsBus:
             if cmd == CMD_LEROBOT_MODE:
                 if payload != data:
                     raise RuntimeError("NexArm v1 bridge echo mismatch")
+            elif cmd == 0xE6:
+                if len(payload) != 12:
+                    raise RuntimeError("未获取有效主臂目标，请保持主臂稳定并检查无线连接")
+            elif cmd == 0xE7:
+                if len(payload) != 6:
+                    raise RuntimeError("从臂未返回有效的关节偏差详情")
             elif len(payload) != 10 or payload[0] != 1:
                 raise RuntimeError("Invalid NexArm v1 status length or version")
             if cmd == _V1_STATUS:

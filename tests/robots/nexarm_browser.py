@@ -17,6 +17,7 @@ import os
 import runpy
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -99,7 +100,10 @@ def main():
             if data[4] == 0xE3 and self.history.count(0xE3) == 2:
                 # First listen gets no radio. The second receives real-format samples.
                 # Only a UI request can unlock, listen, power or authorize motion.
-                self.step(rig["LEADER"])
+                self.step(rig["LEADER"].replace("1180", "1450"))
+            if data[4] == 0xE3 and self.history.count(0xE3) == 7:
+                # With J3 at 1450 the final transfer exceeds the ±512 limit by one tick.
+                self.step(rig["LEADER"].replace("1180", "1963"))
             return size
 
     class MemoryBus(rig["NexArmMotorsBus"]):
@@ -110,6 +114,10 @@ def main():
             self._serial = wire
 
     manager = cls(bus_factory=MemoryBus, **paths)
+    if not args.check:
+        from backend.takeover import warmup_takeover
+
+        warmup_takeover(manager.get_calibration())
     app = server.create_app(
         bus_manager=manager, auto_connect_on_startup=False, audit_log_path=None, pairing_path=out / "pairing.json"
     )
@@ -166,10 +174,17 @@ def main():
                 return
             assert wire.opened == ["SIM"] and frames[:2] == [0xE0, 96]
             assert server.read_pairing(out / "pairing.json") == rig["MAC"]
-            # Every command except status, feedback and lease refresh must be accounted for.
-            transitions = [c for c in frames if c not in (96, 0xE0, 0xE5)]
+            # Every command except read-only queries and lease refresh must be accounted for.
+            assert frames.count(0xE6) >= 8
+            approvals = [struct.unpack("<12h", data) for cmd, data in wire.payloads if cmd == 0xE4]
+            assert approvals[0][8] == 1450 and approvals[0][8] - approvals[0][2] > 80
+            transitions = [c for c in frames if c not in (96, 0xE0, 0xE5, 0xE6, 0xE7)]
             jog = [97] * frames.count(97)
             assert jog
+            # On a 409, the page may also request a stop if its latest WS frame
+            # still predates the gateway's lock. Nothing except E1 is retried.
+            if transitions[-2:] == [0xE1, 0xE1]:
+                transitions.pop()
             assert transitions == [
                 0xE2, 68, 98,        # unlock and deliberate power
                 *jog, 98,            # all position writes scoped to the explicit PC slider gesture
@@ -184,6 +199,7 @@ def main():
                 0xE3, 98, 0xE4, 0xE1,  # accepted follow but HTTP response never reached UI
                 0xE2, 68,            # explicit recovery
                 0xE3, 98, 0xE4, 0xE1,  # follow, then lose page lease
+                0xE2, 68, 0xE3, 0xE1,  # rejected before power, no E4
             ]
             locked = True
             for cmd in frames:
@@ -192,9 +208,9 @@ def main():
                 elif cmd == 0xE2:
                     locked = False
                 elif locked:
-                    assert cmd in (96, 0xE0)
+                    assert cmd in (96, 0xE0, 0xE7)
             assert frames.count(0xE5) >= 5 and end["moves"] > len(jog) and end["off"] == 1 and end["on"] == 6
-            assert snap["estop"] and end["mode"] == 0 and "控制页面已失去响应" in snap["error"]
+            assert snap["estop"] and end["mode"] == 0 and "J3 偏差 +513 ticks，允许 ±512 ticks" in snap["error"]
             assert frames[-1] == 0xE1
             # Write the exact UI and simulator fingerprints only after both layers pass.
             files = [args.dist / "index.html", *(args.dist / "assets").glob("*"), rig["SIM"]]

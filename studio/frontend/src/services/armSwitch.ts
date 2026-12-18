@@ -1,5 +1,5 @@
 import { ref, shallowRef, watch } from 'vue'
-import { newControlId, studioApi } from './studioApi'
+import { newControlId, studioApi, StudioRequestError } from './studioApi'
 import { v1Firmware, type FollowerFirmware, type TelemetrySnapshot } from '../types/studio'
 
 type Mode = FollowerFirmware['mode']
@@ -42,7 +42,7 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
     if (!op || op.controller.signal.aborted) return
     op.controller.abort()
     void studioApi.cancelHandover(op.id).catch(() => {
-      if (transfer === op && failure.value && !op.stopRequested) failure.value = '无法确认切换是否已停止，请检查设备并重发急停。'
+      if (transfer === op && failure.value && !op.stopRequested) failure.value += ' 无法确认切换是否已停止，请检查设备并重发急停。'
     })
   }
 
@@ -158,14 +158,17 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
       guard()
       if (!peer) return
       const owner = requireFrame(active, mode, true, true)
-      progress.value = '正在核对两臂姿态'
+      progress.value = start.gradual_supported ? '正在检查姿态和路径' : '正在核对两臂姿态'
       const following = await studioApi.controlFollower('follow', active, owner.pulse_token, op.id, undefined, signal)
       await waitFor(expected(following, 'following', true), 'following', true, false, op)
       guard()
     } catch (err) {
+      window.clearTimeout(timer)
       const interrupted = signal.aborted
       if (!interrupted) cancel()
-      const detail = interrupted ? frame.value?.error : err instanceof Error ? err.message : String(err)
+      const detail = interrupted && !(err instanceof StudioRequestError)
+        ? frame.value?.error
+        : err instanceof Error ? err.message : String(err)
       failure.value = detail || failure.value || '切换中断，请检查从臂状态。'
       // A timeout may abort the HTTP response after the gateway has *finished*
       // the handover. Cancelling a finished transaction alone cannot stop it.
