@@ -4,7 +4,7 @@ import * as echarts from 'echarts/core'
 import { LineChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { Activity, ChevronDown, ChevronUp, Terminal, Trash2 } from 'lucide-vue-next'
+import { Activity, Box, ChevronDown, ChevronUp, History, Terminal, Trash2 } from 'lucide-vue-next'
 import { JOINT_META, type LogEntry, type TcpPose, type TelemetrySnapshot } from '../types/studio'
 
 echarts.use([LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
@@ -204,12 +204,24 @@ onBeforeUnmount(() => {
         :class="{ frozen: !fresh }"
         title="统一坐标原点 (0, 0, 0) = 从臂底座右侧中点（桌面 Z=0），+X 向右，+Y 向后，+Z 向上"
       >
-        <b>TCP(底座右侧中点)</b>
-        <span v-if="!fresh" class="frozen-tag">{{ hasLastRealPose ? '已冻结' : '离线' }}</span>
+        <b>
+          <span
+            v-if="!fresh"
+            class="pose-source"
+            :class="{ historical: hasLastRealPose }"
+            role="status"
+            :title="(hasLastRealPose ? '最后一次实测位置，已停止更新。' : '仅显示示例模型，暂无实测位置。') + poseDisabledReason"
+          >
+            <component :is="hasLastRealPose ? History : Box" :size="14" />
+            {{ hasLastRealPose ? '历史位置' : '示例姿态' }}
+          </span>
+          <span class="tcp-origin">TCP（底座右侧中点）</span>
+        </b>
         <span v-for="k in ['x_mm', 'y_mm', 'z_mm'] as const" :key="k">
           <i>{{ k[0].toUpperCase() }}</i>
-          {{ fresh ? telemetry.tcp[k].toFixed(1) : hasLastRealPose ? frozenTcp[k].toFixed(1) : '—' }} </span
-        >mm
+          {{ fresh ? telemetry.tcp[k].toFixed(1) : hasLastRealPose ? frozenTcp[k].toFixed(1) : '—' }}
+        </span>
+        <span>mm</span>
         <span class="angles" v-for="k in ['roll_deg', 'pitch_deg', 'yaw_deg'] as const" :key="k">
           <i>{{ k[0].toUpperCase() }}</i>
           {{ fresh ? telemetry.tcp[k].toFixed(1) + '°' : hasLastRealPose ? frozenTcp[k].toFixed(1) + '°' : '—' }}

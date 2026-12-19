@@ -172,16 +172,16 @@ const lastRealTicks = ref<number[]>([...referenceTicks])
 const lastRealUrdfJoints = ref<Record<string, number>>({})
 const lastRealTcp = ref<TcpPose>({ x_mm: 0, y_mm: 0, z_mm: 0, roll_deg: 0, pitch_deg: 0, yaw_deg: 0 })
 
-function captureRealPose(snap: TelemetrySnapshot, allowHistorical = false) {
+function captureRealPose(snap: TelemetrySnapshot) {
+  // The gateway also timestamps its initial, synthetic pose before any hardware read.
+  if (!v1Firmware(snap) || snap.telemetry_stale) return
   const hasJoints = snap.urdf_joints && Object.keys(snap.urdf_joints).length > 0
   const hasTicks = snap.follower_ticks?.length === 6
   if (!hasJoints || !hasTicks) return
-  if ((snap.follower_connected && !snap.telemetry_stale) || (allowHistorical && snap.ts > 0)) {
-    hasLastRealPose.value = true
-    lastRealTicks.value = [...snap.follower_ticks]
-    lastRealUrdfJoints.value = { ...snap.urdf_joints }
-    if (snap.tcp) lastRealTcp.value = { ...snap.tcp }
-  }
+  hasLastRealPose.value = true
+  lastRealTicks.value = [...snap.follower_ticks]
+  lastRealUrdfJoints.value = { ...snap.urdf_joints }
+  if (snap.tcp) lastRealTcp.value = { ...snap.tcp }
 }
 
 // Floating Toast Feedback
@@ -215,7 +215,7 @@ const { wsConnected } = useTelemetrySocket((snap) => {
   arm.receive(snap)
   void pulseFromFrame(snap)
   if (snap.job) jobStatus.value = snap.job
-  captureRealPose(snap, !hasLastRealPose.value)
+  captureRealPose(snap)
   if (snap.follower_connected && !snap.telemetry_stale && !ghostDirty.value && snap.follower_ticks?.length === 6) {
     if (snap.follower_ticks.some((v, i) => ghostTicks.value[i] !== v)) ghostTicks.value = [...snap.follower_ticks]
   }
@@ -266,7 +266,7 @@ async function refreshInitialState() {
       openGripperVal.value = h.sorting_config.open_gripper
     }
     trajectories.value = trajRes.trajectories
-    captureRealPose(h.telemetry, true)
+    captureRealPose(h.telemetry)
     if (!ghostDirty.value) {
       if (h.telemetry.follower_connected && h.telemetry.follower_ticks?.length === 6) {
         ghostTicks.value = [...telemetry.value.follower_ticks]
@@ -416,25 +416,16 @@ async function unlock() {
     if (unlocked?.mode !== 'idle' || reply.estop || stopPending.value) throw new Error('从臂未确认解锁，请检查设备。')
     switchFailure.value = ''
     await arm.prepareComputer(unlocked.session, 'idle')
-  }, '已解除锁定，需要控制实机时请点「全部上电」')
+  })
 }
 
 async function changeControl(follow: boolean) {
   const start = firmware.value
   if (!start || (follow ? !canFollow.value : firmwareBlocked.value || start.mode !== 'following')) return
-  const mac = pairedMac.value
-  const followPrompt = start.gradual_supported
-    ? '确认后，工控台会在上电前和接管前各检查一次对齐路径，仅检查机械臂自身和桌面。请移开周围障碍物，确保无人接触。J1-J5 各关节初始偏差须在 ±512 ticks 内，夹爪（J6）单独限速。对齐完成前请保持主臂稳定。'
-    : '确认后将请求上电并检查两臂姿态。请先将两臂偏差调至 ±80 ticks 内，保持主臂稳定，确保活动范围内无人接触。升级从臂固件后可平滑对齐更大差距。'
-  const accepted = follow
-    ? await confirmControl(followPrompt, '上电并开始跟随', '切换到主从控制')
-    : await confirmControl('确认前从臂可能继续对齐或跟随。确认后将停止跟随，同步从臂当前位置，再请求上电。滑块回到 3D 预演，不会自动回中。', '切回电脑并重新上电', '切回电脑控制')
-  if (!accepted || start.session !== firmware.value?.session || mac !== pairedMac.value ||
-      (follow ? !canFollow.value : firmwareBlocked.value)) return
+  // A quick retry can otherwise leave the previous mode's success message on screen.
+  if (toast.value?.kind === 'ok') toast.value = null
   ghostMode.value = 'preview'
-  await runAction(async () => {
-    await arm.switchMode(start, follow ? mac : undefined)
-  }, follow ? '已切换到主从控制' : '已切回电脑控制，滑块仅用于 3D 预演')
+  await runAction(() => arm.switchMode(start, follow ? pairedMac.value : undefined))
 }
 
 async function stopFollowing() {
@@ -726,7 +717,7 @@ const controlState = computed(() => {
   if (board.mode === 'following') {
     if (!fresh.value) return describe(modeLabel.value, '从臂位置未更新。请先停止跟随，检查供电和连接。', 'attention')
     if (board.aligning) return describe(modeLabel.value, '请保持主臂稳定，等对齐完成后再移动。夹爪会单独限速。')
-    return describe(modeLabel.value, '要用电脑操作，请点「电脑控制」。也可以只停止跟随。', 'ready')
+    return describe(modeLabel.value, '切回电脑会同步当前位置、重新请求上电，滑块回到预演。', 'ready')
   }
   if (board.mode === 'verifying') return describe(modeLabel.value, '正在检查两臂位置，请保持主臂稳定。')
   if (board.mode === 'listening') {
@@ -743,9 +734,10 @@ const controlState = computed(() => {
   if (switchFailure.value) return describe('切换未完成', switchFailure.value + ' 请核对当前状态后重新操作。', 'attention')
   const pairingTip = !pairedMac.value ? '请先在设置中配对主臂。' : !board.radio_ready ? '无线连接未就绪，请检查从臂。' : ''
   if (!snap.pulse_token) return describe('正在确认控制连接', '请等待从臂最新状态。若一直没有响应，请检查连接。')
+  const followTip = '切到主从会请求上电并跟随。请清空工作区，保持主臂稳定。'
   if (board.mode === 'idle' || !board.authorized)
-    return describe('电脑控制 · 待上电', '操作实机前请点「全部上电」。' + pairingTip)
-  return describe('电脑控制 · 已请求上电', pairingTip || '拖动滑块前，请确认选中的是预演还是实机控制。', 'ready')
+    return describe('电脑控制 · 待上电', pairingTip ? '电脑操作实机前请点「全部上电」。' + pairingTip : followTip)
+  return describe('电脑控制 · 已请求上电', pairingTip || followTip, 'ready')
 })
 const poseDisabledReason = computed(() => {
   if (previewTrajectory.value) return '请先结束轨迹预演。'
@@ -759,15 +751,6 @@ watch(fresh, (value) => {
   } else {
     ghostTicks.value = [...telemetry.value.follower_ticks]
   }
-})
-const source = computed(() => {
-  if (fresh.value) return '实机回读'
-  if (hasLastRealPose.value) {
-    if (telemetry.value.follower_connected && !firmware.value) return '未识别从臂 · 显示上次位置'
-    if (telemetry.value.follower_connected) return '遥测超时 · 姿态已冻结'
-    return '串口断开 · 姿态已冻结'
-  }
-  return '未连接 · 示例参考姿态'
 })
 const jobNames: Record<string, string> = {
   train: '训练',
@@ -1052,10 +1035,8 @@ onBeforeUnmount(() => {
             :plan="plan"
             @reviewed="reviewed"
             :telemetry="telemetry"
-            :source="source"
             :real-joints="displayUrdfJoints"
             :has-last-real-pose="hasLastRealPose"
-            :pose-disabled-reason="poseDisabledReason"
             :reference="photo && sample && !hasLastRealPose ? sample : reference"
             :arm-visible="armVisible"
             :fresh="fresh"
