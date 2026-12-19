@@ -46,10 +46,8 @@ const props = withDefaults(
     photo: boolean
     plan?: PhotoPlan
     telemetry: TelemetrySnapshot
-    source: string
     realJoints: Record<string, number>
     hasLastRealPose: boolean
-    poseDisabledReason: string
     reference: Record<string, number>
     fresh: boolean
     selected: number
@@ -165,7 +163,6 @@ const liveCommandedGhostActive = computed(
 )
 
 const stateBadge = computed(() => {
-  if (!props.fresh) return props.source
   const s = props.telemetry.state
   switch (s) {
     case 'IDLE_MONITOR':
@@ -257,7 +254,27 @@ watch(
 watch(
   () => props.fresh,
   (ok) => {
-    if (!ok) inspection.value = false
+    if (!ok) {
+      inspection.value = false
+      return
+    }
+    // Never draw a motion from the example pose or across a gap in feedback.
+    clearTrail()
+    Object.assign(currentJointValues, targetJointValues)
+    const robot = realRobotRef.value
+    if (robot && autoFit) {
+      for (const key of JOINT_KEYS) robot.setJointValue(key, currentJointValues[key])
+      fitRobot()
+    }
+  },
+  { flush: 'post' },
+)
+
+// The arm can extend beyond the initial framing during handover. Keep manual camera angles intact.
+watch(
+  () => props.fresh && props.telemetry.firmware?.mode === 'following' && !props.telemetry.firmware.aligning,
+  (following) => {
+    if (following && autoFit) fitRobot()
   },
 )
 
@@ -354,7 +371,7 @@ function setCameraPreset(preset: View) {
   view.value = preset
   if (preset === 'lightbox' && lightboxBuiltRef.value) {
     showLightbox.value = true
-    inspection.value = true
+    inspection.value = props.fresh
     autoFit = false
     const p = lightboxBuiltRef.value.cameraPreset
     ctrl.target.copy(p.target)
@@ -925,17 +942,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="viewport" :class="{ photo, 'pose-disabled': !fresh }">
+  <div class="viewport" :class="{ photo, 'pose-stale': !fresh }">
     <div ref="containerRef" class="scene-mount" />
-    <div v-if="!fresh && !loading && !loadError" class="pose-frozen-overlay" aria-live="polite">
-      <div class="pose-frozen-card">
-        <span class="pose-frozen-title">{{ hasLastRealPose ? '显示上次读取的位置' : '当前为示例姿态' }}</span>
-        <span class="pose-frozen-sub">{{ poseDisabledReason }}</span>
-      </div>
-    </div>
     <div class="view-info">
-      <div class="source-line">
-        <i class="led" :class="{ on: fresh }" />{{ stateBadge }}
+      <div v-if="fresh" class="source-line">
+        <i class="led on" />{{ stateBadge }}
         <span v-if="live" class="warn">实机控制 · {{ telemetry.follower_port }}</span>
         <span v-if="liveCommandedGhostActive" class="warn">目标姿态</span>
         <span v-if="ghostActive || previewTrajectory" class="blue">3D 预演</span>
@@ -946,7 +957,6 @@ onBeforeUnmount(() => {
       <span v-if="telemetry.error && fresh && telemetry.firmware?.mode !== 'listening'" class="err" :title="telemetry.error">{{ telemetry.error }}</span>
       <span v-if="telemetry.firmware?.mode === 'unknown'" class="err">急停未确认，请重发急停并现场检查</span>
       <span v-else-if="telemetry.estop" class="err">请确认机械臂静止，再{{ telemetry.follower_connected ? '解除锁定' : '点「允许重新连接」' }}</span>
-      <span v-if="telemetry.follower_connected && !fresh" class="warn">未收到最新位置，请检查连接</span>
       <span v-if="fresh && anyLimitWarning" class="warn">关节接近或已达到限位</span>
       <span v-if="telemetry.last_motion_report && !telemetry.last_motion_report.ok" class="err"
         >{{ telemetry.last_motion_report.label }}未到位 · {{ telemetry.last_motion_report.reason }}</span
@@ -968,21 +978,21 @@ onBeforeUnmount(() => {
       <circle r="3" fill="#e7edf7" />
     </svg>
     <div class="view-corner">
-      <button v-if="!panel && !presenting" class="keep-enabled" title="打开面板" @click="emit('show-panel')">
+      <button v-if="!panel && !presenting" title="打开面板" @click="emit('show-panel')">
         <PanelRightOpen />
       </button>
       <div class="orientation">
         <div ref="cube" class="cube">
-          <button class="cube-front" :disabled="!fresh" @click="setCameraPreset('side')">侧</button>
-          <button class="cube-right" :disabled="!fresh" @click="setCameraPreset('front')">正</button>
-          <button class="cube-left" :disabled="!fresh" @click="setCameraPreset('back')">后</button>
-          <button class="cube-back" :disabled="!fresh" @click="setCameraPreset('left')">左</button>
-          <button class="cube-top" :disabled="!fresh" @click="setCameraPreset('top')">上</button>
+          <button class="cube-front" @click="setCameraPreset('side')">侧</button>
+          <button class="cube-right" @click="setCameraPreset('front')">正</button>
+          <button class="cube-left" @click="setCameraPreset('back')">后</button>
+          <button class="cube-back" @click="setCameraPreset('left')">左</button>
+          <button class="cube-top" @click="setCameraPreset('top')">上</button>
         </div>
       </div>
-      <button title="适应视窗" :disabled="!fresh" @click="fitRobot"><Scan /></button>
-      <button title="复位镜头" :disabled="!fresh" @click="setCameraPreset('iso')"><RotateCcw /></button>
-      <button title="切换全屏观察" :disabled="!fresh" @click="emit('toggle-present')">
+      <button title="适应视窗" @click="fitRobot"><Scan /></button>
+      <button title="复位镜头" @click="setCameraPreset('iso')"><RotateCcw /></button>
+      <button title="切换全屏观察" @click="emit('toggle-present')">
         <component :is="presenting ? Minimize : Maximize" />
       </button>
     </div>
@@ -990,14 +1000,13 @@ onBeforeUnmount(() => {
       <button
         v-for="(name, id) in views"
         :key="id"
-        :disabled="!fresh"
         :class="{ active: view === id }"
         @click="setCameraPreset(id)"
       >
         {{ name }}
       </button>
       <i />
-      <button title="显示灯箱边界" :disabled="!fresh" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
+      <button title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
         <Box />边界
       </button>
       <button :disabled="!fresh" :class="{ active: inspection }" @click="inspection = !inspection">
@@ -1195,54 +1204,7 @@ onBeforeUnmount(() => {
   background: #182432dd;
   font-size: 12px;
 }
-.viewport.pose-disabled .scene-mount {
-  filter: grayscale(0.75) brightness(0.66);
-  opacity: 0.78;
-  pointer-events: none;
-  cursor: not-allowed;
-}
-.viewport.pose-disabled .view-tools,
-.viewport.pose-disabled .orientation,
-.viewport.pose-disabled .axis-guide {
-  opacity: 0.42;
-  pointer-events: none;
-}
-.viewport.pose-disabled .view-corner > button:not(.keep-enabled) {
-  opacity: 0.42;
-  pointer-events: none;
-}
-.pose-frozen-overlay {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  padding-bottom: 64px;
-  pointer-events: none;
-  z-index: 12;
-}
-.photo .pose-frozen-overlay {
-  padding-bottom: 12px;
-}
-.pose-frozen-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 8px 16px;
-  border-radius: 8px;
-  background: rgba(15, 23, 42, 0.88);
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  text-align: center;
-}
-.pose-frozen-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: #e2e8f0;
-}
-.pose-frozen-sub {
-  font-size: 11px;
-  color: #94a3b8;
+.viewport.pose-stale .scene-mount {
+  filter: saturate(0.45) brightness(0.85);
 }
 </style>

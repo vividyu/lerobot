@@ -128,7 +128,7 @@ function saveCalDraft() {
       </button>
     </div>
     <div class="mode-info">
-      <span v-if="!fresh" class="muted">{{ hasLastRealPose ? '显示上次位置' : '从臂未连接' }}</span>
+      <span v-if="!fresh" class="muted">{{ hasLastRealPose ? '历史读数' : '从臂未连接' }}</span>
       <span v-else-if="ghostMode === 'live'" class="warn">调整关节会立即移动实机</span>
       <span v-else>调整关节只改变 3D 模型</span>
       <button :disabled="!fresh" :class="{ active: raw }" @click="raw = !raw" :aria-pressed="raw">原始值</button>

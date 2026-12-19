@@ -114,7 +114,8 @@ function routeSocket(socket) {
       if (summarize(current) !== summarize(s)) record({ state: summarize(s) })
       current = s
     }
-    socket.send(raw)
+    // Simulate stale feedback only in the browser, before the first power request.
+    socket.send(phase === 'stale pose' ? JSON.stringify({ ...s, telemetry_stale: true }) : raw)
   })
 }
 
@@ -124,11 +125,9 @@ async function confirm(id, choice = 'confirm-action') {
   await button('confirm-action').waitFor({ state: 'visible' })
   expect(index)
   if (choice === 'Escape') {
-    await shot('confirm-follow')
+    await shot('confirm-power-down')
     await wait(1400) // exceed the page lease with the confirmation dialog open
     await page.keyboard.press('Escape')
-  } else if (choice === 'double-click') {
-    await button('confirm-action').dblclick()
   } else {
     await click(choice)
   }
@@ -137,6 +136,17 @@ async function confirm(id, choice = 'confirm-action') {
     await wait(160)
     expect(index)
   }
+}
+
+async function switchMode(id, doubleClick = false) {
+  const index = actions.length
+  if (doubleClick) await button(id).dblclick()
+  else await click(id)
+  await until(async () => {
+    assert.equal(await button('confirm-action').isVisible(), false, phase + ': unexpected mode confirmation')
+    return actions.length > index
+  }, 'direct handover request')
+  assert.equal(actions[index], id === 'mode-follow' ? 'listen' : 'pc', phase)
 }
 
 async function run(ctx) {
@@ -152,6 +162,11 @@ async function run(ctx) {
   await page.goto(origin, { waitUntil: 'domcontentloaded' })
   await mode('DISCONNECTED')
   await wait(400)
+  const source = page.locator('.statusbar .pose-source')
+  await source.waitFor()
+  assert.equal(await source.innerText(), '示例姿态')
+  assert.equal(await page.locator('.pose-frozen-overlay').count(), 0)
+  await shot('offline')
   expect(0)
   if (check) return
 
@@ -185,7 +200,26 @@ async function run(ctx) {
   await title('电脑控制 · 待上电')
   expect(i, 'unlock', 'pc')
   assert(!current.estop && !current.firmware.authorized)
+  i = start('stale pose')
+  await title('从臂位置未更新')
+  assert.equal(await source.innerText(), '历史位置')
+  assert.equal(await page.locator('.pose-frozen-overlay').count(), 0)
+  assert(await button('mode-follow').isDisabled() && await button('live-mode').isDisabled())
+  await page.getByTitle('适应视窗').click()
+  const originalSize = page.viewportSize()
+  for (const [width, height] of [[1366, 768], [1920, 1080]]) {
+    await page.setViewportSize({ width, height })
+    const tag = await source.boundingBox()
+    const tools = await page.locator('.view-tools').boundingBox()
+    assert(tag && tools && tag.y >= tools.y + tools.height, 'pose status must be below the viewport tools')
+    assert(await page.locator('.statusbar').evaluate(bar => bar.scrollWidth <= bar.clientWidth))
+  }
+  await page.setViewportSize(originalSize)
+  await shot('stale-pose')
+  expect(i)
   i = start('power')
+  await title('电脑控制 · 待上电')
+  await source.waitFor({ state: 'hidden' })
   await confirm('torque-on', 'cancel-action')
   await confirm('torque-on')
   await mode('pc authorized')
@@ -224,10 +258,10 @@ async function run(ctx) {
   await until(() => actions.at(-1) === 'read-position', 'position read')
   expect(i, 'read-position')
   await shot('pc')
-  i = start('cancel follow while powered')
+  i = start('cancel power down while powered')
   const beforeCancel = pulses.length
   for (const choice of ['Escape', 'close-action', 'cancel-action']) {
-    await confirm('mode-follow', choice)
+    await confirm('torque-off', choice)
     assert.equal(summarize(current), 'pc authorized')
     record({ cancelledBy: choice, state: summarize(current) })
   }
@@ -235,13 +269,12 @@ async function run(ctx) {
   record({ pulsesDuringCancellation: pulses.length - beforeCancel })
   expect(i)
   i = start('power down')
-  await confirm('torque-off', 'cancel-action')
   await confirm('torque-off')
   await mode('idle')
   await title('电脑控制 · 待上电')
   expect(i, 'release')
   i = start('no signal')
-  await confirm('mode-follow')
+  await switchMode('mode-follow')
   await mode('listening')
   await button('return-pc').waitFor()
   await title('未开始跟随')
@@ -253,25 +286,25 @@ async function run(ctx) {
   await title('电脑控制 · 待上电')
   expect(i, 'listen', 'cancel-handover', 'pc', 'read-position')
 
-  async function follow(label, choice) {
+  async function follow(label, doubleClick = false) {
     const index = start(label)
-    await confirm('mode-follow', choice)
+    await switchMode('mode-follow', doubleClick)
     await mode('following authorized')
-    if (choice === 'double-click') {
+    if (doubleClick) {
       await title('正在平滑对齐')
       assert(current.firmware.gradual_supported && current.firmware.aligning)
       await shot('aligning')
     }
     await title('正在跟随主臂')
     assert(!current.firmware.aligning)
+    assert.equal(await page.locator('.notice.ok').count(), 0, 'no outdated success message during follow')
     expect(index, 'listen', 'read-position', 'torque', 'follow')
   }
 
-  await follow('radio restored, double click', 'double-click')
+  await follow('radio restored, double click', true)
   await shot('following')
   i = start('controlled handoff')
-  await confirm('mode-pc', 'cancel-action')
-  await confirm('mode-pc')
+  await switchMode('mode-pc')
   await mode('pc authorized')
   await title('电脑控制 · 已请求上电')
   assert.equal(await button('preview-mode').getAttribute('aria-pressed'), 'true')
@@ -286,7 +319,7 @@ async function run(ctx) {
 
   i = start('interrupt')
   pauseTorque = true
-  await confirm('mode-follow')
+  await switchMode('mode-follow')
   await until(() => resumeTorque, 'pending torque')
   await click('estop')
   await mode('locked')
@@ -315,7 +348,7 @@ async function run(ctx) {
   await title('电脑控制 · 待上电')
 
   i = start('lost follow response')
-  await confirm('mode-follow')
+  await switchMode('mode-follow')
   await until(() => releaseReply, 'successful E4 response')
   await mode('following authorized')
   const pulseStart = pulses.length
@@ -375,7 +408,7 @@ async function run(ctx) {
   await mode('pc')
   await title('电脑控制 · 待上电')
   i = start('over limit')
-  await confirm('mode-follow')
+  await switchMode('mode-follow')
   await mode('locked')
   await title('从臂已锁定')
   await until(async () => /J3 偏差 \+513 ticks，允许 ±512 ticks/.test(
