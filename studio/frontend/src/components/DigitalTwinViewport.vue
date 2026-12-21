@@ -24,6 +24,7 @@ import {
 } from 'lucide-vue-next'
 import {
   computeTcpThreeMeters,
+  isFactoryControl,
   DEFAULT_LIGHTBOX_CONFIG,
   type LightboxConfig,
   type PhotoPlan,
@@ -166,6 +167,7 @@ const stateBadge = computed(() => {
   const s = props.telemetry.state
   switch (s) {
     case 'IDLE_MONITOR':
+      if (isFactoryControl(props.telemetry.firmware)) return '原厂控制'
       if (props.telemetry.firmware?.mode !== 'following') return '实时位置'
       return props.telemetry.firmware.aligning ? '正在平滑对齐' : '正在跟随主臂'
     case 'JOG_CONTROL':

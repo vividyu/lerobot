@@ -14,9 +14,9 @@ const timeline = []
 const errors = []
 const pulses = []
 const allowed = new Set([
-  '/api/follower/pairing', '/api/connect', '/api/follower/control', '/api/follower/pulse',
+  '/api/follower/pairing', '/api/connect', '/api/disconnect', '/api/follower/control', '/api/follower/pulse',
   '/api/follower/cancel-handover', '/api/motion/read-position', '/api/motion/torque', '/api/motion/estop',
-  '/api/motion/jog',
+  '/api/motion/jog', '/api/follower/preflight',
 ])
 let owner, current, observer, active, peer, muted = false, reconnects = 0, phase = 'initial'
 let page, pauseTorque, resumeTorque, releaseReply
@@ -53,6 +53,13 @@ async function routeHttp(route) {
     }
     actions.push(action)
     record({ action })
+    if (action === 'preflight') {
+      assert(data.page_id === owner && data.pulse_token && data.session)
+      assert.equal(data.session, current.firmware.session)
+      assert.equal(summarize(current), 'listening')
+      if (phase === 'monitor only') assert.equal(data.handover_id, undefined)
+      else if (!['over limit', 'changed target'].includes(phase)) assert.match(data.handover_id, /^[a-f0-9]{32}$/)
+    }
     if (action === 'connect') {
       assert.equal(data.follower_port, 'SIM')
       assert(!data.connect_leader && data.firmware_v1)
@@ -189,10 +196,24 @@ async function run(ctx) {
   i = start('read-only connection')
   await click('header-connect')
   await mode('locked')
-  await title('从臂已锁定')
+  const independent = current.firmware.autonomous_follow
+  await title(independent ? '原厂控制 · 工控台未接管' : '从臂已锁定')
   await shot('locked')
   expect(i, 'connect')
-  assert(current.estop)
+  assert.equal(current.estop, !independent)
+  const direct = current.firmware.direct_follow
+  const gradual = current.firmware.gradual_supported
+  assert.equal(typeof direct, 'boolean')
+  assert.equal(typeof gradual, 'boolean')
+  if (direct) {
+    const warning = await button('direct-warning').innerText()
+    assert.match(warning, /无几何防碰撞.*跟随不额外限速/)
+    if (!gradual) {
+      assert.match(warning, /突然动作/)
+      assert.doesNotMatch(warning, /渐进对齐|平滑对齐/)
+      if (independent) assert.match(warning, /断开串口不会停止跟随/)
+    }
+  } else assert.equal(await button('direct-warning').count(), 0)
   i = start('unlock')
   await confirm('unlock', 'cancel-action')
   await confirm('unlock')
@@ -290,7 +311,7 @@ async function run(ctx) {
     const index = start(label)
     await switchMode('mode-follow', doubleClick)
     await mode('following authorized')
-    if (doubleClick) {
+    if (doubleClick && gradual) {
       await title('正在平滑对齐')
       assert(current.firmware.gradual_supported && current.firmware.aligning)
       await shot('aligning')
@@ -298,7 +319,7 @@ async function run(ctx) {
     await title('正在跟随主臂')
     assert(!current.firmware.aligning)
     assert.equal(await page.locator('.notice.ok').count(), 0, 'no outdated success message during follow')
-    expect(index, 'listen', 'read-position', 'torque', 'follow')
+    expect(index, 'listen', 'read-position', 'preflight', 'torque', 'follow')
   }
 
   await follow('radio restored, double click', true)
@@ -351,6 +372,17 @@ async function run(ctx) {
   await switchMode('mode-follow')
   await until(() => releaseReply, 'successful E4 response')
   await mode('following authorized')
+  if (independent) {
+    // The HTTP response is unavailable, but E4 is complete. No automatic E1.
+    await wait(4250)
+    releaseReply()
+    await wait(300)
+    await mode('following authorized')
+    assert.deepEqual(actions.slice(i, i + 5), ['listen', 'read-position', 'preflight', 'torque', 'follow'])
+    assert(actions.slice(i + 5).every(x => x === 'cancel-handover'))
+    await exerciseIndependentFollow(ctx, follow)
+    return
+  }
   const pulseStart = pulses.length
   const started = timeline.find(event => event.phase === phase && event.action === 'listen').time
   await mode('locked')
@@ -360,7 +392,7 @@ async function run(ctx) {
   releaseReply()
   await wait(280)
   assert(current.estop && !current.firmware.authorized)
-  expect(i, 'listen', 'read-position', 'torque', 'follow', 'cancel-handover', 'estop')
+  expect(i, 'listen', 'read-position', 'preflight', 'torque', 'follow', 'cancel-handover', 'estop')
   await title('从臂已锁定')
   await shot('late-follow-locked')
   await confirm('unlock')
@@ -407,17 +439,146 @@ async function run(ctx) {
   await confirm('unlock')
   await mode('pc')
   await title('电脑控制 · 待上电')
-  i = start('over limit')
-  await switchMode('mode-follow')
+  if (direct) {
+    await follow('large gap')
+    await until(() => current.follower_ticks[2] === 1963, 'J3 completed a +513 transition')
+    await shot('large-gap')
+    await click('stop-follow')
+  } else {
+    i = start('over limit')
+    await switchMode('mode-follow')
+    await mode('listening')
+    await title('主臂预检 · 调整姿态')
+    await until(async () => /J3 偏差 \+513 ticks，允许 ±512 ticks/.test(
+      await button('control-note').innerText()), 'joint detail and allowed range')
+    assert.deepEqual(actions.slice(i, i + 4), ['listen', 'read-position', 'preflight', 'cancel-handover'])
+    assert(actions.slice(i + 4).every(x => x === 'preflight'))
+    assert(!current.firmware.authorized && await button('mode-follow').isDisabled())
+    const note = await button('control-note').innerText()
+    assert.equal(note.split('J3 偏差').length, 2)
+    assert.equal(await button('preflight-result').getAttribute('data-stage'), 'limits')
+    await shot('over-limit')
+    await click('return-pc')
+  }
+  await mode('pc')
+  await title('电脑控制 · 待上电')
+
+  i = start('monitor only')
+  assert.equal(await button('preview-leader').innerText(), direct ? '主臂预览' : '主臂预检')
+  await click('preview-leader')
+  await mode('listening')
+  await until(async () => await button('preflight-result').getAttribute('data-stage') === (direct ? 'direct' : 'target'),
+    'show actual firmware preview policy')
+  await title(direct ? '主臂位置预览' : '主臂目标需调整')
+  assert.match(await button('preflight-start').innerText(), direct ? /1963/ : /1450/)
+  assert.match(await button('preflight-target').innerText(), /1004/)
+  assert.equal(await button('mode-follow').isEnabled(), direct)
+  if (direct) assert.doesNotMatch(await button('preflight-result').innerText(), /净距|预检通过/)
+  assert.equal(await page.locator('.notice.ok').count(), 0)
+  const details = button('preflight-result').locator('details')
+  await details.locator('summary').click()
+  assert.match(await details.innerText(), /978 · 3144 · 1004 · 2048 · 2120 · 2597/)
+  await shot(direct ? 'direct-preview' : 'target-blocked')
+  await until(async () => /1450/.test(await button('preflight-target').innerText()), 'radio target update')
+  await title(direct ? '主臂位置预览' : '主臂预检通过')
+  assert.equal(await button('preflight-result').getAttribute('data-stage'), direct ? 'direct' : 'ready')
+  assert.match(await button('preflight-target').innerText(), /1450/)
+  assert(await button('mode-follow').isEnabled())
+  await wait(650)
+  await mode('listening')
+  assert.equal(actions[i], 'listen')
+  assert(actions.length - i > 6 && actions.slice(i + 1).every(x => x === 'preflight'))
+  await shot(direct ? 'direct-updated' : 'preview-ready')
+
+  i = start('changed target')
+  await click('mode-follow')
+  await title(direct ? (gradual ? '正在平滑对齐' : '正在跟随主臂') : '主臂目标需调整')
+  const listen = actions.indexOf('listen', i)
+  assert(listen >= i && actions.slice(i, listen).every(x => x === 'preflight'))
+  if (direct) {
+    expect(listen, 'listen', 'read-position', 'preflight', 'torque', 'follow')
+    assert(current.firmware.authorized)
+    assert.equal(current.firmware.aligning, gradual)
+    if (!gradual) await until(() => current.follower_ticks[2] === 1004, 'latest absolute leader target')
+    await click('estop')
+    await mode('locked')
+    await title('从臂已锁定')
+    await button('preflight-result').waitFor({ state: 'hidden' })
+    await wait(650)
+    assert.equal(actions.at(-1), 'estop')
+    return
+  }
+  assert.deepEqual(actions.slice(listen, listen + 4), ['listen', 'read-position', 'preflight', 'cancel-handover'])
+  assert(actions.slice(listen + 4).every(x => x === 'preflight'))
+  assert(!current.firmware.authorized && await button('mode-follow').isDisabled())
+  await click('return-pc')
+  await mode('pc')
+  await title('电脑控制 · 待上电')
+  await button('preflight-result').waitFor({ state: 'hidden' })
+  i = start('monitor closed')
+  await wait(650)
+  expect(i)
+  await click('estop')
   await mode('locked')
   await title('从臂已锁定')
-  await until(async () => /J3 偏差 \+513 ticks，允许 ±512 ticks/.test(
-    await button('control-note').innerText()), 'joint detail and allowed range')
-  assert(!actions.slice(i).includes('follow') && !current.firmware.authorized)
-  const note = await button('control-note').innerText()
-  assert.equal(note.split('J3 偏差').length, 2)
-  assert.match(note, /接管检查未通过/)
-  await shot('over-limit')
+  expect(i, 'estop')
+}
+
+async function exerciseIndependentFollow(ctx, follow) {
+  const i = start('independent background')
+  const pulseCount = pulses.length
+  const cdp = page._connection.toImpl(page).delegate._mainFrameSession._client
+  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false })
+  const other = await ctx.newPage()
+  await other.goto(origin)
+  await other.bringToFront()
+  await until(() => summarize(observer) === 'following authorized', 'observer following')
+  assert.equal(await page.evaluate(() => document.visibilityState), 'hidden')
+  muted = true
+  await wait(2300) // No owner telemetry for longer than the page lease.
+  assert.equal(summarize(observer), 'following authorized')
+  assert.equal(pulses.length, pulseCount)
+  muted = false
+  await other.close()
+  await page.close()
+  await wait(2400) // All UI connections are gone, not just hidden.
+  owner = current = undefined
+  page = await ctx.newPage()
+  page.setDefaultTimeout(5600)
+  await page.goto(origin)
+  await mode('following authorized')
+  await title('正在跟随主臂')
+  assert.equal(pulses.length, pulseCount)
+  expect(i)
+  await shot('independent-reopened')
+
+  const released = start('independent disconnect')
+  await click('nav-settings')
+  await click('disconnect')
+  await button('confirm-action').waitFor()
+  assert.match(await page.locator('body').innerText(), /断开串口不会停止跟随/)
+  await click('confirm-action')
+  await mode('DISCONNECTED')
+  await wait(2150)
+  expect(released, 'disconnect')
+  await click('header-connect')
+  await mode('following authorized')
+  await title('正在跟随主臂')
+  await until(() => current.follower_ticks[2] === 1860, 'leader changed with USB disconnected')
+  await shot('independent-reconnected')
+  expect(released, 'disconnect', 'connect')
+  await click('stop-follow')
+  await mode('pc')
+  await title('电脑控制 · 待上电')
+  expect(released, 'disconnect', 'connect', 'pc', 'read-position')
+
+  await follow('independent explicit restart')
+  const stop = start('independent explicit stop')
+  await click('estop')
+  await mode('locked')
+  await title('从臂已锁定')
+  expect(stop, 'estop')
+  assert(current.estop && !current.firmware.authorized)
 }
 
 async function main() {

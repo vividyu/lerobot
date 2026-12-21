@@ -563,8 +563,8 @@ def test_return_execution_uses_shared_gateway(arm, case):
 @pytest.mark.parametrize(
     "folded_start",
     [
-        [964, 3046, 1069, 2068, 2050, 2599],  # link4/link2 ~0.52 mm
-        [962, 3088, 1025, 2057, 2047, 2594],  # gripper_link/link2 folded
+        [964, 3046, 1046, 2068, 2050, 2599],  # refined gripper_link/link2 gap ~4 mm
+        [962, 3088, 1025, 2057, 2047, 2594],  # folded shoulder
     ],
 )
 def test_folded_start_auto_unfolds_j3_before_planning_photo_pose(arm, folded_start):
