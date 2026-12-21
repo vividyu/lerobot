@@ -8,6 +8,7 @@ import type {
   StudioJob,
   PositionSample,
   PortProbeResult,
+  TakeoverPreflight,
   TelemetrySnapshot,
   TrajectoryDetail,
   TrajectorySummary,
@@ -86,6 +87,12 @@ export const studioApi = {
       body: JSON.stringify({
         action, session, mac, confirmed: true, handover_id, page_id: pageId, pulse_token: pulseToken,
       }),
+    }),
+  preflight: (session: number, pulseToken: string, signal: AbortSignal, handover_id?: string) =>
+    requestJson<TakeoverPreflight>('/api/follower/preflight', {
+      method: 'POST',
+      signal,
+      body: JSON.stringify({ session, page_id: pageId, pulse_token: pulseToken, handover_id }),
     }),
   pulse: (session: number, signal: AbortSignal, pulseToken?: string) =>
     requestJson<{ ok: boolean }>('/api/follower/pulse', {

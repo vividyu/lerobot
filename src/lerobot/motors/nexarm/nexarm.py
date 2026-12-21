@@ -67,6 +67,7 @@ DEFAULT_BAUDRATE = 1_000_000
 DEFAULT_TIMEOUT = 0.05
 REPLY_TIMEOUT = 0.15
 _V1_TIMEOUT = 0.08
+_OEM_RADIO_TIMEOUT = 1.0  # E3 can reconfigure Wi-Fi AP into ESP-NOW.
 _V1_STATUS = 0xE0
 _V1_REQUEST_SIZE = {CMD_LEROBOT_MODE: 1, _V1_STATUS: 0, 0xE1: 0, 0xE2: 4, 0xE3: 6, 0xE4: 0, 0xE5: 0, 0xE6: 0, 0xE7: 0}
 
@@ -144,6 +145,7 @@ class NexArmMotorsBus:
         self._serial: serial.Serial | None = None
         self._lock = threading.RLock()
         self._v1 = False
+        self._oem_radio = False
         self._leader = False
 
     @property
@@ -160,6 +162,7 @@ class NexArmMotorsBus:
         if not self.port or not self.port.strip():
             raise ValueError("未指定 NexArm 串口，请先智能探测或指定端口")
         self._v1 = False
+        self._oem_radio = False
         self._leader = False
         # Configure the control lines before opening the device. Do not pulse
         # the ESP32 reset/boot pins as part of a telemetry connection.
@@ -227,6 +230,7 @@ class NexArmMotorsBus:
     def disconnect(self) -> None:
         with self._lock:
             self._v1 = False
+            self._oem_radio = False
             self._leader = False
             if self._serial is not None:
                 with contextlib.suppress(Exception):
@@ -247,9 +251,10 @@ class NexArmMotorsBus:
         with self._lock:
             if not self._v1 and cmd != _V1_STATUS:
                 raise RuntimeError("未通过 V1 握手，禁止发送控制指令")
+            timeout = _OEM_RADIO_TIMEOUT if cmd == 0xE3 and self._oem_radio else _V1_TIMEOUT
             try:
                 result = self._send(
-                    build_frame(SYSTEM_ID, cmd, data), expected_cmd=cmd, reply_timeout=_V1_TIMEOUT, strict=True
+                    build_frame(SYSTEM_ID, cmd, data), expected_cmd=cmd, reply_timeout=timeout, strict=True
                 )
             except OSError as exc:
                 raise RuntimeError(f"NexArm v1 serial error: {exc}") from exc
@@ -270,6 +275,8 @@ class NexArmMotorsBus:
             if cmd == _V1_STATUS:
                 self._leader = False
                 self._v1 = True
+                # Only the OEM direct + autonomous capability combination.
+                self._oem_radio = (payload[4] & 0xF8) == 0x18 and payload[5] == 2
             return payload
 
     def _send(

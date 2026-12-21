@@ -29,11 +29,15 @@ import ServoControls from './components/ServoControls.vue'
 import FirmwareControls from './components/FirmwareControls.vue'
 import BottomAnalyticsDrawer from './components/BottomAnalyticsDrawer.vue'
 import { useArmSwitch } from './services/armSwitch'
+import { useLeaderPreflight } from './services/leaderPreflight'
 import { StudioRequestError, setFollowerSession, studioApi, useLogSocket, useTelemetrySocket } from './services/studioApi'
 import {
   axisValue,
   canDriveFollower,
   firmwareModes,
+  isFactoryControl,
+  isIndependentFollow,
+  supportsLeaderPreview,
   v1Firmware,
   type ArmConnection,
   type PortProbeResult,
@@ -368,11 +372,16 @@ async function handleConnect(connectLeader = false, manual?: ArmConnection) {
 
 async function handleDisconnect() {
   const board = firmware.value
-  if (board && !await confirmControl('断开时会请求从臂锁定。请现场确认机械臂已停止。再次连接前需要先解除工控台的急停。', '断开连接')) return
+  const independent = isIndependentFollow(board)
+  const message = independent
+    ? '断开串口不会停止跟随。断开后工控台无法急停。要先结束跟随，请取消并点「只停止跟随」。'
+    : isFactoryControl(board) ? '断开后从臂继续由原厂控制。'
+    : '断开时会请求从臂锁定。请现场确认机械臂已停止。再次连接前需要先解除工控台的急停。'
+  if (board && !await confirmControl(message, '断开连接')) return
   if (board?.session !== firmware.value?.session) return
   await runAction(async () => {
     telemetry.value = await studioApi.disconnect()
-  }, board ? '已释放串口 · 请确认机械臂已停止' : '已断开并释放串口')
+  }, independent ? '已断开串口 · 主从跟随仍在运行' : '已断开并释放串口')
 }
 
 async function loadPairing() {
@@ -408,7 +417,10 @@ async function savePairing(mac: string) {
 async function unlock() {
   const board = firmware.value
   if (board?.mode !== 'locked' || firmwareBlocked.value) return
-  if (!await confirmControl('请确认机械臂已经静止，急停原因已排除。解锁后不会自动上电或恢复之前的动作。', '确认解锁', '解除从臂锁定')) return
+  const confirmed = isFactoryControl(board)
+    ? await confirmControl('请先停止原厂操作，确认机械臂已静止。接管后进入电脑控制，不自动上电。', '确认接管', '由工控台接管')
+    : await confirmControl('请确认机械臂已经静止，急停原因已排除。解锁后不会自动上电或恢复之前的动作。', '确认解锁', '解除从臂锁定')
+  if (!confirmed) return
   if (firmwareBlocked.value || firmware.value?.session !== board.session) return
   await runAction(async () => {
     const reply = await studioApi.controlFollower('unlock', board.session)
@@ -419,19 +431,36 @@ async function unlock() {
   })
 }
 
+async function previewLeader() {
+  const start = firmware.value
+  if (!start || !canPreviewLeader.value) return
+  if (toast.value?.kind === 'ok') toast.value = null
+  ghostMode.value = 'preview'
+  await runAction(() => arm.previewLeader(start, pairedMac.value))
+}
+
 async function changeControl(follow: boolean) {
   const start = firmware.value
   if (!start || (follow ? !canFollow.value : firmwareBlocked.value || start.mode !== 'following')) return
   // A quick retry can otherwise leave the previous mode's success message on screen.
   if (toast.value?.kind === 'ok') toast.value = null
   ghostMode.value = 'preview'
-  await runAction(() => arm.switchMode(start, follow ? pairedMac.value : undefined))
+  const drained = start.mode === 'listening' && monitor.drain()
+  await runAction(async () => {
+    if (drained) {
+      await drained
+      if (!inControl.value || document.hidden || stopPending.value || !previewing.value || !firmware.value?.fresh) return
+    }
+    await arm.switchMode(start, follow ? pairedMac.value : undefined)
+  })
 }
 
 async function stopFollowing() {
   const start = firmware.value
   if (!start || !['following', 'listening'].includes(start.mode) || firmwareBlocked.value) return
+  const drained = start.mode === 'listening' && monitor.drain()
   await runAction(async () => {
+    if (drained) await drained
     const session = await arm.prepareComputer(start.session, start.mode, start.authorized)
     // A radio read may still be draining after stopping. Only sync from the new session.
     await new Promise(resolve => window.setTimeout(resolve, 80))
@@ -667,16 +696,32 @@ const canPair = computed(() => (pairingLoaded.value || pairingState.value === 'i
   ['DISCONNECTED', 'IDLE_MONITOR', 'ESTOP'].includes(telemetry.value.state) &&
   (!telemetry.value.follower_connected || (!!firmware.value && !firmware.value.authorized &&
     ['pc', 'idle', 'locked'].includes(firmware.value.mode))))
-const canFollow = computed(() => !firmwareBlocked.value && fresh.value && !!pairedMac.value &&
-  pairingLoaded.value && !pulseError.value && !!firmware.value?.radio_ready &&
-  ['pc', 'idle'].includes(firmware.value.mode) && !!telemetry.value.pulse_token)
+const previewing = computed(() => {
+  const board = firmware.value
+  return board?.mode === 'listening' && !board.authorized && supportsLeaderPreview(board) &&
+    board.session === arm.previewSession.value
+})
+const radioAvailable = computed(() => !firmwareBlocked.value && fresh.value && !!pairedMac.value &&
+  pairingLoaded.value && !pulseError.value && !!(firmware.value?.radio_ready || firmware.value?.autonomous_follow) &&
+  !telemetry.value.estop && telemetry.value.pulse_owner === true && !!telemetry.value.pulse_token)
+const monitor = useLeaderPreflight(() =>
+  previewing.value && inControl.value && radioAvailable.value && firmware.value?.fresh
+    ? firmware.value.session : undefined, arm.checkTarget)
+const { result: preflight, issue: preflightIssue } = monitor
+const canFollow = computed(() => radioAvailable.value && !!firmware.value &&
+  (['pc', 'idle'].includes(firmware.value.mode) ||
+    (previewing.value && preflight.value?.ok === true && preflight.value.session === firmware.value.session)))
+const canPreviewLeader = computed(() => canFollow.value && !!firmware.value && supportsLeaderPreview(firmware.value) &&
+  !firmware.value.authorized && ['pc', 'idle'].includes(firmware.value.mode))
 
 const modeLabel = computed(() => {
   const board = firmware.value
   if (!connected.value || !board) return '状态未确认'
   if (stopPending.value) return '急停待确认'
+  if (isFactoryControl(board)) return '原厂控制 · 工控台未接管'
   if (board.mode === 'following' && board.aligning) return '正在平滑对齐'
   if (switching.value && !['locked', 'unknown'].includes(board.mode)) return '正在切换'
+  if (previewing.value) return board.direct_follow ? '主臂位置预览' : '主臂预检'
   if (board.mode === 'pc' && !board.authorized) return '电脑控制 · 待上电'
   return firmwareModes[board.mode]
 })
@@ -702,6 +747,9 @@ const controlState = computed(() => {
       ? '请点顶栏「连接从臂」。如果换过 USB 接口，请先点「智能探测」。'
       : '请点顶栏「智能探测」，或在设置中手动选择端口。')
   }
+  if (isFactoryControl(board) && !stopPending.value && !snap.estop) {
+    return describe(modeLabel.value, snap.error || '连接未切换控制方式。需要用工控台操作时，请先接管。')
+  }
   if (board.mode === 'unknown' || stopPending.value || board.mode === 'locked' || snap.estop) {
     const fault = ({ 2: '无线模块未就绪', 4: '两臂姿态差距过大', 5: '通信超时', 6: '数据异常', 7: '通信异常' } as Record<number,string>)[board.fault]
     const detail = switchDetail(snap.error, switchFailure.value, fault)
@@ -713,13 +761,42 @@ const controlState = computed(() => {
   if (switching.value) return describe(switching.value, '请保持主臂稳定、页面在线。需要中止时请按急停。')
   if (snap.handover_pending) return describe('正在切换控制方式', '请等待切换完成，不要重复操作。')
   if (snap.pulse_owner === false) return describe('其他窗口正在控制', '请回到原来的控制窗口操作。', 'attention')
-  if (pulseError.value && board.authorized) return describe('连接不稳定', '请检查网关连接，并确认从臂状态。', 'attention')
+  if (pulseError.value && board.authorized && !isIndependentFollow(board)) return describe('连接不稳定', '请检查网关连接，并确认从臂状态。', 'attention')
   if (board.mode === 'following') {
+    if (isIndependentFollow(board) && !fresh.value) {
+      return describe('从臂状态未更新', '主从跟随可能仍在运行。请检查供电和连接。', 'attention')
+    }
+    if (board.direct_follow && !board.gradual_supported && !board.fresh) {
+      return describe('等待主臂信号', '主从控制仍然开启，信号恢复后会立即跟随。', 'attention')
+    }
     if (!fresh.value) return describe(modeLabel.value, '从臂位置未更新。请先停止跟随，检查供电和连接。', 'attention')
-    if (board.aligning) return describe(modeLabel.value, '请保持主臂稳定，等对齐完成后再移动。夹爪会单独限速。')
+    if (board.aligning) return describe(modeLabel.value, '请保持主臂稳定，等对齐完成后再移动。' +
+      (board.direct_follow ? '' : '夹爪会单独限速。'))
     return describe(modeLabel.value, '切回电脑会同步当前位置、重新请求上电，滑块回到预演。', 'ready')
   }
-  if (board.mode === 'verifying') return describe(modeLabel.value, '正在检查两臂位置，请保持主臂稳定。')
+  if (board.mode === 'verifying') return describe(modeLabel.value, '正在读取两臂位置，请保持主臂稳定。')
+  if (previewing.value) {
+    const label = board.direct_follow ? '主臂位置预览' : '主臂预检'
+    if (!board.fresh) return describe(label + ' · 等待信号', '请检查配对主臂的供电和无线连接。', 'attention')
+    if (!fresh.value) return describe(label + ' · 等待从臂', '从臂位置未更新，请检查供电和连接。', 'attention')
+    if (preflightIssue.value) return describe(label + '暂停', preflightIssue.value, 'attention')
+    const report = preflight.value
+    if (board.direct_follow) {
+      if (report?.stage !== 'direct') return describe(label, '正在读取两臂位置，不请求上电或跟随。')
+      return describe(label, board.gradual_supported
+        ? '仅显示位置。点「主从控制」将上电、渐进对齐并跟随。'
+        : '仅显示位置。点「主从控制」将上电并直接跟随。')
+    }
+    if (!report) return describe('正在预检主臂目标', '仅检查姿态和路径，不请求上电或跟随。')
+    if (!report.ok) {
+      const title = report.stage === 'start' ? '从臂起姿需调整'
+        : report.stage === 'target' ? '主臂目标需调整'
+        : report.stage === 'path' ? '接管路径未通过' : '主臂预检 · 调整姿态'
+      return describe(title, report.message, 'attention')
+    }
+    return describe('主臂预检通过', (report.unfolding ? '接管时将渐进展开。' : '') +
+      '保持主臂稳定，点「主从控制」后重新检查、上电并跟随。', 'ready')
+  }
   if (board.mode === 'listening') {
     const detail = switchDetail(switchFailure.value, snap.error)
     return describe('未开始跟随', detail || '本次切换未完成，请返回电脑控制后重试。', 'attention')
@@ -732,7 +809,7 @@ const controlState = computed(() => {
   if (snap.state !== 'IDLE_MONITOR') return describe('正在执行动作', '请等待动作完成后再切换控制方式。')
   if (busy.value) return describe('正在处理，请稍候', '正在等待从臂回复。')
   if (switchFailure.value) return describe('切换未完成', switchFailure.value + ' 请核对当前状态后重新操作。', 'attention')
-  const pairingTip = !pairedMac.value ? '请先在设置中配对主臂。' : !board.radio_ready ? '无线连接未就绪，请检查从臂。' : ''
+  const pairingTip = !pairedMac.value ? '请先在设置中配对主臂。' : !board.radio_ready && !board.autonomous_follow ? '无线连接未就绪，请检查从臂。' : ''
   if (!snap.pulse_token) return describe('正在确认控制连接', '请等待从臂最新状态。若一直没有响应，请检查连接。')
   const followTip = '切到主从会请求上电并跟随。请清空工作区，保持主臂稳定。'
   if (board.mode === 'idle' || !board.authorized)
@@ -814,7 +891,7 @@ const canRead = computed(() =>
   connected.value && !busy.value && !question.value && !stopPending.value && !jobStatus.value.running &&
   !telemetry.value.handover_pending &&
   !returnWorking.value && !returnPending.value &&
-  !!firmware.value && !['unknown', 'verifying'].includes(firmware.value.mode) &&
+  !!firmware.value && !isFactoryControl(firmware.value) && !['unknown', 'verifying'].includes(firmware.value.mode) &&
   ['IDLE_MONITOR', 'ESTOP'].includes(telemetry.value.state),
 )
 const canOperate = computed(() => canRead.value && canMove.value && telemetry.value.state === 'IDLE_MONITOR')
@@ -875,7 +952,7 @@ function resetPulse() {
 async function pulseFromFrame(snap: TelemetrySnapshot) {
   const board = v1Firmware(snap)
   if (!board || !connected.value || snap.estop || stopPending.value || board.mode === 'locked' ||
-      board.mode === 'unknown' || snap.pulse_owner === false) return
+      board.mode === 'unknown' || isIndependentFollow(board) || snap.pulse_owner === false) return
   // Only pre-upgrade servers omit both fields. Never downgrade a bound session.
   if (snap.pulse_owner && !snap.pulse_token) return
   const now = performance.now()
@@ -954,7 +1031,7 @@ onBeforeUnmount(() => {
         </span>
         <span :class="{ warn: connected && !fresh }"
           ><i class="led" :class="{ on: fresh }" /> 从臂 {{ connection?.follower_port || '待识别' }}
-          {{ fresh ? '在线' : connected ? '数据过期' : '离线' }}
+          {{ fresh ? '在线' : !connected ? '离线' : isFactoryControl(firmware) ? '未接管' : '数据过期' }}
         </span>
         <small v-if="fresh" class="performance"
           >{{ telemetry.poll_hz.toFixed(0) }} Hz · {{ telemetry.latency_ms.toFixed(1) }} ms</small
@@ -1110,6 +1187,9 @@ onBeforeUnmount(() => {
             :disabled="firmwareBlocked"
             :switching="!!switching"
             :allow-follow="canFollow"
+            :allow-preview="canPreviewLeader"
+            :preflight="preflight"
+            @preview="previewLeader"
             @unlock="unlock"
             @follow="changeControl(true)"
             @computer="changeControl(false)"

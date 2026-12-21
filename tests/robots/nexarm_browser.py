@@ -7,6 +7,7 @@ Playwright 1.62.1 (Node, set NODE_PATH if necessary), run e.g.:
 
 Use --browser chrome for Chrome. No launcher, production settings or devices.
 --check only verifies the disconnected page, WebSocket and sandbox.
+--oem uses the separate NEXARM_OEM_SIMULATOR and exercises independent following.
 """
 
 import argparse
@@ -43,6 +44,7 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "studio/frontend/dist")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--oem", action="store_true")
     args = parser.parse_args()
     if not __debug__ or not (args.dist / "index.html").is_file() or not shutil.which("node"):
         parser.error("Requires assertions enabled, a built --dist and Node.js")
@@ -85,6 +87,7 @@ def main():
         from backend import server
 
     rig = runpy.run_path(str(Path(__file__).with_name("test_nexarm_v1.py")))
+    binary = rig["OEM_SIM"] if args.oem else rig["SIM"]
     server.FRONTEND_DIST = args.dist.resolve()
     core = server.launcher_core
     core.auto_probe_nexarm_ports = core.sync_hardware_to_all_yamls = forbidden
@@ -93,6 +96,17 @@ def main():
     server.ExternalJobManager.start = forbidden
 
     class Wire(rig["Simulator"]):
+        previews = 0
+        disconnected = None
+        resumed = None
+
+        def close(self):
+            if args.oem and len(self.opened) == 1 and self.is_open:
+                # Change the simulated leader only after the host has released the port.
+                self.disconnected = self.step("STEP 0")
+                self.step(rig["LEADER"].replace("1180", "1860"))
+            super().close()
+
         def write(self, data):
             # The second E1 reaches the board, but its acknowledgement is lost once.
             self.drop = 0xE1 if data[4] == 0xE1 and self.history.count(0xE1) == 1 else None
@@ -102,22 +116,29 @@ def main():
                 # Only a UI request can unlock, listen, power or authorize motion.
                 self.step(rig["LEADER"].replace("1180", "1450"))
             if data[4] == 0xE3 and self.history.count(0xE3) == 7:
-                # With J3 at 1450 the final transfer exceeds the ±512 limit by one tick.
+                # With J3 at 1450 the next transfer exceeds the ±512 limit by one tick.
                 self.step(rig["LEADER"].replace("1180", "1963"))
+            if data[4] == 0xE3 and self.history.count(0xE3) in (8, 9):
+                # Present the same folded leader at the beginning of the monitor
+                # and again just after the operator clicks follow on a clear preview.
+                self.step(rig["_leader_for"]([978, 3144, 1004, 2048, 2120, 2597]))
+            if data[4] == 0xE6 and self.history.count(0xE3) == 8:
+                self.previews += 1
+                if self.previews == 5:
+                    self.step(rig["LEADER"].replace("1180", "1450"))
             return size
 
     class MemoryBus(rig["NexArmMotorsBus"]):
         def connect(self):
             if self.port != "SIM":
                 forbidden()
+            if args.oem and wire.disconnected:
+                wire.resumed = wire.step("STEP 0")
+            wire.is_open = True
             wire.opened.append(self.port)
             self._serial = wire
 
     manager = cls(bus_factory=MemoryBus, **paths)
-    if not args.check:
-        from backend.takeover import warmup_takeover
-
-        warmup_takeover(manager.get_calibration())
     app = server.create_app(
         bus_manager=manager, auto_connect_on_startup=False, audit_log_path=None, pairing_path=out / "pairing.json"
     )
@@ -133,7 +154,7 @@ def main():
 
         http = threading.Thread(target=serve, daemon=True)
         stop = threading.Event()
-        wire = Wire()
+        wire = Wire(binary)
 
         def clock():
             while not stop.wait(0.01):
@@ -161,6 +182,11 @@ def main():
                     "attempts": blocked,
                     "opened": wire.opened,
                     "gateway": snap["state"],
+                    "direct_follow": (snap.get("firmware") or {}).get("direct_follow"),
+                    "gradual_supported": (snap.get("firmware") or {}).get("gradual_supported"),
+                    "autonomous_follow": (snap.get("firmware") or {}).get("autonomous_follow"),
+                    "released": wire.disconnected,
+                    "resumed": wire.resumed,
                     "error": snap["error"],
                     "board": end,
                     "frames": Counter(map(hex, frames)),
@@ -172,19 +198,57 @@ def main():
             if args.check:
                 assert not wire.opened and not frames and not end["on"] and not end["moves"]
                 return
-            assert wire.opened == ["SIM"] and frames[:2] == [0xE0, 96]
+            if args.oem:
+                assert wire.opened == ["SIM", "SIM"] and frames[0] == 0xE0
+                assert set(frames[:frames.index(0xE2)]) == {0xE0}
+            else:
+                assert wire.opened == ["SIM"] and frames[:2] == [0xE0, 96]
             assert server.read_pairing(out / "pairing.json") == rig["MAC"]
             # Every command except read-only queries and lease refresh must be accounted for.
-            assert frames.count(0xE6) >= 8
+            assert args.oem or wire.previews >= 6
+            assert args.oem == snap["firmware"]["autonomous_follow"]
+            direct = snap["firmware"]["direct_follow"]
             approvals = [struct.unpack("<12h", data) for cmd, data in wire.payloads if cmd == 0xE4]
+            assert len(approvals) == (6 if direct and not args.oem else 4)
+            # Each transfer samples the live target three times. The interrupted
+            # transfer samples it once. Guarded firmware also blocks two previews.
+            assert frames.count(0xE6) >= len(approvals) * 3 + 1 + wire.previews + (0 if direct else 2)
             assert approvals[0][8] == 1450 and approvals[0][8] - approvals[0][2] > 80
+            if args.oem:
+                assert wire.disconnected["mode"] == wire.resumed["mode"] == 5
+                assert wire.disconnected["pos"][2] == 1450 and wire.resumed["pos"][2] == 1860
+                assert wire.disconnected["moves"] < wire.resumed["moves"]
+                assert wire.disconnected["on"] == wire.resumed["on"]
+                assert wire.resumed["now"] - wire.disconnected["now"] > 600
+                # Every completed wireless session is independent, including
+                # the one which outlives page closure and serial reconnection.
+                active = False
+                for command in frames:
+                    if command == 0xE4:
+                        active = True
+                    elif command in (68, 0xE1):
+                        active = False
+                    elif active:
+                        assert command in (0xE0, 96)
+                tail = [0xE3, 98, 0xE4, 68, 0xE3, 98, 0xE4, 0xE1]
+            elif direct:
+                assert approvals[-2][2::6] == (1450, 1963)
+                assert approvals[-1][2::6] == (1963, 1004)
+                if not snap["firmware"]["gradual_supported"]:
+                    assert end["pos"][2] == 1004 and end["reads"] == frames.count(96)
+                tail = [0xE3, 98, 0xE4, 68, 0xE3, 0xE3, 98, 0xE4, 0xE1]
+            else:
+                tail = [0xE3, 68, 0xE3, 0xE3, 68, 0xE1]
+            if not args.oem:
+                tail = [
+                    0xE3, 98, 0xE4, 0xE1,  # accepted follow but HTTP response never reached UI
+                    0xE2, 68,            # explicit recovery
+                    0xE3, 98, 0xE4, 0xE1,  # follow, then lose page lease
+                    0xE2, 68, *tail,       # large gap, monitor, changed goal, operator stops
+                ]
             transitions = [c for c in frames if c not in (96, 0xE0, 0xE5, 0xE6, 0xE7)]
             jog = [97] * frames.count(97)
             assert jog
-            # On a 409, the page may also request a stop if its latest WS frame
-            # still predates the gateway's lock. Nothing except E1 is retried.
-            if transitions[-2:] == [0xE1, 0xE1]:
-                transitions.pop()
             assert transitions == [
                 0xE2, 68, 98,        # unlock and deliberate power
                 *jog, 98,            # all position writes scoped to the explicit PC slider gesture
@@ -196,10 +260,7 @@ def main():
                 0xE2, 68,            # explicit recovery
                 0xE1, 0xE1,          # lost stop response, operator retries
                 0xE2, 68,
-                0xE3, 98, 0xE4, 0xE1,  # accepted follow but HTTP response never reached UI
-                0xE2, 68,            # explicit recovery
-                0xE3, 98, 0xE4, 0xE1,  # follow, then lose page lease
-                0xE2, 68, 0xE3, 0xE1,  # rejected before power, no E4
+                *tail,
             ]
             locked = True
             for cmd in frames:
@@ -209,11 +270,12 @@ def main():
                     locked = False
                 elif locked:
                     assert cmd in (96, 0xE0, 0xE7)
-            assert frames.count(0xE5) >= 5 and end["moves"] > len(jog) and end["off"] == 1 and end["on"] == 6
-            assert snap["estop"] and end["mode"] == 0 and "J3 偏差 +513 ticks，允许 ±512 ticks" in snap["error"]
+            assert frames.count(0xE5) >= 5 and end["moves"] > len(jog) and end["off"] == 1
+            assert end["on"] == len(approvals) + 2
+            assert snap["estop"] and end["mode"] == 0
             assert frames[-1] == 0xE1
             # Write the exact UI and simulator fingerprints only after both layers pass.
-            files = [args.dist / "index.html", *(args.dist / "assets").glob("*"), rig["SIM"]]
+            files = [args.dist / "index.html", *(args.dist / "assets").glob("*"), binary]
             hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files if p.is_file()}
             (out / "passed.sha256.json").write_text(json.dumps(hashes, indent=2), encoding="utf-8")
         finally:

@@ -12,7 +12,7 @@ def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
     from lerobot.motors.nexarm.nexarm import NexArmMotorsBus, map_leader_to_follower
 
     rows: list[dict[str, Any]] = []
-    silent = []
+    candidates = []
     # Keep each candidate open until identification is complete. Reopening a
     # COM number after enumeration could reset the board or target a new device.
     with ExitStack() as opened:
@@ -38,8 +38,11 @@ def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
                 elif role == "follower":
                     row.update(role="unsupported", firmware="factory", positions=pos,
                                detail="此设备与工控台不兼容，请核对从臂和端口")
+                    # The factory-based build also broadcasts the OEM CMD 11.
+                    if query_status and ch340:
+                        candidates.append((row, bus))
                 elif role == "silent" and query_status and ch340:
-                    silent.append((row, bus))
+                    candidates.append((row, bus))
                     row["detail"] = "静默设备，候选不唯一或其他端口未确认，未查询状态"
                 elif query_status:
                     row["detail"] = "设备身份不明或数据异常，未查询状态"
@@ -47,16 +50,19 @@ def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
                 row.update(role="error", detail=f"无法打开或读取串口 · {device_error(exc)}")
 
         # Only an explicit smart scan may issue E0, and only for a single
-        # silent CH340 alone or alongside one positively identified leader.
+        # silent or CMD 11 follower alone or alongside a confirmed leader.
         paired = len(rows) == 2 and any(r["role"] == "leader" for r in rows)
-        if len(silent) == 1 and (len(rows) == 1 or paired):
-            row, bus = silent[0]
+        if len(candidates) == 1 and (len(rows) == 1 or paired):
+            row, bus = candidates[0]
+            broadcasting = row["firmware"] == "factory"
             try:
-                if bus.has_pending_input:
+                if not broadcasting and bus.has_pending_input:
                     row["detail"] = "收到新的串口数据，暂时无法确认设备，请重新探测"
                 else:
-                    BoardStatus.read(bus)
-                    row.update(role="follower", firmware="v1", detail="从臂身份已确认")
+                    board = BoardStatus.read(bus)
+                    if not broadcasting or board.autonomous_follow:
+                        row.update(role="follower", firmware="v1", detail="从臂身份已确认")
             except (RuntimeError, OSError) as exc:
-                row["detail"] = f"无法确认从臂 · {device_error(exc)}"
+                if not broadcasting:
+                    row["detail"] = f"无法确认从臂 · {device_error(exc)}"
     return rows

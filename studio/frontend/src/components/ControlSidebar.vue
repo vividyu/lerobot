@@ -579,7 +579,7 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           >
             <Plug class="w-3.5 h-3.5" /> 连接从臂
           </button>
-          <button class="btn-industrial" :disabled="busy || !telemetry.follower_connected" @click="emit('disconnect')">
+          <button data-testid="disconnect" class="btn-industrial" :disabled="busy || !telemetry.follower_connected" @click="emit('disconnect')">
             <Unplug class="w-3.5 h-3.5" /> 断开连接
           </button>
         </div>

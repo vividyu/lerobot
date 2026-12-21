@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 STATUS, STOP, RESET, PREPARE, CONFIRM, HEARTBEAT, LEADER_POSE, FAULT_DETAIL = range(0xE0, 0xE8)
-GRADUAL_SUPPORTED, ALIGNING = 0x40, 0x20
+GRADUAL_SUPPORTED, ALIGNING, DIRECT_FOLLOW, AUTONOMOUS_FOLLOW = 0x40, 0x20, 0x10, 0x08
 START_LIMITS = (512, 512, 512, 512, 512, 2833 - 1195)
 GAP_REASONS = ("", "初始姿态", "从臂读数变化", "主臂跳变", "跟踪误差", "主臂偏离预检目标", "从臂偏离预检起点")
 MODES = ("locked", "idle", "pc", "listening", "verifying", "following")
@@ -127,19 +127,24 @@ def read_gap_detail(device: Any) -> str:
     return ""
 
 
-def takeover_target(device: Any, start: list[int]) -> list[int]:
+def read_takeover_target(device: Any) -> list[int]:
     """E6 returns calibrated protocol ticks, already including J2 inversion and claw mapping."""
-    target = list(struct.unpack("<6h", device.v1_command(LEADER_POSE, b"")))
+    raw = device.v1_command(LEADER_POSE, b"")
+    if len(raw) != 12:
+        raise RuntimeError("主臂目标数据不完整，请检查无线连接")
+    target = list(struct.unpack("<6h", raw))
     if not all(0 < value < 4095 for value in target) or not 1195 <= target[5] <= 2833:
         raise RuntimeError("主臂映射目标无效，已取消接管")
-    errors = [
+    return target
+
+
+def takeover_gap_error(start: list[int], target: list[int]) -> str:
+    """Keep the sampled endpoints available to diagnostics even on an excessive gap."""
+    return "，".join(
         gap_message(1, i, end - begin, limit)
         for i, (begin, end, limit) in enumerate(zip(start, target, START_LIMITS, strict=True), 1)
         if abs(end - begin) > limit
-    ]
-    if errors:
-        raise RuntimeError("，".join(errors))
-    return target
+    )
 
 
 @dataclass(frozen=True)
@@ -154,6 +159,27 @@ class BoardStatus:
     gradual_supported: bool = False
     aligning: bool = False
     detail: str = ""
+    direct_follow: bool = False
+    autonomous_follow: bool = False
+
+    @property
+    def factory_control(self) -> bool:
+        """Before Studio claims the OEM board, locked refers only to USB writes."""
+        return self.autonomous_follow and self.mode == "locked" and self.fault == 0
+
+    @property
+    def independent(self) -> bool:
+        """Only an acknowledged wireless session can outlive its page and host."""
+        return self.autonomous_follow and self.mode == "following" and self.authorized
+
+    @property
+    def samples_target(self) -> bool:
+        """Both generations of direct follow use E6 and a 24-byte E4."""
+        return self.gradual_supported or self.direct_follow
+
+    @property
+    def immediate_follow(self) -> bool:
+        return self.direct_follow and not self.gradual_supported
 
     @classmethod
     def read(cls, device: Any, cmd: int = STATUS, data: bytes = b"") -> BoardStatus:
@@ -165,7 +191,8 @@ class BoardStatus:
             mode >= len(MODES)
             or result >= len(REASONS)
             or fault >= len(REASONS)
-            or flags & ~(7 | GRADUAL_SUPPORTED | ALIGNING)
+            or flags & ~(7 | GRADUAL_SUPPORTED | ALIGNING | DIRECT_FOLLOW | AUTONOMOUS_FOLLOW)
+            or (flags & AUTONOMOUS_FOLLOW and (not flags & DIRECT_FOLLOW or flags & GRADUAL_SUPPORTED))
             or (flags & ALIGNING and (mode != 5 or not flags & GRADUAL_SUPPORTED))
             or channel != 2
             or (mode != 0 and any(raw[6:]))
@@ -174,7 +201,11 @@ class BoardStatus:
         ):
             raise RuntimeError("从臂返回的状态异常，请检查连接")
         supported = bool(flags & GRADUAL_SUPPORTED)
-        detail = read_gap_detail(device) if mode == 0 and supported and fault in (4, 6) else ""
+        direct = bool(flags & DIRECT_FOLLOW)
+        autonomous = bool(flags & AUTONOMOUS_FOLLOW)
+        if cmd == STOP and autonomous and mode == 0 and not fault:
+            raise RuntimeError("从臂仍由原厂控制，急停未确认")
+        detail = read_gap_detail(device) if mode == 0 and supported and not direct and fault in (4, 6) else ""
         # An expired lease can reject E5 with a valid locked state. Preserve
         # its original fault instead of masking it with another STOP.
         if (
@@ -185,7 +216,7 @@ class BoardStatus:
             raise RuntimeError(f"从臂拒绝操作 · {detail or REASONS[result]}")
         return cls(
             MODES[mode], fault, bool(flags & 1), bool(flags & 2), bool(flags & 4),
-            channel, raw[6:], supported, bool(flags & ALIGNING), detail,
+            channel, raw[6:], supported, bool(flags & ALIGNING), detail, direct, autonomous,
         )
 
     def expect(self, mode: str, authorized: bool = False) -> None:
@@ -206,7 +237,7 @@ class FollowerLink:
     last_page_ack: float | None = None
 
     def expired(self) -> bool:
-        return self.status.authorized and time.perf_counter() - self.pulse_at >= UI_TIMEOUT
+        return self.status.authorized and not self.status.independent and time.perf_counter() - self.pulse_at >= UI_TIMEOUT
 
     def public(self) -> dict[str, Any]:
         s = self.status
@@ -214,6 +245,8 @@ class FollowerLink:
             "version": 1,
             "mode": s.mode,
             "gradual_supported": s.gradual_supported,
+            "direct_follow": s.direct_follow,
+            "autonomous_follow": s.autonomous_follow,
             "aligning": s.aligning,
             "fault": s.fault,
             "radio_ready": s.radio_ready,
@@ -230,11 +263,17 @@ class FollowerLink:
             ),
         }
 
+    def check_capabilities(self, latest: BoardStatus) -> None:
+        """A session may never silently switch its handover policy."""
+        if (latest.gradual_supported != self.status.gradual_supported
+                or latest.direct_follow != self.status.direct_follow
+                or latest.autonomous_follow != self.status.autonomous_follow):
+            raise RuntimeError("从臂固件能力已变化，请重新连接")
+
     def check(self, device: Any) -> BoardStatus:
         latest = BoardStatus.read(device)
         latest.expect(self.status.mode, self.status.authorized)
-        if latest.gradual_supported != self.status.gradual_supported:
-            raise RuntimeError("从臂固件能力已变化，请重新连接")
+        self.check_capabilities(latest)
         if latest.challenge != self.status.challenge:
             raise RuntimeError("从臂锁定状态已变化，请重新确认")
         return latest
@@ -263,22 +302,26 @@ class FollowerLink:
             if action != "follow" or not current.fresh or not current.authorized:
                 raise RuntimeError("主臂数据已过期或尚未上力矩")
             approval = b""
-            if current.gradual_supported:
+            if current.samples_target:
                 if preflight is None:
-                    raise RuntimeError("缺少接管路径检查")
+                    raise RuntimeError("缺少接管位置采样")
                 approval = preflight()
                 if len(approval) != 24:
-                    raise RuntimeError("接管路径数据不完整")
+                    raise RuntimeError("接管位置数据不完整")
                 guard()
             status = BoardStatus.read(device, CONFIRM, approval)
-            # E4 first returns Pending. A coalesced final E4 can be lost during
-            # the next request, so confirm using fresh E0 replies.
+            # Older boards acknowledge E4 with Pending before switching. A
+            # coalesced final E4 may be lost, so poll E0 only while verifying.
             deadline = time.monotonic() + 0.25
             while status.mode == "verifying" and time.monotonic() < deadline:
+                self.check_capabilities(status)
                 time.sleep(0.01)
                 guard()
                 status = BoardStatus.read(device)
             status.expect("following", True)
-            if not status.fresh:
+            # Immediate E4 can enter Following before the first post-E4
+            # radio packet. Its preview must never be sent as that packet.
+            if not status.fresh and not status.immediate_follow:
                 raise RuntimeError("主臂数据已过期")
+        self.check_capabilities(status)
         return status

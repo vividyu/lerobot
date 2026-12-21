@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from backend.server import create_app  # noqa: E402
 from lerobot.motors.nexarm.nexarm import SYSTEM_ID, NexArmMotorsBus, build_frame  # noqa: E402
 
 SIM = Path(os.getenv("NEXARM_SIMULATOR", ROOT.parents[1] / "firmware/nexarm-follower/.build/simulator.exe"))
+OEM_SIM = Path(os.getenv("NEXARM_OEM_SIMULATOR", ROOT.parents[1] / "firmware/nexarm-follower-oem/.build/simulator.exe"))
 MAC = "02:03:04:05:06:07"
 START = [978, 3144, 1160, 2013, 2120, 2597]
 LEADER = "LEADER 020304050607 978 952 1180 2013 2120 1989"
@@ -33,6 +35,7 @@ FACTORY_TELEMETRY = build_frame(
     SYSTEM_ID, 11, bytes(12) + struct.pack("<6h", *START)
 )
 CONTROL = "/api/follower/control"
+PREFLIGHT = "/api/follower/preflight"
 TORQUE = "/api/motion/torque"
 STOP = "/api/motion/estop"
 
@@ -53,6 +56,9 @@ def test_v1_invalid_mac(mac):
         bytes([1, 5, 0, 0, 3, 2, 0, 0, 0, 0]),
         bytes([1, 2, 0, 0, 0x65, 2, 0, 0, 0, 0]),  # aligning outside following
         bytes([1, 5, 0, 0, 0x27, 2, 0, 0, 0, 0]),  # aligning without capability
+        bytes([1, 5, 0, 0, 0x37, 2, 0, 0, 0, 0]),  # immediate follow cannot align
+        bytes([1, 5, 0, 0, 0x0F, 2, 0, 0, 0, 0]),  # autonomous requires direct
+        bytes([1, 5, 0, 0, 0x5F, 2, 0, 0, 0, 0]),  # no autonomous ramp protocol
         bytes([1, 5, 0, 0, 0x87, 2, 0, 0, 0, 0]),  # unknown flag
     ],
 )
@@ -66,13 +72,14 @@ def test_v1_invalid_status(raw):
 
 
 class Simulator:
-    def __init__(self):
-        self.process = subprocess.Popen([str(SIM)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def __init__(self, simulator=SIM):
+        self.process = subprocess.Popen([str(simulator)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.lock = threading.RLock()
         self.rx = bytearray()
         self.opened = []
         self.history = []
         self.payloads = []
+        self.confirmed = None
         self.drop = None
         self.paused = threading.Event()
         self.resume = threading.Event()
@@ -96,7 +103,9 @@ class Simulator:
         self.history.append(cmd)
         self.payloads.append((cmd, bytes(data[5:-1])))
         with self.lock:
-            self.step("USB " + data.hex())
+            received = self.step("USB " + data.hex())
+            if cmd == 0xE4:
+                self.confirmed = received  # After E4 processing, before the next radio packet.
             self.step("STEP 4")
             if cmd == self.drop:
                 self.rx.clear()
@@ -119,10 +128,38 @@ class Simulator:
 
 
 @pytest.fixture
-def rig(tmp_path, monkeypatch):
+def rig(tmp_path, monkeypatch, request):
     if not SIM.is_file():
         pytest.skip("Run firmware/nexarm-follower/build_sim.py or set NEXARM_SIMULATOR")
-    sim = Simulator()
+    # Optional older C++ simulator lets the compatibility cases exercise a real ramp.
+    old_binary = os.environ.get("NEXARM_GUARDED_SIMULATOR") if "guarded_board" in request.fixturenames else None
+    with controller(old_binary or SIM) as sim, gateway(tmp_path, monkeypatch, sim) as client:
+        yield client
+
+
+@pytest.fixture
+def oem(tmp_path, monkeypatch):
+    if not OEM_SIM.is_file():
+        pytest.skip("Build the OEM-compatible simulator or set NEXARM_OEM_SIMULATOR")
+    with controller(OEM_SIM) as sim:
+        # Replacing Studio or its USB session must not restart the simulated controller.
+        yield sim, lambda: gateway(tmp_path, monkeypatch, sim)
+
+
+@contextmanager
+def controller(simulator):
+    sim = Simulator(simulator)
+    try:
+        yield sim
+    finally:
+        sim.resume.set()
+        sim.process.stdin.close()
+        sim.process.wait(timeout=3)
+        sim.process.stdout.close()
+
+
+@contextmanager
+def gateway(tmp_path, monkeypatch, sim):
     monkeypatch.setattr(
         "backend.bus_manager.qt.resolve_ports_from_yaml",
         lambda: {"follower_port": "SIM", "leader_port": "LEADER", "baudrate": 1_000_000},
@@ -132,6 +169,7 @@ def rig(tmp_path, monkeypatch):
         def connect(self):
             sim.opened.append(self.port)
             assert self.port == "SIM"
+            sim.is_open = True
             self._serial = sim
 
     mgr = NexArmBusManager(
@@ -142,15 +180,9 @@ def rig(tmp_path, monkeypatch):
         lightbox_path=tmp_path / "box.json",
     )
     mgr.start_background_poll = lambda: None
-    try:
-        app = create_app(mgr, auto_connect_on_startup=False, audit_log_path=None, pairing_path=tmp_path / "pair.json")
-        with TestClient(app) as api:
-            yield api, mgr, sim
-    finally:
-        sim.resume.set()
-        sim.process.stdin.close()
-        sim.process.wait(timeout=3)
-        sim.process.stdout.close()
+    app = create_app(mgr, auto_connect_on_startup=False, audit_log_path=None, pairing_path=tmp_path / "pair.json")
+    with TestClient(app) as api:
+        yield api, mgr, sim
 
 
 def session(mgr):
@@ -161,8 +193,9 @@ def session(mgr):
     "devices,query,roles,commands",
     [
         (["v1", "leader"], True, ["follower", "leader"], [0xE0]),
-        (["leader", "factory"], True, ["leader", "unsupported"], []),
-        (["factory"], True, ["unsupported"], []),
+        (["leader", "factory"], True, ["leader", "unsupported"], [0xE0]),
+        (["streaming"], True, ["unsupported"], [0xE0]),  # CMD11 plus a non-OEM E0 is inconsistent.
+        (["factory"], True, ["unsupported"], [0xE0]),
         (["factory"], False, ["unsupported"], []),
         (["v1"], True, ["follower"], [0xE0]),
         (["v1"], False, ["ambiguous"], []),
@@ -177,7 +210,23 @@ def session(mgr):
 )
 def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, commands):
     """Simulate USB enumeration and run the real parser and follower firmware."""
-    _, _, sim = rig
+    check_discovery(rig[2], monkeypatch, devices, query, roles, commands)
+
+
+@pytest.mark.parametrize(
+    "devices,query,roles,commands",
+    [
+        (["leader", "streaming"], True, ["leader", "follower"], [0xE0]),
+        (["streaming"], True, ["follower"], [0xE0]),
+        (["streaming"], False, ["unsupported"], []),
+        (["streaming", "silent"], True, ["unsupported", "ambiguous"], []),
+    ],
+)
+def test_oem_port_discovery(oem, monkeypatch, devices, query, roles, commands):
+    check_discovery(oem[0], monkeypatch, devices, query, roles, commands)
+
+
+def check_discovery(sim, monkeypatch, devices, query, roles, commands):
     ports = []
     closed = []
     for i, name in enumerate(devices):
@@ -191,8 +240,10 @@ def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, c
             self.name = devices[int(self.port[3:]) - 44]
             if self.name == "busy":
                 raise PermissionError("in use")
-            if self.name in ("v1", "no_reply"):
+            if self.name in ("v1", "no_reply", "streaming"):
                 self._serial = sim
+                if self.name == "streaming":
+                    sim.rx.extend(FACTORY_TELEMETRY)
                 if self.name == "no_reply":
                     sim.drop = 0xE0
                 return
@@ -201,8 +252,15 @@ def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, c
                 "factory": FACTORY_TELEMETRY,
                 "noise": b"\xff\xff\xff\x1a\x0b",
             }.get(self.name, b""))
-            self._serial = SimpleNamespace(read=lambda n: bytes([raw.pop(0)]) if raw else b"",
-                                           in_waiting=0, close=lambda: None)
+            def no_reply(data):
+                assert self.name == "factory" and data == build_frame(SYSTEM_ID, 0xE0, b"")
+                sim.history.append(data[4])
+                return len(data)
+
+            self._serial = SimpleNamespace(
+                read=lambda n: bytes([raw.pop(0)]) if raw else b"", write=no_reply,
+                in_waiting=0, close=lambda: None, reset_input_buffer=raw.clear,
+            )
 
         def listen_identity(self, **kwargs):
             identity = super().listen_identity(timeout=0.01, **kwargs)
@@ -226,7 +284,7 @@ def test_port_discovery_with_firmware(rig, monkeypatch, devices, query, roles, c
             assert "串口被占用" in row["detail"]
         expected = {"follower": "v1", "unsupported": "factory"}.get(row["role"])
         assert row["firmware"] == expected
-        if name == "v1":
+        if name in ("v1", "streaming"):
             assert not sim.is_open
 
 
@@ -276,7 +334,8 @@ def follow(rig, leader=LEADER):
     out = control(api, mgr, "follow")
     assert out.status_code == 200, out.text
     assert out.json()["sync_mode"] == "espnow"
-    assert sim.step("STEP 0")["moves"] == 0
+    assert sim.confirmed["mode"] == 5 and sim.confirmed["moves"] == 0
+    assert sim.step("STEP 0")["moves"] == 1  # First new 4 ms sample can already move.
 
 
 def test_v1_wireless_following_cannot_be_blocked_by_external_jobs(rig, monkeypatch):
@@ -394,23 +453,21 @@ def test_v1_joint_follow_heartbeat_and_pc_handoff(rig):
     assert 97 not in sim.history and not {33, 69, 128, 129}.intersection(sim.history)
     assert api.post("/api/motion/jog", json={"ticks": s["pos"]}).status_code == 409
     assert control(api, mgr, "pc").json()["firmware"]["authorized"] is False
+    stopped = sim.step("STEP 0")
     sim.step(LEADER.replace("1180", "1220"))
-    assert sim.step("STEP 250")["moves"] == s["moves"]
+    assert sim.step("STEP 250")["moves"] == stopped["moves"]
     assert sim.history.count(98) == 1
 
 
-@pytest.mark.parametrize("fault", ["radio", "board_heartbeat", "page", "missing_ack", "estop"])
+@pytest.mark.parametrize("fault", ["board_heartbeat", "page", "missing_ack", "estop"])
 def test_v1_lease_loss(rig, fault):
     api, mgr, sim = rig
     start, goal = _boundary(2, 1)
     sim.step("POSE " + " ".join(map(str, start)))
     follow(rig, _leader_for(goal))
-    assert sim.step("STEP 160")["moves"] > 0 and mgr.get_snapshot()["firmware"]["aligning"]
+    assert sim.step("STEP 160")["pos"] == goal and not mgr.get_snapshot()["firmware"]["aligning"]
     if fault == "estop":
         assert api.post(STOP).json()["estop"]
-    elif fault == "radio":
-        sim.step("OFF")
-        assert sim.step("STEP 121")["mode"] == 0
     elif fault == "board_heartbeat":
         assert sim.step("STEP 601")["mode"] == 0
     elif fault == "page":
@@ -429,6 +486,7 @@ def test_v1_lease_loss(rig, fault):
 def test_v1_estop_no_ack_requires_new_stop(rig):
     api, mgr, sim = rig
     follow(rig)
+    before = sim.step("STEP 0")
     sim.drop = 0xE1
     out = api.post(STOP).json()
     assert out["estop"] and out["firmware"]["mode"] == "unknown"
@@ -437,16 +495,22 @@ def test_v1_estop_no_ack_requires_new_stop(rig):
     out = api.post(STOP).json()
     assert out["firmware"]["mode"] == "locked"
     assert control(api, mgr, "unlock").json()["firmware"]["mode"] == "idle"
-    assert sim.step("STEP 1000")["moves"] == 0
+    assert sim.step("STEP 1000")["moves"] == before["moves"]
 
 
 @pytest.fixture
-def legacy_board(rig, monkeypatch):
-    """Exercise the original empty E4 path with genuine status frames minus the new capability."""
+def guarded_board(rig, monkeypatch):
+    """Use a guarded simulator when supplied, otherwise replay its capability and E4 acknowledgement."""
+    if os.environ.get("NEXARM_GUARDED_SIMULATOR"):
+        return True
     _, _, sim = rig
     write = sim.write
 
-    def old_status(frame):
+    def previous_status(frame):
+        # The new simulator has no ramp. Stop its radio before the synthetic
+        # acknowledgement so no instantaneous target passes as a gradual step.
+        if frame[4] == 0xE4:
+            sim.step("OFF")
         length = write(frame)
         offset = 0
         while offset < len(sim.rx):
@@ -454,46 +518,61 @@ def legacy_board(rig, monkeypatch):
             cmd = sim.rx[offset + 4]
             if 0xE0 <= cmd <= 0xE5 and end - offset == 16:
                 data = sim.rx[offset + 5 : end - 1]
-                data[4] &= 0x07
+                data[4] = (data[4] & 7) | 0x40
+                if cmd == 0xE4 and data[1] == 5:
+                    data[4] |= 0x20  # Old gradual controller is aligning.
                 sim.rx[offset:end] = build_frame(SYSTEM_ID, cmd, bytes(data))
             offset = end
         return length
 
+    monkeypatch.setattr(sim, "write", previous_status)
+    return False
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("pending", [True, False])
+def test_v1_legacy_handoff_status_replay(rig, guarded_board, monkeypatch, accepted, pending):
+    """A pre-ramp board expects an empty E4. Replay its final or pending wire replies."""
+    api, mgr, sim = rig
+    write = sim.write
+    queued = False
+
+    def old_status(frame):
+        nonlocal queued
+        cmd = frame[4]
+        if cmd == 0xE4 or (cmd == 0xE0 and queued):
+            sim.history.append(cmd)
+            sim.payloads.append((cmd, bytes(frame[5:-1])))
+            queued = cmd == 0xE4 and pending
+            if queued:
+                fields = [1, 4, 10, 0, 7, 2]
+            elif accepted:
+                fields = [1, 5, 0, 0, 7, 2]
+            else:
+                fields = [1, 0, 4 if cmd == 0xE4 else 0, 4, 1, 2]
+            sim.rx.extend(build_frame(SYSTEM_ID, cmd, bytes(fields) + bytes(4)))
+            return len(frame)
+        length = write(frame)
+        if 0xE0 <= cmd <= 0xE5 and len(sim.rx) == 16:
+            data = sim.rx[5:-1]
+            data[4] &= 0x07
+            sim.rx[:] = build_frame(SYSTEM_ID, cmd, bytes(data))
+        return length
+
     monkeypatch.setattr(sim, "write", old_status)
-    yield
-    assert not {0xE6, 0xE7}.intersection(sim.history)
+    listen(rig)
+    assert not mgr.get_snapshot()["firmware"]["gradual_supported"]
+    response = control(api, mgr, "follow")
+    assert response.status_code == (200 if accepted else 409)
+    assert mgr.get_snapshot()["estop"] is not accepted
+    assert not {0xE6, 0xE7, 97}.intersection(sim.history)
     assert [payload for cmd, payload in sim.payloads if cmd == 0xE4] == [b""]
 
 
-@pytest.mark.parametrize("gap", [80, 81])
-@pytest.mark.parametrize("second_check", [False, True])
-def test_v1_handoff_alignment_boundary(rig, legacy_board, monkeypatch, gap, second_check):
-    """Change only J3 before the first or the second alignment sample."""
-    api, mgr, sim = rig
-    shifted = LEADER.replace("1180", str(START[2] + gap))
-    listen(rig, LEADER if second_check else shifted)
-    if second_check:
-        original = sim.write
-
-        def change_after_first_sample(frame):
-            length = original(frame)
-            if frame[4] == 0xE4:
-                assert sim.step(shifted)["mode"] == 4
-            return length
-
-        monkeypatch.setattr(sim, "write", change_after_first_sample)
-    response = control(api, mgr, "follow")
-    assert sim.history.count(0xE4) == 1 and 97 not in sim.history
-    state = sim.step("STEP 60")
-    assert state["on"] == 1 and not state["off"]
-    if gap == 80:
-        assert response.status_code == 200 and state["mode"] == 5 and state["moves"] > 0
-    else:
-        assert response.status_code == 409 and not state["moves"]
-        assert state["mode"] == 0 and mgr.get_snapshot()["estop"]
-
-
-@pytest.mark.parametrize(("samples", "age", "fresh"), [(2, 0, False), (3, 0, True), (3, 119, True), (3, 120, False)])
+@pytest.mark.parametrize(
+    ("samples", "age", "fresh"),
+    [(0, 0, False), (1, 0, True), (1, 120, True), (1, 499, True), (1, 500, False)],
+)
 def test_v1_handoff_radio_boundary(rig, samples, age, fresh):
     api, mgr, sim = rig
     connect(rig)
@@ -540,12 +619,15 @@ def test_v1_handoff_ignores_old_position_when_new_read_fails(rig, monkeypatch, f
     assert sim.history[start:] == [96, 96]
 
 
-def test_v1_alignment_mismatch(rig, legacy_board):
+def test_v1_direct_board_refuses_empty_e4(rig):
     api, mgr, sim = rig
-    listen(rig, LEADER.replace("1180", "1360"))
-    assert control(api, mgr, "follow").status_code == 409
-    assert mgr.get_snapshot()["estop"]
-    assert sim.step("STEP 100")["moves"] == 0
+    listen(rig)
+    bus = mgr._follower_bus
+    target = bus.v1_command(0xE6)
+    for payload in (b"", struct.pack("<6h", *START) + target):
+        reply = bus.v1_command(0xE4, payload)
+        assert reply[1] == 3 and reply[2] != 0
+    assert not sim.step("STEP 150")["moves"]
 
 
 def _leader_for(pose):
@@ -568,43 +650,37 @@ def _boundary(axis, sign):
 
 @pytest.mark.parametrize("axis", range(6), ids=[f"J{i}" for i in range(1, 7)])
 @pytest.mark.parametrize("sign", [-1, 1])
-def test_v1_gradual_handoff_at_limit(rig, axis, sign):
+def test_v1_direct_first_sample_after_large_gap(rig, axis, sign):
     api, mgr, sim = rig
     start, goal = _boundary(axis, sign)
+    if axis != 5:
+        goal[axis] += sign * 401  # 913 ticks, beyond the old 512-tick cutoff.
+    else:
+        start[axis] -= sign * 101  # Measured start beyond the old 1638-tick travel test.
     sim.step("POSE " + " ".join(map(str, start)))
     listen(rig, _leader_for(goal))
     assert sim.history.index(0xE6) < sim.history.index(98)
     reply = control(api, mgr, "follow")
     assert reply.status_code == 200, reply.text
     board = reply.json()["firmware"]
-    assert board["mode"] == "following" and board["gradual_supported"] and board["aligning"]
+    assert board["mode"] == "following" and board["direct_follow"]
+    assert not board["gradual_supported"] and not board["aligning"]
     assert sim.history.index(98) < sim.history.index(0xE6, sim.history.index(98)) < sim.history.index(0xE4)
     assert all(not data for cmd, data in sim.payloads if cmd == 0xE6)
     assert [data for cmd, data in sim.payloads if cmd == 0xE4] == [struct.pack("<12h", *start, *goal)]
 
-    # E5 also advances simulated time by 4 ms. A 104 ms window contains at most 11 steps.
-    previous = start[axis]
-    for _ in range(70):
-        assert mgr.follower_pulse(session(mgr))
-        state = sim.step("STEP 100")
-        assert state["mode"] == 5 and state["on"] == 1 and not state["off"]
-        pose = state["pos"]
-        assert all(pose[i] == start[i] for i in range(6) if i != axis)
-        assert 0 <= sign * (pose[axis] - previous) <= 11 * (4 if axis == 5 else 3)
-        assert sign * (goal[axis] - pose[axis]) >= 0
-        previous = pose[axis]
-        service(mgr)
-        if not mgr.get_snapshot()["firmware"]["aligning"]:
-            break
-    else:
-        pytest.fail("Alignment did not complete after 7 simulated seconds")
-    assert sim.step("STEP 0")["pos"] == goal and 97 not in sim.history
-    assert mgr.get_snapshot()["firmware"]["mode"] == "following"
+    assert sim.confirmed["mode"] == 5 and sim.confirmed["pos"] == start and sim.confirmed["moves"] == 0
+    state = sim.step("STEP 0")
+    assert state["now"] - sim.confirmed["now"] == 4
+    assert state["pos"] == goal and state["moves"] == 1
+    assert state["on"] == 1 and state["off"] == 0 and 97 not in sim.history
+    # Three host reads: connection, power, E4 approval. No AT32 alignment queries.
+    assert state["reads"] == sim.history.count(96) == 3
 
 
 @pytest.mark.parametrize("axis", range(6), ids=[f"J{i}" for i in range(1, 7)])
 @pytest.mark.parametrize("sign", [-1, 1])
-def test_v1_gradual_preflight_denies_one_tick_over_limit(rig, axis, sign):
+def test_v1_gradual_preflight_denies_one_tick_over_limit(rig, guarded_board, axis, sign):
     api, mgr, sim = rig
     start, goal = _boundary(axis, sign)
     # J6 targets are clamped by the radio decoder. Move the measured origin instead.
@@ -620,12 +696,12 @@ def test_v1_gradual_preflight_denies_one_tick_over_limit(rig, axis, sign):
 
 
 @pytest.mark.parametrize("failure", ["collision", "no_target", "changed_target"])
-def test_v1_gradual_refuses_unchecked_path(rig, failure):
+def test_v1_gradual_refuses_unchecked_path(rig, guarded_board, failure):
     api, mgr, sim = rig
     begin_listening(rig)
     if failure == "collision":
         # The folded target has < 5 mm model clearance and is well inside the tick limit.
-        sim.step(LEADER.replace("1180", "1060"))
+        sim.step(_leader_for([978, 3144, 1004, 2048, 2120, 2597]))
         sim.step("STEP 16")
     elif failure == "no_target":
         sim.drop = 0xE6
@@ -645,7 +721,7 @@ def test_v1_gradual_refuses_unchecked_path(rig, failure):
 
 
 @pytest.mark.parametrize("invalid", ["different_goal", "expired"])
-def test_v1_gradual_e4_requires_live_single_use_e6(rig, invalid):
+def test_v1_direct_e4_requires_live_single_use_e6(rig, invalid):
     _, mgr, sim = rig
     listen(rig)
     bus = mgr._follower_bus
@@ -663,88 +739,131 @@ def test_v1_gradual_e4_requires_live_single_use_e6(rig, invalid):
     assert sim.step("STEP 100")["moves"] == 0
 
 
-@pytest.mark.parametrize("axis", [2, 5], ids=["arm", "claw"])
-def test_v1_board_independently_rejects_an_over_limit_origin(rig, axis):
+@pytest.mark.parametrize("axis,bad", [(2, 0), (5, 4095)])
+def test_v1_direct_invalid_e4_origin_consumes_snapshot(rig, axis, bad):
     _, mgr, sim = rig
-    start, goal = _boundary(axis, 1)
-    sim.step("POSE " + " ".join(map(str, start)))
-    listen(rig, _leader_for(goal))
+    listen(rig)
     bus = mgr._follower_bus
-    snapshot = bus.v1_command(0xE6)
-    start[axis] -= 1
-    response = bus.v1_command(0xE4, struct.pack("<6h", *start) + snapshot)
-    assert response[1:3] == bytes([0, 4])  # locked, mismatch
-    limit = 1638 if axis == 5 else 512
-    assert struct.unpack("<BBhh", bus.v1_command(0xE7)) == (1, axis + 1, limit + 1, limit)
+    target = bus.v1_command(0xE6)
+    origin = START.copy()
+    origin[axis] = bad
+    for preview_start in (origin, START):
+        result = bus.v1_command(0xE4, struct.pack("<6h", *preview_start) + target)
+        assert result[1:3] == bytes([3, 3])
     assert sim.step("STEP 100")["moves"] == 0
 
 
-def test_v1_unstable_second_start_sample_reports_original_delta(rig, monkeypatch):
+def test_v1_direct_waits_for_new_radio_instead_of_applying_e6_or_rechecking_at32(rig, monkeypatch):
     api, mgr, sim = rig
     listen(rig)
     write = sim.write
 
-    def drift_after_first_read(frame):
-        size = write(frame)
+    def interrupt_radio(frame):
         if frame[4] == 0xE4:
-            assert sim.step("BIAS 0 0 -81 0 0 0")["mode"] == 4
-        return size
-
-    monkeypatch.setattr(sim, "write", drift_after_first_read)
-    reply = control(api, mgr, "follow")
-    assert reply.status_code == 409
-    assert "从臂读数变化 · J3 偏差 -81 ticks，允许 ±80 ticks" in reply.json()["detail"]
-    assert 0xE7 in sim.history and sim.step("STEP 200")["moves"] == 0
-
-
-@pytest.mark.parametrize(
-    ("kind", "delta", "limit"),
-    [(3, 128, 128), (3, -129, 128), (4, -150, 150), (4, 151, 150), (5, -80, 80), (5, 81, 80)],
-)
-def test_v1_gradual_jump_tracking_and_drift(rig, kind, delta, limit):
-    _, mgr, sim = rig
-    follow(rig)
-    # The alignment phase checks total drift, then normal following checks frame-to-frame jumps.
-    if kind != 5:
-        assert sim.step("STEP 400")["pos"][2] == 1180
-        assert not BoardStatus.read(mgr._follower_bus).aligning
-    if kind == 4:
-        sim.step(f"BIAS 0 0 {delta} 0 0 0")
-    else:
-        sim.step(LEADER.replace("1180", str(1180 + delta)))
-    result = sim.step("STEP 60")
-    service(mgr)
-    if abs(delta) <= limit:
-        assert result["mode"] == 5 and not mgr.get_snapshot()["estop"]
-        return
-    assert result["mode"] == 0 and mgr.get_snapshot()["estop"]
-    assert 0xE7 in sim.history
-    assert struct.unpack("<BBhh", mgr._follower_bus.v1_command(0xE7)) == (kind, 3, delta, limit)
-    assert f"J3 偏差 {delta:+d} ticks，允许 ±{limit} ticks" in mgr.get_snapshot()["error"]
-    assert sim.step("STEP 600")["moves"] == result["moves"]
-
-
-@pytest.mark.parametrize(("axis", "delta", "limit"), [(2, 5, 5), (2, 6, 5), (5, 12, 12), (5, -13, 12)])
-def test_v1_gradual_actual_start_must_match_e4(rig, monkeypatch, axis, delta, limit):
-    api, mgr, sim = rig
-    listen(rig)
-    write = sim.write
-
-    def drift_at_confirm(frame):
-        if frame[4] == 0xE4:
-            bias = [0] * 6
-            bias[axis] = delta
-            sim.step("BIAS " + " ".join(map(str, bias)))
+            sim.step("OFF")
+            sim.step("POSE 978 3144 1050 2013 2120 2597")
         return write(frame)
 
-    monkeypatch.setattr(sim, "write", drift_at_confirm)
-    response = control(api, mgr, "follow")
-    if abs(delta) <= limit:
-        assert response.status_code == 200, response.text
+    monkeypatch.setattr(sim, "write", interrupt_radio)
+    reply = control(api, mgr, "follow")
+    assert reply.status_code == 200 and not reply.json()["firmware"]["aligning"]
+    idle = sim.step("STEP 380")
+    assert idle["mode"] == 5 and idle["pos"][2] == 1050 and idle["moves"] == 0
+    assert idle["reads"] == sim.history.count(96) == 3
+    sim.step(LEADER.replace("1180", "2010"))
+    current = sim.step("STEP 4")
+    assert current["moves"] == 1 and current["pos"][2] == 2010
+    assert not {97, 0xE7}.intersection(sim.history)
+
+
+@pytest.mark.parametrize("delta", [-800, -129, 128, 129, 1300])
+def test_v1_direct_every_fresh_frame(rig, delta):
+    _, mgr, sim = rig
+    follow(rig)
+    assert sim.step("STEP 400")["pos"][2] == 1180
+    assert not BoardStatus.read(mgr._follower_bus).aligning
+    # The direct path only consumes fresh radio packets, never tracking feedback.
+    sim.step("BIAS 0 0 220 0 0 0")
+    baseline = sim.step("STEP 60")
+    assert baseline["mode"] == 5
+    goals = [
+        [978, 3144, 1180 + delta, 2013, 2120, 2597],
+        [1789, 2100, 1070, 2500, 1100, 1195],
+        [1055, 3351, 1840, 1430, 2570, 2833],
+    ]
+    for index, goal in enumerate(goals, 1):
+        sim.step(_leader_for(goal))
+        sample = sim.step("STEP 4")
+        assert sample["mode"] == 5 and sample["pos"] == goal
+        assert sample["moves"] == baseline["moves"] + index
+    # Equal radio positions with new timestamps still produce a full command.
+    assert sim.step("STEP 24")["moves"] == sample["moves"] + 6
+    assert not {97, 0xE7}.intersection(sim.history)
+    service(mgr)
+    assert not mgr.get_snapshot()["estop"]
+
+
+@pytest.mark.parametrize("gap", [119, 120, 121, 500, 1500, 3000])
+def test_v1_direct_loss_only_pauses_forwarding(rig, gap):
+    _, mgr, sim = rig
+    follow(rig)
+    baseline = sim.step("OFF")
+    for offset in range(0, gap, 150):
+        state = sim.step(f"STEP {min(150, gap - offset)}")
+        assert state["mode"] == 5 and state["moves"] == baseline["moves"]
+        assert mgr.follower_pulse(session(mgr))
+        service(mgr)
+        assert not mgr.get_snapshot()["estop"]
+    if gap >= 500:
+        assert not mgr.get_snapshot()["firmware"]["fresh"]
+    # Neither another transmitter nor malformed coordinates can drive the arm.
+    for packet in (LEADER.replace("020304050607", "020304050609"), LEADER.replace("1180", "4095")):
+        sim.step(packet)
+        assert sim.step("STEP 16")["moves"] == baseline["moves"]
+    sim.step(LEADER.replace("1180", "2510"))
+    resumed = sim.step("STEP 4")
+    assert resumed["mode"] == 5 and resumed["pos"][2] == 2510 and resumed["moves"] == baseline["moves"] + 1
+    assert resumed["on"] == sim.history.count(0xE4) == 1 and 97 not in sim.history
+
+
+@pytest.mark.parametrize("fault", ["no_reply", "invalid_position"])
+def test_v1_missing_optional_at32_telemetry_cannot_abort_direct_follow(rig, fault):
+    api, mgr, sim = rig
+    follow(rig)
+    start = sim.step("STEP 150")
+    assert start["reads"] == sim.history.count(96) == 3
+    if fault == "no_reply":
+        sim.step("DROP_READ 1")
     else:
-        assert response.status_code == 409 and mgr.get_snapshot()["estop"]
-        assert f"J{axis+1} 偏差 {delta:+d} ticks，允许 ±{limit} ticks" in response.json()["detail"]
-        assert sim.step("STEP 100")["moves"] == 0 and 0xE7 in sim.history
+        sim.step("BIAS 0 0 -1180 0 0 0")
+    # Request the actual telemetry packet, not just a missing host-side acknowledgement.
+    sim.step("USB " + build_frame(SYSTEM_ID, 96, b"").hex())
+    sim.step(LEADER.replace("1180", "2010"))
+    state = sim.step("STEP 180")
+    assert state["mode"] == 5 and state["pos"][2] == 2010 and state["reads"] == start["reads"] + 1
+    service(mgr)
+    assert not mgr.get_snapshot()["estop"] and sim.history[-1] == 0xE5
+    sim.step("DROP_READ 0")
+    sim.step("BIAS 0 0 0 0 0 0")
+    assert api.post("/api/motion/read-position").json()["follower_ticks"][2] == 2010
+
+
+@pytest.mark.parametrize("failure", ["estop", "heartbeat", "pc"])
+def test_v1_direct_no_radio_revival_after_control_lost(rig, failure):
+    api, mgr, sim = rig
+    follow(rig)
+    baseline = sim.step("OFF")
+    if failure == "estop":
+        assert api.post(STOP).json()["estop"]
+    elif failure == "pc":
+        assert control(api, mgr, "pc").status_code == 200
+    else:
+        sim.step("STEP 601")
+        service(mgr)
+        assert mgr.get_snapshot()["estop"]
+    sim.step(LEADER.replace("1180", "2320"))
+    state = sim.step("STEP 1000")
+    assert state["mode"] == (2 if failure == "pc" else 0) and state["moves"] == baseline["moves"]
 
 
 def test_v1_interrupt_handoff(rig):
@@ -754,6 +873,8 @@ def test_v1_interrupt_handoff(rig):
     with ThreadPoolExecutor(2) as pool:
         change = pool.submit(control, api, mgr, "follow")
         assert sim.paused.wait(2)
+        accepted = sim.step("STEP 0")
+        assert accepted["mode"] == 5 and accepted["moves"] == 1
         stop = pool.submit(api.post, STOP)
         try:
             assert mgr._estop_requested.wait(1)
@@ -762,7 +883,7 @@ def test_v1_interrupt_handoff(rig):
         assert change.result().status_code == 409
         assert stop.result().json()["firmware"]["mode"] == "locked"
     assert sim.history[-1] == 0xE1
-    assert sim.step("STEP 800")["moves"] == 0
+    assert sim.step("STEP 800")["moves"] == accepted["moves"]
 
 
 def test_v1_poll_thread_during_motion_and_disconnect(rig):
@@ -903,6 +1024,180 @@ def pulse_body(ws, mgr):
 
 def page_power(api, identity):
     return api.post(TORQUE, json={"enable": True, **identity})
+
+
+def preview(api: TestClient, identity: dict) -> dict:
+    result = api.post(PREFLIGHT, json=identity)
+    assert result.status_code == 200, result.text
+    report = result.json()
+    assert report["session"] == identity["session"]
+    return report
+
+
+def test_v1_direct_preview_never_claims_clearance_or_moves(rig, monkeypatch):
+    """A direct follower can preview the mapped target without loading a physics model."""
+    api, mgr, sim = rig
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected collision check for a direct follower")
+
+    monkeypatch.setattr("backend.takeover.warmup_takeover", forbidden)
+    monkeypatch.setattr("backend.takeover.inspect_takeover_path", forbidden)
+    monkeypatch.setattr("backend.bus_manager.takeover_gap_error", forbidden)
+    folded = [969, 3053, 1004, 2048, 2055, 1501]
+    begin_listening(rig, _leader_for(folded))
+    assert mgr.get_snapshot()["firmware"]["direct_follow"]
+    with api.websocket_connect(WS + PAGE) as ws:
+        report = preview(api, pulse_body(ws, mgr))
+        assert report["ok"] and report["stage"] == "direct" and report["direct_follow"]
+        assert report["start"] == START and report["target"] == folded
+        assert not report["unfolding"] and report["start_mm"] is report["target_mm"] is None
+        assert not {97, 98, 0xE4}.intersection(sim.history)
+        assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+        live = [1401, 1711, 2098, 2030, 1970, 2833]
+        sim.step(_leader_for(live))
+        sim.step("STEP 20")
+        response = control(api, mgr, "follow", **pulse_body(ws, mgr))
+        assert response.status_code == 200, response.text
+        assert not response.json()["firmware"]["aligning"]
+        assert sim.step("STEP 0")["pos"] == live
+        assert [data for cmd, data in sim.payloads if cmd == 0xE4] == [struct.pack("<12h", *START, *live)]
+        assert sim.history.count(0xE6) == 3
+
+
+def test_v1_live_preview_rechecks_both_arms_without_power(rig, guarded_board):
+    """Feed 250 Hz leader data through the firmware decoder. Only issue E0, 96 and E6."""
+    api, mgr, sim = rig
+    origin = [969, 3053, 1096, 2073, 2055, 1500]
+    # Synthetic folded target. The historical telemetry didn't record the actual E6 frame.
+    folded = [969, 3053, 1004, 2048, 2055, 1501]
+    clear = [969, 3053, 1200, 2073, 2055, 1501]
+    sim.step("POSE " + " ".join(map(str, origin)))
+    begin_listening(rig, _leader_for(folded))
+    before = len(sim.history)
+    with api.websocket_connect(WS + PAGE) as ws:
+        blocked = preview(api, pulse_body(ws, mgr))
+        assert blocked["start"] == origin and blocked["target"] == folded
+        assert not blocked["ok"] and blocked["stage"] == "target"
+        assert blocked["start_mm"] > 5 >= blocked["target_mm"]
+
+        sim.step(_leader_for(clear))
+        sim.step("STEP 24")
+        ready = preview(api, pulse_body(ws, mgr))
+        assert ready["ok"] and ready["stage"] == "ready"
+        assert ready["target"] == clear and ready["target_mm"] > 5
+        assert ready["sampled_at"] > blocked["sampled_at"]
+        # Simulate manually changing the unpowered follower, retaining the same leader.
+        sim.step("POSE " + " ".join(map(str, clear)))
+        again = preview(api, pulse_body(ws, mgr))
+        assert again["start"] == clear and again["target"] == clear and again["ok"]
+
+        sim.step("OFF")
+        sim.step("STEP 510")
+        assert api.post(PREFLIGHT, json=pulse_body(ws, mgr)).status_code == 409
+    frames = sim.history[before:]
+    assert frames.count(0xE6) == 3 and frames.count(96) >= 3
+    assert set(frames) <= {0xE0, 96, 0xE6}
+    state = sim.step("STEP 500")
+    assert state["mode"] == 3 and state["moves"] == state["on"] == state["off"] == 0
+
+
+@pytest.mark.parametrize("change", ["before_power", "after_power", "estop"])
+def test_v1_preview_never_grants_later_motion(rig, guarded_board, change):
+    api, mgr, sim = rig
+    begin_listening(rig)
+    with api.websocket_connect(WS + PAGE) as ws:
+        identity = pulse_body(ws, mgr)
+        assert preview(api, identity)["ok"]
+        if change == "estop":
+            assert api.post(STOP).json()["estop"]
+            assert api.post(PREFLIGHT, json=identity).status_code == 409
+            assert page_power(api, identity).status_code == 409
+        else:
+            if change == "after_power":
+                assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+            # Both the power check and E4 must query the current leader again.
+            sim.step(_leader_for([978, 3144, 1004, 2048, 2120, 2597]))
+            sim.step("STEP 24")
+            if change == "before_power":
+                rejected = page_power(api, pulse_body(ws, mgr))
+            else:
+                rejected = control(api, mgr, "follow", **pulse_body(ws, mgr))
+            assert rejected.status_code == 409 and "目标" in rejected.json()["detail"]
+            assert sim.history.count(0xE6) == (3 if change == "after_power" else 2)
+    assert sim.history.count(98) == int(change == "after_power")
+    assert 0xE4 not in sim.history and 97 not in sim.history
+    state = sim.step("STEP 500")
+    assert state["mode"] == 0 and state["moves"] == 0
+
+
+@pytest.mark.parametrize("case", ["elbow", "wrist_and_claw", "estop", "radio_loss"])
+def test_v1_preview_then_gradually_unfold(rig, guarded_board, case):
+    """Use real E6 sampling, one-shot E4 and the firmware ramp, never a PC escape waypoint."""
+    api, mgr, sim = rig
+    start = [1030, 3222, 1044, 2061, 2049, 2549]
+    target = [1030, 3222, 1120, 2061, 2049, 2549]
+    if case == "wrist_and_claw":
+        target[3], target[5] = 2062, 2445
+    sim.step("POSE " + " ".join(map(str, start)))
+    assert api.post("/api/follower/pairing", json={"mac": MAC, "confirmed": True}).status_code == 200
+    connect(rig)
+    with api.websocket_connect(WS + PAGE) as ws:
+        def request() -> dict:
+            return dict(pulse_body(ws, mgr), handover_id="c" * 32)
+
+        assert control(api, mgr, "listen", **request()).status_code == 200
+        sim.step(_leader_for(target))
+        sim.step("STEP 20")
+        service(mgr)
+        report = preview(api, request())
+        assert report["ok"] and report["unfolding"] and report["stage"] == "ready", report
+        assert report["start"] == start and report["target"] == target
+        assert 0 < report["start_mm"] <= 5 < report["target_mm"]
+        assert not ({97, 98, 0xE4} & set(sim.history))
+        assert page_power(api, request()).status_code == 200
+        reply = control(api, mgr, "follow", **request())
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["firmware"]["aligning"]
+        assert [c for c in sim.history if c in (0xE6, 98, 0xE4)] == [0xE6, 0xE6, 98, 0xE6, 0xE4]
+        assert [data for cmd, data in sim.payloads if cmd == 0xE4] == [struct.pack("<12h", *start, *target)]
+        if not guarded_board:
+            # Status replay covers Studio acknowledgement only. A real prior
+            # binary is needed to observe the mechanics of the removed ramp.
+            assert api.post(STOP).json()["estop"] and sim.step("STEP 500")["moves"] == 0
+            return
+        previous = start
+        for step in range(160):
+            # 5 ms + at most one 4 ms USB exchange per iteration is below the 10 ms step period.
+            state = sim.step("STEP 5")
+            pose = state["pos"]
+            assert state["mode"] == 5 and pose[:2] == start[:2] and pose[4] == start[4]
+            assert 0 <= pose[2] - previous[2] <= 3 and pose[2] <= target[2]
+            assert previous[3] <= pose[3] <= target[3]
+            assert 0 <= previous[5] - pose[5] <= 4 and target[5] <= pose[5]
+            previous = pose
+            if case in ("estop", "radio_loss") and step == 19:
+                assert start[2] < pose[2] < target[2]
+                if case == "estop":
+                    assert api.post(STOP).json()["estop"]
+                else:
+                    sim.step("OFF")
+                    assert sim.step("STEP 125")["mode"] == 0
+                    service(mgr)
+                    assert mgr.get_snapshot()["estop"]
+                halted = sim.step("STEP 0")
+                sim.step(_leader_for(target))
+                assert halted["mode"] == 0 and sim.step("STEP 800")["moves"] == halted["moves"]
+                break
+            if step % 20 == 19:
+                assert api.post(PULSE, json=pulse_body(ws, mgr)).json()["ok"]
+                service(mgr)
+                if not mgr.get_snapshot()["firmware"]["aligning"]:
+                    assert pose == target
+                    break
+        else:
+            pytest.fail("unfolding did not finish")
+    assert sim.history.count(98) == 1 and 97 not in sim.history
 
 
 def prepare_page(rig, wireless=False):
@@ -1084,3 +1379,176 @@ def test_v1_expired_listening_page_cannot_start_following(rig, valid_token):
         assert 0xE4 not in sim.history and sim.history[-1] == 0xE1
         board = sim.step("STEP 0")
         assert board["mode"] == 0 and board["moves"] == 0 and mgr.get_snapshot()["estop"]
+
+
+# OEM-compatible controller. Its radio session outlives the Studio process.
+def oem_connect(rig):
+    api, mgr, sim = rig
+    reply = api.post("/api/connect", json=CONNECT)
+    assert reply.status_code == 200, reply.text
+    snapshot = reply.json()
+    board = snapshot["firmware"]
+    assert board["autonomous_follow"] and board["direct_follow"] and not board["gradual_supported"]
+    assert not snapshot["estop"] and not board["authorized"]
+    assert sim.history == [0xE0]
+    assert not sim.step("STEP 120")["moves"]
+
+
+def oem_unlock(rig):
+    api, mgr, _ = rig
+    oem_connect(rig)
+    reply = control(api, mgr, "unlock")
+    assert reply.status_code == 200 and reply.json()["firmware"]["mode"] == "idle"
+    assert api.post("/api/motion/read-position").json()["follower_ticks"] == START
+
+
+def oem_listen(rig):
+    api, mgr, sim = rig
+    oem_unlock(rig)
+    assert control(api, mgr, "listen", mac=MAC).json()["firmware"]["mode"] == "listening"
+    sim.step(LEADER)
+    assert sim.step("STEP 20")["moves"] == 0
+    service(mgr)
+    assert mgr.get_snapshot()["firmware"]["fresh"]
+
+
+def oem_follow(rig):
+    api, mgr, sim = rig
+    oem_listen(rig)
+    assert power(api, mgr).json()["firmware"]["authorized"]
+    assert control(api, mgr, "follow").json()["firmware"]["mode"] == "following"
+    assert sim.confirmed["moves"] == 0
+    assert sim.history.count(98) == sim.history.count(0xE4) == 1
+    assert sim.step("STEP 4")["pos"][2] == 1180
+
+
+def test_oem_attach_and_close_leave_factory_control_untouched(oem):
+    sim, studio = oem
+    with studio() as rig:
+        oem_connect(rig)
+        api, mgr, _ = rig
+        service(mgr)
+        assert power(api, mgr).status_code == 409
+        assert control(api, mgr, "pc").status_code == 409
+        assert control(api, mgr, "listen", mac=MAC).status_code == 409
+        assert api.post("/api/disconnect").status_code == 200
+    assert set(sim.history) == {0xE0}
+    state = sim.step("STEP 2000")
+    assert state["moves"] == state["on"] == state["off"] == 0
+
+
+def test_oem_explicit_estop_before_studio_control_is_distinct_from_factory_start(oem):
+    sim, studio = oem
+    with studio() as rig:
+        oem_connect(rig)
+        api, _, _ = rig
+        assert api.post(STOP).json()["estop"] and sim.history[-1] == 0xE1
+    with studio() as (api, mgr, _):
+        result = api.post("/api/connect", json=CONNECT).json()
+        assert result["estop"] and result["firmware"]["mode"] == "locked"
+        assert control(api, mgr, "unlock").json()["firmware"]["mode"] == "idle"
+    assert not {97, 98, 0xE4}.intersection(sim.history)
+
+
+@pytest.mark.parametrize("exit_path", ["disconnect", "shutdown", "lifespan", "last_window"])
+def test_oem_follow_survives_gateway_exit_and_allows_read_only_reconnect(oem, exit_path):
+    sim, studio = oem
+    with studio() as rig:
+        api, mgr, _ = rig
+        oem_follow(rig)
+        start = len(sim.history)
+        if exit_path == "disconnect":
+            out = api.post("/api/disconnect").json()
+            assert not out["estop"] and out["state"] == "DISCONNECTED"
+        elif exit_path == "shutdown":
+            assert api.post("/api/shutdown").status_code == 200
+        elif exit_path == "last_window":
+            api.app.state.exit_on_window_close = True
+            with api.websocket_connect(WS + PAGE) as ws:
+                assert current_frame(ws, mgr)["firmware"]["mode"] == "following"
+            assert api.app.state.shutdown_flag.wait(4)
+    assert not sim.is_open
+    sim.step(LEADER.replace("1180", "1880"))
+    offline = sim.step("STEP 10000")
+    assert offline["mode"] == 5 and offline["pos"][2] == 1880 and offline["on"] == 1
+    with studio() as (api, mgr, _):
+        result = api.post("/api/connect", json=CONNECT).json()
+        assert result["firmware"]["mode"] == "following" and result["firmware"]["authorized"]
+        assert result["sync_mode"] == "espnow" and not result["estop"]
+        assert api.post("/api/motion/read-position").json()["follower_ticks"][2] == 1880
+        assert not set(sim.history[start:]) - {0xE0, 96}
+        assert sim.opened == ["SIM", "SIM"]
+        assert api.post(STOP).json()["estop"]
+        halted = sim.step("STEP 0")
+        sim.step(LEADER)
+        assert halted["mode"] == 0 and sim.step("STEP 1000")["moves"] == halted["moves"]
+
+
+@pytest.mark.parametrize("unsupported", ["no_radio", "stale_page", "missed_status"])
+def test_oem_new_page_can_exit_follow_without_reauthorizing(oem, unsupported):
+    sim, studio = oem
+    with studio() as rig:
+        api, mgr, _ = rig
+        oem_listen(rig)
+        with api.websocket_connect(WS + PAGE) as ws:
+            assert page_power(api, pulse_body(ws, mgr)).status_code == 200
+            assert control(api, mgr, "follow", **pulse_body(ws, mgr)).status_code == 200
+        start = len(sim.history)
+        if unsupported == "no_radio":
+            sim.step("OFF")
+        if unsupported == "missed_status":
+            sim.drop = 0xE0
+        mgr._v1.pulse_at -= UI_TIMEOUT + 2
+        baseline = sim.step("STEP 0")
+        assert sim.step("STEP 3000")["mode"] == 5
+        service(mgr)
+        sim.drop = None
+        if unsupported == "no_radio":
+            assert sim.step("STEP 4")["moves"] == baseline["moves"]
+        sim.step(LEADER.replace("1180", "1810"))
+        assert sim.step("STEP 8")["pos"][2] == 1810
+        service(mgr)
+        assert not set(sim.history[start:]) - {0xE0, 96}
+        assert not mgr.get_snapshot()["estop"]
+        with api.websocket_connect(WS + OTHER_PAGE) as second:
+            frame = current_frame(second, mgr)
+            assert frame["firmware"]["mode"] == "following"
+            result = control(api, mgr, "pc", page_id=OTHER_PAGE, pulse_token=frame["pulse_token"])
+            assert result.status_code == 200, result.text
+            assert not result.json()["firmware"]["authorized"]
+        stopped = sim.step("STEP 0")
+        assert stopped["mode"] == 2 and sim.step("STEP 1000")["moves"] == stopped["moves"]
+        assert sim.history.count(0xE4) == sim.history.count(98) == 1 and 0xE1 not in sim.history
+
+
+@pytest.mark.parametrize("fault", ["no_heartbeat", "lost_page", "gateway_shutdown"])
+def test_oem_pc_still_has_leases_and_stop_on_exit(oem, fault):
+    sim, studio = oem
+    with studio() as rig:
+        api, mgr, _ = rig
+        oem_unlock(rig)
+        assert control(api, mgr, "pc").status_code == 200
+        assert power(api, mgr).json()["firmware"]["authorized"]
+        service(mgr)
+        assert sim.history[-1] == 0xE5
+        if fault == "no_heartbeat":
+            assert sim.step("STEP 2100")["mode"] == 0
+        elif fault == "lost_page":
+            mgr._v1.pulse_at -= UI_TIMEOUT + 1
+            service(mgr)
+            assert mgr.get_snapshot()["estop"] and sim.history[-1] == 0xE1
+    assert sim.step("STEP 0")["mode"] == 0
+    if fault == "gateway_shutdown":
+        assert sim.history[-1] == 0xE1
+
+
+def test_oem_no_unattended_handover_before_confirm(oem):
+    sim, studio = oem
+    with studio() as rig:
+        api, mgr, _ = rig
+        oem_listen(rig)
+        assert power(api, mgr).json()["firmware"]["authorized"]
+        mgr._v1.pulse_at -= UI_TIMEOUT + 1
+        service(mgr)
+        assert mgr.get_snapshot()["estop"] and sim.history[-1] == 0xE1
+    assert 0xE4 not in sim.history and sim.step("STEP 3000")["moves"] == 0

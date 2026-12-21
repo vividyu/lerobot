@@ -136,7 +136,7 @@ def retire_previous(script: Path, requested: int, timeout: float = 12.0) -> None
         if len(ports) > 1:
             raise RuntimeError(f"旧网关 PID {proc.pid} 存在多个监听端口，无法确认身份。")
         if ports:
-            print(f"发现旧工控台 PID {proc.pid}，端口 {ports[0]}，正在请求急停、停止任务并释放串口…")
+            print(f"发现旧工控台 PID {proc.pid}，端口 {ports[0]}，正在关闭网关并释放串口。独立主从跟随不会停止。")
             accepted = contact_gateway(ports[0], proc.pid, shutdown=True, legacy=True)
         else:
             accepted = False  # Uvicorn may have closed its listener before serial cleanup.

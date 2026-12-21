@@ -55,6 +55,23 @@ def vec(values: Any) -> str:
     return " ".join(map(str, values))
 
 
+def _upper_arm_groups(vertices: np.ndarray) -> list[np.ndarray]:
+    """Keep the shoulder fork, tube and elbow of the supplied link2 STL separate.
+
+    In link2 coordinates the long extrusion spans z=28.08..208.27 mm.
+    Sorting faces into equal batches used to join its 180 mm triangles to
+    the projecting elbow, filling the space where the wrist folds. The
+    crossbar between the two shoulder ears also needs its own hull.
+    Assign each *whole* triangle exactly once, including at the seams.
+    """
+    centers = vertices.mean(axis=1)
+    z = centers[:, 2]
+    section = np.where(z < 0.029, 0, np.where(z < 0.207, 1, 2))
+    ears = (section == 0) & (vertices[:, :, 2].min(axis=1) < 0.026)
+    section[ears] = 3 + (centers[ears, 1] < -0.037)
+    return [np.flatnonzero(section == k) for k in np.unique(section)]
+
+
 @lru_cache(maxsize=1)
 def robot_xml() -> tuple[str, dict[str, bytes]]:
     """Build the joint tree and collision meshes from the supplied URDF."""
@@ -90,10 +107,13 @@ def robot_xml() -> tuple[str, dict[str, bytes]]:
         records = np.frombuffer(
             data, dtype=[("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")], offset=84
         )
-        n = 4 if name in ("link2", "link3") else 2 if name in ("link4", "gripper_link", "camera_link") else 1
-        centers = records["v"].mean(1)
-        axis = np.ptp(centers, axis=0).argmax()
-        groups = np.array_split(np.argsort(centers[:, axis]), n)
+        if name == "link2":
+            groups = _upper_arm_groups(records["v"])
+        else:
+            n = 4 if name == "link3" else 2 if name in ("link4", "gripper_link", "camera_link") else 1
+            centers = records["v"].mean(1)
+            axis = np.ptp(centers, axis=0).argmax()
+            groups = np.array_split(np.argsort(centers[:, axis]), n)
         for i, ids in enumerate(groups):
             key = f"{name}_{i}"
             files[key + ".stl"] = data[:80] + len(ids).to_bytes(4, "little") + records[ids].tobytes()
@@ -140,11 +160,8 @@ class CollisionWorld:
         self.env_a, self.env_b = self.a[env_mask], self.b[env_mask]
         self.cache = {}
 
-    def clearance(self, ticks: Any, *, env_only: bool = False) -> tuple[float, str, str]:
-        """Return the minimum separation bound and its body pair."""
-        key = (env_only, *ticks)
-        if key in self.cache:
-            return self.cache[key]
+    def pair_bounds(self, ticks: Any, pair_a: np.ndarray, pair_b: np.ndarray) -> np.ndarray:
+        """Set the model pose and compute conservative world-space AABB gaps."""
         angles = ticks_to_urdf_joints(ticks, self.cal)
         self.data.qpos[:] = [angles[k] for k in self.keys]
         mj.mj_fwdPosition(self.model, self.data)
@@ -152,27 +169,44 @@ class CollisionWorld:
         boxes = self.model.geom_aabb
         xyz = self.data.geom_xpos + np.einsum("ijk,ik->ij", rot, boxes[:, :3])
         extent = np.einsum("ijk,ik->ij", np.abs(rot), boxes[:, 3:])
-        pair_a, pair_b = (self.env_a, self.env_b) if env_only else (self.a, self.b)
         gaps = np.abs(xyz[pair_a] - xyz[pair_b]) - extent[pair_a] - extent[pair_b]
-        bounds = np.linalg.norm(np.maximum(gaps, 0), axis=1)
+        return np.linalg.norm(np.maximum(gaps, 0), axis=1)
+
+    def pair_distance(self, i: int, j: int, cutoff: float) -> float:
+        """Distance at the current pose, or a certified lower bound up to cutoff."""
+        def query(limit: float) -> float:
+            value = mj.mj_geomDistance(self.model, self.data, i, j, limit, None)
+            if not math.isfinite(value):
+                raise RuntimeError("碰撞距离计算失败")
+            return value
+
+        dist = query(cutoff)
+        # Degenerate coplanar supports may return 0 for a wide query even
+        # when a smaller cutoff proves separation. Keep only certified lower bounds.
+        if dist == 0:
+            hi = cutoff
+            # At 2 m, 10 steps quantize a near-fold gap by nearly 2 mm.
+            for _ in range(20):
+                test = (dist + hi) / 2
+                if query(test) >= test:
+                    dist = test
+                else:
+                    hi = test
+        return dist
+
+    def clearance(self, ticks: Any, *, env_only: bool = False) -> tuple[float, str, str]:
+        """Return the minimum separation bound and its body pair."""
+        key = (env_only, *ticks)
+        if key in self.cache:
+            return self.cache[key]
+        pair_a, pair_b = (self.env_a, self.env_b) if env_only else (self.a, self.b)
+        bounds = self.pair_bounds(ticks, pair_a, pair_b)
         best = (2.0, "", "")
         for pair in bounds.argsort():
             if bounds[pair] >= best[0]:
                 break
             i, j = int(pair_a[pair]), int(pair_b[pair])
-            dist = mj.mj_geomDistance(self.model, self.data, i, j, best[0], None)
-            if not math.isfinite(dist):
-                raise RuntimeError("碰撞距离计算失败")
-            # Degenerate coplanar supports may return 0 for a wide query even
-            # when a smaller cutoff proves separation. Keep only certified lower bounds.
-            if dist == 0:
-                hi = best[0]
-                for _ in range(10):
-                    cutoff = (dist + hi) / 2
-                    if mj.mj_geomDistance(self.model, self.data, i, j, cutoff, None) >= cutoff:
-                        dist = cutoff
-                    else:
-                        hi = cutoff
+            dist = self.pair_distance(i, j, best[0])
             if dist < best[0]:
                 best = dist, self.names[j], self.names[i]
                 if dist <= 0:
