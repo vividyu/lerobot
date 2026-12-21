@@ -1,6 +1,6 @@
 import { ref, shallowRef, watch } from 'vue'
 import { newControlId, studioApi, StudioRequestError } from './studioApi'
-import { v1Firmware, type FollowerFirmware, type TelemetrySnapshot } from '../types/studio'
+import { supportsLeaderPreview, v1Firmware, type FollowerFirmware, type TelemetrySnapshot } from '../types/studio'
 
 type Mode = FollowerFirmware['mode']
 type Transfer = {
@@ -19,20 +19,27 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
   const frame = shallowRef<TelemetrySnapshot>()
   const progress = ref('')
   const failure = ref('')
+  // Only the window that requested this listener may start live checks.
+  const previewSession = ref<number>()
   let receivedAt = 0
   let transfer: Transfer | undefined
 
   function receive(snap: TelemetrySnapshot) {
+    if (previewSession.value !== snap.firmware?.session || snap.estop || snap.firmware?.authorized) {
+      previewSession.value = undefined
+    }
     receivedAt = performance.now()
     frame.value = snap
   }
 
   function clear() {
+    previewSession.value = undefined
     frame.value = undefined
     cancel()
   }
 
   function cancelForStop() {
+    previewSession.value = undefined
     if (transfer) transfer.stopRequested = true
     cancel()
   }
@@ -110,6 +117,44 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
     return next
   }
 
+  async function previewLeader(start: FollowerFirmware, peer: string) {
+    if (!supportsLeaderPreview(start) || start.authorized || !['pc', 'idle'].includes(start.mode) || transfer) return
+    const first = requireFrame(start.session, start.mode, false)
+    failure.value = ''
+    const reply = await studioApi.controlFollower('listen', start.session, first.pulse_token, undefined, peer)
+    const session = expected(reply, 'listening')
+    await waitFor(session, 'listening')
+    previewSession.value = session
+  }
+
+  async function checkTarget(session: number, signal: AbortSignal, handoverId?: string) {
+    const snap = requireFrame(session, 'listening', false, true)
+    if (!snap.pulse_token || !snap.firmware || !supportsLeaderPreview(snap.firmware)) {
+      throw new Error('主臂位置不可用，请重新连接。')
+    }
+    const direct = snap.firmware.direct_follow === true
+    const report = await studioApi.preflight(session, snap.pulse_token, signal, handoverId)
+    const latest = requireFrame(session, 'listening', false, true)
+    const policyMatches = direct
+      ? report.direct_follow === true && report.stage === 'direct' && report.ok === true &&
+        report.start_mm === null && report.target_mm === null && report.unfolding === false
+      : !report.direct_follow && ['ready', 'start', 'target', 'path', 'limits'].includes(report.stage) &&
+        report.ok === (report.stage === 'ready') &&
+        (!report.ok || (report.start_mm !== null && report.target_mm !== null))
+    const ticks = (values: number[]) => Array.isArray(values) && values.length === 6 && values.every(Number.isInteger)
+    if (document.hidden || signal.aborted || report.session !== session || !Number.isFinite(report.sampled_at) ||
+        Math.abs(Date.now() - report.sampled_at * 1000) >= 600 ||
+        !ticks(report.start) || !ticks(report.target) || typeof report.ok !== 'boolean' ||
+        typeof report.message !== 'string' || typeof report.unfolding !== 'boolean' ||
+        (report.start_mm !== null && !Number.isFinite(report.start_mm)) ||
+        (report.target_mm !== null && !Number.isFinite(report.target_mm)) ||
+        !latest.firmware || latest.firmware.gradual_supported !== snap.firmware.gradual_supported ||
+        (latest.firmware.direct_follow === true) !== direct || !policyMatches) {
+      throw new Error('主臂数据过期或不完整，请等待更新。')
+    }
+    return report
+  }
+
   async function switchMode(start: FollowerFirmware, peer: string | undefined) {
     if (transfer) return
     failure.value = ''
@@ -136,7 +181,7 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
       guard()
       if (!peer) {
         progress.value = '正在同步从臂位置'
-        // Discard the last radio mode's outstanding position reply (firmware drain = 60 ms).
+        // Older boards may still be draining a position reply from the previous mode.
         await new Promise(resolve => window.setTimeout(resolve, 80))
       }
       await waitFor(session, mode, false, !!peer, op)
@@ -148,6 +193,16 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
       }
       guard()
       syncPreview(sample.follower_ticks)
+      if (peer && supportsLeaderPreview(start)) {
+        progress.value = start.direct_follow ? '正在读取主臂目标' : '正在预检主臂目标和接管路径'
+        // This transfer never uses the monitoring panel's earlier verdict.
+        const report = await checkTarget(session, signal, op.id)
+        guard()
+        if (!report.ok) {
+          previewSession.value = session
+          throw new Error('接管检查未通过 · ' + report.message)
+        }
+      }
       const ready = requireFrame(session, mode, false, !!peer)
       progress.value = '正在请求从臂上电'
       op.requestedPower = true
@@ -158,7 +213,8 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
       guard()
       if (!peer) return
       const owner = requireFrame(active, mode, true, true)
-      progress.value = start.gradual_supported ? '正在检查姿态和路径' : '正在核对两臂姿态'
+      progress.value = start.direct_follow ? '正在刷新两臂位置'
+        : start.gradual_supported ? '正在检查姿态和路径' : '正在核对两臂姿态'
       const following = await studioApi.controlFollower('follow', active, owner.pulse_token, op.id, undefined, signal)
       await waitFor(expected(following, 'following', true), 'following', true, false, op)
       guard()
@@ -170,9 +226,9 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
         ? frame.value?.error
         : err instanceof Error ? err.message : String(err)
       failure.value = detail || failure.value || '切换中断，请检查从臂状态。'
-      // A timeout may abort the HTTP response after the gateway has *finished*
-      // the handover. Cancelling a finished transaction alone cannot stop it.
-      if (op.requestedPower && !op.stopRequested && !frame.value?.estop) {
+      // The gateway cancels incomplete transfers. Once autonomous follow is
+      // committed, losing the response or closing this page must not stop it.
+      if (op.requestedPower && !(peer && start.autonomous_follow) && !op.stopRequested && !frame.value?.estop) {
         op.stopRequested = true
         await requestStop()
       }
@@ -183,5 +239,8 @@ export function useArmSwitch(syncPreview: (ticks: number[]) => void, requestStop
       progress.value = ''
     }
   }
-  return { receive, clear, cancel, cancelForStop, progress, failure, prepareComputer, requireFrame, switchMode }
+  return {
+    receive, clear, cancel, cancelForStop, progress, failure, prepareComputer, requireFrame, switchMode,
+    previewSession, previewLeader, checkTarget,
+  }
 }

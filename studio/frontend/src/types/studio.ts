@@ -65,12 +65,28 @@ export interface PositionSample extends TelemetrySnapshot {
 
 export type FirmwareAction = 'unlock' | 'pc' | 'idle' | 'listen' | 'follow'
 
+export interface TakeoverPreflight {
+  session: number
+  ok: boolean
+  direct_follow?: boolean
+  stage: 'direct' | 'ready' | 'start' | 'target' | 'path' | 'limits'
+  message: string
+  start: number[]
+  target: number[]
+  start_mm: number | null
+  target_mm: number | null
+  unfolding: boolean
+  sampled_at: number
+}
+
 export interface FollowerFirmware {
   version: 1
   mode: 'locked' | 'idle' | 'pc' | 'listening' | 'verifying' | 'following' | 'unknown'
   fault: number
   radio_ready: boolean
   gradual_supported?: boolean
+  direct_follow?: boolean
+  autonomous_follow?: boolean
   aligning?: boolean
   fresh: boolean
   authorized: boolean
@@ -81,9 +97,26 @@ export interface FollowerFirmware {
   session: number
 }
 
+export function supportsLeaderPreview(board: FollowerFirmware) {
+  return board.gradual_supported === true || board.direct_follow === true
+}
+
+export function isFactoryControl(board?: FollowerFirmware | null) {
+  return board?.autonomous_follow === true && board.mode === 'locked' && board.fault === 0
+}
+
+export function isIndependentFollow(board?: FollowerFirmware | null) {
+  return board?.autonomous_follow === true && board.mode === 'following' && board.authorized
+}
+
 export function v1Firmware(snapshot: TelemetrySnapshot) {
   const board = snapshot.firmware
-  if (snapshot.follower_connected && board?.version === 1 && Number.isSafeInteger(board.session) && board.session >= 0) {
+  if (snapshot.follower_connected && board?.version === 1 && Number.isSafeInteger(board.session) && board.session >= 0 &&
+      (!board.aligning || (board.mode === 'following' && board.gradual_supported === true)) &&
+      (board.autonomous_follow === undefined || board.autonomous_follow === false ||
+        (board.autonomous_follow === true && board.direct_follow === true && board.gradual_supported === false)) &&
+      (board.direct_follow === undefined || board.direct_follow === false ||
+        (board.direct_follow === true && typeof board.gradual_supported === 'boolean'))) {
     return board
   }
 }

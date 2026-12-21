@@ -44,7 +44,7 @@ if str(STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(STUDIO_ROOT))
 
 from backend.photo_pose import PhotoService  # noqa: E402
-from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, parse_mac  # noqa: E402
+from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, device_error, parse_mac  # noqa: E402
 from backend.instance import TITLE, gateway_lock  # noqa: E402
 from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
@@ -52,6 +52,7 @@ import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
     URDF_DIR,
     NexArmBusManager,
+    TakeoverBlocked,
     qt,
     ticks_to_urdf_joints,
 )
@@ -116,6 +117,14 @@ class FollowerControl(FollowerPulse):
     action: str = Field(pattern="^(unlock|pc|idle|listen|follow)$")
     confirmed: bool = Field(False, strict=True)
     mac: str = ""
+    handover_id: str | None = Field(None, pattern=PAGE_ID_PATTERN)
+
+
+class FollowerPreflight(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session: int = Field(strict=True, ge=0)
+    page_id: str = Field(pattern=PAGE_ID_PATTERN)
+    pulse_token: str = Field(min_length=1, max_length=64)
     handover_id: str | None = Field(None, pattern=PAGE_ID_PATTERN)
 
 
@@ -425,7 +434,7 @@ def create_app(
 
     def _trigger_graceful_exit() -> None:
         shutdown_flag.set()
-        bus.estop()
+        bus.prepare_shutdown()
         jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:
@@ -480,7 +489,7 @@ def create_app(
                     t.cancel()
                     close_timer["t"] = None
             photos.close()
-            bus.estop()
+            bus.prepare_shutdown()
             jobs.stop()
             bus.shutdown()
             pool.release()
@@ -527,7 +536,7 @@ def create_app(
         # Control and torque bind to the page in their request body. Keep
         # position reads and stop actions available to other windows.
         if path not in {
-            "/api/follower/control", "/api/motion/torque", "/api/motion/read-position",
+            "/api/follower/control", "/api/follower/preflight", "/api/motion/torque", "/api/motion/read-position",
             "/api/trajectories/record/stop", "/api/photo-pose/cancel",
         }:
             if snapshot.get("handover_pending"):
@@ -544,14 +553,14 @@ def create_app(
             if not board or requested != str(board["session"]):
                 return JSONResponse({"detail": "控制方式已变化，请重新确认动作"}, status_code=409)
         exclusive = path in {
-            "/api/connect", "/api/disconnect", "/api/follower/control", "/api/ports/probe",
+            "/api/connect", "/api/disconnect", "/api/follower/control", "/api/follower/preflight", "/api/ports/probe",
             "/api/config/hardware", "/api/motion/torque", "/api/jobs/start", "/api/follower/pairing",
         } or reset
         if transitioning or (exclusive and writes):
             return JSONResponse({"detail": "串口交接或操作进行中，请等待完成"}, status_code=409)
         if exclusive and jobs.status()["running"]:
             return JSONResponse({"detail": "外部任务仍在运行，请等待退出"}, status_code=409)
-        if path in ("/api/follower/control", "/api/motion/torque"):
+        if path in ("/api/follower/control", "/api/follower/preflight", "/api/motion/torque"):
             # Reject at arrival, even when the worker would finish before the
             # request body is parsed or a serial transaction could be acquired.
             if snapshot["state"] not in ("IDLE_MONITOR", "ESTOP"):
@@ -738,6 +747,26 @@ def create_app(
     def api_follower_pulse(req: FollowerPulse) -> dict[str, bool]:
         return {"ok": bus.follower_pulse(req.session, req.page_id, req.pulse_token)}
 
+    last_preview_warning: tuple[int, str, float] | None = None
+
+    @app.post("/api/follower/preflight")
+    def api_follower_preflight(req: FollowerPreflight) -> dict[str, Any]:
+        nonlocal last_preview_warning
+        try:
+            report = bus.preview_takeover(**req.model_dump())
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=device_error(exc)) from exc
+        # Preview is polled. Record the first obstruction and rate-limit reminders.
+        # Every power/follow rejection below is independently logged in full.
+        if not report["ok"]:
+            now = time.monotonic()
+            if (not last_preview_warning or last_preview_warning[0] != req.session
+                    or (last_preview_warning[1] != report["stage"] and now - last_preview_warning[2] >= 2)
+                    or now - last_preview_warning[2] >= 30):
+                _record_audit("/api/follower/preflight", "rejected", report, report["message"])
+                last_preview_warning = (req.session, report["stage"], now)
+        return {**report, "session": req.session}
+
     @app.get("/api/follower/pairing")
     def api_get_pairing() -> dict[str, str]:
         try:
@@ -793,7 +822,10 @@ def create_app(
             return result
         except (RuntimeError, ValueError) as exc:
             bus.fail_handover(req.handover_id, req.page_id, req.session, str(exc))
-            _record_audit("/api/follower/control", "rejected", {"action": req.action}, str(exc))
+            payload: dict[str, Any] = {"action": req.action}
+            if isinstance(exc.__cause__, TakeoverBlocked):
+                payload["preflight"] = exc.__cause__.report
+            _record_audit("/api/follower/control", "rejected", payload, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/motion/reset-estop")
@@ -805,13 +837,15 @@ def create_app(
 
     @app.post("/api/motion/torque")
     def api_torque(req: TorqueRequest) -> dict[str, Any]:
-        payload = {"enable": req.enable}
+        payload: dict[str, Any] = {"enable": req.enable}
         try:
             res = bus.set_torque(**req.model_dump())
             _record_audit("/api/motion/torque", "accepted", payload, "已发送力矩请求")
             return res
         except Exception as exc:
             bus.fail_handover(req.handover_id, req.page_id, req.session, str(exc))
+            if isinstance(exc.__cause__, TakeoverBlocked):
+                payload["preflight"] = exc.__cause__.report
             _record_audit("/api/motion/torque", "rejected", payload, str(exc))
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -1049,7 +1083,7 @@ def create_app(
     def api_shutdown() -> dict[str, Any]:
         """供启动器交接或 Ctrl+C 时触发优雅停机。"""
         shutdown_flag.set()
-        bus.estop()
+        bus.prepare_shutdown()
         jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:
