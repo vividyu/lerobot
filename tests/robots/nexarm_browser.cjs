@@ -156,6 +156,74 @@ async function switchMode(id, doubleClick = false) {
   assert.equal(actions[index], id === 'mode-follow' ? 'listen' : 'pc', phase)
 }
 
+const shortcut = name => page.locator('details.quick').getByRole('button', { name, exact: true })
+
+async function checkCameraLabels() {
+  await click('nav-vision')
+  const source = page.locator('#vision-tools select')
+  const labels = { wrist: '夹爪摄像头', front: '全局摄像头' }
+  const classifyUrl = origin + '/api/vision/classify'
+  await page.route(classifyUrl, route => route.fulfill({ json: {
+    camera: route.request().postDataJSON().camera, captured_at: '2026-01-01T12:00:00', model_name: 'SIM',
+    snapshot_url: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>',
+    top1_class: '模拟样本', confidence: 1, threshold: 0.8, recommended_bin: { number: '1', label: '测试' },
+    top5: [], inspection_ms: 12, review_required: false,
+  } }))
+  assert.deepEqual(await source.locator('option').allTextContents(), Object.values(labels))
+  for (const [id, label] of Object.entries(labels)) {
+    await source.selectOption(id)
+    const header = page.locator('.tile-head').filter({ hasText: label })
+    assert(await header.getByRole('button', { name: label + '开关' }).isVisible())
+    assert.equal(await header.locator('.tag').innerText(), '拍照源')
+    await page.getByRole('button', { name: '单次拍照判类' }).click()
+    await page.locator('.result > small').filter({ hasText: label }).waitFor()
+  }
+  await page.unroute(classifyUrl)
+  await shot('vision-cameras')
+  await source.selectOption('wrist')
+  await click('nav-control')
+}
+
+async function checkShortcuts() {
+  // Intercept these requests in the page. Never start a real plan or self-test.
+  const plans = [], tests = []
+  const planUrl = origin + '/api/photo-pose/plan-return'
+  const testUrl = origin + '/api/motion/test-arm'
+  await page.route(planUrl, route => {
+    const body = route.request().postDataJSON()
+    plans.push(body)
+    return route.fulfill({ json: { ...body, state: 'cancelled', reasons: [], plan_id: 'mock' } })
+  })
+  await page.route(testUrl, route => {
+    tests.push(route.request().postDataJSON())
+    return route.fulfill({ json: {} })
+  })
+  try {
+    for (const [name, id] of [['回待命位', 'home'], ['高位待命', 'high_home']]) {
+      await shortcut(name).click()
+      await until(() => plans.length, name)
+      assert.deepEqual(plans.shift(), { destination: id })
+    }
+    await shortcut('完整自检（5 轴）').click()
+    await shortcut('开始自检').click()
+    await page.locator('details.quick').getByRole('checkbox').check()
+    await shortcut('开始自检').scrollIntoViewIfNeeded()
+    await shot('quick-actions')
+    await shortcut('开始自检').click()
+    await shortcut('两轴自检').click()
+    await shortcut('开始自检').click()
+    await until(() => tests.length === 3, 'self-test profiles')
+    assert.deepEqual(tests, [
+      { target: 'follower', profile: 'full', include_base: false },
+      { target: 'follower', profile: 'full', include_base: true },
+      { target: 'follower', profile: 'two_axis', include_base: false },
+    ])
+  } finally {
+    await page.unroute(planUrl)
+    await page.unroute(testUrl)
+  }
+}
+
 async function run(ctx) {
   page = await ctx.newPage()
   page.setDefaultTimeout(5600)
@@ -174,11 +242,14 @@ async function run(ctx) {
   assert.equal(await source.innerText(), '示例姿态')
   assert.equal(await page.locator('.pose-frozen-overlay').count(), 0)
   await shot('offline')
+  assert(await shortcut('回待命位').isDisabled() && await shortcut('开始自检').isDisabled())
   expect(0)
   if (check) return
 
+  await checkCameraLabels()
   let i = start('pair')
   await click('nav-settings')
+  assert.equal(await page.getByText('从臂自检', { exact: true }).count(), 0)
   await button('pairing-mac').fill(mac)
   await click('pairing-save')
   await button('pairing-edit').waitFor()
@@ -245,6 +316,7 @@ async function run(ctx) {
   await confirm('torque-on')
   await mode('pc authorized')
   await title('电脑控制 · 已请求上电')
+  await checkShortcuts()
   expect(i, 'torque')
   i = start('preview')
   await click('preview-mode')

@@ -16,7 +16,9 @@ import {
 import { requestJson } from '../services/studioApi'
 import {
   axisValue,
+  CAMERA_LABELS,
   canDriveFollower,
+  type CameraName,
   type Workspace,
   type PhotoPlan,
   type JobStatus,
@@ -26,7 +28,6 @@ import {
   type LightboxConfig,
 } from '../types/studio'
 
-type CameraName = 'wrist' | 'front'
 type Result = {
   camera: CameraName
   captured_at: string
@@ -63,10 +64,6 @@ const props = defineProps<{
 const backendUrl = defineModel<string>('backendUrl', { required: true })
 const active = computed(() => props.workspace === 'vision' && !props.presenting)
 const zoom = ref(0)
-const cameras = [
-  { id: 'wrist', name: '夹爪相机' },
-  { id: 'front', name: '前置相机' },
-] as const
 const streams = reactive({ wrist: false, front: false })
 const faults = reactive({ wrist: false, front: false })
 const sizes = reactive({ wrist: '', front: '' })
@@ -301,43 +298,43 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
     </div>
     <template v-if="active">
       <div
-        v-for="(cam, i) in cameras"
-        :key="cam.id"
+        v-for="(label, id, i) in CAMERA_LABELS"
+        :key="id"
         class="tile"
         :class="{ chosen: zoom === i + 2 }"
         @dblclick="enlarge(i + 2)"
       >
         <div class="tile-head">
           <em>0{{ i + 2 }}</em
-          >{{ cam.name }}
-          <small v-if="source === cam.id" class="tag">拍照源</small>
+          >{{ label }}
+          <small v-if="source === id" class="tag">拍照源</small>
           <button
             class="push"
-            :class="{ ok: streams[cam.id] }"
+            :class="{ ok: streams[id] }"
             :disabled="!!locked"
-            :aria-label="cam.name + '开关'"
-            :aria-pressed="streams[cam.id]"
-            @click="toggle(cam.id)"
+            :aria-label="label + '开关'"
+            :aria-pressed="streams[id]"
+            @click="toggle(id)"
             @dblclick.stop
           >
-            <Power />{{ streams[cam.id] ? '关闭' : '开启' }}
+            <Power />{{ streams[id] ? '关闭' : '开启' }}
           </button>
-          <button @click="enlarge(i + 2)" @dblclick.stop :title="'缩放' + cam.name">
+          <button @click="enlarge(i + 2)" @dblclick.stop :title="'缩放' + label">
             <component :is="zoom ? Minimize2 : Maximize2" />
           </button>
         </div>
         <div class="feed">
-          <template v-if="streams[cam.id]"
+          <template v-if="streams[id]"
             ><img
-              :src="'/api/cameras/' + cam.id + '/stream'"
-              :alt="cam.name"
-              @error="failed(cam.id)"
-              @load="dimensionsOf(cam.id, $event)"
-            /><small>{{ sizes[cam.id] || '正在连接相机…' }}</small></template
+              :src="'/api/cameras/' + id + '/stream'"
+              :alt="label"
+              @error="failed(id)"
+              @load="dimensionsOf(id, $event)"
+            /><small>{{ sizes[id] || '正在连接摄像头…' }}</small></template
           >
           <div v-else class="empty">
-            <CameraOff /><span :class="{ warn: faults[cam.id] }">{{
-              locked ? '任务独占相机' : faults[cam.id] ? '未获取到画面，请检查设备或占用状态' : '预览已关闭'
+            <CameraOff /><span :class="{ warn: faults[id] }">{{
+              locked ? '任务独占摄像头' : faults[id] ? '未获取到画面，请检查设备或占用状态' : '预览已关闭'
             }}</span>
           </div>
         </div>
@@ -375,7 +372,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
             </div>
           </div>
           <small
-            >{{ result.camera === 'wrist' ? '夹爪' : '前置' }} · {{ result.captured_at.slice(11) }}　{{
+            >{{ CAMERA_LABELS[result.camera] }} · {{ result.captured_at.slice(11) }}　{{
               result.model_name
             }}
             · {{ result.inspection_ms }} ms</small
@@ -483,7 +480,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
         <section>
           <h3>
             拍照来源<select v-model="source" :disabled="!!pending">
-              <option v-for="cam in cameras" :key="cam.id" :value="cam.id">{{ cam.name }}</option>
+              <option v-for="(label, id) in CAMERA_LABELS" :key="id" :value="id">{{ label }}</option>
             </select>
           </h3>
           <button class="capture" :disabled="!!pending || !!locked || working" @click="classify">
