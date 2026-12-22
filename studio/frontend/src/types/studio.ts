@@ -9,6 +9,12 @@ export type RobotState =
 
 export type LimitStatus = 'ok' | 'warn' | 'limit'
 
+export const CAMERA_LABELS = {
+  wrist: '夹爪摄像头',
+  front: '全局摄像头',
+} as const
+export type CameraName = keyof typeof CAMERA_LABELS
+
 export interface TcpPose {
   x_mm: number
   y_mm: number

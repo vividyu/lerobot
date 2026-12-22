@@ -1,5 +1,5 @@
 import * as THREE from 'three'
-import type { LightboxConfig } from '../types/studio'
+import { CAMERA_LABELS, type LightboxConfig } from '../types/studio'
 
 export interface LightboxSolidPanel {
   id: string
@@ -72,7 +72,7 @@ export const LINK_LABELS: Record<string, string> = {
   link3: '小臂 (link3)',
   link4: '腕俯仰段 (link4)',
   link5: '腕旋转段 (link5)',
-  camera_link: '腕部相机',
+  camera_link: CAMERA_LABELS.wrist,
   gripper_base_link: '夹爪基座',
   gripper_link: '夹爪主体',
   left_jaw_link: '左指尖',
