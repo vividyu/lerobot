@@ -469,6 +469,8 @@ class NexArmBusManager:
         self._pages: dict[str, PulseWindow] = {}
         self._handover: Handover | None = None
         self._handover_error = ""
+        # A valid position can clear a read failure even while a stop remains latched.
+        self._position_error = ""
         self._ended_handovers: deque[tuple[str, str]] = deque(maxlen=64)
         self._stops_pending = 0
         self._link_lock = threading.Lock()
@@ -634,8 +636,7 @@ class NexArmBusManager:
             link = self._v1
             snap = {**self._snapshot.to_dict(), "firmware": link.public() if link else None}
             snap["handover_pending"] = self._handover is not None
-            if not snap["error"] and self._handover_error:
-                snap["error"] = self._handover_error
+            snap["error"] = snap["error"] or self._handover_error or self._position_error
             if page and link and not self._snapshot.estop:
                 owner = self._pages.get(page.page_id) is page and self.owns_control(page.page_id)
                 snap["pulse_owner"] = owner
@@ -820,7 +821,10 @@ class NexArmBusManager:
                         snap.ts = time.time()
                         snap.telemetry_stale = pos is None
                         snap.consecutive_errors = 0
-                        snap.error = "" if pos is not None or board.factory_control else "未收到从臂位置，请检查舵机供电和连接"
+                        snap.error = ""
+                        self._position_error = (
+                            "未收到从臂位置，请检查舵机供电和连接" if pos is None and not board.factory_control else ""
+                        )
                         # Rejoin an independent radio session read-only. Never
                         # adopt a previous host's PC or pending power lease.
                         if board.mode not in ("locked", "idle") and not board.independent:
@@ -891,6 +895,7 @@ class NexArmBusManager:
                 self._v1 = None
                 self._snapshot.torque_enabled = False
             self._snapshot.follower_connected = False
+            self._position_error = ""
             self._snapshot.sync_mode = "unknown"
             self._snapshot.torque_requested = None
             self._snapshot.torque_verified = False
@@ -998,6 +1003,7 @@ class NexArmBusManager:
                             self._v1.checked_at = time.monotonic()
                             self._snapshot.telemetry_stale = True
                             self._snapshot.error = ""
+                            self._position_error = ""
                     return
                 if status.mode == "locked" and not status.factory_control:
                     self._latch_stop()
@@ -1244,7 +1250,7 @@ class NexArmBusManager:
                         self._snapshot.consecutive_errors += 1
                         if self._snapshot.consecutive_errors >= 8:
                             self._snapshot.telemetry_stale = True
-                        self._snapshot.error = device_error(exc)
+                        self._position_error = device_error(exc)
                 self._shutdown_event.wait(dt if busy else 0.12)
                 continue
 
@@ -1266,6 +1272,7 @@ class NexArmBusManager:
                     self._snapshot.consecutive_errors = 0
                     self._snapshot.telemetry_stale = False
                     self._snapshot.error = ""
+                    self._position_error = ""
                     self._refresh_kinematics_unlocked(f_pos)
                     if l_pos is not None and qt.is_pose_sane(l_pos):
                         self._snapshot.leader_ticks = [int(v) for v in l_pos]
@@ -1384,8 +1391,7 @@ class NexArmBusManager:
                         snap = self._snapshot
                         snap.telemetry_stale = True
                         snap.consecutive_errors += 1
-                        if not snap.estop:
-                            snap.error = reason
+                        self._position_error = reason
                 raise RuntimeError(reason) from exc
             with self._lock:
                 self._ensure_readable()
@@ -1397,6 +1403,7 @@ class NexArmBusManager:
                 snap.latency_ms = (time.perf_counter() - started) * 1000
                 snap.telemetry_stale = False
                 snap.consecutive_errors = 0
+                self._position_error = ""
                 if not snap.estop:
                     snap.error = ""
                 return {
@@ -1462,6 +1469,7 @@ class NexArmBusManager:
                         self._snapshot.ts = time.time()
                         self._snapshot.telemetry_stale = False
                         self._snapshot.consecutive_errors = 0
+                        self._position_error = ""
                     device.set_torque(enable)
                 result = BoardStatus.read(device)
                 result.expect(link.status.mode if enable or link.status.mode == "locked" else "idle", enable)
