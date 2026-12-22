@@ -1450,6 +1450,56 @@ def test_oem_explicit_estop_before_studio_control_is_distinct_from_factory_start
     assert not {97, 98, 0xE4}.intersection(sim.history)
 
 
+@pytest.mark.parametrize("missing_at_connect", [True, False])
+def test_oem_locked_read_recovers_without_clearing_stop(oem, missing_at_connect):
+    sim, studio = oem
+    read = "/api/motion/read-position"
+    with studio() as rig:
+        oem_connect(rig)
+        api, _, _ = rig
+        assert api.post(STOP).json()["firmware"]["fault"] == 8
+
+    # Reopen Studio with the ESP32 still locked, then restore AT32 feedback.
+    with studio() as (api, mgr, _):
+        if missing_at_connect:
+            sim.step("DROP_READ 1")
+        before = api.post("/api/connect", json=CONNECT).json()
+        assert before["estop"] and before["telemetry_stale"] is missing_at_connect
+        if missing_at_connect:
+            assert "未收到从臂位置" in before["error"]
+        else:
+            sim.step("DROP_READ 1")
+            assert api.post(read).status_code == 409
+            failed = mgr.get_snapshot()
+            assert failed["telemetry_stale"] and failed["follower_ticks"] == before["follower_ticks"]
+            assert "读取位置失败" in failed["error"]
+
+        sim.step("DROP_READ 0")
+        sim.step("POSE 1017 3165 1046 2062 2024 1500")
+        sim.step(LEADER)
+        sim.step("STEP 100")
+        fresh = api.post(read).json()
+        assert fresh["follower_ticks"] == [1017, 3165, 1046, 2062, 2024, 1500]
+        assert not fresh["telemetry_stale"] and not fresh["consecutive_errors"]
+        assert fresh["error"] == api.get("/api/telemetry").json()["error"] == ""
+        assert fresh["estop"] and fresh["state"] == "ESTOP"
+        assert fresh["motion_label"] == before["motion_label"]
+        assert fresh["firmware"]["session"] == before["firmware"]["session"]
+        assert fresh["firmware"]["fault"] == 8 and not fresh["firmware"]["authorized"]
+        assert sim.history == [0xE0, 0xE1, 0xE0] + [96] * (2 if missing_at_connect else 3)
+
+        # A new stop must be acknowledged by the board, not served from the last snapshot.
+        ack = api.post(STOP).json()
+        assert ack["firmware"]["session"] != fresh["firmware"]["session"]
+        assert ack["firmware"]["mode"] == "locked" and ack["firmware"]["fault"] == 8
+        assert not ack["firmware"]["authorized"] and not ack["error"]
+        assert api.post(read).json()["follower_ticks"] == fresh["follower_ticks"]
+
+    assert sim.history[-2:] == [0xE1, 96]
+    state = sim.step("STEP 100")
+    assert state["moves"] == state["on"] == state["off"] == 0
+
+
 @pytest.mark.parametrize("exit_path", ["disconnect", "shutdown", "lifespan", "last_window"])
 def test_oem_follow_survives_gateway_exit_and_allows_read_only_reconnect(oem, exit_path):
     sim, studio = oem
