@@ -11,6 +11,7 @@ import {
   Plug,
   RefreshCw,
   RotateCcw,
+  Route,
   Save,
   Search,
   Sparkles,
@@ -19,6 +20,7 @@ import {
   Video,
 } from 'lucide-vue-next'
 import {
+  CAMERA_LABELS,
   canDriveFollower,
   DEFAULT_LIGHTBOX_CONFIG,
   type StudioJob,
@@ -57,7 +59,7 @@ const props = defineProps<{
   jobStatus: JobStatus
   lightboxConfig: LightboxConfig
   busy: boolean
-  returnWorking?: boolean
+  canOperate: boolean
 }>()
 
 const emit = defineEmits<{
@@ -253,10 +255,7 @@ const canStartJob = computed(() =>
   ['IDLE_MONITOR', 'DISCONNECTED'].includes(props.telemetry.state) &&
   (!props.telemetry.firmware || ['idle', 'pc'].includes(props.telemetry.firmware.mode)),
 )
-const canCommandMotion = computed(() =>
-  props.fresh && canDriveFollower(props.telemetry) && !props.busy &&
-  props.telemetry.state === 'IDLE_MONITOR' && !props.jobStatus.running,
-)
+const canCommandMotion = computed(() => props.canOperate && !props.busy)
 
 const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name === selectedTraj.value) ?? null)
 
@@ -268,18 +267,23 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
       <summary>快捷姿态与夹爪</summary>
       <section>
         <div v-if="!fresh || !canDriveFollower(telemetry)" class="pose-disabled-banner">{{ poseDisabledReason }}</div>
-        <p v-else class="meta">夹爪按钮直接操作实机。高位待命先预演，确认后移动。</p>
+        <p v-else class="meta">返程先预演，确认后移动。夹爪按钮直接控制实机。</p>
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial"
-            :disabled="!canCommandMotion || returnWorking"
+            :disabled="!canCommandMotion"
+            title="预演返回已保存的待命位，保持夹爪开度"
+            @click="emit('plan-return', 'home')"
+          >
+            <Home class="w-3.5 h-3.5 text-sky-400" /> 回待命位
+          </button>
+          <button
+            class="btn-industrial"
+            :disabled="!canCommandMotion"
             title="预演返回高位待命，保持夹爪开度"
             @click="emit('plan-return', 'high_home')"
           >
-            <Home class="w-3.5 h-3.5 text-teal-400" /> 高位待命
-          </button>
-          <button class="btn-industrial" :disabled="!canCommandMotion" title="将实机当前位置保存为待命位" @click="emit('save-pose', 'home')">
-            <BookmarkCheck class="w-3.5 h-3.5 text-emerald-400" /> 记为待命位
+            <Route class="w-3.5 h-3.5 text-teal-400" /> 高位待命
           </button>
           <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('set-gripper', 'open')">
             <Grip class="w-3.5 h-3.5 text-cyan-400" /> 张开夹爪
@@ -287,7 +291,58 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           <button class="btn-industrial" :disabled="!canCommandMotion" @click="emit('set-gripper', 'close')">
             <Grip class="w-3.5 h-3.5 text-amber-400" /> 合拢夹爪
           </button>
+          <button
+            class="btn-industrial col-span-2"
+            :disabled="!canCommandMotion"
+            title="将实机当前位置保存为待命位"
+            @click="emit('save-pose', 'home')"
+          >
+            <BookmarkCheck class="w-3.5 h-3.5 text-emerald-400" /> 记为待命位
+          </button>
         </div>
+      </section>
+      <section aria-labelledby="follower-test-heading">
+        <h3 id="follower-test-heading">从臂自检</h3>
+        <div class="segmented" role="group" aria-label="自检方式">
+          <button
+            :class="{ active: selfTestProfile === 'two_axis' }"
+            :aria-pressed="selfTestProfile === 'two_axis'"
+            @click="selfTestProfile = 'two_axis'"
+          >
+            两轴自检
+          </button>
+          <button
+            :class="{ active: selfTestProfile === 'full' }"
+            :aria-pressed="selfTestProfile === 'full'"
+            @click="selfTestProfile = 'full'"
+          >
+            完整自检（5 轴）
+          </button>
+        </div>
+        <label
+          v-if="selfTestProfile === 'full'"
+          class="flex items-center gap-1.5 text-xs text-slate-400 select-none cursor-pointer"
+        >
+          <input
+            v-model="selfTestIncludeBase"
+            type="checkbox"
+            class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-0"
+          />
+          <span>加测底座（左右各 90 刻度，请确认灯箱和线缆不挡路）</span>
+        </label>
+        <p class="meta">自检会移动实机，先动肘部，再动肩部。请清空周围空间。</p>
+        <button
+          class="btn-industrial"
+          :disabled="!canCommandMotion"
+          @click="
+            emit('test-arm', {
+              profile: selfTestProfile,
+              include_base: selfTestProfile === 'full' && selfTestIncludeBase,
+            })
+          "
+        >
+          <FlaskConical class="w-3.5 h-3.5 text-sky-400" /> 开始自检
+        </button>
       </section>
     </details>
     <template v-if="workspace === 'trajectory'">
@@ -613,14 +668,14 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
             />
           </label>
           <label class="space-y-1">
-            <span class="text-xs text-slate-400">全局摄像头</span>
+            <span class="text-xs text-slate-400">{{ CAMERA_LABELS.front }}</span>
             <input
               v-model="hwFrontCam"
               class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200"
             />
           </label>
           <label class="space-y-1">
-            <span class="text-xs text-slate-400">夹爪摄像头</span>
+            <span class="text-xs text-slate-400">{{ CAMERA_LABELS.wrist }}</span>
             <input
               v-model="hwWristCam"
               class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200"
@@ -660,60 +715,6 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
         >
           <Save class="w-3.5 h-3.5" /> 保存并同步硬件配置
         </button>
-      </section>
-      <section>
-        <h3>从臂自检</h3>
-        <p v-if="!fresh || !canDriveFollower(telemetry)" class="meta">{{ poseDisabledReason }}</p>
-        <p v-else class="meta">自检会移动实机，先动肘部，再动肩部。请清空周围空间。</p>
-        <div class="grid grid-cols-2 gap-1">
-          <button
-            class="btn-industrial"
-            :class="
-              selfTestProfile === 'two_axis'
-                ? 'bg-sky-600/30 text-sky-200 border-sky-500/60'
-                : 'bg-slate-900/70 text-slate-400 border-slate-700/60 hover:text-slate-200'
-            "
-            @click="selfTestProfile = 'two_axis'"
-          >
-            两轴自检
-          </button>
-          <button
-            class="btn-industrial"
-            :class="
-              selfTestProfile === 'full'
-                ? 'bg-sky-600/30 text-sky-200 border-sky-500/60'
-                : 'bg-slate-900/70 text-slate-400 border-slate-700/60 hover:text-slate-200'
-            "
-            @click="selfTestProfile = 'full'"
-          >
-            完整自检（5 轴）
-          </button>
-        </div>
-        <label
-          v-if="selfTestProfile === 'full'"
-          class="flex items-center gap-1.5 text-xs text-slate-400 select-none cursor-pointer"
-        >
-          <input
-            v-model="selfTestIncludeBase"
-            type="checkbox"
-            class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-0"
-          />
-          <span>加测底座（左右各 90 刻度，请确认灯箱和线缆不挡路）</span>
-        </label>
-        <div>
-          <button
-            class="btn-industrial w-full"
-            :disabled="!canCommandMotion"
-            @click="
-              emit('test-arm', {
-                profile: selfTestProfile,
-                include_base: selfTestProfile === 'full' && selfTestIncludeBase,
-              })
-            "
-          >
-            <FlaskConical class="w-3.5 h-3.5" /> 开始自检
-          </button>
-        </div>
       </section>
     </template>
     <template v-if="workspace === 'calibration'">

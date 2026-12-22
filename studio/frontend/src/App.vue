@@ -33,6 +33,7 @@ import { useLeaderPreflight } from './services/leaderPreflight'
 import { StudioRequestError, setFollowerSession, studioApi, useLogSocket, useTelemetrySocket } from './services/studioApi'
 import {
   axisValue,
+  CAMERA_LABELS,
   canDriveFollower,
   firmwareModes,
   isFactoryControl,
@@ -40,6 +41,7 @@ import {
   supportsLeaderPreview,
   v1Firmware,
   type ArmConnection,
+  type CameraName,
   type PortProbeResult,
   JOINT_META,
   type Workspace,
@@ -645,7 +647,7 @@ const bins = ref<SortingBin[]>([])
 const backendUrl = ref('')
 const panel = ref(true)
 const presenting = ref(false)
-const pip = ref<'front' | 'wrist' | ''>('')
+const pip = ref<CameraName | ''>('')
 const selection = ref(-1)
 const fps = ref(0)
 const scrollPanel = ref<HTMLElement>()
@@ -1164,8 +1166,8 @@ onBeforeUnmount(() => {
           <div class="pip">
             <select v-model="pip" aria-label="演示画中画">
               <option value="">画中画关闭</option>
-              <option value="front">前置相机</option>
-              <option value="wrist">腕部相机</option>
+              <option value="front">{{ CAMERA_LABELS.front }}</option>
+              <option value="wrist">{{ CAMERA_LABELS.wrist }}</option>
             </select>
             <img v-if="pip" :key="pip" :src="'/api/cameras/' + pip + '/stream'" alt="未获取到相机画面" />
           </div>
@@ -1273,7 +1275,7 @@ onBeforeUnmount(() => {
             @play-trajectory="handlePlayTrajectory"
             @start-record="handleStartRecord"
             @stop-record="handleStopRecord"
-            :return-working="returnWorking"
+            :can-operate="canOperate"
             @plan-return="planReturn"
             @save-pose="(pose) => canOperate && runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
             @set-gripper="
