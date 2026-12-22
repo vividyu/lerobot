@@ -14,12 +14,10 @@ import {
   TriangleAlert,
   Crosshair,
   Eraser,
-  Eye,
   Pause,
   Play,
   RotateCcw,
   Route,
-  Send,
   X,
 } from 'lucide-vue-next'
 import {
@@ -55,7 +53,6 @@ const props = withDefaults(
     live: boolean
     panel: boolean
     presenting: boolean
-    canExecute: boolean
     ghostUrdfJoints: Record<string, number> | null
     ghostActive: boolean
     previewTrajectory: TrajectoryDetail | null
@@ -71,8 +68,6 @@ const emit = defineEmits<{
   (e: 'toggle-present'): void
   (e: 'show-panel'): void
   (e: 'fps', value: number): void
-  (e: 'close-preview'): void
-  (e: 'execute-preview', payload: { name: string; reverse: boolean }): void
 }>()
 
 const containerRef = ref<HTMLDivElement | null>(null)
@@ -93,7 +88,6 @@ const showTrail = ref(true)
 
 // Trajectory 3D preview player state
 const previewPlaying = ref(true)
-const previewReverse = ref(false)
 const previewFrameIdx = ref(0)
 let previewAccum = 0
 
@@ -173,7 +167,7 @@ const stateBadge = computed(() => {
     case 'JOG_CONTROL':
       return '实机调整中'
     case 'TELEOP_RECORD':
-      return '轨迹录制中'
+      return '抓取示教中'
     case 'TRAJ_PLAYBACK':
       return '轨迹执行中'
     case 'EXTERNAL_TASK':
@@ -309,7 +303,6 @@ watch(
   () => props.previewTrajectory,
   (traj) => {
     previewFrameIdx.value = 0
-    previewReverse.value = false
     previewPlaying.value = true
     previewAccum = 0
     rebuildPlannedTrajectoryLine(traj ?? (props.plan?.state === 'executing' ? (props.plan.trajectory ?? null) : null))
@@ -830,15 +823,11 @@ function initScene() {
             const steps = Math.floor(previewAccum)
             previewAccum -= steps
             const n = traj.sampled_urdf.length
-            if (previewReverse.value) {
-              previewFrameIdx.value = (previewFrameIdx.value - (steps % n) + n) % n
-            } else {
-              if (isPlanPreview.value && previewFrameIdx.value + steps >= n - 1) {
-                previewFrameIdx.value = n - 1
-                previewPlaying.value = false
-                emit('reviewed')
-              } else previewFrameIdx.value = (previewFrameIdx.value + steps) % n
-            }
+            if (isPlanPreview.value && previewFrameIdx.value + steps >= n - 1) {
+              previewFrameIdx.value = n - 1
+              previewPlaying.value = false
+              emit('reviewed')
+            } else previewFrameIdx.value = (previewFrameIdx.value + steps) % n
           }
         }
         const safeIdx = Math.max(0, Math.min(traj.sampled_urdf.length - 1, previewFrameIdx.value))
@@ -1115,47 +1104,6 @@ onBeforeUnmount(() => {
       }}
       {{ Math.round((previewFrameIdx * 100) / (previewTrajectory.sampled_urdf.length - 1)) }}%
     </button>
-    <div v-if="previewTrajectory && !photo && !isPlanPreview" class="player">
-      <div class="flex items-center gap-2">
-        <Eye class="blue" /><b class="truncate">{{ previewTrajectory.name }}</b>
-        <small>{{ previewTrajectory.frame_count }} 帧 · {{ previewTrajectory.fps }} Hz</small>
-        <span class="ml-auto"
-          >{{
-            (
-              (previewFrameIdx / Math.max(1, previewTrajectory.sampled_urdf.length - 1)) *
-              previewTrajectory.duration_s
-            ).toFixed(2)
-          }}
-          / {{ previewTrajectory.duration_s.toFixed(2) }} s</span
-        >
-        <button title="关闭预演" @click="emit('close-preview')"><X /></button>
-      </div>
-      <div class="flex gap-2 items-center">
-        <button @click="previewPlaying = !previewPlaying">
-          <component :is="previewPlaying ? Pause : Play" />{{ previewPlaying ? '暂停' : '播放' }}
-        </button>
-        <button @click="previewReverse = !previewReverse">
-          <RotateCcw />{{ previewReverse ? '反向预演' : '正向预演' }}
-        </button>
-        <input
-          type="range"
-          aria-label="轨迹时间轴"
-          min="0"
-          :max="Math.max(0, previewTrajectory.sampled_urdf.length - 1)"
-          class="flex-1 min-w-0"
-          v-model.number="previewFrameIdx"
-          @input="previewPlaying = false"
-        />
-        <button
-          v-if="!presenting"
-          class="caution"
-          :disabled="!canExecute"
-          @click="emit('execute-preview', { name: previewTrajectory.name, reverse: previewReverse })"
-        >
-          <Send />实机{{ previewReverse ? '反向' : '正向' }}执行
-        </button>
-      </div>
-    </div>
     <!-- Loading / Error Overlay -->
     <div
       v-if="loading || loadError"

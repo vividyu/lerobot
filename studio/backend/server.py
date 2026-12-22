@@ -48,6 +48,8 @@ from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, devic
 from backend.instance import TITLE, gateway_lock  # noqa: E402
 from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
+from backend.pick_capture import BUSY as PICK_BUSY, PickRecorder, PickStart, PickStop  # noqa: E402
+from backend.pick_dataset import inspect_dataset  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
     URDF_DIR,
@@ -428,6 +430,8 @@ def create_app(
     pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
     photos = PhotoService(bus, log_hub)
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
+    pick = PickRecorder(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
+                        launcher_core.HF_LEROBOT_CACHE)
     ws_state_lock = threading.Lock()
     ws_clients = {"telemetry": 0, "had_client": False}
     close_timer: dict[str, threading.Timer | None] = {"t": None}
@@ -493,6 +497,8 @@ def create_app(
             jobs.stop()
             bus.shutdown()
             pool.release()
+            if pick.saver is not None:
+                await asyncio.to_thread(pick.saver.join)
 
     app = FastAPI(title=TITLE, version="1.0.0", lifespan=lifespan)
     # A previous window may still be retrying its WebSockets on this same port.
@@ -511,7 +517,7 @@ def create_app(
     transitioning = False
     movement_paths = {
         "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
-        "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute",
+        "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute", "/api/pick/start",
     }
 
     @app.middleware("http")
@@ -528,8 +534,12 @@ def create_app(
             return await call_next(request)
         if shutdown_flag.is_set():
             return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
-        if path in ("/api/follower/pulse", "/api/follower/cancel-handover"):
+        if path in ("/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop"):
             return await call_next(request)
+        if pick.snapshot()["phase"] in PICK_BUSY and (
+            path in movement_paths or path in {"/api/jobs/start", "/api/config/hardware", "/api/trajectories/record/stop"}
+        ):
+            return JSONResponse({"detail": "请先结束当前抓取示教并等待保存完成"}, status_code=409)
         reset = path == "/api/motion/reset-estop"
         snapshot = bus.get_snapshot()
         board = snapshot.get("firmware")
@@ -554,7 +564,7 @@ def create_app(
                 return JSONResponse({"detail": "控制方式已变化，请重新确认动作"}, status_code=409)
         exclusive = path in {
             "/api/connect", "/api/disconnect", "/api/follower/control", "/api/follower/preflight", "/api/ports/probe",
-            "/api/config/hardware", "/api/motion/torque", "/api/jobs/start", "/api/follower/pairing",
+            "/api/config/hardware", "/api/motion/torque", "/api/jobs/start", "/api/follower/pairing", "/api/pick/start",
         } or reset
         if transitioning or (exclusive and writes):
             return JSONResponse({"detail": "串口交接或操作进行中，请等待完成"}, status_code=409)
@@ -604,7 +614,17 @@ def create_app(
     def api_health() -> dict[str, Any]:
         tele = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
         sort_cfg = qt.load_sorting_config(bus.config_path)
-        datasets = [{"repo_id": d.repo_id, "root": str(d.root)} for d in launcher_core.discover_local_datasets()]
+        datasets = []
+        for item in launcher_core.discover_local_datasets():
+            entry: dict[str, Any] = {"repo_id": item.repo_id, "root": str(item.root)}
+            if (item.root / "meta/nexarm_pick.json").is_file():
+                try:
+                    task = json.loads((item.root / "meta/nexarm_pick.json").read_text(encoding="utf-8"))["task"]
+                    fps = json.loads((item.root / "meta/info.json").read_text(encoding="utf-8"))["fps"]
+                    entry.update(pick_task=task, pick_fps=fps)
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+            datasets.append(entry)
         policies = [{"label": p.label, "path": str(p.path)} for p in launcher_core.discover_trained_policies()]
         return {
             "status": "ok",
@@ -971,6 +991,28 @@ def create_app(
             "sampled_urdf": urdf_frames,
         }
 
+    @app.get("/api/pick/status")
+    def api_pick_status() -> dict[str, Any]:
+        return pick.snapshot()
+
+    @app.post("/api/pick/start")
+    def api_pick_start(req: PickStart) -> dict[str, Any]:
+        try:
+            if photos.plan.get("state") in ("planning", "executing"):
+                raise RuntimeError("请先结束当前规划或运动")
+            result = pick.start(req)
+            _record_audit("/api/pick/start", "accepted", {"repo_id": req.repo_id, "fps": req.fps}, "已受理抓取示教")
+            return result
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/pick/stop")
+    def api_pick_stop(req: PickStop) -> dict[str, Any]:
+        try:
+            return pick.stop(req)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/api/trajectories/record/start")
     def api_record_start(req: StartRecordRequest) -> dict[str, Any]:
         try:
@@ -1043,6 +1085,22 @@ def create_app(
                     "--policy.push_to_hub=false",
                     "--trackio.enable=false",
                 ]
+                if p.get("pick_fps") is not None:
+                    repo, fps = p.get("repo_id"), p["pick_fps"]
+                    if p.get("policy", "act") != "act" or not isinstance(repo, str):
+                        raise ValueError("抓取示教训练需要选择本地 ACT 数据集")
+                    entry = next((d for d in launcher_core.discover_local_datasets() if d.repo_id == repo), None)
+                    if entry is None or not (entry.root / "meta/nexarm_pick.json").is_file():
+                        raise ValueError("未找到已完成的抓取示教数据集")
+                    marker = json.loads((entry.root / "meta/nexarm_pick.json").read_text(encoding="utf-8"))
+                    inspect_dataset(repo, marker["task"], fps, base_dir=entry.root.parent.parent)
+                    cmd.extend([f"--dataset.root={entry.root}", "--dataset.video_backend=pyav", "--num_workers=0",
+                                f"--policy.chunk_size={2 * fps}", "--policy.n_action_steps=1"])
+                    cache = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
+                    hub = Path(os.getenv("TORCH_HOME", cache / "torch")).expanduser() / "hub"
+                    if not (hub / "checkpoints/resnet18-f37072fd.pth").is_file():
+                        cmd.append("--policy.pretrained_backbone_weights=null")
+                        log_hub.emit("本机未缓存 ResNet18 预训练权重，将离线从头训练视觉骨干。", "warn")
                 return jobs.start(kind, cmd)
             if kind == "check_backend":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")

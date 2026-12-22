@@ -486,8 +486,7 @@ svg.lucide {
 .panel-scroll .primary:hover:enabled {
   background: #438bff;
 }
-.tool-forms .caution,
-.player .caution {
+.tool-forms .caution {
   color: #ffd397;
   background: #513719;
   border: 1px solid #81582e;
@@ -589,7 +588,6 @@ svg.lucide {
 .view-corner,
 .view-tools,
 .inspection,
-.player,
 .pip,
 .present-data,
 .task-line {
@@ -679,7 +677,6 @@ svg.lucide {
   background: #515f6f;
 }
 .view-tools,
-.player,
 .inspection,
 .task-line,
 .present-data {
@@ -724,15 +721,6 @@ svg.lucide {
   font-size: 12px;
   line-height: 1.6;
 }
-.player {
-  bottom: 16px;
-  left: 4%;
-  width: 92%;
-  padding: 8px 14px;
-}
-.player button {
-  background: var(--hover);
-}
 .task-line {
   top: 18px;
   left: 50%;
@@ -762,9 +750,6 @@ svg.lucide {
 .present-data b {
   font: 600 22px var(--mono);
   color: #fff;
-}
-.presenting .player {
-  bottom: 127px;
 }
 .presenting .source-line {
   font-size: 19px;
@@ -991,9 +976,6 @@ svg.lucide {
   height: 82px;
   pointer-events: none;
   font: 600 12px var(--mono);
-}
-.viewport:has(.player) .axis-guide {
-  bottom: 120px;
 }
 .presenting .axis-guide {
   bottom: 127px;

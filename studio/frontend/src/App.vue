@@ -11,7 +11,6 @@ import {
   PanelRightClose,
   Radio,
   RotateCw,
-  Route,
   Search,
   Settings2,
   SlidersHorizontal,
@@ -22,6 +21,7 @@ import {
   Video,
 } from 'lucide-vue-next'
 import VisionWorkspace from './components/VisionWorkspace.vue'
+import GraspWorkspace from './components/GraspWorkspace.vue'
 import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
 import TelemetryDock from './components/TelemetryDock.vue'
@@ -56,8 +56,7 @@ import {
   type LogEntry,
   type TcpPose,
   type TelemetrySnapshot,
-  type TrajectoryDetail,
-  type TrajectorySummary,
+  type LocalDataset,
   type UrdfCalibration,
 } from './types/studio'
 
@@ -104,8 +103,6 @@ const lightboxConfig = ref<LightboxConfig>({
   ap_ratio_ci: [...DEFAULT_LIGHTBOX_CONFIG.ap_ratio_ci],
   g_over_l_ratio_ci: [...DEFAULT_LIGHTBOX_CONFIG.g_over_l_ratio_ci],
 })
-const trajectories = ref<TrajectorySummary[]>([])
-const previewTrajectory = ref<TrajectoryDetail | null>(null)
 const yamlConfig = ref<HardwareYamlConfig>({
   follower_port: '',
   leader_port: '',
@@ -115,7 +112,17 @@ const yamlConfig = ref<HardwareYamlConfig>({
 })
 const id2MaxLimit = ref(4095)
 const openGripperVal = ref(1550)
-const datasets = ref<{ repo_id: string; root: string }[]>([])
+const datasets = ref<LocalDataset[]>([])
+const sidebar = ref<InstanceType<typeof ControlSidebar>>()
+const pickBusy = ref(false)
+function rememberDataset(dataset: LocalDataset) {
+  datasets.value = [dataset, ...datasets.value.filter(d => d.repo_id !== dataset.repo_id)]
+}
+function configureTraining(dataset: LocalDataset) {
+  rememberDataset(dataset)
+  sidebar.value?.selectPickDataset(dataset)
+  navigate('training')
+}
 const jobStatus = ref<JobStatus>({ running: false, kind: '', pid: null })
 const logs = ref<LogEntry[]>([])
 
@@ -155,7 +162,6 @@ const arm = useArmSwitch(ticks => {
   ghostMode.value = 'preview'
   ghostDirty.value = false
   ghostTicks.value = [...ticks]
-  previewTrajectory.value = null
 }, requestStop)
 const { progress: switching, failure: switchFailure } = arm
 
@@ -247,7 +253,7 @@ async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
 
 async function refreshInitialState() {
   try {
-    const [h, trajRes] = await Promise.all([studioApi.health(), studioApi.listTrajectories()])
+    const h = await studioApi.health()
     if (!wsConnected.value || !lastSeen.value) {
       telemetry.value = h.telemetry
       jobStatus.value = h.job
@@ -271,7 +277,6 @@ async function refreshInitialState() {
     if (typeof h.sorting_config?.open_gripper === 'number') {
       openGripperVal.value = h.sorting_config.open_gripper
     }
-    trajectories.value = trajRes.trajectories
     captureRealPose(h.telemetry)
     if (!ghostDirty.value) {
       if (h.telemetry.follower_connected && h.telemetry.follower_ticks?.length === 6) {
@@ -283,65 +288,6 @@ async function refreshInitialState() {
   } catch (err) {
     notify(`初始化后端状态失败: ${String(err)}`, 'warn')
   }
-}
-
-async function refreshTrajectories() {
-  try {
-    const res = await studioApi.listTrajectories()
-    trajectories.value = res.trajectories
-  } catch (err) {
-    notify(String(err), 'err')
-  }
-}
-
-async function handlePreviewTrajectory(name: string) {
-  await runAction(async () => {
-    const trajectory = await studioApi.getTrajectory(name)
-    if (workspace.value !== 'trajectory') return
-    if (!trajectory.sampled_urdf.length) throw new Error('该轨迹没有可用的预演帧')
-    previewTrajectory.value = trajectory
-  }, `已在 3D 视口加载轨迹「${name}」虚影预演`)
-}
-
-async function handlePlayTrajectory(payload: { name: string; reverse: boolean; speed: number; play_hz: number }) {
-  if (!canMove.value || presenting.value) return
-  await runAction(
-    async () => {
-      await studioApi.playTrajectory({
-        name: payload.name,
-        reverse: payload.reverse,
-        speed: payload.speed,
-        play_hz: payload.play_hz,
-        gripper_mode: 'recorded',
-      })
-      previewTrajectory.value = null
-      ghostDirty.value = false
-    },
-    `已下发${payload.reverse ? '反向' : '正向'} ${payload.play_hz} Hz 轨迹「${payload.name}」`,
-  )
-}
-
-async function handleExecutePreview(payload: { name: string; reverse: boolean }) {
-  await handlePlayTrajectory({ name: payload.name, reverse: payload.reverse, speed: 1.0, play_hz: 100 })
-}
-
-async function handleStartRecord(payload: { name: string; mode: 'teleop' | 'leader'; fps: number }) {
-  if (!canOperate.value || !telemetry.value.leader_port) return
-  await runAction(async () => {
-    await studioApi.startRecord(payload.name, payload.mode, payload.fps)
-  }, `开始 ${payload.fps}Hz 轨迹录制：${payload.name}`)
-}
-
-async function handleStopRecord() {
-  await runAction(async () => {
-    const res = await studioApi.stopRecord()
-    await refreshTrajectories()
-    if (res.saved) {
-      notify(`已保存轨迹 ${res.name} (${res.frames} 帧 @ ${res.fps}Hz)`, 'ok')
-    } else {
-      notify('未捕获有效轨迹帧', 'warn')
-    }
-  })
 }
 
 async function handleConnect(connectLeader = false, manual?: ArmConnection) {
@@ -524,7 +470,6 @@ function handleSyncGhostToReal() {
 function syncSample(snap: TelemetrySnapshot) {
   telemetry.value = snap
   captureRealPose(snap)
-  previewTrajectory.value = null
   ghostMode.value = 'preview'
   handleSyncGhostToReal()
 }
@@ -634,7 +579,7 @@ async function handleSaveLightbox(cfg: LightboxConfig) {
 
 const modules = [
   { id: 'control', label: '控制', title: '手动控制', icon: SlidersHorizontal },
-  { id: 'trajectory', label: '轨迹', title: '轨迹示教', icon: Route },
+  { id: 'pick', label: '抓取示教', title: '抓取示教', icon: Video },
   { id: 'training', label: '训练', title: '模型训练', icon: Cpu },
   { id: 'vision', label: '判类', title: '原石视觉判类', icon: Camera },
   { id: 'sorting', label: '分拣', title: '原石分拣', icon: Gem },
@@ -667,13 +612,13 @@ const firmwareBlocked = computed(() =>
   (!!firmware.value && telemetry.value.estop && firmware.value.mode !== 'locked'),
 )
 const canMove = computed(() =>
-  fresh.value && !busy.value && !question.value && !stopPending.value && !jobStatus.value.running &&
+  fresh.value && !busy.value && !pickBusy.value && !question.value && !stopPending.value && !jobStatus.value.running &&
   !telemetry.value.handover_pending && !returnWorking.value && !returnPending.value &&
   canDriveFollower(telemetry.value),
 )
 const canJog = computed(
   () =>
-    canMove.value && ['IDLE_MONITOR', 'JOG_CONTROL'].includes(telemetry.value.state) && panel.value && !presenting.value && workspace.value === 'control' && !previewTrajectory.value,
+    canMove.value && ['IDLE_MONITOR', 'JOG_CONTROL'].includes(telemetry.value.state) && panel.value && !presenting.value && workspace.value === 'control',
 )
 const inControl = computed(() => panel.value && !presenting.value && workspace.value === 'control')
 const reference = computed(() => ticksToUrdfJoints(referenceTicks, calibration.value))
@@ -806,7 +751,8 @@ const controlState = computed(() => {
   if (!fresh.value) return describe('从臂位置未更新', '请检查舵机供电和连接，再点「读取位置」。', 'attention')
   if (jobStatus.value.running) return describe('有任务正在运行', '请等任务结束或先停止任务，再切换控制方式。')
   if (returnWorking.value || returnPending.value) return describe('正在规划或执行动作', '请等待完成或先取消当前操作。')
-  if (snap.state === 'TELEOP_RECORD') return describe('正在录制轨迹', '请先在轨迹页停止录制。')
+  if (snap.state === 'TELEOP_RECORD') return describe('抓取示教中', '回到「抓取示教」停止采集。')
+  if (pickBusy.value) return describe('正在处理抓取示教', '请等待示教保存完成。')
   if (snap.state === 'TRAJ_PLAYBACK') return describe('正在回放轨迹', '请先结束回放，再切换控制方式。')
   if (snap.state !== 'IDLE_MONITOR') return describe('正在执行动作', '请等待动作完成后再切换控制方式。')
   if (busy.value) return describe('正在处理，请稍候', '正在等待从臂回复。')
@@ -818,14 +764,10 @@ const controlState = computed(() => {
     return describe('电脑控制 · 待上电', pairingTip ? '电脑操作实机前请点「全部上电」。' + pairingTip : followTip)
   return describe('电脑控制 · 已请求上电', pairingTip || followTip, 'ready')
 })
-const poseDisabledReason = computed(() => {
-  if (previewTrajectory.value) return '请先结束轨迹预演。'
-  return controlState.value.note
-})
+const poseDisabledReason = computed(() => controlState.value.note)
 watch(fresh, (value) => {
   ghostDirty.value = false
   if (!value) {
-    previewTrajectory.value = null
     ghostTicks.value = hasLastRealPose.value ? [...lastRealTicks.value] : [...referenceTicks]
   } else {
     ghostTicks.value = [...telemetry.value.follower_ticks]
@@ -854,7 +796,6 @@ watch([connected, () => firmware.value?.mode, () => firmware.value?.session, () 
   ghostMode.value = 'preview'
   if (firmware.value) {
     handleSyncGhostToReal()
-    previewTrajectory.value = null
   }
 })
 watch([inControl, fresh, () => telemetry.value.estop], () => {
@@ -867,13 +808,11 @@ function navigate(id: Workspace) {
   panel.value = true
   selection.value = -1
   if (scrollPanel.value) scrollPanel.value.scrollTop = 0
-  if (id !== 'trajectory') previewTrajectory.value = null
 }
 function planReturn(destination: 'home' | 'high_home') {
   if (!canOperate.value) return
   ghostMode.value = 'preview'
   if (scrollPanel.value) scrollPanel.value.scrollTop = 0
-  previewTrajectory.value = null
   visionRef.value?.calculate(destination)
 }
 const returnPlan = computed(() => {
@@ -1093,6 +1032,23 @@ onBeforeUnmount(() => {
         </button>
       </nav>
       <div class="stage">
+        <GraspWorkspace
+          :active="workspace === 'pick' && !presenting"
+          :panel="panel"
+          :telemetry="telemetry"
+          :fresh="fresh"
+          :can-operate="canOperate && !pulseError"
+          :job="jobStatus"
+          :yaml="yamlConfig"
+          :datasets="datasets"
+          :confirm-control="confirmControl"
+          @busy="pickBusy = $event"
+          @show-panel="panel = true"
+          @show-pick="presenting = false; navigate('pick')"
+          @saved="rememberDataset"
+          @train="configureTraining"
+          @notify="notify"
+        />
         <VisionWorkspace
           ref="visionRef"
           :confirm-control="confirmControl"
@@ -1117,39 +1073,25 @@ onBeforeUnmount(() => {
             :real-joints="displayUrdfJoints"
             :has-last-real-pose="hasLastRealPose"
             :reference="photo && sample && !hasLastRealPose ? sample : reference"
-            :arm-visible="armVisible"
+            :arm-visible="armVisible && workspace !== 'pick'"
             :fresh="fresh"
             :selected="inControl && fresh ? selection : -1"
             :presenting="presenting"
             :panel="panel"
             :live="fresh && ghostMode === 'live'"
-            :can-execute="canMove && !presenting && !photo && !(plan?.state === 'ready' && workspace === 'control')"
             :ghost-urdf-joints="fresh ? ghostUrdfJoints : null"
             :ghost-active="fresh && ghostDirty && ghostMode === 'preview' && workspace === 'control'"
-            :preview-trajectory="
-              fresh
-                ? plan?.state === 'ready' && (photo || workspace === 'control')
-                  ? (plan.trajectory ?? null)
-                  : previewTrajectory
-                : null
-            "
+            :preview-trajectory="fresh && plan?.state === 'ready' && (photo || workspace === 'control')
+              ? (plan.trajectory ?? null) : null"
             :lightbox-config="lightboxConfig"
             @fps="fps = $event"
-            @close-preview="previewTrajectory = null"
-            @execute-preview="handleExecutePreview"
             @toggle-present="toggleFullscreen"
             @show-panel="panel = true"
           />
         </VisionWorkspace>
-        <div v-if="jobStatus.running || telemetry.state === 'TELEOP_RECORD'" class="task-line">
-          <template v-if="jobStatus.running">
-            <Cpu />{{ jobNames[jobStatus.kind] || jobStatus.kind }} · PID {{ jobStatus.pid }}
-            <button @click="runAction(() => studioApi.stopJob(), '已发送停止信号')"><Square />停止任务</button>
-          </template>
-          <template v-if="telemetry.state === 'TELEOP_RECORD'">
-            <Video />录制中 {{ telemetry.record_frames }} 帧 · {{ telemetry.record_fps }} Hz
-            <button @click="handleStopRecord"><Square />停止录制</button>
-          </template>
+        <div v-if="jobStatus.running" class="task-line">
+          <Cpu />{{ jobNames[jobStatus.kind] || jobStatus.kind }} · PID {{ jobStatus.pid }}
+          <button @click="runAction(() => studioApi.stopJob(), '已发送停止信号')"><Square />停止任务</button>
         </div>
         <template v-if="presenting">
           <div class="present-data" :class="{ 'opacity-55': !fresh }">
@@ -1181,6 +1123,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="panel-scroll" ref="scrollPanel">
           <div id="vision-tools"></div>
+          <div id="pick-tools"></div>
           <FirmwareControls
             v-if="workspace === 'control'"
             :board="firmware"
@@ -1246,7 +1189,7 @@ onBeforeUnmount(() => {
               }
             "
           />
-          <ControlSidebar
+          <ControlSidebar ref="sidebar"
             :paired-mac="pairedMac"
             :pairing-busy="pairingBusy"
             :can-pair="canPair"
@@ -1262,19 +1205,13 @@ onBeforeUnmount(() => {
             :bins="bins"
             :backend-url="backendUrl"
             :telemetry="telemetry"
-            :trajectories="trajectories"
             :yaml-config="yamlConfig"
             :id2-max-limit="id2MaxLimit"
             :open-gripper-val="openGripperVal"
             :datasets="datasets"
             :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
-            :busy="busy || probing || stopPending || !!question || pairingBusy || !!telemetry.handover_pending"
-            @refresh-trajectories="refreshTrajectories"
-            @preview-trajectory="handlePreviewTrajectory"
-            @play-trajectory="handlePlayTrajectory"
-            @start-record="handleStartRecord"
-            @stop-record="handleStopRecord"
+            :busy="busy || pickBusy || probing || stopPending || !!question || pairingBusy || !!telemetry.handover_pending"
             :can-operate="canOperate"
             @plan-return="planReturn"
             @save-pose="(pose) => canOperate && runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"

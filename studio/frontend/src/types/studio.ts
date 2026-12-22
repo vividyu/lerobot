@@ -267,21 +267,37 @@ export interface HealthPayload {
     transfer_pose?: number[]
     [key: string]: unknown
   }
-  datasets: { repo_id: string; root: string }[]
+  datasets: LocalDataset[]
   policies: { label: string; path: string }[]
   calibration: UrdfCalibration
   lightbox?: LightboxConfig
 }
 
-export interface TrajectorySummary {
-  name: string
-  mode: string
+export interface PickConfig {
+  repo_id: string
+  task: string
   fps: number
-  frame_count: number
-  duration_s: number
-  created_at: string
-  start_pose: number[]
-  end_pose: number[]
+}
+
+export interface PickStatus extends PickConfig {
+  phase: 'idle' | 'preparing' | 'recording' | 'stopping' | 'saving' | 'saved' | 'discarded' | 'error'
+  recording_id: string
+  frames: number
+  actual_fps: number
+  episodes: number
+  total_frames: number
+  root: string
+  error: string
+  max_skew_ms: number
+  elapsed_s: number
+  message: string
+}
+
+export interface LocalDataset {
+  repo_id: string
+  root: string
+  pick_fps?: number
+  pick_task?: string
 }
 
 export type ReturnDestination = 'home' | 'high_home'
@@ -479,7 +495,7 @@ export interface SortingBin {
 }
 export type Workspace =
   | 'control'
-  | 'trajectory'
+  | 'pick'
   | 'training'
   | 'sorting'
   | 'vision'

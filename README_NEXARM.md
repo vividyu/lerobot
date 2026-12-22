@@ -252,13 +252,19 @@ for i in range(10):
 
 ## 第四步：采集数据集
 
-工控台的「轨迹」页支持「仅录主臂」和「主从同步」。先确认主臂串口，准备好电脑控制并按提示上电，再选择录制方式。开始录制会使主臂卸力，请先托稳主臂。「仅录主臂」不会向从臂下发目标。「主从同步」会带动从臂，请先对齐两臂并清空工作区。录制后可预演和回放。
+工控台的「抓取示教」页使用电脑控制下的有线主从示教，保留控制会话、心跳和急停。旧轨迹文件不会被改写。不要同时启动独立 `lerobot_record` 或无线主从跟随。
 
-外部 `lerobot_record`、`lerobot_teleoperate` 及从臂卸力录制不用于比赛。离线训练使用已有数据集。
+1. 核对两臂端口、两路摄像头和取放路径。在「抓取示教」点「打开双路预览」，全局摄像头应看清取放两点和中间路径，夹爪摄像头应看清两指。每路需提供 640 × 480 彩色图像。
+2. 选择本地 ID（默认 `local/jade_pick_place_v1`）、单一任务描述和采集频率（默认 10 Hz）。同一 ID 只追加相同任务和频率的回合。先留足临时空间，10 Hz 的 60 秒双摄原始数据约需 1.03 GiB。
+3. 现场确认安全后，在「控制」接管从臂、选择电脑控制并请求上电。托稳主臂、对齐两臂与夹爪并清场，再回到「抓取示教」确认开始。主臂将卸力，从臂会平滑对齐并跟随。请自行确保运动路径无障碍，示教过程不提供自动避障。
+4. 看到「正在采集」才开始示范，自动对齐不计入数据。一次完整取放后点「停止并保存」。失败则点「停止并舍弃本条」。切换页面或关闭预览不会停止跟随。停止示教不会给从臂卸力。
+5. 少于一秒的示教、超时未确认（60 秒）、急停、失联或缺少有效配对的回合不会进入训练集。保存时等待双路视频完成编码。先复核第一条，再批量采集。
+
+保存目录为 `HF_LEROBOT_HOME/<数据集 ID>`，默认在 `~/.cache/huggingface/lerobot/` 下。LeRobot v3 的 `observation.images.front` 和 `observation.images.wrist` 是两路 RGB 视频，`observation.state` 是从臂六轴实测 ticks，`action` 是映射及限位后写出的六轴绝对目标。每个周期从高频控制循环里选取一次有新图像的真实读写，不补帧。主机收图、读取位置和写完目标的时间（秒）另存于 `timing/episode-*.jsonl`，可用来核查同步质量。
 
 ## 第五步：训练策略模型
 
-使用 ACT（Action Chunking with Transformers）策略在采集的数据集上训练。
+保存后点击「填入 ACT 训练页」，核对数据集及输出目录，再手动启动。首轮预填批大小 2、100 步，用于检查训练流程。工控台对抓取示教数据集使用 PyAV、2 秒动作块和单步执行。没有缓存 ResNet18 权重时会提示并离线从头训练视觉骨干。正式训练建议提前准备好预训练权重并留出独立验证回合。
 
 ### 安装训练依赖
 
@@ -271,22 +277,22 @@ pip install -e ".[nexarm,training]"
 ### 运行训练
 
 ```bash
-python -m lerobot.scripts.lerobot_train --dataset.repo_id=local/nexarm_pick --policy.type=act --output_dir=outputs/train/nexarm_act --batch_size=32 --steps=100000 --save_freq=25000
+python -m lerobot.scripts.lerobot_train --dataset.repo_id=local/jade_pick_place_v1 --dataset.video_backend=pyav --policy.type=act --policy.chunk_size=20 --policy.n_action_steps=1 --num_workers=0 --policy.push_to_hub=false --trackio.enable=false --output_dir=outputs/train/nexarm_act --batch_size=2 --steps=100 --save_freq=100
 ```
 
-> **注意：** 不建议使用 `--config_path=examples/nexarm/train.yaml` 加 `--dataset.repo_id` 覆盖的方式，可能会报 JSON 格式错误。直接使用命令行参数即可。
+> 上例按 10 Hz 设计。命令行版默认需要 ResNet18 权重。离线且没有缓存时可加 `--policy.pretrained_backbone_weights=null` 试跑。每次新训练使用不同的输出目录。
 
 ### 训练建议
 
 | 项目 | 建议值 | 说明 |
 |------|--------|------|
 | 训练设备 | CUDA GPU | 推荐 RTX 3090 或以上 |
-| 示范 episode 数 | 50+ | 越多越好，至少 50 个 |
-| 训练步数 | 100,000 | 根据 loss 收敛情况调整 |
-| 批量大小 | 32 | 默认值，显存不足可降到 16 |
-| 保存频率 | 25,000 | 每 25k 步保存一个检查点 |
+| 示范 episode 数 | 先 1 条，再 5 条，首批目标 50 条 | 以回合为单位留出验证集 |
+| 训练步数 | 100 步试跑，再用新目录试 10,000 步 | 根据验证损失调整 |
+| 批量大小 | 2 | 显存不足先降至 1 |
+| 保存频率 | 试跑 100 步，正式训练可设 1,000 步 | 在同一验证集比较检查点 |
 
-> **关于 episode 时长：** 每个 episode 可以是 10-30 秒。ACT 训练时从 episode 中随机采样起始帧，取接下来 chunk_size=100 帧（3.3秒）作为预测目标。episode 长度不影响 chunk_size 设置。关键是每个 episode 内包含完整的任务动作（如完整的一次抓取-放置）。
+> 每个回合应包含完整的一次取放，建议 10～30 秒。10 Hz 下 `chunk_size=20` 对应未来 2 秒的动作目标。不要把人工重摆和复位动作录进回合。
 
 ### 训练输出
 

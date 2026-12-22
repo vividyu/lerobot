@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -37,6 +37,9 @@ class Capture:
         self.error = ""
         self.frame: np.ndarray | None = None
         self.timestamp = 0.0
+        # Keep a small history to pair images captured *before* the arm observation,
+        # even when another frame arrives during the serial round trip.
+        self.recent: deque[tuple[float, np.ndarray]] = deque(maxlen=8)
         self.thread = threading.Thread(target=self._read, name=f"camera-{index}", daemon=True)
         self.thread.start()
 
@@ -55,7 +58,8 @@ class Capture:
                     continue
                 with self.cv:
                     self.frame = frame
-                    self.timestamp = time.monotonic()
+                    self.timestamp = time.perf_counter()
+                    self.recent.append((self.timestamp, frame))
                     self.cv.notify_all()
                 self.stopped.wait(0.01)
         except Exception as exc:
@@ -78,6 +82,13 @@ class Capture:
             if not ready or self.stopped.is_set() or self.frame is None:
                 raise HTTPException(503, self.error or "相机已释放或获取新画面超时")
             return self.timestamp, self.frame
+
+    def latest_before(self, timestamp: float) -> tuple[float, np.ndarray] | None:
+        """Nonblocking read for teaching. A preview must never delay a motor command."""
+        with self.cv:
+            if self.stopped.is_set():
+                raise RuntimeError(self.error or f"摄像头 {self.index} 已停止")
+            return next((pair for pair in reversed(self.recent) if pair[0] <= timestamp), None)
 
 
 class CameraPool:
@@ -152,7 +163,7 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
         def images() -> Iterator[bytes]:
             try:
                 with pool.acquire(index) as cap:
-                    stamp = time.monotonic()
+                    stamp = time.perf_counter()
                     while not cap.stopped.is_set():
                         stamp, frame = cap.next_frame(stamp)
                         yield (
@@ -210,7 +221,7 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
         url = endpoint(req.backend_url, cfg)
         try:
             with pool.acquire(device(req.camera)) as cap:
-                _, frame = cap.next_frame(time.monotonic())
+                _, frame = cap.next_frame(time.perf_counter())
                 stamp = datetime.now().isoformat(timespec="seconds")
                 roi = cfg.get("classify_roi") if req.camera == cfg.get("classify_camera", "wrist") else None
                 jpeg = jade.encode_jpeg_bgr(jade.crop_roi(frame, jade.parse_roi(roi)))
