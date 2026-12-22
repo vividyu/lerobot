@@ -274,7 +274,7 @@ async function execute() {
 defineExpose({ calculate, execute, cancel, plan, executable, working, pending, danger, message })
 </script>
 <template>
-  <div class="vision-stage" :class="{ split: active, focused: zoom }">
+  <div v-show="workspace !== 'pick' || presenting" class="vision-stage" :class="{ split: active, focused: zoom }">
     <div class="tile" :class="{ chosen: zoom === 1, 'pose-section-disabled': active && !fresh }" @dblclick="active && enlarge(1)">
       <div v-if="active" class="tile-head">
         <em>01</em>从臂实时状态

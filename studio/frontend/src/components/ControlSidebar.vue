@@ -3,21 +3,15 @@ import { computed, ref, watch } from 'vue'
 import {
   Activity,
   BookmarkCheck,
-  Eye,
   FlaskConical,
   Grip,
   Home,
-  Play,
   Plug,
-  RefreshCw,
-  RotateCcw,
   Route,
   Save,
   Search,
   Sparkles,
-  Square,
   Unplug,
-  Video,
 } from 'lucide-vue-next'
 import {
   CAMERA_LABELS,
@@ -33,7 +27,7 @@ import {
   type PortProbeItem,
   type PortProbeResult,
   type TelemetrySnapshot,
-  type TrajectorySummary,
+  type LocalDataset,
 } from '../types/studio'
 
 const props = defineProps<{
@@ -51,11 +45,10 @@ const props = defineProps<{
   bins: SortingBin[]
   backendUrl: string
   telemetry: TelemetrySnapshot
-  trajectories: TrajectorySummary[]
   yamlConfig: HardwareYamlConfig
   id2MaxLimit: number
   openGripperVal: number
-  datasets: { repo_id: string; root: string }[]
+  datasets: LocalDataset[]
   jobStatus: JobStatus
   lightboxConfig: LightboxConfig
   busy: boolean
@@ -63,11 +56,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'refresh-trajectories'): void
-  (e: 'preview-trajectory', name: string): void
-  (e: 'play-trajectory', payload: { name: string; reverse: boolean; speed: number; play_hz: number }): void
-  (e: 'start-record', payload: { name: string; mode: 'teleop' | 'leader'; fps: number }): void
-  (e: 'stop-record'): void
   (e: 'plan-return', destination: 'home' | 'high_home'): void
   (e: 'save-pose', pose: string): void
   (e: 'set-gripper', action: 'open' | 'close'): void
@@ -95,13 +83,6 @@ const emit = defineEmits<{
   (e: 'start-job', payload: StudioJob): void
 }>()
 
-// Motion / Trajectory state
-const selectedTraj = ref('lightbox')
-const playSpeed = ref(1.0)
-const playHz = ref(100)
-const recName = ref('lightbox')
-const recMode = ref<'teleop' | 'leader'>('teleop')
-const recFps = ref(60)
 const selfTestProfile = ref<'two_axis' | 'full'>('two_axis')
 const selfTestIncludeBase = ref(false)
 
@@ -111,6 +92,17 @@ const trainPolicy = ref('act')
 const trainSteps = ref(100000)
 const trainBatch = ref(16)
 const trainOutput = ref('outputs/train/nexarm_act')
+const pickFps = computed(() => trainPolicy.value === 'act'
+  ? props.datasets.find(d => d.repo_id === repoId.value.trim())?.pick_fps
+  : undefined)
+function selectPickDataset(dataset: LocalDataset) {
+  repoId.value = dataset.repo_id
+  trainPolicy.value = 'act'
+  trainBatch.value = 2
+  trainSteps.value = 100
+  trainOutput.value = 'outputs/train/' + dataset.repo_id.split('/').pop() + '_' + Date.now()
+}
+defineExpose({ selectPickDataset })
 
 // Keep edits separate from the last pairing confirmed by the server.
 const pairingDraft = ref('')
@@ -240,24 +232,12 @@ watch(
     hwOpenGripper.value = v
   },
 )
-watch(
-  () => props.trajectories,
-  (list) => {
-    if (list.length && !list.some((t) => t.name === selectedTraj.value)) {
-      selectedTraj.value = list[0].name
-    }
-  },
-  { immediate: true },
-)
-const isRecording = computed(() => props.telemetry.state === 'TELEOP_RECORD')
 const canStartJob = computed(() =>
   !props.jobStatus.running && !props.busy && !props.telemetry.estop &&
   ['IDLE_MONITOR', 'DISCONNECTED'].includes(props.telemetry.state) &&
   (!props.telemetry.firmware || ['idle', 'pc'].includes(props.telemetry.firmware.mode)),
 )
 const canCommandMotion = computed(() => props.canOperate && !props.busy)
-
-const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name === selectedTraj.value) ?? null)
 
 </script>
 
@@ -345,138 +325,6 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
         </button>
       </section>
     </details>
-    <template v-if="workspace === 'trajectory'">
-      <section :class="{ 'pose-section-disabled': !fresh }">
-        <div v-if="!fresh || !canDriveFollower(telemetry)" class="pose-disabled-banner">{{ poseDisabledReason }}</div>
-        <div class="flex items-center justify-between">
-          <span class="text-xs font-semibold text-sky-300">轨迹库</span>
-          <button
-            class="text-slate-400 hover:text-slate-200 p-0.5"
-            title="刷新轨迹列表"
-            @click="emit('refresh-trajectories')"
-          >
-            <RefreshCw class="w-3.5 h-3.5" />
-          </button>
-        </div>
-        <div class="flex gap-1.5">
-          <select
-            v-model="selectedTraj"
-            :disabled="!fresh"
-            class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500 disabled:opacity-50"
-          >
-            <option v-if="!trajectories.length" value="lightbox">lightbox (未录制)</option>
-            <option v-for="t in trajectories" :key="t.name" :value="t.name">
-              {{ t.name }} ({{ t.frame_count }}帧 · {{ t.duration_s.toFixed(1) }}s · {{ t.fps }}Hz)
-            </option>
-          </select>
-          <button
-            class="btn-industrial primary"
-            title="仅播放 3D 轨迹，实机不动"
-            :disabled="!fresh || !selectedTrajMeta"
-            @click="emit('preview-trajectory', selectedTraj)"
-          >
-            <Eye class="w-3.5 h-3.5" /> 预演
-          </button>
-        </div>
-        <p v-if="selectedTrajMeta" class="meta">
-          {{ selectedTrajMeta.duration_s.toFixed(2) }} s · {{ selectedTrajMeta.frame_count }} 帧 ·
-          {{ selectedTrajMeta.fps }} Hz
-        </p>
-        <div class="grid grid-cols-2 gap-1.5 text-xs text-slate-400">
-          <label class="field">
-            <span>倍速</span>
-            <select v-model.number="playSpeed" :disabled="!fresh" class="bg-transparent text-slate-200 outline-none font-mono">
-              <option :value="0.5">0.5x</option>
-              <option :value="0.75">0.75x</option>
-              <option :value="1.0">1.0x</option>
-              <option :value="1.25">1.25x</option>
-              <option :value="1.5">1.5x</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>执行频率</span>
-            <select v-model.number="playHz" :disabled="!fresh" class="bg-transparent text-slate-200 outline-none font-mono">
-              <option :value="60">60 Hz</option>
-              <option :value="100">100 Hz</option>
-              <option :value="120">120 Hz</option>
-            </select>
-          </label>
-        </div>
-        <div class="grid grid-cols-2 gap-1.5">
-          <button
-            class="btn-industrial caution"
-            :disabled="!canCommandMotion || !selectedTrajMeta"
-            @click="
-              emit('play-trajectory', { name: selectedTraj, reverse: false, speed: playSpeed, play_hz: playHz })
-            "
-          >
-            <Play class="w-3.5 h-3.5" /> 实机正向
-          </button>
-          <button
-            class="btn-industrial caution"
-            :disabled="!canCommandMotion || !selectedTrajMeta"
-            @click="emit('play-trajectory', { name: selectedTraj, reverse: true, speed: playSpeed, play_hz: playHz })"
-          >
-            <RotateCcw class="w-3.5 h-3.5" /> 实机反向
-          </button>
-        </div>
-      </section>
-      <!-- 60Hz Parallel Trajectory Recorder -->
-      <section :class="{ 'pose-section-disabled': !fresh && !isRecording }">
-        <div class="flex items-center justify-between">
-          <span class="text-xs font-semibold text-rose-300">高频轨迹示教录制</span>
-          <span v-if="isRecording" class="text-xs font-mono text-rose-400 animate-pulse">
-            REC {{ telemetry.record_frames }} 帧 · {{ telemetry.record_fps.toFixed(0) }}Hz
-          </span>
-        </div>
-        <div class="grid grid-cols-2 gap-1.5">
-          <input
-            aria-label="轨迹名称"
-            v-model="recName"
-            type="text"
-            :disabled="!fresh"
-            placeholder="轨迹名 (lightbox)"
-            class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none focus:border-sky-500 disabled:opacity-50"
-          />
-          <select
-            aria-label="示教来源"
-            v-model="recMode"
-            :disabled="!fresh"
-            class="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 outline-none disabled:opacity-50"
-          >
-            <option value="teleop">主从同步</option>
-            <option value="leader">仅录主臂</option>
-          </select>
-        </div>
-        <div class="grid grid-cols-2 gap-2">
-          <select
-            aria-label="录制频率"
-            v-model.number="recFps"
-            :disabled="!fresh"
-            class="w-24 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 font-mono outline-none disabled:opacity-50"
-          >
-            <option :value="30">30 Hz</option>
-            <option :value="50">50 Hz</option>
-            <option :value="60">60 Hz</option>
-            <option :value="80">80 Hz</option>
-          </select>
-          <button
-            v-if="!isRecording"
-            class="btn-industrial caution"
-            :disabled="!canCommandMotion || !recName.trim() || !telemetry.leader_port"
-            @click="emit('start-record', { name: recName.trim(), mode: recMode, fps: recFps })"
-          >
-            <Video class="w-3.5 h-3.5" /> 开始录制
-          </button>
-          <button v-else class="btn-industrial" @click="emit('stop-record')">
-            <Square class="w-3.5 h-3.5 fill-current" /> 停止并保存
-          </button>
-        </div>
-        <p v-if="!isRecording" class="meta">
-          {{ telemetry.leader_port ? '录制将使主臂卸力，请先托稳主臂。' : '请在设置中确认主臂串口后重新连接。' }}
-        </p>
-      </section>
-    </template>
     <datalist id="datasets">
       <option v-for="d in datasets" :key="d.root" :value="d.repo_id">{{ d.root }}</option>
     </datalist>
@@ -496,6 +344,11 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
       <label>模型输出目录<input v-model="trainOutput" /></label>
       <label>批大小<input v-model.number="trainBatch" min="1" type="number" /></label>
       <label>训练步数<input v-model.number="trainSteps" min="1" type="number" /></label>
+      <p v-if="pickFps" class="meta" data-testid="pick-train-options">
+        抓取示教 · {{ pickFps }} Hz · 双摄 PyAV<br />
+        ACT 每次预测 2 秒（{{ pickFps * 2 }} 帧），每次执行 1 帧。
+        若无本地 ResNet18 权重，将离线从头训练。
+      </p>
       <p class="meta">自动混合精度 · 图像增强</p>
       <button
         class="btn-industrial w-full primary"
@@ -504,7 +357,8 @@ const selectedTrajMeta = computed(() => props.trajectories.find((t) => t.name ==
           emit('start-job', {
             kind: 'train',
             params: {
-              repo_id: repoId,
+              repo_id: repoId.trim(),
+              ...(pickFps ? { pick_fps: pickFps } : {}),
               policy: trainPolicy,
               output_dir: trainOutput,
               batch_size: trainBatch,

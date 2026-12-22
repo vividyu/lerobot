@@ -10,8 +10,8 @@ import type {
   PortProbeResult,
   TakeoverPreflight,
   TelemetrySnapshot,
-  TrajectoryDetail,
-  TrajectorySummary,
+  PickConfig,
+  PickStatus,
   UrdfCalibration,
 } from '../types/studio'
 
@@ -38,7 +38,8 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
     if (gatewayId) headers.set('X-NexArm-Gateway', gatewayId)
     // Emergency stop must remain available even before a valid V1 handshake.
     const standalone = ['/api/motion/estop', '/api/motion/reset-estop', '/api/follower/pairing', '/api/follower/cancel-handover']
-    if (!standalone.includes(url) && /^\/api\/(motion|follower|trajectories|photo-pose)\//.test(url) && followerSession === undefined) {
+    if (!standalone.includes(url) && followerSession === undefined &&
+        (url === '/api/pick/start' || /^\/api\/(motion|follower|trajectories|photo-pose)\//.test(url))) {
       throw new Error('还没有连上从臂，请重新连接')
     }
     if (followerSession !== undefined) {
@@ -159,29 +160,18 @@ export const studioApi = {
       body: JSON.stringify({ target: 'follower', profile, include_base }),
     }),
 
-  listTrajectories: () => requestJson<{ trajectories: TrajectorySummary[] }>('/api/trajectories'),
-  getTrajectory: (name: string) => requestJson<TrajectoryDetail>(`/api/trajectories/${encodeURIComponent(name)}`),
-  startRecord: (name: string, mode: 'teleop' | 'leader' = 'teleop', fps = 60) =>
-    requestJson<TelemetrySnapshot>('/api/trajectories/record/start', {
+  pickStatus: () => requestJson<PickStatus>('/api/pick/status', {
+    cache: 'no-store', signal: AbortSignal.timeout(3000),
+  }),
+  startPick: (config: PickConfig, session: number, pulseToken: string) =>
+    requestJson<PickStatus>('/api/pick/start', {
       method: 'POST',
-      body: JSON.stringify({ name, mode, fps }),
+      body: JSON.stringify({ ...config, session, pulse_token: pulseToken, page_id: pageId, confirmed: true }),
+      signal: AbortSignal.timeout(10000),
     }),
-  stopRecord: () =>
-    requestJson<{ saved: boolean; name?: string; frames?: number; fps?: number }>(
-      '/api/trajectories/record/stop',
-      { method: 'POST' },
-    ),
-  playTrajectory: (payload: {
-    name: string
-    reverse?: boolean
-    speed?: number
-    gripper_mode?: 'recorded' | 'keep' | 'open'
-    play_hz?: number
-    force_bridge?: boolean
-  }) =>
-    requestJson<TelemetrySnapshot>('/api/trajectories/play', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  stopPick: (recording_id: string, save: boolean) =>
+    requestJson<PickStatus>('/api/pick/stop', {
+      method: 'POST', body: JSON.stringify({ recording_id, save }), signal: AbortSignal.timeout(10000),
     }),
 
   getCalibration: () => requestJson<UrdfCalibration>('/api/urdf/calibration'),

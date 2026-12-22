@@ -1553,6 +1553,7 @@ class NexArmBusManager:
         worker: Callable[[], None],
         *,
         silent_errors: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         with self._lock:
             self._ensure_ready_for_motion()
@@ -1561,7 +1562,7 @@ class NexArmBusManager:
             self._stop_motion_event.clear()
             self._motion_gen += 1
             my_gen = self._motion_gen
-            my_cancel = threading.Event()
+            my_cancel = cancel_event if cancel_event is not None else threading.Event()
             self._active_cancel_event = my_cancel
             self._snapshot.state = state
             self._snapshot.motion_label = label
@@ -2505,6 +2506,116 @@ class NexArmBusManager:
 
         self._launch_motion("TRAJ_PLAYBACK", f"{'反向' if reverse else '正向'}回放 {name}", _work)
         return self.get_snapshot()
+
+    def launch_pick(
+        self, session: int, page_id: str, pulse_token: str, cancel: threading.Event, worker: Callable[[], None],
+    ) -> None:
+        """Reserve the same PC motion slot as jog/return before opening either camera."""
+        with self._lock:
+            self._ensure_ready_for_motion()
+            link = self._v1
+            if not link or session != link.session:
+                raise RuntimeError("控制方式已变化，请重新确认示教")
+            self._check_page_frame(link, page_id, pulse_token)
+            leader = self._snapshot.leader_port.strip()
+            if not leader or leader.casefold() == self._snapshot.follower_port.strip().casefold():
+                raise RuntimeError("请先识别主臂，主臂和从臂需要不同串口")
+            self._launch_motion("TELEOP_RECORD", "抓取示教", worker, cancel_event=cancel)
+
+    def pick_valid(self, cancel: threading.Event) -> bool:
+        """Check lease independently of a normal user-requested end of episode."""
+        with self._lock:
+            return self._active_cancel_event is cancel and self._can_write_motion(self._motion_gen, None)
+
+    def follow_pick(
+        self,
+        cancel: threading.Event,
+        ready: Callable[[], None],
+        sample: Callable[[list[int], list[int], float, float], tuple[int, float]],
+    ) -> None:
+        """Run wired teaching at control frequency. Record only completed host writes, never alignment."""
+        with self._lock:
+            self._check_worker_write()
+            gen = self._motion_gen
+            follower = self._follower_bus
+            leader = self._leader_bus
+            port = self._snapshot.leader_port
+        limits = self.reload_config_limits()
+        own = leader is None
+        if own:
+            leader = self._bus_factory(port=port, baudrate=self._baudrate)
+        try:
+            if own:
+                leader.connect()
+                if leader.listen_identity()[0] != "leader":
+                    raise RuntimeError(f"{port} 未收到主臂身份帧，已取消抓取示教")
+            with self._serial_lock:
+                self._check_worker_write()
+                current = qt.read_verified_pose(follower, warmup_discard=False)
+                initial = qt.read_verified_pose(leader, warmup_discard=False)
+                with self._lock:
+                    self._check_worker_write()
+                    leader.set_torque(False)
+                    self._snapshot.leader_connected = True
+            start = qt.clamp_follower_pose(map_leader_to_follower(initial), joint_limits=limits)
+            duration = qt.compute_safe_duration(current, start, min_s=0.7, max_s=3.0)
+            self._emit_log(f"抓取示教 · 平滑对齐主臂（{duration:.1f} 秒），这段动作不计入示范")
+            command = self._stream_waypoints(follower, current, start, duration, joint_limits=limits)
+            if cancel.is_set():
+                return
+            self._check_worker_write()
+            ready()
+            deadline = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="pick-leader") as io:
+                while not cancel.is_set():
+                    # Independent USB ports, but follower reads must serialize with the heartbeat.
+                    if not self._can_write_motion(gen, cancel):
+                        return
+                    pending = io.submit(leader.read_positions, 1)
+                    try:
+                        with self._serial_lock:
+                            if not self._can_write_motion(gen, cancel):
+                                return
+                            actual = follower.read_positions(retries=1)
+                            measured_at = time.perf_counter()
+                    except Exception as exc:
+                        self._require_v1_feedback(None)
+                        raise RuntimeError("从臂位置读取失败") from exc
+                    self._require_v1_feedback(actual)
+                    try:
+                        raw = pending.result(timeout=0.15)
+                        if not qt.is_pose_sane(raw):
+                            raise ValueError("无效位置")
+                    except Exception as exc:
+                        raise RuntimeError("未取得有效主臂位置，示教已中止") from exc
+                    mapped = qt.clamp_follower_pose(map_leader_to_follower(raw), joint_limits=limits)
+                    command = qt.clamp_step_pose(command, mapped, joint_limits=limits)
+                    with self._serial_lock:
+                        if not self._safe_write_positions(follower, command, gen, cancel):
+                            return
+                        sent_at = time.perf_counter()
+                    ticks = [int(v) for v in actual]
+                    frames, fps = sample(ticks, list(command), measured_at, sent_at)
+                    with self._lock:
+                        if not self._can_write_motion(gen, cancel):
+                            return
+                        snap = self._snapshot
+                        snap.ts = time.time()
+                        snap.record_frames, snap.record_fps = frames, fps
+                        snap.leader_ticks, snap.leader_mapped = [int(v) for v in raw], mapped
+                        self._refresh_commanded_unlocked(command)
+                        self._refresh_kinematics_unlocked(ticks)
+                    deadline = max(deadline + 1 / qt.DEFAULT_SMOOTH_HZ, time.perf_counter())
+                    cancel.wait(max(0, deadline - time.perf_counter()))
+        finally:
+            if own:
+                leader.disconnect()
+            with self._lock:
+                if self._active_cancel_event is cancel:
+                    self._snapshot.record_frames = self._snapshot.record_fps = 0
+                    if own:
+                        self._snapshot.leader_connected = False
+                        self._snapshot.leader_ticks = self._snapshot.leader_mapped = None
 
     def start_record_trajectory(self, name: str, *, mode: str = "teleop", fps: int = 60) -> dict[str, Any]:
         if mode not in ("leader", "teleop"):

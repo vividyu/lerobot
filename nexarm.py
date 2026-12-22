@@ -42,7 +42,8 @@ JADE_SORTING_SCRIPT = EXAMPLES_DIR / "jade_sorting.py"
 OUTPUTS_DIR = FINSH_ROOT / "outputs"
 CAPTURED_IMAGES_DIR = OUTPUTS_DIR / "captured_images"
 TRAIN_OUTPUTS_DIR = OUTPUTS_DIR / "train"
-HF_LEROBOT_CACHE = Path.home() / ".cache" / "huggingface" / "lerobot"
+_HF_HOME = Path(os.getenv("HF_HOME", Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache")) / "huggingface"))
+HF_LEROBOT_CACHE = Path(os.getenv("HF_LEROBOT_HOME", _HF_HOME / "lerobot")).expanduser()
 
 DEFAULT_CONDA_ENV = "nexarm"
 DEFAULT_STUDIO_PORT = 8765
