@@ -1,0 +1,499 @@
+"""Open-table metrology. Survey marks 7, 8 and 9 never participate in the pose fit.
+
+All dimensions are mm in Studio's TCP frame. Detection coordinates stay in a
+fixed 640 x 480 image, including when checking an old stone or tray footprint.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import cv2
+import numpy as np
+
+from . import color_vision as vision
+
+_CENTRES = [
+    [-190, 245],
+    [60, 245],
+    [390, 245],
+    [390, -245],
+    [60, -245],
+    [-190, -245],
+    [-180, 0],
+    [320, -110],
+    [320, 110],
+]
+_LABELS = {
+    "front_pick": "全景取料",
+    "front_place": "全景放盘",
+    "wrist_pick": "夹爪取料",
+    "wrist_place": "夹爪放置",
+}
+_RANGE = {"exposure": (-20, 10000), "white_balance": (1500, 15000), "gain": (0, 1000), "focus": (0, 10000)}
+# Top-down preview. All physical-to-image conversions use this same origin.
+_VIEW = np.array([[0.8, 0, 240], [0, -0.8, 240], [0, 0, 1.0]])
+_SIZE = (640, 480)
+
+
+def default_vision() -> dict:
+    """Provisional template for the 700 x 600 mm board, never a measured calibration."""
+    return {
+        "camera": {"fx": 465.0, "fy": 465.0, "cx": 320.0, "cy": 240.0, "dist": [0.0] * 5},
+        "marker_xy": [xy.copy() for xy in _CENTRES],
+        "marker_size_mm": 48.0,
+        "board_tol_mm": 3.0,
+        "drift_tol_mm": 2.0,
+        "profiles": {
+            key: {
+                "gray_roi": [164, 128, 14, 14] if key.startswith("front") else [12, 12, 24, 24],
+                "target_gray": 100.0,
+                "gain_bgr": [1.0, 1.0, 1.0],
+                "max_clip_pct": 7.0,
+                "min_sharpness": 5.0,
+                "max_cast_pct": 25.0,
+            }
+            for key in _LABELS
+        },
+        "camera_controls": {"front": {}, "wrist": {}},
+    }
+
+
+def _number(v: Any, low: float, high: float, label: str) -> float:
+    if type(v) not in (int, float) or not low <= v <= high:
+        raise ValueError(f"{label}应在 {low} 至 {high} 之间")
+    return float(v)
+
+
+def _array(value: Any, shape: tuple[int, ...], label: str) -> np.ndarray:
+    try:
+        return vision._array(value, shape, label).astype(float)
+    except (TypeError, OverflowError) as exc:
+        raise ValueError(f"{label}无效") from exc
+
+
+def _camera(table: dict) -> tuple[np.ndarray, np.ndarray]:
+    cam = table.get("camera")
+    if not isinstance(cam, dict):
+        raise ValueError("缺少全景相机内参")
+    fx = _number(cam.get("fx"), 100, 5000, "全景焦距 fx")
+    fy = _number(cam.get("fy"), 100, 5000, "全景焦距 fy")
+    cx = _number(cam.get("cx"), 0, 639, "全景主点 cx")
+    cy = _number(cam.get("cy"), 0, 479, "全景主点 cy")
+    dist = _array(cam.get("dist"), (5,), "镜头畸变参数")
+    if max(abs(dist)) > 5 or not 0.5 <= fx / fy <= 2:
+        raise ValueError("请检查全景焦距和畸变参数")
+    return np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]]), dist
+
+
+def _sample(roi: list) -> tuple[slice, slice]:
+    if not isinstance(roi, list) or len(roi) != 4 or any(type(v) is not int for v in roi):
+        raise ValueError("参考块需要四个整数像素坐标 u、v、宽、高")
+    u, v, width, height = roi
+    if min(width, height) < 5 or min(u, v) < 0 or u + width > 640 or v + height > 480:
+        raise ValueError("参考块须在画面内且至少 5 × 5 像素")
+    return slice(v, v + height), slice(u, u + width)
+
+
+def _profile(table: dict, context: str) -> dict:
+    profiles = table.get("profiles")
+    profile = profiles.get(context) if isinstance(profiles, dict) else None
+    if context not in _LABELS or not isinstance(profile, dict):
+        raise ValueError("请分别配置全景与夹爪的取料和放置参数")
+    _sample(profile.get("gray_roi"))
+    _number(profile.get("target_gray"), 40, 160, "校正灰度")
+    _number(profile.get("max_clip_pct"), 0.01, 20, "过曝上限 (%)")
+    _number(profile.get("min_sharpness"), 0.1, 10000, "清晰度下限")
+    _number(profile.get("max_cast_pct"), 1, 50, "偏色上限 (%)")
+    gains = _array(profile.get("gain_bgr"), (3,), "蓝绿红增益")
+    if min(gains) < 0.5 or max(gains) > 2:
+        raise ValueError("各通道增益应在 0.5 至 2 之间")
+    samples = profile.get("color_samples", {})
+    if not isinstance(samples, dict) or not set(samples) <= set(vision.COLORS):
+        raise ValueError("色卡仅支持红、黄、绿、蓝、白的采样框")
+    for roi in samples.values():
+        _sample(roi)
+    return profile
+
+
+def _controls(table: dict, camera: str) -> dict:
+    controls = table.get("camera_controls", {})
+    if not isinstance(controls, dict) or not set(controls) <= {"front", "wrist"}:
+        raise ValueError("相机参数应分别绑定到 front 和 wrist")
+    fields = controls.get(camera, {})
+    if camera not in ("front", "wrist") or not isinstance(fields, dict) or not set(fields) <= _RANGE.keys():
+        raise ValueError("摄像头参数不正确")
+    return {key: _number(val, *_RANGE[key], key) for key, val in fields.items()}
+
+
+def configure_camera(cap: Any, table: dict, camera: str) -> dict:
+    """Make manual requests only when explicitly configured for this camera."""
+    settings = _controls(table, camera)
+    if not settings:
+        return {"mode": "software", "values": {}}
+    if not hasattr(cap, "configure"):
+        raise RuntimeError("摄像头不支持参数回读，请检查后改用软件复核。")
+    return {"mode": "manual", "values": cap.configure(settings)}
+
+
+def _marks(table: dict) -> np.ndarray:
+    centres = _array(table.get("marker_xy"), (9, 2), "九个定位码中心")
+    size = _number(table.get("marker_size_mm"), 10, 120, "标记黑框边长")
+    corners = table.get("marker_corners")
+    signs = np.array([[-1, 1], [1, 1], [1, -1], [-1, -1]])
+    if corners is not None:
+        # The full survey overrides the nominal centre/side approximation.
+        marks = _array(corners, (9, 4, 3), "九个定位码的四角 XYZ")
+        if np.any(marks[:, :, 2] != 0):
+            raise ValueError("九个定位码须共面，板面 Z=0")
+        xy = marks[:, :, :2]
+        relative = xy - xy.mean(axis=1, keepdims=True)
+        edges = np.linalg.norm(xy - np.roll(xy, 1, axis=1), axis=2)
+        if (relative * signs <= 0).any() or np.max(abs(edges - size)) > 0.1 * size:
+            raise ValueError("请按左上、右上、右下、左下顺序录入黑框四角，核对边长")
+        return marks
+    xy = centres[:, None, :] + signs * size / 2
+    return np.dstack((xy, np.zeros((9, 4))))
+
+
+def _zones(table: dict) -> list[tuple[str, np.ndarray, float]]:
+    zones = []
+    for key, radius, height in (
+        ("pick", "stone_radius_mm", "stone_height_mm"),
+        ("place", "tray_radius_mm", "rim_height_mm"),
+    ):
+        x0, y0, x1, y1 = _array(table.get(key + "_bounds"), (4,), "中心区域")
+        if x0 >= x1 or y0 >= y1:
+            raise ValueError("中心区域边界顺序不正确")
+        # Include the entire silhouette plus the 3 px edge rejection band.
+        pad = _number(table.get(radius), 1, 200, "外接半径") + 8
+        z = _number(table.get(height), 0, 250, "可见面高度")
+        pts = [
+            [x0 - pad, y1 + pad],
+            [x1 + pad, y1 + pad],
+            [x1 + pad, y0 - pad],
+            [x0 - pad, y0 - pad],
+            [(x0 + x1) / 2, (y0 + y1) / 2],
+        ]
+        zones.append((key, np.array(pts), z))
+    return zones
+
+
+def _preview(points: np.ndarray) -> np.ndarray:
+    return points * [0.8, -0.8] + [240, 240]
+
+
+def _survey(points: np.ndarray) -> list[list[float]]:
+    return np.column_stack((_preview(points), points)).tolist()
+
+
+def validate_vision(table: dict) -> None:
+    """Require independent placement of all nine tags and two non-overlapping search areas."""
+    _camera(table)
+    _number(table.get("board_tol_mm"), 0.1, 3, "独立复核误差 (mm)")
+    _number(table.get("drift_tol_mm"), 0.1, 3, "允许移位 (mm)")
+    marks = _marks(table)
+    x0, y0, x1, y1 = _array(table.get("board_bounds"), (4,), "底板边界")
+    zones = _zones(table)
+    vision._planes({key: _survey(points) for key, points, _ in zones})
+    if not all(vision._in_frame(np.rint(_preview(points))) for _, points, _ in zones):
+        raise ValueError("完整取放区域超出俯视图")
+    for points in [*marks[:, :, :2], *(zone[1] for zone in zones)]:
+        if np.any(points < [x0, y0]) or np.any(points > [x1, y1]):
+            raise ValueError("定位码或完整搜索区域超出底板")
+    for i, tag in enumerate(marks):
+        if any(
+            cv2.intersectConvexConvex(tag[:, :2].astype("f"), poly.astype("f"))[0] > 0
+            for poly in [*marks[:i, :, :2], *(zone[1][:4] for zone in zones)]
+        ):
+            raise ValueError("定位码彼此重叠或遮挡取放区域")
+    for context in _LABELS:
+        _profile(table, context)
+    for camera in ("front", "wrist"):
+        _controls(table, camera)
+
+
+def _check_frame(frame: np.ndarray) -> None:
+    if not isinstance(frame, np.ndarray) or frame.shape != (480, 640, 3) or frame.dtype != np.uint8:
+        raise ValueError("需要与标定一致的 640 × 480 彩色画面")
+
+
+def _read_marks(frame: np.ndarray) -> dict[int, np.ndarray]:
+    if not hasattr(cv2, "aruco") or not hasattr(cv2.aruco, "ArucoDetector"):
+        raise RuntimeError("请安装包含 ArUco 的 OpenCV 4.7 或更新版本")
+    aruco = cv2.aruco
+    params = aruco.DetectorParameters()
+    params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
+    params.cornerRefinementWinSize = 3
+    detector = aruco.ArucoDetector(aruco.getPredefinedDictionary(aruco.DICT_4X4_50), params)
+    corners, ids, _ = detector.detectMarkers(frame)
+    seen = {}
+    for tag, quad in zip(ids.flatten() if ids is not None else [], corners, strict=True):
+        i = int(tag)
+        if not 1 <= i <= 9:
+            continue
+        if i in seen:
+            raise ValueError(f"底板标记 {i:02} 重复")
+        points = quad.reshape(4, 2).astype(float)
+        if np.linalg.norm(np.roll(points, 1, axis=0) - points, axis=1).min() < 14:
+            raise ValueError(f"底板标记 {i:02} 太小，请调整机位")
+        seen[i] = points
+    absent = sorted({7, 8, 9} - seen.keys())
+    if absent:
+        raise ValueError(f"缺少独立复核码 {absent}，已识别 {sorted(seen)}")
+    return seen
+
+
+def _spread(ids: list[int]) -> None:
+    if len(ids) < 4 or not all(set(ids) & group for group in ({1, 2, 3}, {4, 5, 6}, {1, 6}, {3, 4})):
+        raise ValueError(f"底板需要至少 4 个分布在上下左右的定位码，当前 {ids}")
+
+
+def _homography(board: dict, k: np.ndarray, z: float) -> np.ndarray:
+    rotation = cv2.Rodrigues(np.asarray(board["rvec"], dtype=float))[0]
+    return k @ np.column_stack((rotation[:, :2], np.asarray(board["tvec"]) + z * rotation[:, 2]))
+
+
+def _project(pts: np.ndarray, h: np.ndarray) -> np.ndarray:
+    xy = cv2.perspectiveTransform(pts[None].astype(float), h)[0]
+    if not np.isfinite(xy).all():
+        raise ValueError("工作面投影无效")
+    return xy
+
+
+def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
+    k, dist = _camera(table)
+    marks = _marks(table)
+    seen = _read_marks(frame)
+    fit = sorted(i for i in seen if i <= 6)
+    _spread(fit)
+    undist = {i: cv2.undistortPoints(pts[:, None], k, dist, P=k)[:, 0] for i, pts in seen.items()}
+    # Exclude entire tags with discordant corners. Never feed held-out marks to PnP.
+    _, mask = cv2.findHomography(
+        np.vstack([marks[i - 1, :, :2] for i in fit]), np.vstack([undist[i] for i in fit]), cv2.RANSAC, 1.8
+    )
+    if mask is None:
+        raise ValueError("底板标记无法拟合")
+    fit = [i for i, valid in zip(fit, mask.reshape(-1, 4), strict=True) if valid.all()]
+    _spread(fit)
+    world = np.vstack([marks[i - 1] for i in fit])
+    active = np.vstack([table["pick_bounds"], table["place_bounds"]]).reshape(-1, 2)
+    if np.any(world[:, :2].min(axis=0) > active.min(axis=0)) or np.any(
+        world[:, :2].max(axis=0) < active.max(axis=0)
+    ):
+        raise ValueError("当前定位码分布范围不足以覆盖取放中心区域")
+    pixels = np.vstack([seen[i] for i in fit])
+    ok, r, t = cv2.solvePnP(world, pixels, k, dist, flags=cv2.SOLVEPNP_ITERATIVE)
+    if not ok:
+        raise ValueError("无法确定相机位姿")
+    rotation = cv2.Rodrigues(r)[0]
+    camera = -rotation.T @ t
+    if (
+        not np.isfinite(camera).all()
+        or camera[2, 0] < 150
+        or rotation[2, 2] > -0.45
+        or ((marks @ rotation.T + t.reshape(1, 1, 3))[:, :, 2] <= 0).any()
+    ):
+        raise ValueError("相机位姿翻转或倾角异常")
+    board = {
+        "ids": sorted(seen),
+        "fit_ids": fit,
+        "rvec": r.ravel().tolist(),
+        "tvec": t.ravel().tolist(),
+        "camera_mm": camera.ravel().tolist(),
+    }
+    reproj = cv2.projectPoints(world, r, t, k, dist)[0].reshape(-1, 2)
+    board["rms_px"] = round(float(np.sqrt(np.mean(np.sum((reproj - pixels) ** 2, axis=1)))), 3)
+    if board["rms_px"] > 1.5:
+        raise ValueError("全景角点重投影误差过大")
+    back = np.linalg.inv(_homography(board, k, 0))
+    errors = {}
+    for i in seen:
+        delta = _project(undist[i], back) - marks[i - 1, :, :2]
+        error = float(np.linalg.norm(delta, axis=1).max())
+        if error > table["board_tol_mm"]:
+            raise ValueError(f"标记 {i:02} 复核误差 {error:.2f} mm 超限")
+        if i >= 7:
+            errors[str(i)] = round(error, 3)
+    board.update(
+        errors_mm=errors,
+        max_error_mm=max(errors.values()),
+        centers_uv={str(i): pts.mean(axis=0).tolist() for i, pts in seen.items()},
+    )
+    drift = 0.0
+    for _, points, z in _zones(table):
+        if camera[2, 0] <= z + 50:
+            raise ValueError("全景相机低于工作面")
+        raw = cv2.projectPoints(np.column_stack((points, np.full(5, z))), r, t, k, dist)[0][:, 0]
+        if not vision._in_frame(raw) or not vision._in_frame(_project(points, _homography(board, k, z))):
+            raise ValueError("取放搜索范围超出相机画面")
+        for ctx in ("front_pick", "front_place"):
+            u, v, w, h = table["profiles"][ctx]["gray_roi"]
+            ref = np.float32([[u, v], [u + w, v], [u + w, v + h], [u, v + h]])
+            if cv2.intersectConvexConvex(ref, raw[:4].astype("f"))[0] > 0:
+                raise ValueError(f"{_LABELS[ctx]}灰块与搜索区域重叠，请重新取样")
+        if reference is not None:
+            moved = _project(points, np.linalg.inv(_homography(reference, k, z)) @ _homography(board, k, z))
+            drift = max(drift, float(np.linalg.norm(moved - points, axis=1).max()))
+    if drift > table["drift_tol_mm"]:
+        raise ValueError(f"全景相机已移动 {drift:.2f} mm，请重新识别")
+    board["drift_mm"] = round(drift, 3)
+    return board
+
+
+def locate(frame: np.ndarray, table: dict, reference: dict | None = None) -> dict:
+    """Solve a fresh board pose and compare task-plane drift against a reviewed frame."""
+    _check_frame(frame)
+    validate_vision(table)
+    try:
+        return _pose(frame, table, reference)
+    except (cv2.error, np.linalg.LinAlgError) as exc:
+        raise ValueError("底板定位失败，请检查全景画面与内参") from exc
+
+
+def _correct(frame: np.ndarray, gains: np.ndarray) -> np.ndarray:
+    lut = np.clip(np.rint(np.arange(256)[:, None] * gains), 0, 255).astype(np.uint8)
+    return cv2.LUT(frame, lut.reshape(256, 1, 3))
+
+
+def _clip_pct(frame: np.ndarray) -> float:
+    # Ignore a single saturated channel on deliberately vivid colour targets.
+    white = cv2.inRange(frame, (250, 250, 250), (255, 255, 255))
+    return 100.0 * cv2.countNonZero(white) / white.size
+
+
+def _lighting(
+    frame: np.ndarray, table: dict, context: str, *, card: bool = False, region: np.ndarray | None = None
+) -> tuple[np.ndarray, dict]:
+    _check_frame(frame)
+    profile = _profile(table, context)
+    ref = frame[_sample(profile["gray_roi"])]
+    gray = np.median(ref, axis=(0, 1))
+    chroma = 100.0 * float(np.ptp(gray)) / max(float(np.mean(gray)), 1.0)
+    target = profile["target_gray"]
+    gain = target / np.maximum(gray, 1.0) * profile["gain_bgr"]
+    gain = np.clip(gain, 0.5, 2.0)
+    corrected = _correct(frame if card or region is None else region, gain)
+    levels = np.median(_correct(ref, gain), axis=(0, 1))
+    clipped = _clip_pct(frame)
+    local_clip = _clip_pct(region) if region is not None else clipped
+    # A saturated stone can match the gray board in luminance. Preserve chromatic edges.
+    _, edge_std = cv2.meanStdDev(cv2.Laplacian(frame, cv2.CV_32F))
+    sharp = float(edge_std.max() ** 2)
+    warnings = []
+    if min(gray) < 28 or min(gray) < 0.55 * target:
+        warnings.append("光照不足")
+    elif max(gray) > 215 or max(gray) > 1.85 * target:
+        warnings.append("灰块过亮")
+    if max(clipped, local_clip) > profile["max_clip_pct"]:
+        warnings.append("过曝")
+    if chroma > profile["max_cast_pct"]:
+        warnings.append("灰块偏色")
+    if np.ptp(np.percentile(ref, [10, 90], axis=(0, 1)), axis=0).max() > 35:
+        warnings.append("灰块被遮挡或不均匀")
+    if sharp < profile["min_sharpness"]:
+        warnings.append("画面模糊或缺少纹理")
+    samples = {}
+    if card:
+        for name, roi in profile.get("color_samples", {}).items():
+            patch = _sample(roi)
+            bgr = corrected[patch]
+            hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            ratio = float(np.mean(vision._mask(hsv, name) != 0))
+            samples[name] = {
+                "ok": ratio >= 0.8,
+                "raw_bgr": np.median(frame[patch], axis=(0, 1)).tolist(),
+                "bgr": np.median(bgr, axis=(0, 1)).tolist(),
+                "hsv": np.median(hsv, axis=(0, 1)).tolist(),
+                "coverage_pct": round(100 * ratio, 1),
+            }
+            if ratio < 0.8:
+                warnings.append(f"{name} 色块不符")
+    quality = {
+        "context": context,
+        "ok": not warnings,
+        "reason": _LABELS[context] + " · " + "、".join(warnings) if warnings else "",
+        "gray_bgr": gray.tolist(),
+        "corrected_gray_bgr": levels.tolist(),
+        "cast_pct": round(chroma, 2),
+        "gain_bgr": gain.round(4).tolist(),
+        "clip_pct": round(max(clipped, local_clip), 3),
+        "frame_clip_pct": round(clipped, 3),
+        "zone_clip_pct": round(local_clip, 3) if region is not None else None,
+        "sharpness": round(sharp, 2),
+        "sample_colors": samples,
+    }
+    return corrected, quality
+
+
+def _zone_view(
+    undistorted: np.ndarray, board: dict, k: np.ndarray, points: np.ndarray, z: float
+) -> tuple[tuple[slice, slice], np.ndarray]:
+    pixels = np.rint(_preview(points[:4])).astype(np.int32)
+    x, y, width, height = cv2.boundingRect(pixels)
+    transform = _VIEW @ np.linalg.inv(_homography(board, k, z))
+    transform[:2] -= np.outer([x, y], transform[2])
+    area = slice(y, y + height), slice(x, x + width)
+    return area, cv2.warpPerspective(undistorted, transform, (width, height))
+
+
+def lighting_check(frame: np.ndarray, table: dict, context: str) -> dict:
+    """Read gray/colour references before a run. Never require colour cards during a pick."""
+    region = None
+    if context in ("front_pick", "front_place"):
+        try:
+            board = locate(frame, table)
+        except ValueError:
+            # A temporary colour card can obscure board markers. Exposure can
+            # still be measured globally, but prepare_front always needs a pose.
+            board = None
+        if board:
+            k, dist = _camera(table)
+            _, points, z = _zones(table)[0 if context == "front_pick" else 1]
+            _, region = _zone_view(cv2.undistort(frame, k, dist), board, k, points, z)
+    return _lighting(frame, table, context, card=True, region=region)[1]
+
+
+def corrected_preview(frame: np.ndarray, quality: dict) -> np.ndarray:
+    """Recreate the calibrated BGR preview for a lighting report."""
+    return _correct(frame, np.asarray(quality["gain_bgr"]))
+
+
+def prepare_wrist(frame: np.ndarray, cfg: dict, context: str) -> tuple[np.ndarray, dict]:
+    """Normalise a fresh wrist exposure for either alignment or release."""
+    if context not in ("wrist_pick", "wrist_place"):
+        raise ValueError("需要选定夹爪光照配置")
+    calibrated, quality = _lighting(frame, cfg["table"], context)
+    if not quality["ok"]:
+        raise ValueError(quality["reason"])
+    return calibrated, quality
+
+
+def prepare_front(
+    frame: np.ndarray, cfg: dict, reference: dict | None = None
+) -> tuple[np.ndarray, dict, dict, dict]:
+    """Return a stable overhead view, using distinct Z planes for stones and tray rims."""
+    table = cfg["table"]
+    board = locate(frame, table, reference)
+    k, dist = _camera(table)
+    undistorted = cv2.undistort(frame, k, dist)
+    h0 = _homography(board, k, 0)
+    view = cv2.warpPerspective(undistorted, _VIEW @ np.linalg.inv(h0), _SIZE)
+    # Do not turn the white border of a neighbouring tag into a candidate at a raised plane.
+    # Use the projected survey, not a contour search on the current colours.
+    for black in _marks(table)[:, :, :2]:
+        corners = black + (black - black.mean(axis=0)) / 3
+        fixed = np.rint(_project(corners, h0)).astype(np.int32)
+        cv2.fillConvexPoly(undistorted, fixed, (100, 100, 100))
+    runtime = cfg.copy()
+    quality = {}
+    for key, points, z in _zones(table):
+        context = "front_" + key
+        runtime[key] = _survey(points)
+        area, region = _zone_view(undistorted, board, k, points, z)
+        corrected, report = _lighting(frame, table, context, region=region)
+        if not report["ok"]:
+            raise ValueError(report["reason"])
+        quality[context] = report
+        view[area] = corrected
+    return view, runtime, board, quality

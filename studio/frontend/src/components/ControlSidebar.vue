@@ -308,7 +308,7 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
             type="checkbox"
             class="rounded border-slate-600 bg-slate-900 text-sky-500 focus:ring-0"
           />
-          <span>加测底座（左右各 90 刻度，请确认灯箱和线缆不挡路）</span>
+          <span>加测底座（左右各 90 刻度，请确认支架和线缆不挡路）</span>
         </label>
         <p class="meta">自检会移动实机，先动肘部，再动肩部。请清空周围空间。</p>
         <button

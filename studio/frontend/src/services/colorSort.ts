@@ -10,7 +10,89 @@ export const colors = {
 } as const
 export type Color = keyof typeof colors
 
+export const contexts = {
+  front_pick: '全景取料', front_place: '全景放盘', wrist_pick: '夹爪取料', wrist_place: '夹爪放置',
+} as const
+export const scenarios = {
+  normal: '正常抓放', random: '随机摆放', shift: '全景偏移', dark: '光照不足', occluded: '标记遮挡', slip: '带载滑移',
+} as const
+export type Scenario = keyof typeof scenarios
+export type Context = keyof typeof contexts
+export type Optics = { center: number[]; matrix: number[][] }
+export interface LightingProfile {
+  gray_roi: number[]
+  target_gray: number
+  gain_bgr: number[]
+  max_clip_pct: number
+  min_sharpness: number
+  max_cast_pct: number
+  color_samples?: Partial<Record<Color, number[]>>
+}
+export interface TableConfig {
+  surveyed: boolean
+  board_bounds: number[]
+  pick_bounds: number[]
+  place_bounds: number[]
+  stone_radius_mm: number
+  tray_radius_mm: number
+  inner_radius_mm: number
+  stone_height_mm: number
+  rim_height_mm: number
+  uncertainty_mm: number
+  obstacles: number[][]
+  start_ticks: number[]
+  reserve_mm: number
+  release: { hover: Optics; lower: Optics; yaw_deg: number; max_step_mm: number; max_total_mm: number; tolerance_mm: number; max_steps: number; external?:object|null }
+  camera: { fx: number; fy: number; cx: number; cy: number; dist: number[] }
+  marker_xy: number[][]
+  marker_corners?: number[][][]|null
+  marker_size_mm: number
+  board_tol_mm: number
+  drift_tol_mm: number
+  profiles: Record<Context, LightingProfile>
+  camera_controls: Record<CameraName, Partial<Record<'exposure'|'gain'|'white_balance'|'focus', number>>>
+}
+export interface BoardCheck {
+  ids: number[]
+  fit_ids: number[]
+  rms_px?: number
+  camera_mm?: number[]
+  errors_mm: Record<string, number>
+  max_error_mm: number
+  drift_mm?: number
+}
+export interface Quality {
+  context: Context
+  ok: boolean
+  reason: string
+  gray_bgr: number[]
+  corrected_gray_bgr: number[]
+  gain_bgr: number[]
+  clip_pct: number
+  sharpness: number
+  cast_pct: number
+  sample_colors?: Partial<Record<Color, {ok: boolean; hsv:number[]; coverage_pct:number}>>
+}
+export interface TableCheck {
+  board?: BoardCheck
+  quality?: Quality | Partial<Record<Context, Quality>>
+  controls?: { mode: string; values: Record<string, number> }
+  image: string
+  raw_image?: string
+}
+export interface Combination {
+  pick: number[]; place: number[]; ok: boolean; min_mm: number | null; reason: string
+}
+export interface Reach {
+  id: string
+  phase: 'running'|'completed'|'error'|'stopped'
+  total: number
+  results: Combination[]
+  message: string
+}
+
 export interface SortConfig {
+  table?: TableConfig
   pick: number[][]
   place: number[][]
   wrist: { center: number[]; matrix: number[][]; yaw_deg: number; hold_box: number[] }
@@ -22,6 +104,7 @@ export interface SortConfig {
   close_tick: number
   roll_tick: number
 }
+export type OpenConfig = SortConfig & { table:TableConfig }
 
 export interface SortItem {
   kind: 'stone' | 'tray'
@@ -32,7 +115,7 @@ export interface SortItem {
   box: [number, number, number, number]
 }
 
-export interface SortState {
+export interface SortState extends TableCheck {
   phase: 'idle' | 'scanned' | 'planning' | 'ready' | 'running' | 'completed' | 'stopped' | 'error'
   message: string
   config: SortConfig | null
@@ -40,8 +123,23 @@ export interface SortState {
   scan_id: string
   plan_id: string
   scene: { stone: SortItem | null; tray: SortItem | null; items: SortItem[]; reason: string } | null
-  image: string
   wrist_image: string
+  wrist_quality?: Quality
+  alignment?: { error_mm: number; delta:number[]; stone_uv:number[]; tray_uv:number[]; stage:string; margin_mm?:number }
+  drop_corrections?: number[][]
+  expires_in_ms?: number
+  simulated?: boolean
+  initial?: { image: string; scene: SortState['scene'] }
+  simulation?: {
+    pick_error_mm?: number|null
+    writes: number
+    release_error_mm: number|null
+    release_count:number
+    seed?: number|null
+    pick_xy?:number[]
+    tray_xy?:number[]
+  }
+  mask_image?: string
   steps: string[]
   corrections: number[][]
   step: string
@@ -53,6 +151,13 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
 }
 
 export const colorSort = {
+  template: () => requestJson<OpenConfig>(root+'/template', { cache:'no-store', signal:AbortSignal.timeout(5000) }),
+  board: (config:OpenConfig, simulate:boolean) => post<TableCheck>('/board/check', {config,simulate}),
+  light: (config:OpenConfig, simulate:boolean, context:Context) => post<TableCheck>('/lighting/check',{config,simulate,context}),
+  simulate: (config:OpenConfig, color:Color, scenario:Scenario) => post<SortState>('/simulate',{config,color,scenario},30000),
+  reach: (config:OpenConfig, step_mm:number, simulate:boolean) => post<Reach>('/reachability/build',{config,step_mm,simulate}),
+  reachStatus: (id:string) => requestJson<Reach>(root+'/reachability/'+encodeURIComponent(id), {cache:'no-store',signal:AbortSignal.timeout(8000)}),
+  reachCancel: (id:string) => post<Reach>('/reachability/'+encodeURIComponent(id)+'/cancel',{}),
   status: () => requestJson<SortState>(root + '/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   snapshot: (camera: CameraName) => post<{ image: string }>('/snapshot', { camera }),
   calibrate: (config: SortConfig) => post('/calibrate', { config, confirmed: true }),

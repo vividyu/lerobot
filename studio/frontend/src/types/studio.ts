@@ -253,6 +253,7 @@ export const DEFAULT_LIGHTBOX_CONFIG: LightboxConfig = {
 }
 
 export interface HealthPayload {
+  sort_table?: import('../services/colorSort').TableConfig|null
   status: string
   python: string
   telemetry: TelemetrySnapshot

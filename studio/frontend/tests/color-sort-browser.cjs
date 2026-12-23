@@ -34,6 +34,25 @@ const config = {
   wrist: { center:[320,240], hold_box:[280,205,80,70], matrix:[[0.1,0],[0,0.15]], yaw_deg:12 },
   pick_z: 18, place_z: 45, transit_z: 110, hover_mm: 35, open_tick: 1450, close_tick: 2400, roll_tick: 2048,
 }
+const contexts=['front_pick','front_place','wrist_pick','wrist_place']
+const releasePlane={center:[320,240],matrix:[[0.25,0],[0,-0.25]]}
+const open = {
+  ...config,pick:[],place:[],
+  table:{
+    surveyed:false,board_bounds:[-250,-300,450,300],pick_bounds:[75,60,215,170],place_bounds:[65,-160,205,-60],
+    stone_radius_mm:9,stone_height_mm:18,rim_height_mm:12,tray_radius_mm:45,inner_radius_mm:35,reserve_mm:0,uncertainty_mm:2,
+    start_ticks:ticks,obstacles:[[-220,130,0,-150,190,80]],
+    marker_xy:[[-190,245],[60,245],[390,245],[390,-245],[60,-245],[-190,-245],[-180,0],[320,-110],[320,110]],
+    marker_size_mm:48,board_tol_mm:3,drift_tol_mm:2,camera:{fx:465,fy:465,cx:320,cy:240,dist:[0,0,0,0,0]},
+    camera_controls:{front:{},wrist:{}},
+    profiles:Object.fromEntries(contexts.map(k=>[k,{gray_roi:[12,12,24,24],target_gray:100,gain_bgr:[1,1,1],max_clip_pct:7,min_sharpness:5,max_cast_pct:25}])),
+    release:{hover:releasePlane,lower:releasePlane,max_step_mm:4,max_total_mm:8,max_steps:3,tolerance_mm:2,yaw_deg:0},
+  },
+}
+const board={ids:[1,2,3,4,5,6,7,8,9],fit_ids:[1,2,3,4,5,6],errors_mm:{7:0.5,8:0.9,9:1.3},max_error_mm:1.3}
+const quality={context:'front_pick',ok:true,gray_bgr:[91,92,94],corrected_gray_bgr:[98,99,100],cast_pct:2,clip_pct:0,sharpness:40}
+const job={id:'c'.repeat(32),phase:'running',message:'试算中',results:[],total:2}
+let mapDone=true
 const state = {
   phase:'idle', config:null, message:'请先完成双摄标定。', scene:null, scan_id:'', plan_id:'', image:'', wrist_image:'',
   steps:['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降抓取','合爪','提起核验','搬运至同色盘','下降至释放高度','松爪','垂直撤离','复核落点'],
@@ -56,8 +75,16 @@ async function mock(route) {
   if (url === '/api/follower/pairing') return json({mac:''})
   if (url === '/api/follower/pulse') return json({ok:true})
   if (url === '/api/pick/status') return json({phase:'idle'})
+  if (url === root + '/template') return json(open)
+  if (url === root + '/reachability/'+job.id) return json(mapDone ?
+    {...job,phase:'completed',message:'已试算',results:[
+      {pick:[75,60],place:[65,-160],ok:true,min_mm:3.4},
+      {pick:[75,60],place:[205,-60],ok:false,min_mm:-2,reason:'盘沿干涉'},
+    ]}:job)
   if (url === root + '/status') {
-    if (state.phase === 'planning' && !holdPlan) Object.assign(state, { phase:'ready', plan_id:'b'.repeat(32), message:'预检通过，请在 60 秒内确认。' })
+    if (state.phase === 'planning' && !holdPlan) Object.assign(state, {
+      phase:'ready', plan_id:'b'.repeat(32), expires_in_ms:state.config?.table?1300:60000, message:'预检通过。'
+    })
     return json(state)
   }
   if (request.method() !== 'POST' || !url.startsWith(root)) {
@@ -67,6 +94,18 @@ async function mock(route) {
   const body = request.postDataJSON()
   const action = url.slice(root.length + 1)
   writes.push({action, body, headers:request.headers()})
+  if (action === 'board/check') return json({image,raw_image:image,board,quality:{front_pick:quality},simulated:body.simulate})
+  if (action === 'lighting/check') return json({image,raw_image:image,quality:{...quality,context:body.context},simulated:body.simulate})
+  if (action === 'reachability/build') return json(job)
+  if (action === 'reachability/'+job.id+'/cancel') return json({...job,phase:'stopped',message:'已取消试算'})
+  if (action === 'simulate') {
+    const ok=['normal','shift','random'].includes(body.scenario)
+    return json({...state,config:body.config,image,raw_image:image,mask_image:image,wrist_image:wrist,
+      simulated:true,simulation:{writes:ok?120:0,release_count:ok?1:0,release_error_mm:ok?1.2:null,seed:42,pick_xy:[154,100],tray_xy:[174,-150]},
+      phase:ok?'completed':'error',message:ok?'已完成模拟抓放':'模拟拒绝 · '+body.scenario,board,
+      quality,alignment:ok?{stage:'释放高度',margin_mm:15,error_mm:1.2,delta:[1.2,0],stone_uv:[322,238],tray_uv:[327,238]}:null,
+      drop_corrections:ok?[[3.1,1.8]]:[]})
+  }
   if (action === 'snapshot') return json({image:body.camera === 'front' ? image : wrist})
   if (action === 'calibrate') Object.assign(state, {config:body.config,message:'已保存标定'})
   else if (action === 'scan') {
@@ -214,8 +253,110 @@ async function run() {
     await id('sort-stop').click()
     assert.equal(writes.at(-1).action,'stop')
     assert.equal(writes.filter(w=>w.action==='start').length,1)
+    // Open-table tools keep simulated data separate from live scans and approvals.
+    const before = writes.length
+    await id('nav-sorting').click()
+    await id('table-setup').click()
+    await id('table-calibration').waitFor()
+    const widths=[1366,1920,2560]
+    for(const width of widths) {
+      await page.setViewportSize({width,height:width===1366?768:width*9/16})
+      await page.locator('svg[aria-label="开放式桌面俯视图"]').waitFor()
+      assert.ok(await id('color-sort').evaluate(e=>e.scrollWidth<=e.clientWidth+1))
+      if (width===1366) await shot('open-setup')
+    }
+    await page.setViewportSize({width:1366,height:768})
+    assert.equal(await id('table-save').count(),0)
+    await id('table-check').click()
+    await page.getByText('1.30 mm').first().waitFor()
+    await click('查看原图')
+    await click('标记与相机')
+    await click('照明校色')
+    for (const context of contexts) {
+      await page.getByLabel('照明工位').selectOption(context)
+      if(context==='wrist_place') {
+        await click('蓝色')
+        await page.getByLabel('蓝色左 U').fill('45')
+      }
+      await id('table-check').click()
+      await page.getByText('光照正常').waitFor()
+      assert.equal(writes.at(-1).body.context,context)
+    }
+    assert.equal(writes.at(-1).body.config.table.profiles.wrist_place.color_samples.blue[0],45)
+    await shot('open-light')
+    await click('抓取参数')
+    await click('带载放置')
+    await page.getByRole('button',{name:/松爪高度/}).click()
+    await click('完整草稿')
+    const text=page.getByLabel('完整标定 JSON')
+    await text.fill('{}')
+    await click('应用到草稿')
+    await page.getByText(/缺少开放桌面/).waitFor()
+    await text.fill(JSON.stringify(open))
+    await click('应用到草稿')
+    await id('table-reach').click()
+    mapDone=false
+    await id('reach-build').click()
+    await id('reach-stop').click()
+    await page.getByText('已取消试算').waitFor()
+    mapDone=true
+    await id('reach-build').click()
+    await id('table-combination').waitFor()
+    await page.getByRole('button',{name:/落盘点 205/}).click()
+    await id('table-combination').getByText('盘沿干涉').waitFor()
+    const download = page.waitForEvent('download')
+    await click('导出组合与参数')
+    assert.equal((await download).suggestedFilename(),'nexarm-table-draft-reach.json')
+    await shot('open-map')
+    await id('table-sim').click()
+    assert.equal(await id('sort-scan').count(),0)
+    assert.equal(await id('sort-start').count(),0)
+    for (const value of ['normal','random','shift','dark','occluded','slip']) {
+      await page.getByLabel('合成场景').selectOption(value)
+      await id('sim-run').click()
+      await id('sim-outcome').waitFor()
+      if (['normal','shift','random'].includes(value)) {
+        if(value==='random') await page.getByText('随机种子 42').waitFor()
+        await page.getByText('带载第 1 次').waitFor()
+        await click('分割')
+        await click('原图')
+        await click('识别')
+        if(value==='normal') await shot('open-sim')
+      } else await page.getByText('模拟拒绝 · '+value).first().waitFor()
+    }
+    for (const {action,body} of writes.slice(before)) {
+      if(action==='simulate'||action.endsWith('/cancel'))continue
+      assert.ok(['board/check','lighting/check','reachability/build'].includes(action))
+      assert.equal(body.simulate,true)
+      assert.equal(body.config.table.surveyed,false)
+    }
+    await id('table-setup').click()
+    await click('实拍核对')
+    assert.ok(await id('table-save').isDisabled())
+    await page.getByLabel(/已实测底板/).check()
+    await id('table-save').click()
+    await id('confirm-action').click()
+    await id('sort-scan').waitFor()
+    assert.equal(writes.at(-1).action,'calibrate')
+    assert.equal(writes.at(-1).body.config.table.surveyed,true)
+    await id('table-reach').click()
+    await page.getByLabel('参数来源').selectOption({index:1})
+    await id('reach-build').click()
+    await id('table-combination').waitFor()
+    assert.equal(writes.at(-1).body.simulate,false)
+    assert.equal(writes.at(-1).body.config.table.surveyed,true)
+    await id('table-back').click()
+    await id('sort-scan').click()
+    await id('sort-plan').click()
+    await id('sort-start').waitFor()
+    await id('sort-start').waitFor({state:'hidden'})
+    await page.getByText(/方案已过期/).waitFor()
+    await id('nav-control').click()
+    await id('table-overlay').click()
+    assert.equal(await page.locator('button[title="显示灯箱边界"]').count(),0)
+    assert.equal(writes.filter(w=>w.action==='start').length,1)
     assert.deepEqual(errors,[])
-    console.log('PASS color sorting UI: offline calibration, two-point map, color matching, gated arm, review, session change and stop')
+    console.log('PASS color sorting UI: offline calibration, two-point map, color matching, gated arm, review, session change and stop, open-table calibration, four lighting profiles, map, six simulations and saved parameters')
   } catch(e) {
     if (out && page) await page.screenshot({path:path.join(out,'failed.png')})
     console.error(errors)

@@ -497,6 +497,7 @@ def create_app(
                     close_timer["t"] = None
             photos.close()
             sorting.stop()
+            sorting.reach.stop()
             bus.prepare_shutdown()
             jobs.stop()
             bus.shutdown()
@@ -544,6 +545,8 @@ def create_app(
         if shutdown_flag.is_set():
             return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
         if path in ("/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop", SORT_PREFIX + "/stop"):
+            return await call_next(request)
+        if path.startswith(SORT_PREFIX + "/reachability/") and path.endswith("/cancel"):
             return await call_next(request)
         sort_request = path.startswith(SORT_PREFIX + "/")
         if sorting.busy():
@@ -655,6 +658,7 @@ def create_app(
                 "fps": int(tele.fps) if str(tele.fps).isdigit() else 30,
             },
             "sorting_config": sort_cfg,
+            "sort_table": (sorting.status().get("config") or {}).get("table"),
             "datasets": datasets,
             "policies": policies,
             "calibration": bus.get_calibration(),

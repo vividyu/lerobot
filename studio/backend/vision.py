@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Literal
@@ -24,6 +26,53 @@ from examples.nexarm import jade_sorting as jade
 
 Camera = Literal["wrist", "front"]
 
+_PROPERTIES = {
+    "exposure": (cv2.CAP_PROP_EXPOSURE, cv2.CAP_PROP_AUTO_EXPOSURE),
+    "white_balance": (cv2.CAP_PROP_WB_TEMPERATURE, cv2.CAP_PROP_AUTO_WB),
+    "focus": (cv2.CAP_PROP_FOCUS, cv2.CAP_PROP_AUTOFOCUS),
+    "gain": (cv2.CAP_PROP_GAIN, None),
+}
+
+
+def _manual_settings(cap: cv2.VideoCapture, requested: dict[str, float]) -> dict[str, float]:
+    """Set explicit values once and reject unsupported or silently ignored settings."""
+    updates = []
+    for name, goal in requested.items():
+        prop, auto = _PROPERTIES[name]
+        if auto is not None:
+            # The V4L2 backend uses 1 for manual exposure. DSHOW uses 0.
+            manual = 1.0 if auto == cv2.CAP_PROP_AUTO_EXPOSURE and cap.getBackendName() == "V4L2" else 0.0
+            updates.append((auto, manual, f"{name} 自动调节"))
+        updates.append((prop, goal, name))
+    previous = {key: cap.get(key) for key, _, _ in updates}
+    applied = []
+    result = {}
+    try:
+        for key, goal, label in updates:
+            if not cap.set(key, goal):
+                raise RuntimeError(f"相机不支持手动设置 {label}，请改用软件复核")
+            applied.append(key)
+        # Setting gain can affect exposure. Read the entire group back after the final change.
+        for key, goal, label in updates:
+            actual = cap.get(key)
+            if not math.isclose(actual, goal, rel_tol=0.01, abs_tol=0.01):
+                raise RuntimeError(f"相机 {label} 设置未生效，读回 {actual}，目标 {goal}")
+            if label in requested:
+                result[label] = actual
+    except (RuntimeError, cv2.error) as error:
+        # A failed check must not silently leave a preview in a partly manual state.
+        restored = True
+        for key in reversed(applied):
+            try:
+                if not math.isfinite(previous[key]) or not cap.set(key, previous[key]):
+                    restored = False
+            except cv2.error:
+                restored = False
+        if not restored:
+            raise RuntimeError(f"{error}。请手动复核相机原参数。") from error
+        raise
+    return result
+
 
 class Capture:
     """A single reader owns the device. Consumers never queue stale frames."""
@@ -35,6 +84,7 @@ class Capture:
         self.stopped = threading.Event()
         self.users = 0
         self.error = ""
+        self._requested: tuple[dict[str, float], Future[dict[str, float]]] | None = None
         self.frame: np.ndarray | None = None
         self.timestamp = 0.0
         # Keep a small history to pair images captured *before* the arm observation,
@@ -51,10 +101,32 @@ class Capture:
                 raise RuntimeError(f"相机 {self.index} 不可用或已被占用")
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            settling = 0
             while not self.stopped.is_set():
+                # VideoCapture is used exclusively from this thread, even if
+                # a live preview and a calibration request share a device.
+                with self.cv:
+                    request = self._requested
+                if request is not None:
+                    settings, reply = request
+                    if reply.set_running_or_notify_cancel():
+                        try:
+                            reply.set_result(_manual_settings(cap, settings))
+                            settling = 3
+                        except (RuntimeError, cv2.error) as exc:
+                            reply.set_exception(RuntimeError(str(exc)))
+                    with self.cv:
+                        self._requested = None
+                        self.recent.clear()
+                        self.frame = None
+                        self.timestamp = 0.0
+                        self.cv.notify_all()
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     self.stopped.wait(0.05)
+                    continue
+                if settling:
+                    settling -= 1
                     continue
                 with self.cv:
                     self.frame = frame
@@ -74,6 +146,21 @@ class Capture:
         self.stopped.set()
         with self.cv:
             self.cv.notify_all()
+
+    def configure(self, settings: dict[str, float]) -> dict[str, float]:
+        """Apply controls on the reader and report device feedback before the next grab."""
+        with self.cv:
+            if self._requested is not None or self.stopped.is_set():
+                raise RuntimeError("相机忙或已关闭，无法设置拍摄参数")
+            reply: Future[dict[str, float]] = Future()
+            self._requested = dict(settings), reply
+            if not self.cv.wait_for(lambda: reply.done() or self.stopped.is_set(), timeout=4):
+                if not reply.cancel():
+                    self.stop()
+                raise RuntimeError("等待相机参数回读超时")
+            if self.stopped.is_set():
+                raise RuntimeError(self.error or "相机已关闭")
+            return reply.result()
 
     def next_frame(self, after: float) -> tuple[float, np.ndarray]:
         """Wait for a frame captured after the requested time."""

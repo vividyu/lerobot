@@ -13,11 +13,21 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
-from . import color_vision as vision
-from .bus_manager import STUDIO_ROOT, URDF_CALIBRATION_PATH, NexArmBusManager, qt, v1_joint_limits
+from . import color_vision as vision, table_vision
+from .bus_manager import (
+    STUDIO_ROOT,
+    URDF_CALIBRATION_PATH,
+    NexArmBusManager,
+    default_urdf_calibration,
+    qt,
+    v1_joint_limits,
+)
 from .color_planner import ColorPlanner
-from .color_task import STEPS, ColorCycle, check_scene, encode, fresh, preflight
+from .color_task import OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, preflight
 from .photo_pose import StrictModel, fingerprint, read, store
+from .table_config import OpenTable, template, validate_open
+from .table_jobs import ReachJob
+from .table_sim import TableSimulation
 from .vision import CameraPool
 
 PREFIX = "/api/color-sort"
@@ -25,10 +35,14 @@ Id = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 
 
 class Snapshot(StrictModel):
+    """Select a camera for a read-only calibration frame."""
+
     camera: Literal["front", "wrist"]
 
 
 class WristCalibration(StrictModel):
+    """Describe the empty-jaw alignment plane and the in-hand image region."""
+
     center: list[float]
     matrix: list[list[float]]
     yaw_deg: float
@@ -36,6 +50,9 @@ class WristCalibration(StrictModel):
 
 
 class SortConfig(StrictModel):
+    """Keep legacy planar points and optional surveyed table settings distinct."""
+
+    table: OpenTable | None = None
     pick: list[list[float]]
     place: list[list[float]]
     wrist: WristCalibration
@@ -49,25 +66,34 @@ class SortConfig(StrictModel):
 
 
 class Calibration(StrictModel):
+    """Require an explicit operator acknowledgement before replacing the survey."""
+
     config: SortConfig
     confirmed: bool
 
 
 class Scan(StrictModel):
+    """Select one colour for a single cycle."""
+
     color: Literal["green", "red", "blue", "yellow", "white"]
 
 
 class Plan(StrictModel):
+    """Refer to a reviewed observation by its server-issued ID."""
+
     scan_id: Id
 
 
 class Start(StrictModel):
+    """Consume one confirmed, unexpired plan."""
+
     plan_id: Id
     confirmed: bool
 
 
 @contextmanager
 def checked():
+    """Translate calibration and device errors for the operator."""
     try:
         yield
     except (ValueError, RuntimeError) as exc:
@@ -77,8 +103,13 @@ def checked():
 
 
 def validate_config(data: SortConfig) -> dict:
-    cfg = data.model_dump()
-    vision.validate(cfg)
+    """Validate geometry, camera parameters and the order of motion heights."""
+    cfg = data.model_dump(exclude_none=True)
+    if data.table:
+        validate_open(cfg)
+        vision._wrist(cfg)
+    else:
+        vision.validate(cfg)
     if data.close_tick - data.open_tick < 60:
         raise ValueError("请核对夹爪开合方向和行程，合爪值应比张开值至少大 60 ticks。")
     if data.transit_z < max(data.pick_z + data.hover_mm, data.place_z + 10):
@@ -86,55 +117,203 @@ def validate_config(data: SortConfig) -> dict:
     return cfg
 
 
+class Inspection(StrictModel):
+    """Choose the source explicitly so a draft cannot implicitly open a camera."""
+
+    config: SortConfig
+    simulate: bool
+
+
+class LightCheck(Inspection):
+    """Select one combination of camera and lighting region."""
+
+    context: Literal["front_pick", "front_place", "wrist_pick", "wrist_place"]
+
+
+class MapRequest(Inspection):
+    """Use zero for a coarse grid or a positive spacing in millimetres."""
+
+    step_mm: int = Field(ge=0, le=50)
+
+
+class Simulation(Scan):
+    """Describe one virtual cycle, optionally with a reproducible random seed."""
+
+    config: SortConfig
+    scenario: Literal["normal", "shift", "dark", "occluded", "slip", "random"] = "normal"
+    seed: int | None = Field(default=None, ge=0, le=4294967295)
+
+
+def open_config(data: SortConfig) -> dict:
+    """Reject a legacy calibration on open-table endpoints."""
+    if not data.table:
+        raise ValueError("请先选择开放桌面配置。")
+    return validate_config(data)
+
+
+def preview(frame, cfg, color, reference=None):
+    """Return detections and the matching operator views from one exposure."""
+    if not cfg.get("table"):
+        return vision.scan(frame, cfg, color), {"image": encode(frame)}
+    image, runtime, board, quality = table_vision.prepare_front(frame, cfg, reference)
+    mask = vision.target_pixels(image, color)
+    return vision.scan(image, runtime, color), {
+        "board": board,
+        "quality": quality,
+        "raw_image": encode(frame),
+        "image": encode(image),
+        "mask_image": encode(mask.astype("uint8") * 255),
+    }
+
+
 class ColorSort:
+    """Manage the single reviewed scene and its session-bound execution."""
+
     def __init__(self, bus: NexArmBusManager, cameras: CameraPool, hardware: Callable, logs: Any):
+        """Load the local survey and mount the sorting routes."""
         self.bus, self.cameras, self.hardware, self.logs = bus, cameras, hardware, logs
         folder = STUDIO_ROOT / "data" if bus.cal_path == URDF_CALIBRATION_PATH else bus.cal_path.parent
         self.path = folder / "color_sort.json"
         self.lock = threading.RLock()
         self.cancel = threading.Event()
         self.expires = 0.0
-        self.state = dict(
-            phase="idle",
-            message="请先完成双摄标定。",
-            config=None,
-            color="green",
-            scan_id="",
-            plan_id="",
-            scene=None,
-            image="",
-            wrist_image="",
-            steps=STEPS,
-            corrections=[],
-            step="",
-        )
+        self.reach = ReachJob()
+        self.state = {
+            "phase": "idle",
+            "message": "请先完成双摄标定。",
+            "config": None,
+            "color": "green",
+            "scan_id": "",
+            "plan_id": "",
+            "scene": None,
+            "image": "",
+            "wrist_image": "",
+            "steps": STEPS,
+            "corrections": [],
+            "step": "",
+        }
         try:
             saved = read(self.path)
             if saved:
                 cfg = validate_config(SortConfig.model_validate(saved["config"]))
-                self.state.update(config=cfg, message="已读取分拣标定，请确认相机和工作面未移动。")
+                self.state.update(
+                    config=cfg,
+                    steps=OPEN_STEPS if cfg.get("table") else STEPS,
+                    message="已读取分拣标定，请确认相机和工作面未移动。",
+                )
         except (KeyError, TypeError, ValueError, OSError):
             self.state.update(message="分拣标定文件异常，请重新核对标定。")
         self.router = router = APIRouter(prefix=PREFIX)
         router.get("/status")(self.status)
+        router.get("/template")(template)
+        router.post("/board/check")(self.board_check)
+        router.post("/lighting/check")(self.lighting_check)
+        router.post("/simulate")(self.simulate)
+        router.post("/reachability/build")(self.map_build)
+        router.get("/reachability/{job_id}")(self.map_status)
+        router.post("/reachability/{job_id}/cancel")(self.map_cancel)
         for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
 
+    def _test_frame(self, cfg, simulate, name):
+        if simulate:
+            sim = TableSimulation(cfg)
+            return (sim.render_front() if name == "front" else sim.render_wrist()), {
+                "mode": "simulated",
+                "values": {},
+            }
+        with self.cameras.acquire(self.indices()[name]) as cam:
+            controls = table_vision.configure_camera(cam, cfg["table"], name)
+            return fresh(cam), controls
+
+    def board_check(self, req: Inspection) -> dict:
+        """Check board pose and independent witnesses without granting motion."""
+        with checked():
+            cfg = open_config(req.config)
+            frame, controls = self._test_frame(cfg, req.simulate, "front")
+            view, _rt, board, quality = table_vision.prepare_front(frame, cfg)
+            return {
+                "board": board,
+                "quality": quality,
+                "image": encode(view),
+                "raw_image": encode(frame),
+                "controls": controls,
+                "simulated": req.simulate,
+            }
+
+    def lighting_check(self, req: LightCheck) -> dict:
+        """Measure light quality and report any requested camera control readbacks."""
+        with checked():
+            cfg = open_config(req.config)
+            frame, controls = self._test_frame(cfg, req.simulate, req.context.split("_")[0])
+            quality = table_vision.lighting_check(frame, cfg["table"], req.context)
+            return {
+                "quality": quality,
+                "image": encode(table_vision.corrected_preview(frame, quality)),
+                "raw_image": encode(frame),
+                "controls": controls,
+                "simulated": req.simulate,
+            }
+
+    def simulate(self, req: Simulation) -> dict:
+        """Run an isolated virtual cycle without touching live state."""
+        with checked():
+            cfg = open_config(req.config)
+            # Simulation has no reference to the camera pool, active job, or a real bus.
+            return TableSimulation(cfg, req.color, req.scenario, req.seed).run()
+
+    def _map_environment(self) -> dict:
+        return {
+            "cal": self.bus.get_calibration(),
+            "limits": v1_joint_limits(qt.load_sorting_config(self.bus.config_path)),
+            "config_id": fingerprint(self.state["config"]),
+            "saved": fingerprint(read(self.path)),
+        }
+
+    def map_build(self, req: MapRequest) -> dict:
+        """Start a draft or saved-survey map without requesting motor control."""
+        with checked():
+            cfg = open_config(req.config)
+            if 0 < req.step_mm < 5:
+                raise ValueError("组合图步长应为 0 或 5～50 mm。")
+            if req.simulate:
+                env = {"cal": default_urdf_calibration(), "limits": v1_joint_limits({})}
+            else:
+                self.require_saved(cfg)
+                env = self._map_environment()
+            return self.reach.start(cfg, env, req.step_mm, req.simulate)
+
+    def map_status(self, job_id: Id) -> dict:
+        """Invalidate saved maps when their calibration changes."""
+        with checked():
+            return self.reach.get(job_id, environment=self._map_environment)
+
+    def map_cancel(self, job_id: Id) -> dict:
+        """Cancel only the specified map."""
+        return self.reach.get(job_id, stop=True)
+
     def busy(self) -> bool:
+        """Return whether a plan or execution owns the sorting workspace."""
         with self.lock:
             return self.state["phase"] in ("planning", "running")
 
     def status(self) -> dict:
+        """Report remaining server time and retire expired approvals."""
         with self.lock:
             if self.state["phase"] == "ready" and time.monotonic() > self.expires:
                 self.state.update(phase="error", plan_id="", message="预检已过期，请重新识别。")
-            return dict(self.state)
+            remaining = (
+                max(0, int((self.expires - time.monotonic()) * 1000)) if self.state["phase"] == "ready" else 0
+            )
+            return dict(self.state, expires_in_ms=remaining)
 
     def publish(self, **values) -> None:
+        """Update related operator fields atomically."""
         with self.lock:
             self.state.update(values)
 
     def indices(self) -> dict:
+        """Require different enabled devices for the two views."""
         hw = self.hardware()
         indices = {}
         for key in ("front", "wrist"):
@@ -147,36 +326,57 @@ class ColorSort:
         return indices
 
     def environment(self) -> dict:
-        return dict(
-            cal=self.bus.get_calibration(),
-            lamp=self.bus.get_lightbox_config(),
-            limits=v1_joint_limits(qt.load_sorting_config(self.bus.config_path)),
-        )
+        """Select the active collision environment and calibrated limits."""
+        return {
+            "cal": self.bus.get_calibration(),
+            "lamp": None if (self.state["config"] or {}).get("table") else self.bus.get_lightbox_config(),
+            "limits": v1_joint_limits(qt.load_sorting_config(self.bus.config_path)),
+        }
 
     def signature(self) -> str:
+        """Bind the reviewed scene to its hardware and survey."""
         return fingerprint(
             {"devices": self.indices(), "environment": self.environment(), "saved": read(self.path)}
         )
 
     def snapshot(self, req: Snapshot) -> dict:
+        """Read one fresh frame from the shared camera pool."""
         with checked(), self.cameras.acquire(self.indices()[req.camera]) as camera:
             return {"image": encode(fresh(camera))}
 
     def calibrate(self, req: Calibration) -> dict:
+        """Replace the active survey and invalidate old reviews and maps."""
         with checked():
             if not req.confirmed:
                 raise ValueError("请确认已核对双摄标定和抓放高度。")
             config = validate_config(req.config)
+            if config.get("table") and not config["table"]["surveyed"]:
+                raise ValueError("模拟模板不能作为现场标定，请先实测并核对底板、镜头、两处高度及带载误差。")
             saved = {
                 "config": config,
                 "devices": self.indices(),
                 "calibration": fingerprint(self.bus.get_calibration()),
             }
+            previous = read(self.path) if self.state.get("config") else None
+            if previous and bool(previous["config"].get("table")) != bool(config.get("table")):
+                name = (
+                    "color_sort_table.json" if previous["config"].get("table") else "color_sort_legacy.json"
+                )
+                store(self.path.with_name(name), previous)
             store(self.path, saved)
+            self.reach.invalidate()
             self.publish(
                 phase="idle",
                 message="标定已保存，请选择颜色并识别。",
                 config=config,
+                steps=OPEN_STEPS if config.get("table") else STEPS,
+                raw_image="",
+                board=None,
+                quality=None,
+                alignment=None,
+                wrist_quality=None,
+                drop_corrections=[],
+                mask_image="",
                 image="",
                 wrist_image="",
                 scene=None,
@@ -187,7 +387,30 @@ class ColorSort:
             )
             return self.status()
 
+    def require_saved(self, cfg):
+        """Verify that the selected devices and zero calibration still match disk."""
+        saved = read(self.path)
+        if not saved or not cfg:
+            raise ValueError("请先完成分拣双摄标定。")
+        if cfg.get("table") and not cfg["table"]["surveyed"]:
+            raise ValueError("请先实测开放桌面。")
+        if (
+            cfg != self.state["config"]
+            or saved.get("config") != cfg
+            or saved.get("devices") != self.indices()
+            or saved.get("calibration") != fingerprint(self.bus.get_calibration())
+        ):
+            raise ValueError("双摄设备、零位或分拣标定已改变，请复核并保存标定。")
+
+    def capture_front(self, cfg):
+        """Apply table camera controls before sampling the overhead view."""
+        with self.cameras.acquire(self.indices()["front"]) as camera:
+            if cfg.get("table"):
+                table_vision.configure_camera(camera, cfg["table"], "front")
+            return fresh(camera)
+
     def scan(self, req: Scan) -> dict:
+        """Revoke previous approvals and identify a unique matching pair."""
         with checked():
             self.publish(
                 phase="idle",
@@ -201,19 +424,19 @@ class ColorSort:
                 color=req.color,
                 corrections=[],
             )
-            saved = read(self.path)
-            if not saved or not self.state["config"]:
-                raise ValueError("请先完成分拣双摄标定。")
-            if (
-                saved.get("config") != self.state["config"]
-                or saved.get("devices") != self.indices()
-                or saved.get("calibration") != fingerprint(self.bus.get_calibration())
-            ):
-                raise ValueError("双摄设备、零位或分拣标定已改变，请复核并保存标定。")
+            self.publish(
+                raw_image="",
+                board=None,
+                quality=None,
+                alignment=None,
+                wrist_quality=None,
+                drop_corrections=[],
+                mask_image="",
+            )
+            cfg = self.state["config"]
+            self.require_saved(cfg)
             self.stamp = self.signature()
-            with self.cameras.acquire(self.indices()["front"]) as camera:
-                frame = fresh(camera)
-            scene = vision.scan(frame, self.state["config"], req.color)
+            scene, view = preview(self.capture_front(cfg), cfg, req.color)
             try:
                 check_scene(scene)
             except ValueError as error:
@@ -221,25 +444,36 @@ class ColorSort:
             self.publish(
                 phase="scanned",
                 scan_id="" if scene["reason"] else uuid4().hex,
-                image=encode(frame),
+                **view,
                 scene=scene,
                 message=scene["reason"] or "已匹配同色玉石和盘子，请核对标记后预检。",
             )
             return self.status()
 
     def validate(self) -> None:
+        """Check cancellation and calibration drift before continuing."""
         if self.cancel.is_set():
             raise RuntimeError("已停止分拣。")
-        if self.signature() != self.stamp:
-            raise RuntimeError("双摄、灯箱、关节或分拣标定已变化，请重新识别。")
+        try:
+            if self.signature() != self.stamp:
+                raise RuntimeError("双摄、工位、关节或分拣标定已变化，请重新识别。")
+        except (ValueError, RuntimeError, OSError):
+            with self.lock:
+                if self.state["phase"] in ("scanned", "ready"):
+                    self.state.update(
+                        phase="error", scan_id="", plan_id="", message="工位配置已变化，请重新识别。"
+                    )
+            raise
 
     def plan(self, req: Plan) -> dict:
+        """Begin read-only preflight against the reviewed scene."""
         with checked(), self.lock:
             if self.state["phase"] != "scanned" or self.state["scan_id"] != req.scan_id:
                 raise ValueError("请重新识别并核对玉石和盘子。")
             self.cancel = threading.Event()
             self.validate()
             self.source = self.bus.sort_source()
+            self.reach.stop()
             self.state.update(phase="planning", message="正在检查抓取、搬运和撤离路径。")
             threading.Thread(target=self._plan, name="color-preflight", daemon=True).start()
             return dict(self.state)
@@ -247,6 +481,13 @@ class ColorSort:
     def _plan(self) -> None:
         try:
             config = self.state["config"]
+            if config.get("table"):
+                scene, _ = preview(
+                    self.capture_front(config), config, self.state["color"], self.state["board"]
+                )
+                check_scene(scene, self.state["scene"])
+                check_neighbors(self.state["scene"], scene)
+                self.validate()
             self.start_ticks = self.bus.read_position()["follower_ticks"]
             self.planner = ColorPlanner(**self.environment(), cfg=config)
 
@@ -272,6 +513,7 @@ class ColorSort:
         self.logs.emit("按颜色分拣 · " + text, "warn" if phase == "stopped" else "err")
 
     def start(self, req: Start) -> dict:
+        """Recheck ownership and consume the approval before launching motion."""
         with checked(), self.lock:
             if not req.confirmed or self.status()["phase"] != "ready" or self.state["plan_id"] != req.plan_id:
                 raise ValueError("请核对并确认当前有效的分拣预检。")
@@ -293,6 +535,10 @@ class ColorSort:
                 self.cameras.acquire(indices["front"]) as front,
                 self.cameras.acquire(indices["wrist"]) as wrist,
             ):
+                table = self.state["config"].get("table")
+                if table:
+                    table_vision.configure_camera(front, table, "front")
+                    table_vision.configure_camera(wrist, table, "wrist")
                 cycle = ColorCycle(
                     self.bus,
                     self.planner,
@@ -304,6 +550,7 @@ class ColorSort:
                     self.validate,
                     front,
                     wrist,
+                    self.state.get("board"),
                 )
                 cycle.run(self.start_ticks)
             with self.lock:
@@ -315,6 +562,7 @@ class ColorSort:
             self._failed(exc)
 
     def stop(self) -> dict:
+        """Cancel without requesting further movement or a release."""
         with self.lock:
             self.cancel.set()
             if self.busy():

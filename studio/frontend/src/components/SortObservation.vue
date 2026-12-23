@@ -1,0 +1,160 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { Camera, Crosshair } from 'lucide-vue-next'
+import { colors, type SortItem, type SortState } from '../services/colorSort'
+import TableReadings from './TableReadings.vue'
+import BoardMarks from './BoardMarks.vue'
+const props = defineProps<{ state?:SortState; stale?:boolean; activeTask?:boolean; locked?:boolean }>()
+const emit = defineEmits<{ setup:[] }>()
+const phase=computed(()=>props.state?.phase)
+const sources=computed(()=>({
+  取料前:props.state?.initial?.image,
+  识别:props.state?.image,
+  原图:props.state?.raw_image,
+  分割:props.state?.mask_image,
+}))
+const layer=ref<keyof typeof sources.value>('识别')
+const scene=computed(()=>layer.value==='取料前'?props.state?.initial?.scene:props.state?.scene)
+const target=computed(()=>scene.value?.stone)
+const tray=computed(()=>scene.value?.tray)
+const points=computed(()=>[target.value,tray.value])
+const alignment=computed(()=>props.state?.alignment)
+const external=computed(()=>!!props.state?.config?.table?.release.external)
+
+watch(()=>props.state?.scan_id,()=>layer.value='识别')
+const result=(n:number|null)=>n==null?'—':n.toFixed(2)+' mm'
+function matched(item: SortItem) {
+  const match = item.kind === 'stone' ? target.value : tray.value
+  return !!match && match.color === item.color && match.uv[0] === item.uv[0] && match.uv[1] === item.uv[1]
+}
+const name = (item: SortItem) => colors[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
+const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
+
+</script>
+
+<template>
+      <div class="feeds">
+        <section class="feed">
+          <h3>{{ state?.simulated ? '全景模拟' : '全局摄像头' }}
+            <small>{{ stale ? '上次快照' : state?.image ? '识别快照' : '未取景' }}</small>
+            <template v-if="state?.image">
+              <button v-for="(src, key) in sources" v-show="src" :key="key" :class="{active: layer===key}" @click="layer=key">{{ key }}</button>
+            </template>
+          </h3>
+          <div class="canvas">
+            <svg v-if="state?.image" viewBox="0 0 640 480" role="img" aria-label="全局识别框">
+              <image :href="sources[layer] || state.image" width="640" height="480" />
+              <BoardMarks v-if="(layer==='识别'||layer==='取料前')&&state.board&&state.config?.table" :board="state.board" :table="state.config.table"/>
+              <g v-for="(item, i) in layer === '原图' ? [] : scene?.items" :key="i" :class="{ chosen: matched(item) }"
+                :style="{ '--target': colors[item.color].swatch }">
+                <rect :x="item.box[0]" :y="item.box[1]" :width="item.box[2]" :height="item.box[3]" rx="4" />
+                <text :x="Math.min(534, item.box[0]+1)" :y="item.box[1] > 22 ? item.box[1] - 6 : 18">
+                  {{ matched(item) ? (item.kind === 'stone' ? '取 · ' : '放 · ') : '' }}{{ name(item) }}
+                </text>
+                <path v-if="matched(item)" :transform="'translate('+item.uv.join(' ')+')'" d="M-8 0H8M0-8V8" />
+              </g>
+              <g v-if="layer!=='原图'&&layer!=='取料前'&&external&&alignment?.stone_uv&&alignment.tray_uv" class="reticle">
+                <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="9" stroke="#ffb857"/>
+                <circle :cx="alignment.tray_uv[0]" :cy="alignment.tray_uv[1]" r="18" stroke="#72f2ff"/>
+              </g>
+            </svg>
+            <div v-else class="empty">
+              <Crosshair />
+              <strong>{{ state?.simulated ? '演练无可用快照' : state?.config ? '请选择颜色并识别目标' : '开放式桌面分拣' }}</strong>
+              <p>{{ state?.config && !state.config.table ? '全局画面需同时看清灯箱内的原石和桌面盘子。':'全景画面需同时看清原石、盘沿与固定标记。' }}</p>
+              <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">标定开放桌面</button>
+            </div>
+          </div>
+        </section>
+        <div class="side">
+          <section class="feed">
+            <h3>{{ state?.simulated ? '腕部模拟' : '夹爪摄像头' }} <small>{{ state?.wrist_image ? '最近一次复核' : '等待复核' }}</small></h3>
+            <div class="canvas">
+              <svg v-if="state?.wrist_image" viewBox="0 0 640 480" role="img" aria-label="夹爪复核快照">
+                <image :href="state.wrist_image" width="640" height="480" />
+                <g v-if="alignment?.stone_uv && alignment?.tray_uv && !external" class="reticle">
+                  <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="13" stroke="#ffb857" />
+                  <circle :cx="alignment.tray_uv[0]" :cy="alignment.tray_uv[1]" r="25" stroke="#72f2ff"/>
+                  <line :x1="alignment.stone_uv[0]" :x2="alignment.tray_uv[0]" :y1="alignment.stone_uv[1]" :y2="alignment.tray_uv[1]" stroke="white"/>
+                </g>
+              </svg>
+              <div v-else class="empty"><Camera />接近玉石后更新画面</div>
+            </div>
+          </section>
+          <section class="readings">
+            <div v-if="state?.simulation" data-testid="sim-outcome">
+              <span>模拟释放偏差</span>
+              <b>{{ result(state.simulation.release_error_mm) }}</b>
+            </div>
+            <div v-if="state?.simulation?.pick_error_mm!=null">
+              <span>模拟抓取偏差</span><b>{{ result(state.simulation.pick_error_mm) }}</b>
+            </div>
+            <template v-if="alignment">
+              <h3>放置对准 <small>{{ alignment.stage }}</small></h3>
+              <div><span>落点到盘心</span><b>{{ result(alignment.error_mm) }}</b></div>
+              <div v-if="alignment.margin_mm != null"><span>盘内余量</span><b>{{ result(alignment.margin_mm) }}</b></div>
+              <div v-if="alignment.delta"><span>偏移 X / Y</span><b>{{ xy(alignment.delta) }} mm</b></div>
+              <p class="meta">{{ external ? '全景标记对准 · ' : '' }}青圈为盘心，橙圈为预计落点</p>
+            </template>
+            <div v-for="(d,i) in state?.drop_corrections" :key="'d'+i">
+              <span>带载第 {{ i+1 }} 次</span><b>{{ xy(d) }} mm</b>
+            </div>
+            <h3>识别结果 <small>机器人 X / Y · mm</small></h3>
+            <div v-for="(p, i) in points" :key="i">
+              <span>{{ i ? '放' : '取' }} · {{ p ? name(p) : i ? '盘子' : '玉石' }}</span>
+              <b>{{ p ? xy(p.xy) : '—' }}</b>
+            </div>
+            <h3>抓取纠偏 <small>ΔX / ΔY · mm</small></h3>
+            <div v-for="(d,i) in state?.corrections" :key="i">
+              <span>第 {{ i+1 }} 次</span><b>{{ xy(d) }}</b>
+            </div>
+            <p v-if="!state?.corrections?.length" class="meta">暂无纠偏记录</p>
+            <TableReadings v-if="state" :report="state" :wrist="state.wrist_quality" compact />
+          </section>
+        </div>
+      </div>
+      <section class="progress">
+        <strong :class="{ warn: phase === 'error' || phase === 'stopped', ok: phase === 'completed' }">
+          {{ stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
+        </strong>
+        <div v-if="state?.steps?.length" aria-label="分拣步骤">
+          <span v-for="(step, i) in state.steps" :key="i"
+            :class="{ current: step === state.step && activeTask, done: phase === 'completed' || state.steps.indexOf(state.step) > i }">
+            {{ i+1 }} {{ step }}
+          </span>
+        </div>
+      </section>
+</template>
+
+<style scoped>
+.feed h3, .readings h3, .readings > div:not(.metrics) { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.feed h3 button { min-height:25px; font-size:12px; padding:0 6px; font-weight:normal; }
+.reticle { fill:none; stroke-width:4; }
+.feeds { display: grid; flex: 1; grid-template-columns: minmax(0,2fr) minmax(270px,1fr); gap: 12px; min-height: 320px; }
+.feed, .readings { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.feed h3,.readings h3 { padding: 9px 12px; font-weight: 600; font-size: 14px; }
+.feed small, .readings small { margin-left: auto; font-weight: normal; }
+.canvas { flex: 1; min-height: 0; position: relative; background: #0d1014; }
+.canvas :is(svg:not(.lucide),img,.empty) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.canvas .empty { display: flex; flex-direction: column; gap: 10px; justify-content: center; align-items: center; padding: 10px; text-align: center; color: var(--muted); font-size: 13px; }
+.empty strong { color: #e9f0fb; font-size: 17px; }
+.empty > svg { width: 26px; height: 26px; }
+.empty button { color: #a0c5ff; background: #1e304c; }
+.canvas rect { stroke: white; stroke-width: 1.6; stroke-dasharray: 5 5; fill: transparent; }
+.canvas .chosen rect { stroke: var(--target); stroke-width: 3; stroke-dasharray: none; filter: drop-shadow(0 1px 2px #000); }
+.canvas text { fill: white; paint-order: stroke; stroke: #131b25; stroke-width: 4px; font-size: 15px; }
+.canvas path { stroke: white; stroke-width: 2; filter: drop-shadow(0 1px 1px #000); }
+.side { min-height: 0; display: grid; grid-template-rows: minmax(145px,1.4fr) minmax(163px,1fr); gap: 12px; }
+.readings { overflow-y: auto; padding: 4px 12px 8px; }
+.readings h3 { padding: 5px 0; }
+.readings > div { justify-content: space-between; font-size: 13px; padding: 3px 0; }
+.readings b { font: 14px var(--mono); color: #9dc8ff; }
+.progress { display: grid; gap: 6px; font-size: 13px; line-height: 1.5; }
+.progress > div { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.progress span { font-size: 12px; color: #b4bfcc; padding: 3px 6px; background: var(--panel); border-radius: 4px; }
+.progress .current { color: #b2d1ff; background: #23406b; }
+.progress .done { color: #65ddb3; }
+@media(max-width: 1024px) {
+  .feeds { grid-template-columns: 1fr; min-height: 740px; }
+}
+</style>
