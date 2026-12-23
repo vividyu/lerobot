@@ -46,6 +46,8 @@ if str(STUDIO_ROOT) not in sys.path:
 from backend.photo_pose import PhotoService  # noqa: E402
 from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, device_error, parse_mac  # noqa: E402
 from backend.instance import TITLE, gateway_lock  # noqa: E402
+from backend.mechanical import PREFIX as MECHANICAL_PREFIX, mechanical_router  # noqa: E402
+from backend.color_sort import PREFIX as SORT_PREFIX, ColorSort  # noqa: E402
 from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 from backend.pick_capture import BUSY as PICK_BUSY, PickRecorder, PickStart, PickStop  # noqa: E402
@@ -430,6 +432,7 @@ def create_app(
     pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
     photos = PhotoService(bus, log_hub)
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
+    sorting = ColorSort(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub)
     pick = PickRecorder(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
                         launcher_core.HF_LEROBOT_CACHE)
     ws_state_lock = threading.Lock()
@@ -493,6 +496,7 @@ def create_app(
                     t.cancel()
                     close_timer["t"] = None
             photos.close()
+            sorting.stop()
             bus.prepare_shutdown()
             jobs.stop()
             bus.shutdown()
@@ -512,10 +516,15 @@ def create_app(
 
     app.include_router(vision_router(pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), bus, log_hub))
     app.include_router(photos.router)
+    app.include_router(mechanical_router(bus))
+    app.include_router(sorting.router)
     # Never queue stale requests behind a control handoff, reset or firmware transition.
     writes = 0
     transitioning = False
-    movement_paths = {
+    sample_path = MECHANICAL_PREFIX + "/sample"
+    session_paths = {
+        sample_path,
+        SORT_PREFIX + "/plan", SORT_PREFIX + "/start",
         "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
         "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute", "/api/pick/start",
     }
@@ -534,10 +543,15 @@ def create_app(
             return await call_next(request)
         if shutdown_flag.is_set():
             return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
-        if path in ("/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop"):
+        if path in ("/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop", SORT_PREFIX + "/stop"):
             return await call_next(request)
+        sort_request = path.startswith(SORT_PREFIX + "/")
+        if sorting.busy():
+            return JSONResponse({"detail": "正在分拣，请先停止当前任务。"}, status_code=409)
+        if sort_request and photos.plan.get("state") in ("planning", "executing"):
+            return JSONResponse({"detail": "请先结束当前轨迹规划或运动。"}, status_code=409)
         if pick.snapshot()["phase"] in PICK_BUSY and (
-            path in movement_paths or path in {"/api/jobs/start", "/api/config/hardware", "/api/trajectories/record/stop"}
+            sort_request or path in session_paths or path in {"/api/jobs/start", "/api/config/hardware", "/api/trajectories/record/stop"}
         ):
             return JSONResponse({"detail": "请先结束当前抓取示教并等待保存完成"}, status_code=409)
         reset = path == "/api/motion/reset-estop"
@@ -558,11 +572,12 @@ def create_app(
             or (board and board["mode"] not in ("pc", "idle"))
         ):
             return JSONResponse({"detail": "请先结束运动并返回电脑控制，再启动训练或视觉任务"}, status_code=409)
-        if path in movement_paths:
+        if path in session_paths:
             requested = request.headers.get("X-NexArm-Session")
             if not board or requested != str(board["session"]):
                 return JSONResponse({"detail": "控制方式已变化，请重新确认动作"}, status_code=409)
-        exclusive = path in {
+        exclusive = sort_request or path in {
+            sample_path,
             "/api/connect", "/api/disconnect", "/api/follower/control", "/api/follower/preflight", "/api/ports/probe",
             "/api/config/hardware", "/api/motion/torque", "/api/jobs/start", "/api/follower/pairing", "/api/pick/start",
         } or reset
@@ -590,6 +605,7 @@ def create_app(
         return bus.get_snapshot(page)
 
     app.state.shutdown_flag = shutdown_flag
+    app.state.color_sort = sorting
     app.state.uvicorn_server = None
     app.state.exit_on_window_close = exit_on_window_close
     app.add_middleware(
@@ -759,6 +775,7 @@ def create_app(
     @app.post("/api/motion/estop")
     def api_estop() -> dict[str, Any]:
         snap = bus.estop()
+        sorting.stop()
         jobs.stop()
         _record_audit("/api/motion/estop", "accepted", {}, snap["motion_label"])
         return snap

@@ -372,7 +372,8 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
         <Activity class="w-3.5 h-3.5" /> 启动 GPU 训练 (不中断 3D 孪生)
       </button>
     </section>
-    <template v-if="workspace === 'sorting'">
+    <details v-if="workspace === 'sorting'" class="quick">
+      <summary>分类演练与固定料筐</summary>
       <section>
         <div class="text-xs font-semibold text-cyan-300 flex items-center gap-1.5">
           <Sparkles class="w-3.5 h-3.5" /> 分拣视觉演练
@@ -404,9 +405,9 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
             b.drop_pose?.length === 6 ? '已示教' : '未示教'
           }}</span>
         </div>
-        <p class="meta">显示 sorting_bins.json 中保存的落料点。</p>
+        <p class="meta">按颜色抓放时会重新定位盘子，不使用此处的固定落料点。</p>
       </section>
-    </template>
+    </details>
     <template v-if="workspace === 'settings'">
       <section aria-label="主臂配对">
         <h3 class="flex items-center justify-between">

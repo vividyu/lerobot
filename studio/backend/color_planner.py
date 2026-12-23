@@ -1,0 +1,286 @@
+"""Read-only top-down pick and place planner for the fixed-camera sorting workspace."""
+
+from __future__ import annotations
+
+import math
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+from . import photo_planner as physics
+from .bus_manager import (
+    BASE_RIGHT_MID_X_MM,
+    TICKS_TO_RAD,
+    _GRIPPER_TIP_OFFSET,
+    _URDF_CHAIN,
+    _rot_axis_matrix,
+    compute_tcp_pose,
+    ticks_to_urdf_joints,
+)
+from .photo_pose import MOTION_LIMITS
+
+FPS = 20
+_MARGIN = MOTION_LIMITS["margin_mm"]
+# Geometry from the same calibrated URDF chain used by Studio's live TCP.
+_BASE, _SHOULDER, _ELBOW, _WRIST, _ROLL = [np.asarray(j[1]) * 1000 for j in _URDF_CHAIN]
+_L1, _L2 = (math.hypot(v[0], v[2]) for v in (_ELBOW, _WRIST))
+_A1, _A2 = (math.atan2(v[0], v[2]) for v in (_ELBOW, _WRIST))
+
+
+def _lamp_frame(lamp: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Match lightboxGeometry.ts. X points into the box and Y runs from A to B."""
+    yaw = math.radians(lamp["yaw_deg"])
+    c, s = math.cos(yaw), math.sin(yaw)
+    basis = np.array([[c, s], [s, -c]])
+    front = np.array([lamp["origin_x_mm"], lamp["origin_y_mm"]]) + lamp["g_mm"] * basis[0]
+    return front, basis
+
+
+class _SortWorld(physics.CollisionWorld):
+    """Add calibrated lightbox solids to the standard tabletop and self-collision pairs."""
+
+    def __init__(self, cal: dict, lamp: dict):
+        super().__init__(cal)
+        front, basis = _lamp_frame(lamp)
+        root = ET.fromstring(physics.robot_xml()[0])
+        world = root.find("worldbody")
+        ET.SubElement(world, "geom", type="box", name="table", pos="0 0 -0.05", size="1 1 0.05")
+        for name, x0, x1, y0, y1, z0, z1 in physics.obstacles(lamp):
+            size = np.array([x1 - x0, y1 - y0, z1 - z0]) / 2000
+            if np.any(size <= 0):
+                raise ValueError("灯箱边界尺寸无效，请重新标定。")
+            x, y = front + basis.T @ np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+            center = np.array([x + BASE_RIGHT_MID_X_MM, y, lamp["floor_z_mm"] + (z0 + z1) / 2])
+            ET.SubElement(
+                world,
+                "geom",
+                type="box",
+                name=name,
+                pos=physics.vec(center / 1000),
+                size=physics.vec(size),
+                euler=physics.vec([0, 0, math.radians(lamp["yaw_deg"])]),
+            )
+
+        # Static geoms are reordered by MuJoCo. Preserve the original pair exclusions by name.
+        model = physics.compile_model(ET.tostring(root, encoding="unicode"))
+        indices = np.array([model.geom(self.model.geom(i).name).id for i in range(self.model.ngeom)])
+        self.model = model
+        self.data = physics.mj.MjData(model)
+        self.names = [
+            model.body(int(body)).name if body else model.geom(i).name
+            for i, body in enumerate(model.geom_bodyid)
+        ]
+        walls = np.setdiff1d(np.arange(model.ngeom), indices)
+        arm = np.flatnonzero(model.geom_bodyid)
+        self.a = np.r_[indices[self.a], np.repeat(walls, len(arm))]
+        self.b = np.r_[indices[self.b], np.tile(arm, len(walls))]
+        environment = (model.geom_bodyid[self.a] == 0) | (model.geom_bodyid[self.b] == 0)
+        self.env_a, self.env_b = self.a[environment], self.b[environment]
+
+
+class ColorPlanner:
+    """One serially used MuJoCo world per plan. This class never touches a serial device."""
+
+    def __init__(self, cal: dict, limits: list, lamp: dict, cfg: dict):
+        if lamp.get("calibrated") is not True:
+            raise ValueError("请先实测并保存灯箱边界。")
+        self.cal = cal
+        self.lamp = lamp
+        self.limits = np.asarray(limits)
+        self.roll = cfg["roll_tick"]
+        self.closed = cfg["close_tick"]
+        self.zeros = np.asarray(cal["zero_ticks"][:5])
+        self.signs = np.asarray(cal["sign"][:5])
+        self.offsets = np.radians(cal["offset_deg"][:5])
+        if self.limits.shape != (6, 2) or not np.isfinite(self.limits).all():
+            raise ValueError("分拣需要六轴关节限位。")
+        if not np.isin(self.signs, [-1, 1]).all():
+            raise ValueError("请复核关节方向标定。")
+        gap = abs(cal["gripper_closed_ticks"] - cal["gripper_open_ticks"])
+        if gap < 2 or not 0 < cal["jaw_max_travel_m"] <= 0.06:
+            raise ValueError("请先校准夹爪开度范围。")
+        self.jaw_step = cal["jaw_max_travel_m"] / gap
+        self.world = _SortWorld(cal, lamp)
+
+    def validate_scene(self, pick_xy: list[float], tray_xy: list[float], radius_mm: float) -> None:
+        """The selected stone must be inside, the complete tray outside, on free table space."""
+        if not math.isfinite(radius_mm) or radius_mm <= 0:
+            raise ValueError("盘子半径无效。")
+        points = np.array([pick_xy, tray_xy], dtype=float)
+        if points.shape != (2, 2) or not np.isfinite(points).all():
+            raise ValueError("玉石或盘子坐标无效。")
+        c = self.lamp
+        front, basis = _lamp_frame(c)
+        (px, py), (tx, ty) = (points - front) @ basis.T
+        half, depth, wall = c["width_mm"] / 2, c["depth_mm"], c["wall_thickness_mm"]
+        if not (_MARGIN < px < depth - _MARGIN and abs(py) < half - _MARGIN):
+            raise ValueError("玉石不在灯箱内部或过于靠近边缘。")
+        dx = max(-c["threshold_depth_mm"] - tx, 0, tx - depth - wall)
+        dy = max(abs(ty) - half - wall, 0)
+        if math.hypot(dx, dy) <= radius_mm + _MARGIN:
+            raise ValueError("盘子需要完整放在灯箱外，避开门槛和侧壁。")
+        bx = abs(tray_xy[0] + BASE_RIGHT_MID_X_MM) - c["base_plate_half_x_mm"]
+        by = abs(tray_xy[1]) - c["base_plate_half_y_mm"]
+        if math.hypot(max(0, bx), max(0, by)) <= radius_mm + _MARGIN:
+            raise ValueError("盘子过于靠近机械臂底座。")
+
+    def tcp(self, ticks: list[int]) -> list[float]:
+        pose = compute_tcp_pose(ticks_to_urdf_joints(ticks, self.cal))
+        return [pose["x_mm"], pose["y_mm"], pose["z_mm"]]
+
+    def _check_limits(self, ticks: list[int]) -> None:
+        if len(ticks) != 6:
+            raise ValueError("需要完整六轴位置。")
+        for i, (q, (lo, hi)) in enumerate(zip(ticks, self.limits, strict=True)):
+            if type(q) is not int or not max(1, lo) <= q <= min(4094, hi):
+                raise ValueError(f"分拣位置超出 J{i + 1} 限位，无法执行。")
+
+    def check(self, ticks: list[int]) -> None:
+        self._check_limits(ticks)
+        self._distance(ticks)
+
+    def _distance(self, ticks: list[int] | np.ndarray) -> float:
+        distance, first, second = self.world.clearance(ticks)
+        if not math.isfinite(distance) or distance * 1000 <= _MARGIN:
+            raise ValueError(f"分拣路径净距不足，{first} 与 {second} 相距 {distance * 1000:.2f} mm。")
+        return distance
+
+    def _sweep(self, a: np.ndarray, b: np.ndarray, jaw_radius: float = 0.0) -> None:
+        # Same 0.75 m chain bound as photo_planner, plus both prismatic jaws.
+        # A clearance bound at the midpoint covers the edge, or we subdivide.
+        mid = (a + b) / 2
+        change = np.abs(b - a)
+        travel = 0.75 * TICKS_TO_RAD * change[:5].sum() / 2 + self.jaw_step * change[5]
+        opening = jaw_radius * self.jaw_step
+        if self._distance(mid) > _MARGIN / 1000 + travel + opening + 0.00005:
+            return
+        if max(travel, opening) < 0.00005:
+            raise ValueError("分拣路径插值净距不足，请调整起点或目标。")
+        if opening > travel:
+            offset = np.array([0, 0, 0, 0, 0, jaw_radius / 2])
+            self._sweep(a - offset, b - offset, jaw_radius / 2)
+            self._sweep(a + offset, b + offset, jaw_radius / 2)
+        else:
+            self._sweep(a, mid, jaw_radius)
+            self._sweep(mid, b, jaw_radius)
+
+    def _angles(self, ticks: list[int]) -> np.ndarray:
+        return self.offsets + (np.asarray(ticks[:5]) - self.zeros) * self.signs * TICKS_TO_RAD
+
+    def _ik(
+        self,
+        xyz: np.ndarray,
+        pitch: float,
+        roll: int,
+        grip: int,
+        q1_start: float,
+    ) -> list[int]:
+        """Invert the calibrated yaw, planar shoulder/elbow/wrist and the tilted J5 roll axis."""
+        q5 = self.offsets[4] + (roll - self.zeros[4]) * self.signs[4] * TICKS_TO_RAD
+        tool = _ROLL + _rot_axis_matrix(_URDF_CHAIN[4][2], q5)[:3, :3] @ _GRIPPER_TIP_OFFSET * 1000
+        x, y, z = xyz + [BASE_RIGHT_MID_X_MM, 0, 0] - _BASE
+        lateral = _SHOULDER[1] + _ELBOW[1] + _WRIST[1] + tool[1]
+        radial2 = x * x + y * y - lateral * lateral
+        if radial2 <= 0:
+            raise ValueError("目标过于靠近基座，夹爪无法对准。")
+        radial = math.sqrt(radial2)
+        q1 = math.atan2(lateral, radial) - math.atan2(y, x)
+        q1 = q1_start + math.remainder(q1 - q1_start, 2 * math.pi)
+        c, s = math.cos(pitch), math.sin(pitch)
+        wrist_x = radial - _SHOULDER[0] - tool[0] * c - tool[2] * s
+        wrist_z = z - _SHOULDER[2] + tool[0] * s - tool[2] * c
+        cosine = (wrist_x**2 + wrist_z**2 - _L1**2 - _L2**2) / (2 * _L1 * _L2)
+        if not -1 <= cosine <= 1:
+            raise ValueError(f"目标不可达，请调整玉石或盘子位置。目标 XYZ 为 {xyz.round(1).tolist()} mm。")
+        bend = math.acos(cosine)
+        q2 = math.atan2(wrist_x, wrist_z) - math.atan2(_L2 * math.sin(bend), _L1 + _L2 * cosine) - _A1
+        q3 = bend + _A1 - _A2
+        q4 = pitch - q2 - q3
+        delta = np.array([q1, q2, q3, q4]) - self.offsets[:4]
+        arm = np.rint(self.zeros[:4] + delta / (self.signs[:4] * TICKS_TO_RAD)).astype(int)
+        ticks = [*arm.tolist(), roll, grip]
+        self._check_limits(ticks)
+        if math.dist(self.tcp(ticks), xyz) > 1.0:
+            raise ValueError("逆解回算误差超出 1 mm，请检查标定。")
+        return ticks
+
+    def segment(
+        self,
+        start: list[int],
+        xyz: list[float] | None,
+        grip: int,
+        *,
+        vertical: bool = False,
+    ) -> list[list[int]]:
+        """Return the complete checked 20 Hz command sequence, including the measured start."""
+        self.check(start)
+        self._check_limits([*start[:5], grip])
+        # A held stone prevents the fingers reaching their closed setpoint. Keep the
+        # last close command throughout transfer instead of releasing at each leg.
+        carrying = xyz is not None and grip == self.closed
+        initial = np.asarray([*start[:5], grip if carrying else start[5]])
+        source = np.asarray(self.tcp(start))
+        angles = self._angles(start)
+        pitch = sum(angles[1:4])
+        down = math.pi / 2
+        linear = False
+        if xyz is None:
+            goal = [*start[:5], grip]
+        else:
+            target = np.asarray(xyz, dtype=float)
+            if target.shape != (3,) or not np.isfinite(target).all():
+                raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
+            goal = self._ik(target, down, self.roll, grip, angles[0])
+            # Once poised, maintain a Cartesian line through visual corrections,
+            # descent, lifting and transfer. Do not rotate a tilted gripper near the work.
+            linear = max(abs(pitch - down), abs(start[4] - self.roll) * TICKS_TO_RAD) < math.radians(15)
+            if (vertical or carrying) and not linear:
+                raise ValueError("夹爪姿态偏离竖直抓取方向，请重新预定位。")
+            if not linear:
+                # Turn downward outside the aperture. A direct interpolation from
+                # the folded standby pose can sweep the camera through the curtain.
+                front, basis = _lamp_frame(self.lamp)
+                entry = self.lamp["threshold_depth_mm"] + 55.0
+                if (source[:2] - front) @ basis[0] < -entry and (target[:2] - front) @ basis[0] > 0:
+                    via = front - entry * basis[0]
+                    approach = self.segment(start, [*via, target[2]], grip)
+                    ingress = self.segment(approach[-1], xyz, grip, vertical=True)
+                    return approach + ingress[1:]
+        self.check(goal)
+        delta = np.asarray(goal) - initial
+        span = float(np.max(np.abs(delta)))
+        if not span:
+            return [list(start)]
+        speed = MOTION_LIMITS["speed"]
+        steps, ramp = physics.return_timing(span, speed, MOTION_LIMITS["acceleration"])
+        count = math.ceil(steps * FPS / physics.PLAN_HZ)
+        if linear:
+            count = max(count, math.ceil(math.dist(source, target) * FPS / (70 * (1 - ramp))))
+        # Nonlinear IK may stretch a Cartesian step. Increase the duration
+        # before validating the final rounded commands, never clip a joint.
+        while count <= FPS * 30:
+            frames = [list(start)]
+            for i in range(1, count):
+                f = physics.return_progress(i / count, ramp)
+                q = np.rint(initial + delta * f).astype(int).tolist()
+                if linear:
+                    q = self._ik(
+                        source + (target - source) * f, pitch + (down - pitch) * f, q[4], q[5], angles[0]
+                    )
+                frames.append(q)
+            frames.append(goal)
+            largest = int(np.max(np.abs(np.diff([initial, *frames[1:]], axis=0))))
+            if largest <= math.ceil(speed / FPS) + 1:
+                break
+            count = math.ceil(count * largest * FPS / speed)
+        else:
+            raise ValueError("逆解不连续或路径过长，请调整起姿或目标。")
+        swept = np.asarray(frames, dtype=float)
+        jaw_radius = 0.0
+        if carrying:
+            # Check all openings between the obstructed feedback and the command.
+            swept[:, 5] = (start[5] + grip) / 2
+            jaw_radius = abs(start[5] - grip) / 2
+        for a, b in zip(swept, swept[1:], strict=False):
+            self._sweep(a, b, jaw_radius)
+        return frames

@@ -1,0 +1,340 @@
+"""Color sorting on two surveyed planes and a fixed-height wrist view. No camera I/O."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import cv2
+import numpy as np
+
+# OpenCV hue occupies [0, 179]. Leave uncertain orange, cyan and violet out of the bands.
+_HUE = {"red": (0, 9), "yellow": (20, 34), "green": (36, 85), "blue": (96, 133)}
+COLORS = (*_HUE, "white")
+_SHAPE = (480, 640, 3)
+_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+_NAMES = {"stone": "玉石", "tray": "盘子"}
+
+
+def _array(data: Any, shape: tuple[int, ...], name: str) -> np.ndarray:
+    values = np.asarray(data, dtype=object)
+    if values.shape != shape or any(type(n) not in (int, float) for n in values.flat):
+        raise ValueError(f"{name} 的数值或维度不正确")
+    if any(not -10000 < v < 10000 for v in values.flat):
+        raise ValueError(f"{name} 超出有效范围")
+    return values.astype(np.float32)
+
+
+def _in_frame(points: np.ndarray) -> bool:
+    return bool(np.all(points >= 0) and np.all(points < [640, 480]))
+
+
+def _plane(data: Any, name: str) -> tuple[np.ndarray, np.ndarray]:
+    points = _array(data, (5, 4), name)
+    pixels = points[:4, :2].copy()
+    world = points[:4, 2:].copy()
+    if not _in_frame(pixels) or np.abs(world).max() > 1000:
+        raise ValueError(f"{name} 标定坐标不在画面或机器人坐标范围内")
+    for rect, check, area in ((pixels, points[4, :2], 2500), (world, points[4, 2:], 250)):
+        if not cv2.isContourConvex(rect) or cv2.contourArea(rect) < area:
+            raise ValueError(f"{name} 前四点必须按边界顺序围成足够大的凸四边形")
+        if cv2.pointPolygonTest(rect, check.tolist(), True) < 2:
+            raise ValueError(f"{name} 第五个复核点应独立选在区域内部")
+    transform = cv2.getPerspectiveTransform(pixels, world)
+    # Reject an internal horizon and extreme local amplification before using a fit.
+    depth = pixels @ transform[2, :2] + transform[2, 2]
+    if np.min(depth) * np.max(depth) <= 0:
+        raise ValueError(f"{name} 标定出现奇异投影")
+    jacobian = (transform[:2, :2] - world[:, :, None] * transform[2, :2]) / depth[:, None, None]
+    scales = np.linalg.svd(jacobian, compute_uv=False)
+    if np.min(scales) < 0.04 or np.max(scales) > 6:
+        raise ValueError(f"{name} 视角或毫米比例异常，请核对标定点")
+    measured = cv2.perspectiveTransform(points[None, 4:, :2], transform)[0, 0]
+    error = float(np.linalg.norm(measured - points[4, 2:]))
+    if error > 3:
+        raise ValueError(f"{name} 第五点复核误差 {error:.2f} mm，超过 3 mm")
+    return pixels, transform
+
+
+def _planes(cfg: dict) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    pick = _plane(cfg.get("pick"), "玉石区")
+    place = _plane(cfg.get("place"), "盘子区")
+    if cv2.intersectConvexConvex(pick[0], place[0])[0] > 0:
+        raise ValueError("玉石区与盘子区不能在画面中重叠")
+    return pick, place
+
+
+def _wrist(cfg: dict) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    wrist = cfg.get("wrist")
+    if not isinstance(wrist, dict):
+        raise ValueError("请先完成夹爪摄像头标定")
+    center = _array(wrist.get("center"), (2,), "夹爪瞄准点")
+    matrix = _array(wrist.get("matrix"), (2, 2), "夹爪纠偏矩阵")
+    yaw = float(_array(wrist.get("yaw_deg"), (), "夹爪参考角"))
+    box = _array(wrist.get("hold_box"), (4,), "夹持检测框")
+    if not _in_frame(center) or abs(yaw) > 360:
+        raise ValueError("夹爪瞄准点或参考角无效")
+    if (
+        np.any(box[:2] < 0)
+        or np.any(box[2:] < 12)
+        or np.any(box[:2] + box[2:] > [640, 480])
+        or np.any(box != np.round(box))
+        or np.prod(box[2:]) > 640 * 480 * 0.5
+    ):
+        raise ValueError("夹持检测框应位于画面内且不超过画面一半")
+    major, minor = np.linalg.svd(matrix, compute_uv=False)
+    if minor < 0.01 or major > 2 or major > 8 * minor:
+        raise ValueError("夹爪纠偏矩阵不可用，请核对毫米与像素的换算")
+    return center, matrix, yaw, box
+
+
+def validate(cfg: dict) -> None:
+    """Validate both work surfaces and the wrist's pixel-to-translation map."""
+    if not isinstance(cfg, dict):
+        raise ValueError("分拣标定必须是对象")
+    _planes(cfg)
+    _wrist(cfg)
+
+
+def _image(frame: np.ndarray, color: str) -> np.ndarray:
+    if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.shape != _SHAPE:
+        raise ValueError("需要与标定一致的 640 × 480 彩色画面")
+    if color not in COLORS:
+        raise ValueError("暂不支持此颜色")
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
+
+def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
+    if color == "white":
+        result = cv2.inRange(hsv, (0, 0, 168), (179, 42, 255))
+    else:
+        start, end = _HUE[color]
+        result = cv2.inRange(hsv, (start, 62, 55), (end, 255, 255))
+        if color == "red":
+            result |= cv2.inRange(hsv, (170, 62, 55), (179, 255, 255))
+    result = cv2.morphologyEx(result, cv2.MORPH_OPEN, _KERNEL)
+    return cv2.morphologyEx(result, cv2.MORPH_CLOSE, _KERNEL)
+
+
+def _sharp(frame: np.ndarray, contour: np.ndarray) -> bool:
+    """Require a visible color step on the object's own boundary, even against a textured backdrop."""
+    x, y, w, h = cv2.boundingRect(contour)
+    x, y = max(x - 2, 0), max(y - 2, 0)
+    crop = frame[y : y + h + 4, x : x + w + 4]
+    dx = cv2.Sobel(crop, cv2.CV_32F, 1, 0, scale=1 / 8)
+    dy = cv2.Sobel(crop, cv2.CV_32F, 0, 1, scale=1 / 8)
+    i, j = contour[:, 0, 1] - y, contour[:, 0, 0] - x
+    # Chroma subsampling may shift the HSV boundary by one pixel.
+    slope = cv2.dilate(np.hypot(dx, dy).max(axis=2), _KERNEL)[i, j]
+    return bool(np.median(slope) >= 18)
+
+
+def target_pixels(frame: np.ndarray, color: str) -> np.ndarray:
+    """Use the same colour criteria for a drop as for initial selection."""
+    return _mask(_image(frame, color), color) != 0
+
+
+def _compact(contour: np.ndarray) -> bool:
+    area = cv2.contourArea(contour)
+    short, long = sorted(cv2.minAreaRect(contour)[1])
+    return (
+        short > 0
+        and long < 2.4 * short
+        and area >= 0.82 * cv2.contourArea(cv2.convexHull(contour))
+        and area >= 0.5 * short * long
+    )
+
+
+def _centroid(contour: np.ndarray) -> tuple[float, float]:
+    moments = cv2.moments(contour)
+    return moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]
+
+
+def _item(
+    frame: np.ndarray,
+    contour: np.ndarray,
+    hole: np.ndarray | None,
+    transform: np.ndarray,
+    kind: str,
+    color: str,
+) -> dict:
+    shape = cv2.perspectiveTransform(contour.astype(np.float32), transform)
+    if not _compact(shape) or not _sharp(frame, contour):
+        raise ValueError("轮廓不清晰、遮挡或形状异常")
+    center = _centroid(shape)
+    if kind == "stone":
+        if hole is not None:
+            raise ValueError("中心为空，无法确定抓点")
+        radius = float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max())
+        if not 4 <= radius <= 27.5 or cv2.pointPolygonTest(shape, center, True) < radius * 0.35:
+            raise ValueError("玉石尺寸或抓点异常")
+    else:
+        # An outlined plate has an observable inner boundary. For a solid color
+        # plate, leave a conservative rim allowance inside its outer outline.
+        interior = shape if hole is None else cv2.perspectiveTransform(hole.astype(np.float32), transform)
+        if min(cv2.minAreaRect(shape)[1]) < 45 or not _compact(interior):
+            raise ValueError("盘子过小或盘内轮廓异常")
+        if hole is not None:
+            if math.dist(center, _centroid(interior)) > 0.12 * min(cv2.minAreaRect(shape)[1]):
+                raise ValueError("盘内轮廓偏离中心，请检查遮挡")
+            center = _centroid(interior)
+        radius = cv2.pointPolygonTest(interior, center, True)
+        radius -= max(4, radius * (0.2 if hole is None else 0.1))
+        if radius < 12:
+            raise ValueError("盘子内部空间不足")
+    uv = cv2.perspectiveTransform(np.float32([[center]]), np.linalg.inv(transform))[0, 0]
+    return {
+        "kind": kind,
+        "color": color,
+        "uv": uv.tolist(),
+        "xy": list(center),
+        "radius_mm": radius,
+        "outer_radius_mm": float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max()),
+        "box": list(cv2.boundingRect(contour)),
+    }
+
+
+def scan(frame: np.ndarray, cfg: dict, color: str) -> dict:
+    """Return a unique unoccluded object per surveyed plane. Always retain independent tray results."""
+    hsv = _image(frame, color)
+    masks = {hue: _mask(hsv, hue) for hue in COLORS}
+    items: list[dict[str, Any]] = []
+    result: dict[str, Any] = {"items": items}
+    errors = []
+    for kind, (pixels, transform) in zip(_NAMES, _planes(cfg), strict=True):
+        region = np.zeros(_SHAPE[:2], dtype=np.uint8)
+        cv2.fillConvexPoly(region, np.rint(pixels).astype(np.int32), 255)
+        edge = cv2.subtract(region, cv2.erode(region, _KERNEL, iterations=3, borderValue=0))
+        problem = ""
+        name = _NAMES[kind]
+        objects = []
+        for hue, mask in masks.items():
+            # Preserve nesting: a matching stone inside a colored rim is not
+            # another plate. A two-level hierarchy would promote it to a root.
+            contours, tree = cv2.findContours(region & mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
+            for idx, contour in enumerate(contours):
+                if tree[0, idx, 3] != -1 or cv2.contourArea(contour) < (40 if kind == "stone" else 240):
+                    continue
+                if np.any(edge[contour[:, 0, 1], contour[:, 0, 0]]):
+                    if hue == color:
+                        problem = "目标贴边、超出标定区或背景同色"
+                    continue
+                # Account for a colored rim surrounding an uncolored plate interior.
+                child = tree[0, idx, 2]
+                hole = None
+                while child != -1:
+                    if cv2.contourArea(contours[child]) > cv2.contourArea(contour) * 0.15:
+                        hole = contours[child]
+                        break
+                    child = tree[0, child, 0]
+                try:
+                    item = _item(frame, contour, hole, transform, kind, hue)
+                    if kind == "stone" and not mask[round(item["uv"][1]), round(item["uv"][0])]:
+                        raise ValueError("玉石中心不可见")
+                    objects.append((item, contour))
+                except ValueError as exc:
+                    if hue == color:
+                        problem = str(exc)
+        # A contrasting plate interior (e.g. white inside a green rim) is not a
+        # second plate. Suppress enclosed colors independently of hue order.
+        for obj, _ in objects:
+            if kind == "tray" and any(
+                outer is not obj
+                and cv2.pointPolygonTest(boundary, obj["uv"], False) > 0
+                and math.prod(outer["box"][2:]) > math.prod(obj["box"][2:])
+                for outer, boundary in objects
+            ):
+                continue
+            items.append(obj)
+        candidates = [obj for obj in items if obj["color"] == color and obj["kind"] == kind]
+        if len(candidates) > 1:
+            problem = "存在多个同色目标"
+        if not candidates or problem:
+            errors.append(f"{name}区 · {problem or '未找到指定颜色'}")
+            result[kind] = None
+        else:
+            result[kind] = candidates[0]
+    result["reason"] = "。".join(errors)
+    return result
+
+
+def _near(frame: np.ndarray, color: str, box: np.ndarray | None = None) -> np.ndarray:
+    mask = _mask(_image(frame, color), color)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    matches = []
+    for contour in contours:
+        if cv2.contourArea(contour) < 80:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        if box is not None:
+            u, v, width, height = box
+            if x + w <= u or x >= u + width or y + h <= v or y >= v + height:
+                continue
+            if x < u or y < v or x + w > u + width or y + h > v + height:
+                raise ValueError("同色轮廓越过夹持检测框")
+            if cv2.contourArea(contour) < width * height * 0.025:
+                continue
+        if min(x, y, 640 - x - w, 480 - y - h) < 3 or w * h > 640 * 480 / 4:
+            raise ValueError("夹爪画面中目标贴边、过大或背景同色")
+        if not _compact(contour) or not _sharp(frame, contour):
+            raise ValueError("夹爪画面中目标轮廓模糊或遮挡")
+        center = _centroid(contour)
+        if mask[round(center[1]), round(center[0])] == 0:
+            raise ValueError("夹爪画面中目标中心为空")
+        matches.append(center)
+    if len(matches) != 1:
+        raise ValueError(f"夹爪画面需唯一同色目标，检测到 {len(matches)} 个")
+    return np.asarray(matches[0])
+
+
+def correction(frame: np.ndarray, cfg: dict, color: str, yaw_deg: float) -> dict:
+    """Map image residual into base XY at the calibrated height and a fixed wrist roll."""
+    center, matrix, reference, _ = _wrist(cfg)
+    if not math.isfinite(yaw_deg):
+        raise ValueError("当前夹爪参考角无效")
+    uv = _near(frame, color)
+    # The URDF axis for J1 is (0, 0, -1). Increasing ticks rotate the
+    # wrist's local XY correction clockwise in the base frame.
+    theta = math.radians(reference - yaw_deg)
+    c, s = math.cos(theta), math.sin(theta)
+    delta = np.array([[c, -s], [s, c]]) @ matrix @ (uv - center)
+    return {"uv": uv.tolist(), "delta": delta.tolist()}
+
+
+def holding(frame: np.ndarray, cfg: dict, color: str) -> bool:
+    """Check for one compact same-color patch strictly between the fingers after lifting."""
+    _, _, _, box = _wrist(cfg)
+    try:
+        _near(frame, color, box)
+    except ValueError:
+        return False
+    return True
+
+
+def source_empty(frame: np.ndarray, cfg: dict, color: str, stone: dict) -> bool:
+    """Check the old footprint after the arm clears it. This alone cannot verify a drop."""
+    hsv = _image(frame, color)
+    pixels, transform = _planes(cfg)[0]
+    if stone.get("kind") != "stone" or stone.get("color") != color:
+        return False
+    x, y, w, h = map(int, stone["box"])
+    if w < 5 or h < 5 or x < 3 or y < 3 or x + w + 3 > 640 or y + h + 3 > 480:
+        return False
+    u, v = stone["uv"]
+    if not x <= u < x + w or not y <= v < y + h or cv2.pointPolygonTest(pixels, (u, v), True) < 3:
+        return False
+    xy = cv2.perspectiveTransform(np.float32([[[u, v]]]), transform)[0, 0]
+    if np.linalg.norm(xy - stone["xy"]) > 1:
+        return False
+    if np.count_nonzero(_mask(hsv, color)[y : y + h, x : x + w]) > 0.02 * w * h:
+        return False
+    # Reject a covered lens or another object occupying the old footprint.
+    # Estimate the bare surface from a narrow neighboring ring.
+    crop = frame[y - 3 : y + h + 3, x - 3 : x + w + 3]
+    boundary = np.ones(crop.shape[:2], dtype=bool)
+    boundary[3:-3, 3:-3] = False
+    background = np.median(crop[boundary], axis=0)
+    if max(background) < 24:
+        return False
+    residual = np.max(np.abs(crop[3:-3, 3:-3] - background), axis=2)
+    return bool(np.count_nonzero(residual > 42) < 0.12 * w * h)
