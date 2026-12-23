@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import math
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 
 import numpy as np
 
 from . import photo_planner as physics
 from .bus_manager import (
-    BASE_RIGHT_MID_X_MM,
-    TICKS_TO_RAD,
     _GRIPPER_TIP_OFFSET,
     _URDF_CHAIN,
+    BASE_RIGHT_MID_X_MM,
+    TICKS_TO_RAD,
     _rot_axis_matrix,
     compute_tcp_pose,
     ticks_to_urdf_joints,
 )
 from .photo_pose import MOTION_LIMITS
+from .table_geometry import (
+    TableWorld,
+    release_target,
+    scene_geometry,
+    validate_table_geometry,
+    validate_targets,
+)
 
 FPS = 20
 _MARGIN = MOTION_LIMITS["margin_mm"]
@@ -81,11 +89,28 @@ class _SortWorld(physics.CollisionWorld):
 class ColorPlanner:
     """One serially used MuJoCo world per plan. This class never touches a serial device."""
 
-    def __init__(self, cal: dict, limits: list, lamp: dict, cfg: dict):
-        if lamp.get("calibrated") is not True:
+    def __init__(
+        self,
+        cal: dict,
+        limits: list,
+        lamp: dict | None,
+        cfg: dict,
+        *,
+        reserve_mm: float = 0,
+        guard: Callable[[], None] | None = None,
+    ):
+        """Choose the explicitly surveyed workspace; never fall back from a broken calibration."""
+        self.table = cfg.get("table")
+        if self.table is not None:
+            validate_table_geometry(self.table, cfg)
+        elif not lamp or lamp.get("calibrated") is not True:
             raise ValueError("请先实测并保存灯箱边界。")
         self.cal = cal
-        self.lamp = lamp
+        self.cfg = cfg
+        self.guard = guard
+        self.min_mm = math.inf
+        self.reserve = reserve_mm
+        self.lamp = None if self.table else lamp
         self.limits = np.asarray(limits)
         self.roll = cfg["roll_tick"]
         self.closed = cfg["close_tick"]
@@ -100,15 +125,34 @@ class ColorPlanner:
         if gap < 2 or not 0 < cal["jaw_max_travel_m"] <= 0.06:
             raise ValueError("请先校准夹爪开度范围。")
         self.jaw_step = cal["jaw_max_travel_m"] / gap
-        self.world = _SortWorld(cal, lamp)
+        self.world = _SortWorld(cal, lamp) if self.lamp else None
+        self._pick: list[float] | None = None
+
+    def set_scene(self, scene: dict) -> None:
+        """Bind only the observed scene. Corrected destinations remain separate."""
+        if self.table:
+            geometry = scene_geometry(self.table, scene)
+            if self.world is None or self.world.shape != geometry:
+                self.world = TableWorld(self.cal, self.cfg, geometry, self.reserve)
+            self.world.place_tray(scene["tray"]["xy"])
+            self._pick = list(scene["stone"]["xy"])
+
+    def check_release_target(self, xy: list[float], scene: dict) -> None:
+        """Validate the corrected release, leaving the measured destination unchanged."""
+        if self.table:
+            release_target(xy, self.table, scene, self.reserve)
 
     def validate_scene(self, pick_xy: list[float], tray_xy: list[float], radius_mm: float) -> None:
-        """The selected stone must be inside, the complete tray outside, on free table space."""
+        """Check either the board's two work zones or the legacy lamp aperture."""
         if not math.isfinite(radius_mm) or radius_mm <= 0:
             raise ValueError("盘子半径无效。")
         points = np.array([pick_xy, tray_xy], dtype=float)
         if points.shape != (2, 2) or not np.isfinite(points).all():
             raise ValueError("玉石或盘子坐标无效。")
+        if self.table:
+            sr = self.world.shape[0] if self.world is not None else self.table["stone_radius_mm"]
+            validate_targets(self.table, pick_xy, tray_xy, sr, max(radius_mm, self.table["tray_radius_mm"]))
+            return
         c = self.lamp
         front, basis = _lamp_frame(c)
         (px, py), (tx, ty) = (points - front) @ basis.T
@@ -125,6 +169,7 @@ class ColorPlanner:
             raise ValueError("盘子过于靠近机械臂底座。")
 
     def tcp(self, ticks: list[int]) -> list[float]:
+        """Return tool position in the Studio coordinate frame, in millimetres."""
         pose = compute_tcp_pose(ticks_to_urdf_joints(ticks, self.cal))
         return [pose["x_mm"], pose["y_mm"], pose["z_mm"]]
 
@@ -136,11 +181,17 @@ class ColorPlanner:
                 raise ValueError(f"分拣位置超出 J{i + 1} 限位，无法执行。")
 
     def check(self, ticks: list[int]) -> None:
+        """Reject an invalid joint pose or inadequate collision clearance."""
         self._check_limits(ticks)
         self._distance(ticks)
 
     def _distance(self, ticks: list[int] | np.ndarray) -> float:
+        if self.guard is not None:
+            self.guard()
+        if self.world is None:
+            raise ValueError("开放工位需要先核对取放场景。")
         distance, first, second = self.world.clearance(ticks)
+        self.min_mm = min(self.min_mm, distance * 1000)
         if not math.isfinite(distance) or distance * 1000 <= _MARGIN:
             raise ValueError(f"分拣路径净距不足，{first} 与 {second} 相距 {distance * 1000:.2f} mm。")
         return distance
@@ -152,10 +203,13 @@ class ColorPlanner:
         change = np.abs(b - a)
         travel = 0.75 * TICKS_TO_RAD * change[:5].sum() / 2 + self.jaw_step * change[5]
         opening = jaw_radius * self.jaw_step
-        if self._distance(mid) > _MARGIN / 1000 + travel + opening + 0.00005:
+        lower = self._distance(mid) - travel - opening - 0.00005
+        if lower > _MARGIN / 1000:
+            self.min_mm = min(self.min_mm, lower * 1000)
             return
         if max(travel, opening) < 0.00005:
-            raise ValueError("分拣路径插值净距不足，请调整起点或目标。")
+            _, first, second = self.world.clearance(mid)
+            raise ValueError(f"分拣路径插值净距不足，{first} 与 {second} 余量无法确认。")
         if opening > travel:
             offset = np.array([0, 0, 0, 0, 0, jaw_radius / 2])
             self._sweep(a - offset, b - offset, jaw_radius / 2)
@@ -213,13 +267,28 @@ class ColorPlanner:
         vertical: bool = False,
     ) -> list[list[int]]:
         """Return the complete checked 20 Hz command sequence, including the measured start."""
-        self.check(start)
+        self._check_limits(start)
         self._check_limits([*start[:5], grip])
         # A held stone prevents the fingers reaching their closed setpoint. Keep the
         # last close command throughout transfer instead of releasing at each leg.
         carrying = xyz is not None and grip == self.closed
         initial = np.asarray([*start[:5], grip if carrying else start[5]])
         source = np.asarray(self.tcp(start))
+        if self.table:
+            if self.world is None:
+                raise ValueError("开放工位需要先核对取放场景。")
+            # The intended support contact at pickup is allowed only while
+            # lifting straight up over the picked stone, never during transfer.
+            lift = (
+                carrying
+                and vertical
+                and math.dist(xyz[:2], self._pick) < 0.01
+                and math.dist(source[:2], self._pick) <= 2
+                and xyz[2] >= self.cfg["transit_z"]
+                and xyz[2] > source[2]
+            )
+            self.world.carry(carrying, lift)
+        self.check(start)
         angles = self._angles(start)
         pitch = sum(angles[1:4])
         down = math.pi / 2
@@ -236,7 +305,15 @@ class ColorPlanner:
             linear = max(abs(pitch - down), abs(start[4] - self.roll) * TICKS_TO_RAD) < math.radians(15)
             if (vertical or carrying) and not linear:
                 raise ValueError("夹爪姿态偏离竖直抓取方向，请重新预定位。")
-            if not linear:
+            if not linear and self.table:
+                # A separate orientation segment keeps the long transfer
+                # vertical. A folded or unreachable starting posture must fail.
+                via = [*source[:2], max(source[2], target[2])]
+                if math.dist(via, target) > 1:
+                    turn = self.segment(start, via, grip)
+                    approach = self.segment(turn[-1], xyz, grip, vertical=True)
+                    return turn + approach[1:]
+            elif not linear:
                 # Turn downward outside the aperture. A direct interpolation from
                 # the folded standby pose can sweep the camera through the curtain.
                 front, basis = _lamp_frame(self.lamp)

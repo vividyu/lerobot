@@ -1,0 +1,268 @@
+"""Deterministic tabletop renderer and ideal servo feedback. No physical IO or shared motor state."""
+
+from __future__ import annotations
+
+import math
+import secrets
+import threading
+import time
+from copy import deepcopy
+
+import cv2
+import numpy as np
+
+from . import color_vision as vision, table_vision
+from .bus_manager import default_urdf_calibration, ticks_to_urdf_joints, v1_joint_limits
+from .color_planner import ColorPlanner
+from .color_task import OPEN_STEPS, ColorCycle, check_scene, encode, preflight
+
+PAINT = {
+    "red": (34, 32, 194),
+    "green": (62, 167, 38),
+    "blue": (205, 58, 19),
+    "yellow": (13, 194, 235),
+    "white": (233, 233, 233),
+}
+
+
+def _mid(bounds):
+    return (np.asarray(bounds[:2]) + bounds[2:]) / 2
+
+
+def _point(xy):
+    return tuple(np.rint(xy).astype(int))
+
+
+def _canvas():
+    return np.full((480, 640, 3), 100, np.uint8)
+
+
+def _tags(img, table, shift, missing):
+    if not hasattr(cv2, "aruco"):
+        raise ValueError("OpenCV 缺少 ArUco 模块。")
+    ar = cv2.aruco
+    dictionary = ar.getPredefinedDictionary(ar.DICT_4X4_50)
+    size = table["marker_size_mm"] * 465 / 650 * 4 / 3
+    for i, xy in enumerate(table["marker_xy"], 1):
+        if missing and i == 9:
+            continue
+        p = np.array([320 + shift, 240]) + (np.asarray(xy) - [100, 0]) * [465 / 650, -465 / 650]
+        quad = np.float32(p + np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * size / 2)
+        tile = ar.generateImageMarker(dictionary, i, 120)
+        tile = cv2.copyMakeBorder(tile, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+        transform = cv2.getPerspectiveTransform(np.float32([[0, 0], [159, 0], [159, 159], [0, 159]]), quad)
+        cv2.warpPerspective(
+            cv2.cvtColor(tile, cv2.COLOR_GRAY2BGR),
+            transform,
+            (640, 480),
+            dst=img,
+            borderMode=cv2.BORDER_TRANSPARENT,
+        )
+
+
+class _Feed:
+    def __init__(self, render):
+        self.stopped = threading.Event()
+        self.render = render
+
+    @property
+    def timestamp(self):
+        return time.perf_counter()
+
+    def next_frame(self, after):
+        image = self.render()
+        return time.perf_counter(), image
+
+
+class _Clock(threading.Event):
+    def wait(self, timeout=None):
+        # Virtual actuators have already settled at each endpoint.
+        return self.is_set()
+
+
+class TableSimulation:
+    """Camera intrinsics and physical wrist scale are independent of the supplied estimated mapping."""
+
+    def __init__(self, cfg, color="green", scenario="normal", seed=None):
+        """Create a private virtual arm, camera frames and placement scenario."""
+        self.cfg = cfg
+        self.table = cfg["table"]
+        self.color = color
+        self.scenario = scenario
+        self.paint = PAINT[color]
+        self.q = list(self.table["start_ticks"])
+        self.cal = default_urdf_calibration()
+        self.limits = v1_joint_limits({})
+        self.shift = 16 if scenario == "shift" else 0
+        self.pick = _mid(self.table["pick_bounds"])
+        self.tray = _mid(self.table["place_bounds"])
+        self.seed = None
+        if scenario == "random":
+            self.seed = seed if seed is not None else secrets.randbits(32)
+            rng = np.random.default_rng(self.seed)
+            for point, zone in [(self.pick, "pick_bounds"), (self.tray, "place_bounds")]:
+                bounds = np.array(self.table[zone])
+                # Allow for pixel quantisation at the edges of the centre limits.
+                pad = np.minimum(3.0, (bounds[2:] - bounds[:2]) * 0.1)
+                point[:] = rng.uniform(bounds[:2] + pad, bounds[2:] - pad)
+        self.drop = None
+        self.grasped = False
+        self.writes = 0
+        self.release_count = 0
+        self.pick_error = None
+        self.result = {
+            "simulated": True,
+            "phase": "idle",
+            "step": "",
+            "steps": OPEN_STEPS,
+            "scan_id": "",
+            "plan_id": "",
+            "config": cfg,
+            "color": color,
+            "corrections": [],
+            "drop_corrections": [],
+            "image": "",
+            "wrist_image": "",
+            "scene": None,
+        }
+        self.front = _Feed(self.render_front)
+        self.wrist = _Feed(self.render_wrist)
+        self.cancel = _Clock()
+
+    def render_front(self):
+        """Project board marks, stone and tray at their separate physical heights."""
+        frame = _canvas()
+        _tags(frame, self.table, self.shift, self.scenario == "occluded")
+
+        def draw(xy, z, rad, color):
+            scale = 465 / (650 - z)
+            pos = [320 + self.shift, 240] + (xy - [100, 0]) * [scale, -scale]
+            cv2.circle(frame, _point(pos), round(rad * scale), color, -1)
+
+        h = self.table["rim_height_mm"]
+        draw(self.tray, h, self.table["tray_radius_mm"], self.paint)
+        draw(self.tray, h, self.table["inner_radius_mm"], (100, 100, 100))
+        if not self.grasped and self.drop is None:
+            draw(self.pick, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
+        elif self.drop is not None:
+            draw(self.drop, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
+        if self.scenario == "dark":
+            return (frame * 0.31).astype(np.uint8)
+        return frame
+
+    def render_wrist(self):
+        """Render relative motion, including a possible loss of grip."""
+        frame = _canvas()
+        step = self.result["step"]
+        # Neutral textured jaws give the focus check real edges even for isoluminant stones.
+        for x in (218, 398):
+            cv2.rectangle(frame, (x, 185), (x + 24, 295), (35, 35, 35), -1)
+            for y in range(192, 294, 12):
+                cv2.line(frame, (x + 4, y), (x + 20, y), (145, 145, 145), 2)
+        if self.scenario == "slip" and step == "松爪前复核":
+            cv2.line(frame, (10, 320), (630, 320), (20, 20, 20), 5)
+            return frame
+        pos = np.array([320, 240])
+        scale = 0.2
+        if hasattr(self, "planner"):
+            tcp = np.array(self.planner.tcp(self.q)[:2])
+            yaw = ticks_to_urdf_joints(self.q, self.cal)["joint1"]
+            c, s = math.cos(yaw), math.sin(yaw)
+            rot = np.array([[c, -s], [s, c]])
+            if step == "夹爪视觉纠偏":
+                pos = pos + rot @ (self.pick - (tcp + [-4, 2])) / [scale, -scale]
+            if step in ("带载视觉纠偏", "松爪前复核"):
+                scale = 0.25 if step == "带载视觉纠偏" else 0.2
+                uv = pos + rot @ (self.tray - (tcp + self.sag())) / [scale, -scale]
+                cv2.circle(frame, _point(uv), round(self.table["tray_radius_mm"] / scale), self.paint, -1)
+                cv2.circle(
+                    frame, _point(uv), round(self.table["inner_radius_mm"] / scale), (100, 100, 100), -1
+                )
+        cv2.circle(frame, _point(pos), round(self.table["stone_radius_mm"] / scale), self.paint, -1)
+        return frame
+
+    def sag(self):
+        """Return the simulated lateral load shift in millimetres."""
+        return np.array([5.0, -2.0])  # lateral deflection after grasp, not visible to encoders
+
+    def get_calibration(self):
+        """Use the reference URDF calibration only."""
+        return self.cal
+
+    def pick_valid(self, ev):
+        """Accept only this simulation’s cancellation token."""
+        return ev is self.cancel and not ev.is_set()
+
+    def sort_read(self):
+        """Return a copy of the virtual encoder readings."""
+        return self.q.copy()
+
+    def sort_segment(self, frames, guard, feedback):
+        """Follow sampled targets and derive the release position from the simulated TCP."""
+        step = self.result["step"]
+        for i, q in enumerate(frames[1:], 1):
+            guard()
+            if self.grasped and step != "松爪" and q[5] != self.cfg["close_tick"]:
+                raise RuntimeError("模拟夹爪意外张开。")
+            self.q = list(q)
+            self.writes += 1
+            if i % 3 == 0:
+                feedback(q, self.q)
+        xy = np.array(self.planner.tcp(self.q)[:2])
+        if step == "合爪":
+            self.pick_error = float(np.linalg.norm(xy + [-4, 2] - self.pick))
+            if self.pick_error > 2.5:
+                raise ValueError("模拟未抓住原石。")
+            self.grasped = True
+        if step == "松爪":
+            self.release_count += 1
+            self.drop = xy + self.sag()
+            self.grasped = False
+
+    def run(self):
+        """Exercise production perception and planning against virtual feedback."""
+        result = self.result
+        try:
+            raw = self.render_front()
+            result.update(raw_image=encode(raw), image=encode(raw))
+            img, rt, board, quality = table_vision.prepare_front(raw, self.cfg)
+            scene = vision.scan(img, rt, self.color)
+            result.update(
+                scene=scene,
+                board=board,
+                quality=quality,
+                image=encode(img),
+                mask_image=encode(vision.target_pixels(img, self.color).astype(np.uint8) * 255),
+            )
+            result["initial"] = {"image": result["image"], "scene": scene}
+            check_scene(scene)
+            self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg)
+            preflight(self.planner, self.cfg, self.q.copy(), scene, lambda: None)
+            cycle = ColorCycle(
+                self,
+                self.planner,
+                self.cfg,
+                deepcopy(scene),
+                self.color,
+                self.cancel,
+                result.update,
+                lambda: None,
+                self.front,
+                self.wrist,
+                board,
+            )
+            cycle.run(self.q.copy())
+            result.update(phase="completed", message="离线演练完成，已按模拟释放位置复核落盘。")
+        except (ValueError, RuntimeError, cv2.error) as error:
+            result.update(phase="error", message=f"离线演练停止 · {error}")
+        result["simulation"] = {
+            "writes": self.writes,
+            "scenario": self.scenario,
+            "release_count": self.release_count,
+            "seed": self.seed,
+            "pick_xy": self.pick.tolist(),
+            "tray_xy": self.tray.tolist(),
+            "pick_error_mm": self.pick_error,
+            "release_error_mm": None if self.drop is None else math.dist(self.drop, self.tray),
+        }
+        return result

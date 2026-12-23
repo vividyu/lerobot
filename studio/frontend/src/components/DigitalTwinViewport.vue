@@ -38,12 +38,15 @@ import {
   type ClearanceResult,
   type RobotLinkSample,
 } from '../utils/lightboxGeometry'
+import { buildTableScene } from '../utils/openTableGeometry'
+import type { TableConfig } from '../services/colorSort'
 
 const props = withDefaults(
   defineProps<{
     armVisible: boolean
     photo: boolean
     plan?: PhotoPlan
+    table?: TableConfig|null
     telemetry: TelemetrySnapshot
     realJoints: Record<string, number>
     hasLastRealPose: boolean
@@ -77,6 +80,8 @@ const loadedMeshCount = ref(0)
 const cube = ref<HTMLElement>()
 const axes = ref<SVGSVGElement>()
 const showLightbox = ref(false)
+const showTable = ref(true)
+let board:THREE.Group|null=null
 const inspection = ref(false)
 const ghostMaterials = new Set<THREE.MeshStandardMaterial>()
 let environment: THREE.WebGLRenderTarget | null = null
@@ -229,6 +234,15 @@ watch([liveCommandedGhostActive, loading], ([commanded]) => {
   if (marker) (marker.material as THREE.MeshBasicMaterial).color.setHex(hex)
 })
 
+watch(showTable,visible=>{
+  if(board)board.visible=visible
+  if(autoFit)fitRobot()
+})
+watch(()=>props.table,()=>{
+  rebuildLightboxInScene(props.lightboxConfig)
+  if(view.value==='lightbox'&&props.table)setCameraPreset('iso')
+  else if(autoFit)fitRobot()
+})
 watch(showLightbox, (visible) => {
   if (lightboxBuiltRef.value) lightboxBuiltRef.value.root.visible = visible
   if (!visible) {
@@ -342,6 +356,7 @@ function fitRobot() {
   const box = new THREE.Box3().setFromObject(robot)
   if (ghostRobotRef.value?.visible) box.expandByObject(ghostRobotRef.value)
   if (props.photo && lightboxBuiltRef.value) box.expandByObject(lightboxBuiltRef.value.cavityFrame)
+  if (board?.visible) box.expandByObject(board)
   if (box.isEmpty()) return
   const direction =
     props.photo && view.value === 'iso'
@@ -389,8 +404,8 @@ function setCameraPreset(preset: View) {
 function rebuildLightboxInScene(cfg: LightboxConfig) {
   const scene = sceneRef.value
   if (!scene) return
-  if (lightboxBuiltRef.value) {
-    const old = lightboxBuiltRef.value.root
+  const old = lightboxBuiltRef.value?.root ?? board
+  if (old) {
     scene.remove(old)
     old.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Sprite) {
@@ -401,6 +416,19 @@ function rebuildLightboxInScene(cfg: LightboxConfig) {
         }
       }
     })
+  }
+  board=null
+  lightboxBuiltRef.value=null
+  if(props.table) {
+    inspection.value=false
+    realClearance.value=previewClearance.value=null
+    for(const mesh of [realClearanceLineRef,realClearanceStartDotRef,realClearanceEndDotRef,previewClearanceLineRef]){
+      if(mesh.value)mesh.value.visible=false
+    }
+    board=buildTableScene(props.table)
+    board.visible=showTable.value
+    scene.add(board)
+    return
   }
   const built = buildLightboxScene(cfg)
   if (props.photo) {
@@ -990,6 +1018,7 @@ onBeforeUnmount(() => {
     <div v-if="!previewTrajectory && !presenting" class="view-tools">
       <button
         v-for="(name, id) in views"
+        v-show="id!=='lightbox'||!table"
         :key="id"
         :class="{ active: view === id }"
         @click="setCameraPreset(id)"
@@ -997,10 +1026,12 @@ onBeforeUnmount(() => {
         {{ name }}
       </button>
       <i />
-      <button title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
+      <button v-if="table" title="开放桌面 · 绿色取料、橙色落盘、红色障碍物" data-testid="table-overlay"
+              :class="{active:showTable}" @click="showTable=!showTable"><Box/>桌面</button>
+      <button v-else title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
         <Box />边界
       </button>
-      <button :disabled="!fresh" :class="{ active: inspection }" @click="inspection = !inspection">
+      <button v-if="!table" :disabled="!fresh" :class="{ active: inspection }" @click="inspection = !inspection">
         <Crosshair />净距
       </button>
       <button :disabled="!fresh" :class="{ active: showTrail }" @click="showTrail = !showTrail"><Route />轨迹</button>

@@ -24,6 +24,7 @@ import VisionWorkspace from './components/VisionWorkspace.vue'
 import GraspWorkspace from './components/GraspWorkspace.vue'
 import MechanicalWorkspace from './components/MechanicalWorkspace.vue'
 import ColorSortWorkspace from './components/ColorSortWorkspace.vue'
+import type { TableConfig } from './services/colorSort'
 import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
 import TelemetryDock from './components/TelemetryDock.vue'
@@ -116,6 +117,8 @@ const id2MaxLimit = ref(4095)
 const openGripperVal = ref(1550)
 const datasets = ref<LocalDataset[]>([])
 const sidebar = ref<InstanceType<typeof ControlSidebar>>()
+const openTable = shallowRef<TableConfig|null>(null)
+const sortingTools = ref(false)
 const pickBusy = ref(false)
 const sortBusy = ref(false)
 function rememberDataset(dataset: LocalDataset) {
@@ -257,6 +260,7 @@ async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
 async function refreshInitialState() {
   try {
     const h = await studioApi.health()
+    openTable.value = h.sort_table ?? null
     if (!wsConnected.value || !lastSeen.value) {
       telemetry.value = h.telemetry
       jobStatus.value = h.job
@@ -1063,6 +1067,8 @@ onBeforeUnmount(() => {
           :yaml="yamlConfig"
           :confirm-control="confirmControl"
           @busy="sortBusy = $event"
+          @table="openTable=$event"
+          @tools="sortingTools=$event"
           @show-panel="panel = true"
           @show-sorting="presenting = false; navigate('sorting')"
           @notify="notify"
@@ -1114,6 +1120,7 @@ onBeforeUnmount(() => {
           v-model:backend-url="backendUrl"
         >
           <DigitalTwinViewport
+            :table="(workspace==='control'||presenting)&&!photo ? openTable : null"
             :photo="photo"
             :plan="plan"
             @reviewed="reviewed"
@@ -1245,7 +1252,7 @@ onBeforeUnmount(() => {
               }
             "
           />
-          <ControlSidebar ref="sidebar"
+          <ControlSidebar ref="sidebar" v-show="!(sorting && sortingTools)"
             :paired-mac="pairedMac"
             :pairing-busy="pairingBusy"
             :can-pair="canPair"
@@ -1320,7 +1327,7 @@ onBeforeUnmount(() => {
       :presenting="presenting"
       @clear-logs="logs = []"
     />
-    <button v-if="toast" role="status" class="notice" :class="toast.kind" @click="toast = null">
+    <button v-if="toast" role="status" class="notice" :class="[toast.kind,{sorting}]" @click="toast = null">
       {{ toast.text }}<X />
     </button>
     <div v-if="question" class="control-confirm" @click.self="answerControl(false)">
@@ -1340,6 +1347,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.notice.sorting { top: auto; bottom: 46px; }
 .stage.sorting :deep(.vision-stage),
 .stage.measuring :deep(.vision-stage),
 .panel-scroll.measuring > :deep(.tool-forms) {

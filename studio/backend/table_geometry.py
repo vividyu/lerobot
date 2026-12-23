@@ -1,0 +1,286 @@
+"""Measured desktop geometry for colour transfer. No bus or camera access."""
+
+from __future__ import annotations
+
+import math
+import xml.etree.ElementTree as ET
+from typing import Any
+
+import numpy as np
+
+from . import photo_planner as physics
+from .bus_manager import _GRIPPER_TIP_OFFSET, BASE_RIGHT_MID_X_MM
+from .photo_pose import MOTION_LIMITS
+
+_MARGIN = MOTION_LIMITS["margin_mm"]
+
+
+def _vector(values: Any, size: int, label: str) -> tuple[float, ...]:
+    if (
+        not isinstance(values, (tuple, list))
+        or len(values) != size
+        or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 4096 for v in values)
+    ):
+        raise ValueError(f"{label}必须是 {size} 个有效坐标。")
+    return tuple(values)
+
+
+def _edge(xy: list[float], bounds: list[float]) -> float:
+    x, y = xy
+    x0, y0, x1, y1 = bounds
+    return min(x - x0, y - y0, x1 - x, y1 - y)
+
+
+def _radius(value: Any) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 500:
+        raise ValueError("物体尺寸无效。")
+    return float(value)
+
+
+def validate_table_geometry(table: dict, cfg: dict) -> None:
+    """Reject missing surveys and malformed volumes before creating any MuJoCo state."""
+    if not isinstance(table, dict):
+        raise ValueError("请先完成开放桌面标定。")
+    for key in ("board_bounds", "pick_bounds", "place_bounds"):
+        x0, y0, x1, y1 = _vector(table.get(key), 4, key)
+        if x0 >= x1 or y0 >= y1:
+            raise ValueError(f"{key} 的最小值应小于最大值。")
+        if (
+            key != "board_bounds"
+            and min(_edge([x0, y0], table["board_bounds"]), _edge([x1, y1], table["board_bounds"])) < 0
+        ):
+            raise ValueError("取放区必须位于底板内。")
+    p, d = table["pick_bounds"], table["place_bounds"]
+    if min(p[2], d[2]) >= max(p[0], d[0]) and min(p[3], d[3]) >= max(p[1], d[1]):
+        raise ValueError("取料和放盘中心范围不得重叠。")
+    if _edge([-BASE_RIGHT_MID_X_MM, 0], table["board_bounds"]) <= 55 + _MARGIN:
+        raise ValueError("底板没有完整容纳机械臂底座。")
+    for key in (
+        "stone_radius_mm",
+        "stone_height_mm",
+        "tray_radius_mm",
+        "inner_radius_mm",
+        "rim_height_mm",
+        "uncertainty_mm",
+    ):
+        _radius(table.get(key))
+    if table["inner_radius_mm"] >= table["tray_radius_mm"] or (
+        table["inner_radius_mm"] - table["stone_radius_mm"] < 12
+    ):
+        raise ValueError("请核对盘子内外半径与原石余量。")
+    reserve = table.get("reserve_mm")
+    if type(reserve) not in (float, int) or not 0 <= reserve <= 50:
+        raise ValueError("地图纠偏预留范围应在 0～50 mm。")
+    ticks = _vector(table.get("start_ticks"), 6, "地图起姿")
+    if any(type(t) is not int or not 1 <= t <= 4094 for t in ticks):
+        raise ValueError("地图起姿需要 6 个有效整数 ticks。")
+    obstacles = table.get("obstacles")
+    if not isinstance(obstacles, list) or len(obstacles) > 48:
+        raise ValueError("请确认支架、灯具等障碍物清单，最多 48 项。")
+    for i, item in enumerate(obstacles):
+        bounds = _vector(item, 6, f"障碍物 {i + 1}")
+        if any(bounds[j + 3] - bounds[j] < 0.1 for j in range(3)):
+            raise ValueError("障碍物长宽高应大于等于 0.1 mm。")
+    if cfg["place_z"] - cfg["pick_z"] <= table["rim_height_mm"] + table["uncertainty_mm"] + _MARGIN:
+        raise ValueError("原石底面与盘沿之间的释放净距不足，请检查高度和误差余量。")
+
+
+def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> None:
+    """Check full footprints with a margin at board edges, the base and fixed obstacles."""
+    x, y = _vector(xy, 2, label)
+    budget = radius + _MARGIN + table["uncertainty_mm"]
+    if _edge(xy, table["board_bounds"]) <= budget:
+        raise ValueError(f"{label}轮廓过于靠近底板边界。")
+    if math.hypot(max(0, abs(x + BASE_RIGHT_MID_X_MM) - 55), max(0, abs(y) - 55)) <= budget:
+        raise ValueError(f"{label}过于靠近机械臂底座。")
+    for x0, y0, z0, x1, y1, z1 in table["obstacles"]:
+        if z1 <= 0 or z0 > max(table["stone_height_mm"], table["rim_height_mm"]) + _MARGIN:
+            continue
+        if math.hypot(max(0, x - x1, x0 - x), max(0, y - y1, y0 - y)) <= budget:
+            raise ValueError(f"{label}过于靠近固定障碍物。")
+
+
+def validate_targets(table: dict, pick: list, tray: list, stone_radius: float, tray_radius: float) -> None:
+    """Validate the two actual objects, including their placement inside the surveyed areas."""
+    for label, xy, radius, bounds in (
+        ("原石", pick, stone_radius, table["pick_bounds"]),
+        ("盘子", tray, tray_radius, table["place_bounds"]),
+    ):
+        check_footprint(xy, _radius(radius), table, label)
+        if _edge(xy, bounds) < 0:
+            raise ValueError(f"{label}超出开放桌面的标定中心范围。")
+    if math.dist(pick, tray) <= stone_radius + tray_radius + _MARGIN:
+        raise ValueError("原石和盘子间距不足。")
+
+
+def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0) -> None:
+    """The actual tray remains a measurement. A correction only shifts the tool target."""
+    x, y = _vector(xy, 2, "释放位置")
+    tray, stone = scene["tray"], scene["stone"]
+    inner = min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
+    radius = max(_radius(stone["radius_mm"]), table["stone_radius_mm"])
+    dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
+    if max(dx, reserve) + radius + _MARGIN + table["uncertainty_mm"] >= inner:
+        raise ValueError("带载预计落点与盘沿之间的余量不足。")
+
+
+def scene_geometry(table: dict, scene: dict) -> tuple:
+    """Resolve all other visible objects into conservative stationary cylinders."""
+    stone, tray = scene["stone"], scene["tray"]
+    sr = max(_radius(stone["radius_mm"]), table["stone_radius_mm"])
+    tr = max(_radius(tray["outer_radius_mm"]), table["tray_radius_mm"])
+    validate_targets(table, stone["xy"], tray["xy"], sr, tr)
+    release_target(tray["xy"], table, scene)
+    if len(scene["items"]) > 32:
+        raise ValueError("画面物体过多，请整理桌面。")
+    extras = []
+    identified = set()
+    peers = [(stone["xy"], sr), (tray["xy"], tr)]
+    for item in scene["items"]:
+        kind = item["kind"]
+        if kind not in {"stone", "tray"}:
+            raise ValueError("存在未确认的桌面物体。")
+        is_tray = kind == "tray"
+        target = tray if is_tray else stone
+        if (
+            item is target
+            or (item.get("color") is not None and item["color"] == target.get("color"))
+            or (item.get("uv") is not None and item["uv"] == target.get("uv"))
+        ):
+            # A wrist correction can replace one selected record, never
+            # silently discard another same-colour obstacle.
+            if kind in identified:
+                raise ValueError("画面存在多个同色目标，请复核桌面物体。")
+            identified.add(kind)
+            continue
+        radius = _radius(item["outer_radius_mm"] if is_tray else item["radius_mm"])
+        radius = max(radius, table["tray_radius_mm"] if is_tray else table["stone_radius_mm"])
+        xy = item["xy"]
+        check_footprint(xy, radius, table, "邻近物体")
+        for center, r in peers:
+            if math.dist(center, xy) <= radius + r + _MARGIN:
+                raise ValueError("桌面物体间距不足。")
+        peers.append((xy, radius))
+        height = table["rim_height_mm"] if is_tray else table["stone_height_mm"]
+        extras.append((*xy, radius, height))
+    return sr, tr, tuple(extras)
+
+
+class TableWorld(physics.CollisionWorld):
+    """Immutable MuJoCo model with per-query tray placement and selectable payload pairs."""
+
+    def __init__(self, cal: dict, cfg: dict, shape: tuple, reserve: float):
+        """Keep the standard robot geometry and add board, payload, stand and item pairs."""
+        super().__init__(cal)
+        stone_radius, tray_radius, extras = shape
+        self.shape = shape
+        table = cfg["table"]
+        uncertainty = table["uncertainty_mm"]
+        root = ET.fromstring(physics.robot_xml()[0])
+        world = root.find("worldbody")
+        ET.SubElement(world, "geom", type="box", name="table", pos="0 0 -0.05", size="1 1 0.05")
+
+        def box(name: str, bounds: list[float]) -> None:
+            lo, hi = np.asarray(bounds, float).reshape(2, 3)
+            center = ((lo + hi) / 2 + [BASE_RIGHT_MID_X_MM, 0, 0]) / 1000
+            ET.SubElement(
+                world,
+                "geom",
+                name=name,
+                type="box",
+                pos=physics.vec(center),
+                size=physics.vec((hi - lo) / 2000),
+            )
+
+        x0, y0, x1, y1 = table["board_bounds"]
+        # Virtual fences prevent a sweep over the edge, not just out-of-bounds endpoints.
+        box("底板左边界", [x0 - 20, y0, 0, x0, y1, 1000])
+        box("底板右边界", [x1, y0, 0, x1 + 20, y1, 1000])
+        box("底板下边界", [x0, y0 - 20, 0, x1, y0, 1000])
+        box("底板上边界", [x0, y1, 0, x1, y1 + 20, 1000])
+        for i, bounds in enumerate(table["obstacles"]):
+            box(f"固定障碍物 {i + 1}", bounds)
+        for i, (x, y, radius, height) in enumerate(extras):
+            ET.SubElement(
+                world,
+                "geom",
+                name=f"邻近物体 {i + 1}",
+                type="cylinder",
+                size=physics.vec([(radius + uncertainty) / 1000, height / 2000]),
+                pos=physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, height / 2000]),
+            )
+        # The full plate is the forbidden volume up to the surveyed rim height.
+        # Use a mocap body to share compiled geometry across goal positions without model mutation.
+        body = ET.SubElement(world, "body", name="放置盘", mocap="true")
+        half = table["rim_height_mm"] / 2000
+        ET.SubElement(
+            body,
+            "geom",
+            name="放置盘",
+            type="cylinder",
+            size=physics.vec([(tray_radius + uncertainty) / 1000, half]),
+            pos=physics.vec([0, 0, half]),
+        )
+
+        # At pick_z the bottom of the object rests on the table. Its centre need not
+        # coincide with the TCP. The cylinder extends along the downward link5 X axis.
+        carrier = world.find(".//body[@name='link5']")
+        height = table["stone_height_mm"]
+        offset = np.array(_GRIPPER_TIP_OFFSET) + [(cfg["pick_z"] - height / 2) / 1000, 0, 0]
+        ET.SubElement(
+            carrier,
+            "geom",
+            name="夹持物",
+            type="cylinder",
+            pos=physics.vec(offset),
+            zaxis="1 0 0",
+            size=physics.vec(
+                [(stone_radius + uncertainty + reserve) / 1000, (height / 2 + uncertainty) / 1000]
+            ),
+        )
+        model = physics.compile_model(ET.tostring(root, encoding="unicode"))
+        old = self.model
+        ids = np.array([model.geom(old.geom(i).name).id for i in range(old.ngeom)])
+        payload = model.geom("夹持物").id
+        added = np.setdiff1d(np.arange(model.ngeom), [*ids, payload])
+        arm = ids[old.geom_bodyid != 0]
+        self.model = model
+        self.data = physics.mj.MjData(model)
+        self.names = [
+            model.body(int(body)).name if body else model.geom(i).name
+            for i, body in enumerate(model.geom_bodyid)
+        ]
+        self.names[payload] = "夹持物"
+        a = np.r_[ids[self.a], np.repeat(added, len(arm))]
+        b = np.r_[ids[self.b], np.tile(arm, len(added))]
+        avoid = [
+            *added,
+            *(
+                i
+                for i in arm
+                if self.names[i] in {"base_link", "link1", "link2", "link3", "link4", "camera_link"}
+            ),
+        ]
+        self._pairs = [(a, b)]
+        for extra in ([], [model.geom("table").id]):
+            against = np.array(avoid + extra, dtype=int)
+            self._pairs.append((np.r_[a, against], np.r_[b, np.full_like(against, payload)]))
+        self._mode = -1
+        self.carry(False)
+
+    def carry(self, loaded: bool, lifting: bool = False) -> None:
+        """Switch collision pairs on grasp and permit only intentional initial support contact."""
+        mode = (1 if lifting else 2) if loaded else 0
+        if self._mode != mode:
+            self.a, self.b = self._pairs[mode]
+            bodies = self.model.geom_bodyid
+            fixed = (bodies == 0) | (self.model.body_mocapid[bodies] >= 0)
+            mask = fixed[self.a] | fixed[self.b]
+            self.env_a, self.env_b = self.a[mask], self.b[mask]
+            self._mode = mode
+            self.cache.clear()
+
+    def place_tray(self, xy: list) -> None:
+        """Move the measured tray independently of solved TCP positions."""
+        self.data.mocap_pos[0] = [(xy[0] + BASE_RIGHT_MID_X_MM) / 1000, xy[1] / 1000, 0]
+        self.cache.clear()
