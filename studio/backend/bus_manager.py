@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 import numpy as np
 
@@ -479,6 +480,7 @@ class NexArmBusManager:
         self._stop_record_event = threading.Event()
         self._shutdown_event = threading.Event()
         self._motion_gen: int = 0
+        self._measurement_arrival: tuple[int, float, dict[str, Any]] | None = None
         self._manual_reads = 0
         self._active_cancel_event: threading.Event | None = None
 
@@ -652,6 +654,7 @@ class NexArmBusManager:
         saved = save_urdf_calibration(cal, self.cal_path)
         with self._lock:
             self._calibration = saved
+            self._measurement_arrival = None
             self._refresh_kinematics_unlocked(self._snapshot.follower_ticks)
             if self._snapshot.commanded_ticks is not None:
                 self._refresh_commanded_unlocked(self._snapshot.commanded_ticks)
@@ -918,6 +921,7 @@ class NexArmBusManager:
     def _publish_v1(self, status: BoardStatus, mac: str = "", *, page_id: str | None = None) -> None:
         """Commit an acknowledged transition under _lock. Invalidate old UI operations."""
         prior = self._v1
+        self._measurement_arrival = None
         self._v1 = FollowerLink(status, mac=mac, page_id=page_id)
         # Listening -> following rotates the session, not the page or its deadline.
         if status.authorized and not status.independent and prior and prior.status.authorized:
@@ -1791,6 +1795,8 @@ class NexArmBusManager:
         progress_range: tuple[float, float] = (0.0, 1.0),
         exec_hz: int = 20,
         read_every: int = 6,
+        guard: Callable[[], None] | None = None,
+        feedback: Callable[[list[int], list[int]], None] | None = None,
     ) -> list[int]:
         """Stream MuJoCo-planned frames at silky 20Hz macro-steps without per-frame readback blocking."""
         if len(frames) <= 1:
@@ -1811,6 +1817,8 @@ class NexArmBusManager:
         for i, wp in enumerate(exec_frames[1:], 1):
             if self._stop_motion_event.is_set() or self._shutdown_event.is_set() or self._snapshot.estop:
                 return last
+            if guard:
+                guard()
             if not self._safe_write_positions(bus, wp, gen, cancel_ev):
                 return last
             last = list(wp)
@@ -1829,6 +1837,8 @@ class NexArmBusManager:
                 self._require_v1_feedback(act)
                 if act is not None and qt.is_pose_sane(act):
                     act_int = [int(round(v)) for v in act[:JOINT_COUNT]]
+                    if feedback:
+                        feedback(wp, act_int)
                     with self._lock:
                         self._snapshot.ts = time.time()
                         self._refresh_kinematics_unlocked(act_int)
@@ -1945,6 +1955,25 @@ class NexArmBusManager:
             )
         return report
 
+    def measurement_arrival(self, expected_id: str | None = None) -> dict[str, Any]:
+        """A completed PC jog can contribute to at most one measurement."""
+        with self._lock:
+            self._ensure_ready_for_motion()
+            receipt = self._measurement_arrival
+            if not receipt or not self._can_write_motion(receipt[0], None):
+                raise RuntimeError("请在控制页完成一次实机点动，每次到达只采一次。")
+            _, finished, arrival = receipt
+            if expected_id is not None and arrival["id"] != expected_id:
+                raise RuntimeError("点动记录已变化，请刷新后核对目标。")
+            if time.perf_counter() - finished < 0.5:
+                raise RuntimeError("正在等待点动稳定，请稍后采样。")
+            return dict(arrival)
+
+    def consume_measurement(self, arrival_id: str) -> None:
+        with self._lock:
+            if self._measurement_arrival and self._measurement_arrival[2]["id"] == arrival_id:
+                self._measurement_arrival = None
+
     def jog_to(self, target_ticks: list[int | float], *, duration_s: float = 0.0) -> dict[str, Any]:
         limits = self.reload_config_limits()
         raw = qt.clamp_follower_pose(target_ticks)
@@ -1957,6 +1986,7 @@ class NexArmBusManager:
             with self._lock:
                 self._snapshot.last_motion_report = None
                 port = self._snapshot.follower_port
+                generation = self._motion_gen
             with self._serial_lock:
                 assert self._follower_bus is not None
                 self._check_worker_write()
@@ -1975,7 +2005,7 @@ class NexArmBusManager:
                 feedback_log=samples,
             )
             if not self._stop_motion_event.is_set() and not self._snapshot.estop:
-                self._verify_point_move(
+                report = self._verify_point_move(
                     label="点动移动",
                     port=port,
                     start=cur,
@@ -1983,6 +2013,14 @@ class NexArmBusManager:
                     feedback_samples=samples,
                     settle_timeout_s=0.5,
                 )
+                with self._lock:
+                    if (end == goal and report.get("actual") and self._motion_thread is threading.current_thread()
+                            and self._can_write_motion(generation, self._active_cancel_event)):
+                        self._measurement_arrival = (generation, time.perf_counter(), {
+                            "id": uuid4().hex, "start": list(cur), "target": list(goal),
+                            "actual": list(report["actual"]), "port": port,
+                            "warning": "" if report["outcome"] == "passed" else report["reason"],
+                        })
 
         self._launch_motion("JOG_CONTROL", "平滑点动目标位", _work)
         return self.get_snapshot()
@@ -2506,6 +2544,44 @@ class NexArmBusManager:
 
         self._launch_motion("TRAJ_PLAYBACK", f"{'反向' if reverse else '正向'}回放 {name}", _work)
         return self.get_snapshot()
+
+    def sort_source(self) -> tuple[int, Any]:
+        """Bind one preview to the active powered PC session and motion generation."""
+        with self._lock:
+            self._ensure_ready_for_motion()
+            if not self._snapshot.torque_enabled or not self._can_write_motion(self._motion_gen, None):
+                raise RuntimeError("请在电脑控制下请求上电，保持控制页面在线。")
+            return self._motion_gen, self._follower_bus
+
+    def launch_sort(self, source: tuple[int, Any], cancel: threading.Event, worker: Callable[[], None]) -> None:
+        with self._lock:
+            if cancel.is_set() or source != self.sort_source():
+                raise RuntimeError("控制状态或起姿已变化，请重新识别。")
+            self._launch_motion("JOG_CONTROL", "按颜色分拣", worker, cancel_event=cancel)
+
+    def sort_read(self) -> list[int]:
+        """Closed-loop reads belong to the motion worker, never an unverified browser pose."""
+        with self._serial_lock:
+            self._check_worker_write()
+            assert self._follower_bus is not None
+            actual = qt.read_verified_pose(self._follower_bus, warmup_discard=False, retries=1)
+            self._check_worker_write()
+            with self._lock:
+                self._snapshot.ts = time.time()
+                self._refresh_kinematics_unlocked(actual)
+            return actual
+
+    def sort_segment(
+        self, frames: list[list[int]], guard: Callable[[], None],
+        feedback: Callable[[list[int], list[int]], None],
+    ) -> None:
+        with self._serial_lock:
+            self._check_worker_write()
+            device = self._follower_bus
+        end = self._stream_planned_frames(device, frames, 20, read_every=3, guard=guard, feedback=feedback)
+        guard()
+        if end != frames[-1]:
+            raise RuntimeError("分拣轨迹已中断。")
 
     def launch_pick(
         self, session: int, page_id: str, pulse_token: str, cancel: threading.Event, worker: Callable[[], None],

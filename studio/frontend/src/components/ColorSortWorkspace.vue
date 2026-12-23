@@ -1,0 +1,397 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { Camera, Crosshair, Focus, PanelRightOpen, Play, Route, Square } from 'lucide-vue-next'
+import { colorSort, colors, type Color, type SortItem, type SortConfig, type SortState } from '../services/colorSort'
+import type { HardwareYamlConfig, TelemetrySnapshot } from '../types/studio'
+import ColorCalibration from './ColorCalibration.vue'
+
+const props = defineProps<{
+  active: boolean
+  panel: boolean
+  telemetry: TelemetrySnapshot
+  canOperate: boolean
+  disabledReason: string
+  locked: boolean
+  yaml: HardwareYamlConfig
+  confirmControl: (text: string, action: string, title: string) => Promise<boolean>
+}>()
+const emit = defineEmits<{
+  busy: [busy: boolean]
+  'show-panel': []
+  'show-sorting': []
+  notify: [message: string, kind: 'ok' | 'warn' | 'err']
+}>()
+
+const labels = {
+  idle: '待识别', scanned: '已识别', planning: '正在规划', ready: '等待确认', running: '正在抓放',
+  completed: '已完成', stopped: '已停止', error: '未完成',
+}
+const state = shallowRef<SortState>()
+const selected = ref<Color>('green')
+const phase = computed(() => state.value?.phase ?? 'idle')
+const scene = computed(() => state.value?.scene)
+const color = computed(() => state.value?.color || selected.value)
+const setup = ref(false)
+const pending = ref('')
+const uncertain = ref(false)
+const problem = ref('')
+const statusError = ref('')
+const session = computed(() => props.telemetry.firmware?.session)
+const motion = computed(() => props.telemetry.state === 'JOG_CONTROL' && props.telemetry.motion_label === '按颜色分拣')
+const activeTask = computed(() => ['planning','running'].includes(phase.value) || motion.value ||
+  uncertain.value || ['plan','start','stop'].includes(pending.value))
+const locked = computed(() => props.locked || !!pending.value || activeTask.value || !state.value || !!statusError.value)
+const calibrating = computed(() => setup.value && !activeTask.value)
+const cameras = computed(() => [props.yaml.front_cam, props.yaml.wrist_cam].join('/'))
+const target = computed(() => scene.value?.stone)
+const tray = computed(() => scene.value?.tray)
+const points = computed(() => [target.value, tray.value])
+const plan = ref<{ id: string; session: number; scan: string; until: number }>()
+const approved = computed(() => !!plan.value?.id && plan.value.id === state.value?.plan_id &&
+  plan.value.scan === state.value?.scan_id && plan.value.session === session.value)
+const now = ref(Date.now())
+const remaining = computed(() => plan.value ? Math.max(0, Math.ceil((plan.value.until - now.value) / 1000)) : 0)
+const selectedHere = computed(() => !!state.value && color.value === selected.value)
+const currentScan = ref('')
+const hasScan = computed(() => !!state.value?.scan_id && state.value.scan_id === currentScan.value &&
+  !!target.value && !!tray.value && !scene.value?.reason && selectedHere.value &&
+  target.value.color === selected.value && tray.value.color === selected.value)
+const stale = computed(() => (phase.value === 'ready' && (!approved.value || !remaining.value)) ||
+  (phase.value === 'scanned' && !!state.value?.scan_id && !hasScan.value))
+const scanReason = computed(() => {
+  if (props.locked) return '请先结束当前操作或任务。'
+  if (props.yaml.front_cam === props.yaml.wrist_cam) return '请在设置中为两个摄像头选择不同设备。'
+  if (!state.value?.config) return '首次使用请先完成双摄标定。'
+  return ''
+})
+const reason = computed(() => {
+  if (scanReason.value) return scanReason.value
+  if (!selectedHere.value) return '已更换颜色，请重新识别。'
+  if (phase.value === 'completed') return '请核对落点。下一次抓取前请重新识别。'
+  if (stale.value) return '方案已过期或控制会话已变化，请重新识别。'
+  if (scene.value?.reason) return scene.value.reason
+  if (!hasScan.value) return '请重新识别一块目标玉石和一个同色盘。'
+  if (!props.canOperate || !session.value) return props.disabledReason || '请先在控制页切到电脑控制、上电并等待就绪。'
+  return ''
+})
+
+function matched(item: SortItem) {
+  const match = item.kind === 'stone' ? target.value : tray.value
+  return !!match && match.color === item.color && match.uv[0] === item.uv[0] && match.uv[1] === item.uv[1]
+}
+const name = (item: SortItem) => colors[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
+const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
+function invalidate() {
+  currentScan.value = ''
+  plan.value = undefined
+}
+watch([session, cameras], () => { invalidate(); setup.value = false })
+watch(selected, invalidate, { flush: 'sync' })
+watch(activeTask, value => emit('busy', value))
+
+// Every write supersedes pending reads. A stop can preempt a slow plan or start.
+let revision = 0
+let disposed = false
+let timer: number | undefined
+let clock: number | undefined
+function apply(next: SortState) {
+  const oldPhase = phase.value
+  state.value = next
+  statusError.value = ''
+  uncertain.value = false
+  if (next.phase === 'planning' || next.phase === 'running') {
+    setup.value = false
+    if (next.color) selected.value = next.color
+  }
+  if (next.phase === 'ready' && plan.value && !plan.value.id && plan.value.scan === next.scan_id) {
+    now.value = Date.now()
+    plan.value = { ...plan.value, id: next.plan_id, until: now.value + 60_000 }
+  }
+  if (['completed','stopped','error'].includes(next.phase)) {
+    invalidate()
+    if (oldPhase !== next.phase && ['running','planning'].includes(oldPhase)) {
+      emit('notify', next.message || labels[next.phase], next.phase === 'completed' ? 'ok' : 'warn')
+    }
+  }
+}
+function schedule(ms: number) {
+  clearTimeout(timer)
+  if (!disposed && !pending.value && (activeTask.value || props.active)) timer = window.setTimeout(refresh, ms)
+}
+async function refresh() {
+  if (pending.value) return
+  const id = ++revision
+  try {
+    const next = await colorSort.status()
+    if (id === revision) apply(next)
+  } catch {
+    if (id === revision) statusError.value = '分拣状态未更新，请检查网关。如有危险请使用顶栏急停。'
+  } finally {
+    if (id === revision) schedule(activeTask.value ? 350 : 2500)
+  }
+}
+watch([() => props.active, motion], ([active]) => {
+  if (active || motion.value) schedule(0)
+  else if (!activeTask.value) clearTimeout(timer)
+}, { immediate: true })
+watch(approved, enabled => {
+  clearInterval(clock)
+  if (enabled) clock = window.setInterval(() => { now.value = Date.now() }, 500)
+})
+onBeforeUnmount(() => {
+  disposed = true
+  revision++
+  clearTimeout(timer)
+  clearInterval(clock)
+})
+
+async function send(action: string, submit: () => Promise<SortState>) {
+  if (pending.value && action !== 'stop') return
+  const id = ++revision
+  clearTimeout(timer)
+  pending.value = action
+  problem.value = ''
+  try {
+    const next = await submit()
+    if (id !== revision) return
+    apply(next)
+    if (action === 'scan' && next.phase === 'scanned') currentScan.value = next.scan_id
+    if (action === 'calibrate' && next.phase !== 'error') {
+      setup.value = false
+      emit('notify', '已保存双摄标定。请重新识别。', 'ok')
+    }
+  } catch (e) {
+    if (id !== revision) return
+    invalidate()
+    uncertain.value = ['plan','start','stop'].includes(action)
+    problem.value = e instanceof Error ? e.message : '分拣请求未确认，请检查网关。'
+    emit('notify', problem.value, 'err')
+  } finally {
+    if (id === revision) {
+      pending.value = ''
+      schedule(uncertain.value ? 0 : activeTask.value ? 300 : 2500)
+    }
+  }
+}
+function openSetup() {
+  if (locked.value) return
+  problem.value = ''
+  invalidate()
+  setup.value = true
+  emit('show-panel')
+}
+async function save(config: SortConfig) {
+  if (locked.value) return
+  const source = cameras.value
+  const ok = await props.confirmControl('请确认两台摄像头、两个工作面、夹爪映射与高度均已实测。保存会替换分拣标定并使原方案失效，不移动机械臂。', '保存标定', '更新双摄标定？')
+  await nextTick()
+  if (ok && props.active && !locked.value && setup.value && cameras.value === source) {
+    await send('calibrate', () => colorSort.calibrate(config))
+  }
+}
+function scan() {
+  if (locked.value || scanReason.value) return
+  invalidate()
+  void send('scan', () => colorSort.scan(selected.value))
+}
+function preview() {
+  if (locked.value || reason.value || phase.value !== 'scanned' || !session.value) return
+  const scan = currentScan.value
+  plan.value = { id: '', session: session.value, scan, until: 0 }
+  void send('plan', () => colorSort.plan(scan))
+}
+async function start() {
+  if (locked.value || reason.value || !approved.value || phase.value !== 'ready') return
+  const expected = plan.value!
+  const text = '从臂将张开夹爪，移动至' + name(target.value!) + '，进行视觉纠偏、夹取并放入' +
+    name(tray.value!) + '。请确认目标框和位置正确，夹爪空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
+  const ok = await props.confirmControl(text, '确认抓放', '开始实机分拣？')
+  await nextTick()
+  if (!ok) return
+  if (!props.active || locked.value || reason.value || phase.value !== 'ready' || !approved.value ||
+      expected.id !== plan.value?.id || Date.now() >= expected.until) {
+    problem.value = '方案或控制状态已改变，请重新识别。'
+    return
+  }
+  invalidate()
+  await send('start', () => colorSort.start(expected.id))
+}
+function stop() {
+  if (!activeTask.value || pending.value === 'stop') return
+  invalidate()
+  void send('stop', colorSort.stop)
+}
+</script>
+
+<template>
+  <div v-if="active" class="sort" data-testid="color-sort">
+    <header>
+      <h2>{{ calibrating ? '双摄标定' : '同色抓放' }}</h2>
+      <span v-if="!calibrating" role="status" :class="{ ok: phase === 'completed', warn: phase === 'error' || statusError }">
+        {{ statusError || uncertain ? '状态待确认' : stale ? '待重新识别' : labels[phase] }}
+      </span>
+      <button v-if="!calibrating && !activeTask" data-testid="sort-setup" class="ml-auto" :disabled="locked" @click="openSetup">
+        <Focus />{{ state?.config ? '查看双摄标定' : '双摄标定' }}
+      </button>
+      <button v-if="activeTask" class="stop-sort ml-auto" data-testid="sort-stop" :disabled="pending === 'stop'" @click="stop">
+        <Square />{{ pending === 'stop' ? '停止中…' : '停止分拣' }}
+      </button>
+      <button v-if="!panel" :class="{ 'ml-auto': calibrating }" @click="emit('show-panel')"><PanelRightOpen />展开面板</button>
+    </header>
+    <p v-if="statusError || problem" role="alert" class="warn">{{ statusError || problem }}</p>
+    <ColorCalibration v-if="calibrating" :config="state?.config ?? null" :pending="!!pending" :disabled="locked"
+      @save="save" @close="setup = false; problem = ''" />
+    <template v-else>
+      <div class="feeds">
+        <section class="feed">
+          <h3>全局摄像头 <small>固定机位 · {{ stale ? '上次快照' : state?.image ? '识别快照' : '未取景' }}</small></h3>
+          <div class="canvas">
+            <svg v-if="state?.image" viewBox="0 0 640 480" role="img" aria-label="全局识别框">
+              <image :href="state.image" width="640" height="480" />
+              <g v-for="(item, i) in scene?.items" :key="i" :class="{ chosen: matched(item) }"
+                :style="{ '--target': colors[item.color].swatch }">
+                <rect :x="item.box[0]" :y="item.box[1]" :width="item.box[2]" :height="item.box[3]" rx="4" />
+                <text :x="Math.min(534, item.box[0]+1)" :y="item.box[1] > 22 ? item.box[1] - 6 : 18">
+                  {{ matched(item) ? (item.kind === 'stone' ? '取 · ' : '放 · ') : '' }}{{ name(item) }}
+                </text>
+                <path v-if="matched(item)" :transform="'translate('+item.uv.join(' ')+')'" d="M-8 0H8M0-8V8" />
+              </g>
+            </svg>
+            <div v-else class="empty">
+              <Crosshair />
+              <strong>{{ state?.config ? '选择颜色后识别目标' : '先标定两个工作面' }}</strong>
+              <p>全局画面需同时看清灯箱内的玉石和桌面盘子。</p>
+              <button v-if="!state?.config" :disabled="locked" @click="openSetup">开始标定</button>
+            </div>
+          </div>
+        </section>
+        <div class="side">
+          <section class="feed">
+            <h3>夹爪摄像头 <small>{{ state?.wrist_image ? '最近一次复核' : '等待复核' }}</small></h3>
+            <div class="canvas">
+              <img v-if="state?.wrist_image" :src="state.wrist_image" alt="夹爪复核快照" />
+              <div v-else class="empty"><Camera />接近玉石后更新画面</div>
+            </div>
+          </section>
+          <section class="readings">
+            <h3>识别结果 <small>机器人 X / Y · mm</small></h3>
+            <div v-for="(p, i) in points" :key="i">
+              <span>{{ i ? '放' : '取' }} · {{ p ? name(p) : i ? '盘子' : '玉石' }}</span>
+              <b>{{ p ? xy(p.xy) : '—' }}</b>
+            </div>
+            <h3>视觉纠偏 <small>ΔX / ΔY · mm</small></h3>
+            <div v-for="(d,i) in state?.corrections" :key="i">
+              <span>第 {{ i+1 }} 次</span><b>{{ xy(d) }}</b>
+            </div>
+            <p v-if="!state?.corrections.length" class="meta">暂无纠偏记录</p>
+          </section>
+        </div>
+      </div>
+      <section class="progress">
+        <strong :class="{ warn: phase === 'error' || phase === 'stopped', ok: phase === 'completed' }">
+          {{ stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
+        </strong>
+        <div v-if="state?.steps.length" aria-label="分拣步骤">
+          <span v-for="(step, i) in state.steps" :key="i"
+            :class="{ current: step === state.step && activeTask, done: phase === 'completed' || state.steps.indexOf(state.step) > i }">
+            {{ i+1 }} {{ step }}
+          </span>
+        </div>
+      </section>
+      <Teleport defer to="#sorting-tools">
+        <div class="tool-forms sort-controls">
+          <section>
+            <h3>目标颜色 <small>只抓一块，放入同色盘</small></h3>
+            <div class="palette">
+              <button v-for="(option, key) in colors" :key="key" :aria-pressed="selected === key" :disabled="locked"
+                :class="{ chosen: selected === key }" @click="selected = key">
+                <i :style="{ background: option.swatch }"></i>{{ option.name }}
+              </button>
+            </div>
+            <template v-if="!activeTask">
+              <button class="btn-industrial" data-testid="sort-scan" :disabled="locked || !!scanReason" @click="scan">
+                <Camera />{{ pending === 'scan' ? '正在识别…' : '识别' + colors[selected].name + '玉石和盘子' }}
+              </button>
+              <p v-if="reason" class="meta">{{ reason }}</p>
+              <template v-if="phase === 'ready' && approved && remaining">
+                <p class="meta">核对目标和路径后再执行。方案剩余 {{ remaining }} 秒。</p>
+                <button class="btn-industrial caution" data-testid="sort-start" :disabled="locked || !!reason" @click="start">
+                  <Play />执行一次抓放
+                </button>
+              </template>
+              <button v-else class="btn-industrial primary" data-testid="sort-plan"
+                  :disabled="locked || !!reason || phase !== 'scanned'" @click="preview">
+                <Route />预检抓放路径
+              </button>
+              <p class="meta">识别和预检不移动从臂。目标、相机或盘子移动后请重新识别。</p>
+            </template>
+            <template v-else>
+              <strong>{{ pending === 'plan' ? '正在预检路径…' : state?.step || labels[phase] }}</strong>
+              <p class="warn">切换页面不会停止任务。停止后不自动松爪或回位，有危险请用顶栏急停。</p>
+            </template>
+          </section>
+          <section v-if="state?.config">
+            <h3>双摄标定 <small>全局 {{ yaml.front_cam }} · 夹爪 {{ yaml.wrist_cam }}</small></h3>
+            <p class="meta">抓取 Z {{ state.config.pick_z }} · 松爪 Z {{ state.config.place_z }} · 搬运 Z {{ state.config.transit_z }} mm</p>
+          </section>
+        </div>
+      </Teleport>
+    </template>
+  </div>
+  <div v-else-if="activeTask" class="sort-banner">
+    <button @click="emit('show-sorting')">分拣 · {{ state?.step || labels[phase] }}　查看任务</button>
+    <button class="stop-sort" data-testid="sort-stop" :disabled="pending === 'stop'" @click="stop"><Square />停止分拣</button>
+  </div>
+</template>
+
+<style scoped>
+.sort {
+  height: 100%; overflow: auto; padding: 12px clamp(12px,1.4vw,24px);
+  display: flex; flex-direction: column; gap: 10px; color: #d9e1ee;
+}
+.sort header, .feed h3, .readings h3, .readings > div, .sort-banner {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.sort header { position: sticky; top: 0; z-index: 1; background: var(--bg); }
+.sort h2 { font-size: 18px; font-weight: 600; }
+.sort header span { font-size: 13px; }
+.sort header button { background: var(--hover); font-size: 13px; }
+.sort-banner {
+  position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 20;
+  padding: 6px; background: #172a42; border: 1px solid #3e6a9b; border-radius: 7px;
+}
+.sort header button.stop-sort, .sort-banner .stop-sort { color: #fff; background: #a24a20; }
+.feeds { display: grid; flex: 1; grid-template-columns: minmax(0,2fr) minmax(270px,1fr); gap: 12px; min-height: 320px; }
+.feed, .readings { display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.feed h3,.readings h3 { padding: 9px 12px; font-weight: 600; font-size: 14px; }
+.feed small, .readings small { margin-left: auto; font-weight: normal; }
+.canvas { flex: 1; min-height: 0; position: relative; background: #0d1014; }
+.canvas :is(svg:not(.lucide),img,.empty) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.canvas .empty { display: flex; flex-direction: column; gap: 10px; justify-content: center; align-items: center; padding: 10px; text-align: center; color: var(--muted); font-size: 13px; }
+.empty strong { color: #e9f0fb; font-size: 17px; }
+.empty > svg { width: 26px; height: 26px; }
+.empty button { color: #a0c5ff; background: #1e304c; }
+.canvas rect { stroke: white; stroke-width: 1.6; stroke-dasharray: 5 5; fill: transparent; }
+.canvas .chosen rect { stroke: var(--target); stroke-width: 3; stroke-dasharray: none; filter: drop-shadow(0 1px 2px #000); }
+.canvas text { fill: white; paint-order: stroke; stroke: #131b25; stroke-width: 4px; font-size: 15px; }
+.canvas path { stroke: white; stroke-width: 2; filter: drop-shadow(0 1px 1px #000); }
+.side { min-height: 0; display: grid; grid-template-rows: minmax(145px,1.4fr) minmax(163px,1fr); gap: 12px; }
+.readings { overflow-y: auto; padding: 4px 12px 8px; }
+.readings h3 { padding: 5px 0; }
+.readings > div { justify-content: space-between; font-size: 13px; padding: 3px 0; }
+.readings b { font: 14px var(--mono); color: #9dc8ff; }
+.progress { display: grid; gap: 6px; font-size: 13px; line-height: 1.5; }
+.progress > div { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.progress span { font-size: 12px; color: #b4bfcc; padding: 3px 6px; background: var(--panel); border-radius: 4px; }
+.progress .current { color: #b2d1ff; background: #23406b; }
+.progress .done { color: #65ddb3; }
+.sort-controls section { gap: 10px; }
+.sort-controls p { line-height: 1.5; font-size: 13px; }
+.palette { display: grid; grid-template-columns: repeat(3,1fr); gap: 6px; }
+.palette button { border: 1px solid var(--line); font-size: 13px; }
+.palette button.chosen { background: #1c3151; border-color: #5c99f8; color: #ebf2ff; }
+.palette i { width: 10px; height: 10px; border-radius: 50%; }
+@media(max-width: 1024px) {
+  .feeds { grid-template-columns: 1fr; min-height: 740px; }
+}
+</style>

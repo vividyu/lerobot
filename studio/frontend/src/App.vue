@@ -22,6 +22,8 @@ import {
 } from 'lucide-vue-next'
 import VisionWorkspace from './components/VisionWorkspace.vue'
 import GraspWorkspace from './components/GraspWorkspace.vue'
+import MechanicalWorkspace from './components/MechanicalWorkspace.vue'
+import ColorSortWorkspace from './components/ColorSortWorkspace.vue'
 import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
 import TelemetryDock from './components/TelemetryDock.vue'
@@ -115,6 +117,7 @@ const openGripperVal = ref(1550)
 const datasets = ref<LocalDataset[]>([])
 const sidebar = ref<InstanceType<typeof ControlSidebar>>()
 const pickBusy = ref(false)
+const sortBusy = ref(false)
 function rememberDataset(dataset: LocalDataset) {
   datasets.value = [dataset, ...datasets.value.filter(d => d.repo_id !== dataset.repo_id)]
 }
@@ -582,11 +585,14 @@ const modules = [
   { id: 'pick', label: '抓取示教', title: '抓取示教', icon: Video },
   { id: 'training', label: '训练', title: '模型训练', icon: Cpu },
   { id: 'vision', label: '判类', title: '原石视觉判类', icon: Camera },
-  { id: 'sorting', label: '分拣', title: '原石分拣', icon: Gem },
+  { id: 'sorting', label: '分拣', title: '按颜色抓放', icon: Gem },
   { id: 'calibration', label: '标定', title: '设备标定', icon: Focus },
   { id: 'settings', label: '设置', title: '系统设置', icon: Settings2 },
 ] as const
 const workspace = ref<Workspace>('control')
+const mechanical = ref(false)
+const measuring = computed(() => mechanical.value && workspace.value === 'calibration' && !presenting.value)
+const sorting = computed(() => workspace.value === 'sorting' && !presenting.value)
 const current = computed(() => modules.find((m) => m.id === workspace.value)!)
 const bins = ref<SortingBin[]>([])
 const backendUrl = ref('')
@@ -605,14 +611,14 @@ const connected = computed(
 )
 const fresh = computed(() => connected.value && !telemetry.value.telemetry_stale)
 const firmwareBlocked = computed(() =>
-  !connected.value || busy.value || pairingBusy.value || stopPending.value || !!question.value || jobStatus.value.running ||
+  !connected.value || busy.value || sortBusy.value || pairingBusy.value || stopPending.value || !!question.value || jobStatus.value.running ||
   !!telemetry.value.handover_pending || telemetry.value.pulse_owner === false ||
   !['IDLE_MONITOR', 'ESTOP'].includes(telemetry.value.state) ||
   returnWorking.value || !!returnPending.value ||
   (!!firmware.value && telemetry.value.estop && firmware.value.mode !== 'locked'),
 )
 const canMove = computed(() =>
-  fresh.value && !busy.value && !pickBusy.value && !question.value && !stopPending.value && !jobStatus.value.running &&
+  fresh.value && !busy.value && !pickBusy.value && !sortBusy.value && !question.value && !stopPending.value && !jobStatus.value.running &&
   !telemetry.value.handover_pending && !returnWorking.value && !returnPending.value &&
   canDriveFollower(telemetry.value),
 )
@@ -753,6 +759,7 @@ const controlState = computed(() => {
   if (returnWorking.value || returnPending.value) return describe('正在规划或执行动作', '请等待完成或先取消当前操作。')
   if (snap.state === 'TELEOP_RECORD') return describe('抓取示教中', '回到「抓取示教」停止采集。')
   if (pickBusy.value) return describe('正在处理抓取示教', '请等待示教保存完成。')
+  if (sortBusy.value) return describe('正在按颜色分拣', '请回到「分拣」查看进度或停止任务。')
   if (snap.state === 'TRAJ_PLAYBACK') return describe('正在回放轨迹', '请先结束回放，再切换控制方式。')
   if (snap.state !== 'IDLE_MONITOR') return describe('正在执行动作', '请等待动作完成后再切换控制方式。')
   if (busy.value) return describe('正在处理，请稍候', '正在等待从臂回复。')
@@ -809,6 +816,20 @@ function navigate(id: Workspace) {
   selection.value = -1
   if (scrollPanel.value) scrollPanel.value.scrollTop = 0
 }
+function previewMeasurement(ticks: number[]) {
+  if (!measuring.value || !canOperate.value || pulseError.value) return
+  if (ticks.length !== 6 || ticks.some((tick, i) => {
+    const bounds = telemetry.value.joint_limits[i]
+    return !Number.isInteger(tick) || !bounds || tick < bounds[0] || tick > bounds[1]
+  })) {
+    notify('测量基准超出当前关节范围，未载入。请核对设备和软限位。', 'err')
+    return
+  }
+  ghostMode.value = 'preview'
+  navigate('control')
+  handleGhostTicksChange([...ticks])
+  notify('已载入测量基准，仅更新 3D 预演。请先核对路径和周围空间。', 'ok')
+}
 function planReturn(destination: 'home' | 'high_home') {
   if (!canOperate.value) return
   ghostMode.value = 'preview'
@@ -829,7 +850,7 @@ const canProbe = computed(() =>
   telemetry.value.state === 'DISCONNECTED' && telemetry.value.sync_mode === 'unknown',
 )
 const canRead = computed(() =>
-  connected.value && !busy.value && !question.value && !stopPending.value && !jobStatus.value.running &&
+  connected.value && !busy.value && !sortBusy.value && !question.value && !stopPending.value && !jobStatus.value.running &&
   !telemetry.value.handover_pending &&
   !returnWorking.value && !returnPending.value &&
   !!firmware.value && !isFactoryControl(firmware.value) && !['unknown', 'verifying'].includes(firmware.value.mode) &&
@@ -1031,7 +1052,34 @@ onBeforeUnmount(() => {
           <component :is="m.icon" />{{ m.label }}
         </button>
       </nav>
-      <div class="stage">
+      <div class="stage" :class="{ measuring, sorting }">
+        <ColorSortWorkspace
+          :active="sorting"
+          :panel="panel"
+          :telemetry="telemetry"
+          :can-operate="canOperate && !pulseError"
+          :disabled-reason="poseDisabledReason"
+          :locked="jobStatus.running || busy || pickBusy || stopPending || probing || !!telemetry.handover_pending"
+          :yaml="yamlConfig"
+          :confirm-control="confirmControl"
+          @busy="sortBusy = $event"
+          @show-panel="panel = true"
+          @show-sorting="presenting = false; navigate('sorting')"
+          @notify="notify"
+        />
+        <MechanicalWorkspace
+          :active="measuring"
+          :panel="panel"
+          :can-sample="canOperate && !pulseError"
+          :jogging="telemetry.state === 'JOG_CONTROL'"
+          :disabled-reason="poseDisabledReason"
+          :session="firmware?.session"
+          :confirm-control="confirmControl"
+          @show-panel="panel = true"
+          @control="navigate('control')"
+          @preview="previewMeasurement"
+          @notify="notify"
+        />
         <GraspWorkspace
           :active="workspace === 'pick' && !presenting"
           :panel="panel"
@@ -1073,7 +1121,7 @@ onBeforeUnmount(() => {
             :real-joints="displayUrdfJoints"
             :has-last-real-pose="hasLastRealPose"
             :reference="photo && sample && !hasLastRealPose ? sample : reference"
-            :arm-visible="armVisible && workspace !== 'pick'"
+            :arm-visible="armVisible && workspace !== 'pick' && !measuring && !sorting"
             :fresh="fresh"
             :selected="inControl && fresh ? selection : -1"
             :presenting="presenting"
@@ -1121,9 +1169,17 @@ onBeforeUnmount(() => {
           <small v-if="workspace === 'control'">5 轴 + 夹爪</small>
           <button title="收起面板" @click="panel = false"><PanelRightClose /></button>
         </div>
-        <div class="panel-scroll" ref="scrollPanel">
+        <div class="panel-scroll" :class="{ measuring }" ref="scrollPanel">
           <div id="vision-tools"></div>
           <div id="pick-tools"></div>
+          <div id="sorting-tools"></div>
+          <div v-if="workspace === 'calibration'">
+            <div class="segmented mt-3">
+              <button :class="{ active: !mechanical }" :aria-pressed="!mechanical" @click="mechanical = false">零位与灯箱</button>
+              <button :class="{ active: mechanical }" :aria-pressed="mechanical" @click="mechanical = true">机械误差测量</button>
+            </div>
+          </div>
+          <div id="mechanical-tools"></div>
           <FirmwareControls
             v-if="workspace === 'control'"
             :board="firmware"
@@ -1211,7 +1267,7 @@ onBeforeUnmount(() => {
             :datasets="datasets"
             :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
-            :busy="busy || pickBusy || probing || stopPending || !!question || pairingBusy || !!telemetry.handover_pending"
+            :busy="busy || pickBusy || sortBusy || probing || stopPending || !!question || pairingBusy || !!telemetry.handover_pending"
             :can-operate="canOperate"
             @plan-return="planReturn"
             @save-pose="(pose) => canOperate && runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
@@ -1284,6 +1340,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.stage.sorting :deep(.vision-stage),
+.stage.measuring :deep(.vision-stage),
+.panel-scroll.measuring > :deep(.tool-forms) {
+  display: none;
+}
 @media (min-width: 720px) {
   .station .top-actions button.probe-action,
   .station .top-actions button[data-testid="header-mode"] { display: inline-flex; }
