@@ -15,6 +15,7 @@ import {
 } from 'lucide-vue-next'
 import { requestJson } from '../services/studioApi'
 import CameraStream from './CameraStream.vue'
+import type { TableConfig } from '../services/colorSort'
 import {
   axisValue,
   CAMERA_LABELS,
@@ -63,6 +64,7 @@ const props = defineProps<{
   job: JobStatus
   calibration: UrdfCalibration
   lamp: LightboxConfig
+  table: TableConfig | null
 }>()
 const backendUrl = defineModel<string>('backendUrl', { required: true })
 const active = computed(() => props.workspace === 'vision' && !props.presenting)
@@ -295,7 +297,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
         <em>01</em>从臂实时状态
         <small class="push" :class="fresh ? 'ok' : 'muted'"
           >{{ fresh ? '实时回读' : hasLastRealPose ? '姿态已冻结 · 禁用' : '未连接 · 禁用' }} ·
-          {{ lamp.calibrated ? '灯箱已标定' : '灯箱示意' }}</small
+          {{ table ? (table.surveyed ? '开放桌面已标定' : '开放桌面示意') : (lamp.calibrated ? '灯箱已标定' : '灯箱示意') }}</small
         >
         <button @click="enlarge(1)" @dblclick.stop title="缩放从臂">
           <component :is="zoom ? Minimize2 : Maximize2" />

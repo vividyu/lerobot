@@ -285,7 +285,7 @@ async function refreshInitialState() {
   const initialYaml = yamlConfig.value
   try {
     const h = await studioApi.health()
-    openTable.value = h.sort_table ?? null
+    openTable.value = h.sort_table ?? (h.scene_type === 'open_table' ? h.scene_preview ?? null : null)
     if (!wsConnected.value || !lastSeen.value) {
       telemetry.value = h.telemetry
       jobStatus.value = h.job
@@ -1089,6 +1089,7 @@ onBeforeUnmount(() => {
       <div class="stage" :class="{ measuring, sorting }">
         <ColorSortWorkspace
           :active="sorting"
+          :open-table="!!openTable"
           :panel="panel"
           :telemetry="telemetry"
           :can-operate="canOperate && !pulseError"
@@ -1118,6 +1119,7 @@ onBeforeUnmount(() => {
         />
         <GraspWorkspace
           :active="workspace === 'pick' && !presenting"
+          :open-table="!!openTable"
           :panel="panel"
           :telemetry="telemetry"
           :fresh="fresh"
@@ -1148,10 +1150,11 @@ onBeforeUnmount(() => {
           :job="jobStatus"
           :calibration="calibration"
           :lamp="lightboxConfig"
+          :table="openTable"
           v-model:backend-url="backendUrl"
         >
           <DigitalTwinViewport
-            :table="(workspace==='control'||presenting)&&!photo ? openTable : null"
+            :table="workspace === 'calibration' && !mechanical && !presenting ? null : openTable"
             :photo="photo"
             :plan="plan"
             @reviewed="reviewed"
@@ -1216,6 +1219,7 @@ onBeforeUnmount(() => {
               <button :class="{ active: !mechanical }" :aria-pressed="!mechanical" @click="mechanical = false">零位与灯箱</button>
               <button :class="{ active: mechanical }" :aria-pressed="mechanical" @click="mechanical = true">机械误差测量</button>
             </div>
+            <p v-if="openTable && !mechanical" class="muted mt-3">此页预览灯箱。开放桌面请到「分拣 → 开放标定」设置。</p>
           </div>
           <div id="mechanical-tools"></div>
           <FirmwareControls

@@ -8,7 +8,7 @@ import numpy as np
 from pydantic import Field
 
 from . import table_vision
-from .bus_manager import BASE_RIGHT_MID_X_MM
+from .bus_manager import BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM, qt
 from .color_planner import validate_table_geometry
 from .photo_pose import StrictModel
 
@@ -54,13 +54,20 @@ class CornerCutout(StrictModel):
 
     width_mm: float = Field(gt=0)
     depth_mm: float = Field(gt=0)
-    surface_z_mm: float = Field(ge=0, le=100)
+    surface_z_mm: float = Field(ge=-MOUNT_THICKNESS_MM, le=100)
+
+
+class FixedDrop(StrictModel):
+    """A surveyed board destination in Studio XY, never an inferred tray."""
+
+    xy: Pair
 
 
 class OpenTable(StrictModel):
     """Describe one board relative to the fixed arm datum."""
 
     surveyed: bool
+    fixed_drop: FixedDrop | None = None
     board_bounds: Rect
     corner: CornerCutout | None = None
     pick_bounds: Rect
@@ -134,28 +141,46 @@ def template(layout: Literal["rect", "corner"] = "rect") -> dict:
     return cfg
 
 
+def fixed_template(layout: Literal["rect", "corner"] = "corner") -> dict:
+    """A non-authorising example for the 4 mm board and 20 mm tall jade."""
+    cfg = template(layout)
+    table = cfg["table"]
+    x0, y0, x1, y1 = table["place_bounds"]
+    table.update(
+        fixed_drop={"xy": [round((x0 + x1) / 2, 2), round((y0 + y1) / 2, 2)]},
+        marker_size_mm=46, stone_height_mm=20, stone_radius_mm=23,
+    )
+    cfg.update(open_tick=qt.GRIPPER_MIN, close_tick=qt.GRIPPER_MAX, pick_z=5, place_z=15)
+    for name, profile in table["profiles"].items():
+        profile.pop("gray_board_mm", None)
+        profile.update(gray_roi=[520, 130, 16, 16] if name.startswith("front") else [516, 140, 16, 16],
+                       target_gray=128)
+    return cfg
+
+
 def _corner_layout(table: dict) -> None:
     """Convert paper measurements (right/down from the uncut corner) into Studio XY."""
-    half = BASE_RIGHT_MID_X_MM
+    left = -BASE_RIGHT_MID_X_MM - MOUNT_HALF_X_MM
+    top = MOUNT_HALF_Y_MM
 
     def xy(right: float, down: float) -> list[float]:
-        return [round(right - 2 * half, 3), round(half - down, 3)]
+        return [round(left + right, 3), round(top - down, 3)]
 
     def bounds(left: float, top: float, right: float, bottom: float) -> list[float]:
         return xy(left, bottom) + xy(right, top)
 
     table.update(
         board_bounds=bounds(0, 0, 800, 600),
-        corner={"width_mm": 2 * half, "depth_mm": 2 * half, "surface_z_mm": 0.0},
-        pick_bounds=bounds(260, 140, 330, 230),
-        place_bounds=bounds(70, 185, 180, 285),
+        corner={"width_mm": 2 * MOUNT_HALF_X_MM, "depth_mm": 2 * MOUNT_HALF_Y_MM, "surface_z_mm": 0.0},
+        # Keep the simulated work areas at their tested robot-frame locations.
+        pick_bounds=bounds(288.3, 144.3, 358.3, 234.3),
+        place_bounds=bounds(98.3, 189.3, 208.3, 289.3),
         marker_xy=[
-            xy(165, 46), xy(310, 46), xy(460, 48),
+            xy(215, 46), xy(310, 46), xy(460, 48),
             xy(460, 460), xy(260, 460), xy(50, 460),
             xy(355, 365), xy(125, 385), xy(436, 208),
         ],
-        # The legacy example's open jaws are only 3.8 mm from this board's far edge.
-        # Start the simulation ~20 degrees inward. Real plans always use measured ticks.
+        # Keep the example turned inward. Real plans always use measured ticks.
         start_ticks=[1252, 1730, 2089, 2803, 2048, 1550],
     )
     for key in ("front_pick", "front_place"):
@@ -169,6 +194,12 @@ def validate_open(cfg: dict) -> None:
     table = cfg["table"]
     validate_table_geometry(table, cfg)
     table_vision.validate_vision(table)
+    if table.get("fixed_drop"):
+        if (cfg["open_tick"], cfg["close_tick"]) != (qt.GRIPPER_MIN, qt.GRIPPER_MAX):
+            raise ValueError("定点抓放需使用全开和全合行程。")
+        if any(p.get("gray_board_mm") is not None for p in table["profiles"].values()):
+            raise ValueError("定点抓放请使用固定中性取样区，无需实体灰卡。")
+        return
     release = table["release"]
     if release["max_step_mm"] > release["max_total_mm"]:
         raise ValueError("单步纠偏不得超过总量。")

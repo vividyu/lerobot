@@ -7,14 +7,19 @@ import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
 import BoardMeasure from './BoardMeasure.vue'
 import GrayProjection from './GrayProjection.vue'
-import { dimensions, layoutProblem, onBoard, onRobot, resizeBoard } from '../utils/tableLayout'
+import { dimensions, fixedHeights, layoutProblem, onBoard, onRobot, resizeBoard } from '../utils/tableLayout'
+import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
 const config=defineModel<OpenConfig>({required:true})
 const props=defineProps<{ disabled:boolean }>()
-const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[corner:boolean,reset?:boolean]; checking:[boolean]}>()
+const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[corner:boolean,reset?:boolean]; task:[fixed:boolean]; checking:[boolean]}>()
 const pages=['底板与区域','标记与相机','照明校色','抓取参数','带载放置','完整草稿']
 const step=ref(0)
 const table=computed(()=>config.value.table)
+const drop=computed(()=>table.value.fixed_drop)
+const dropPosition=computed(()=>drop.value?onBoard(table.value,drop.value.xy):[])
+const placeName=computed(()=>drop.value?'落点':'盘心')
+const fixedSizes=['stone_radius_mm','stone_height_mm','uncertainty_mm','reserve_mm'] as const
 const context=ref<Context>('front_pick')
 const profile=computed(()=>table.value.profiles[context.value])
 const grayLabels=['向右','向下','宽度','深度']
@@ -60,6 +65,12 @@ const plateFields=[
 const shape=computed(()=>dimensions(table.value))
 const incomplete=ref(false)
 const geometryError=computed(()=>incomplete.value?'请填写数值，清空后离开此栏会恢复原值。':layoutProblem(table.value,config.value.pick_z))
+function updateSurface(event:Event) {
+  const surface=(event.target as HTMLInputElement).valueAsNumber
+  if(!table.value.corner)return
+  table.value.corner.surface_z_mm=surface
+  if(drop.value&&Number.isFinite(surface))fixedHeights(config.value)
+}
 function zoneLimits(bounds:number[]){
   return [...onBoard(table.value,[bounds[0],bounds[3]]),...onBoard(table.value,[bounds[2],bounds[1]])]
 }
@@ -120,6 +131,7 @@ function checkShape(next:OpenConfig) {
   if(!t || !boardKeys.every(k=>numeric(t[k],4)) || !Array.isArray(t.marker_xy) ||
     t.marker_xy.length!==9 || !t.marker_xy.every(p=>numeric(p,2)) || !numeric(t.start_ticks,6) ||
     !Array.isArray(t.obstacles)||!t.obstacles.every(p=>numeric(p,6))|| !numeric(t.camera?.dist,5) ||
+    (t.fixed_drop!=null&&(!numeric(t.fixed_drop.xy,2)||next.open_tick!==1195||next.close_tick!==2833))||
     (t.marker_corners!=null&&(!Array.isArray(t.marker_corners)||t.marker_corners.length!==9||
       !t.marker_corners.every(row=>Array.isArray(row)&&row.length===4&&row.every(p=>numeric(p,3)))))||
     !t.camera_controls?.front || !t.camera_controls?.wrist || !numeric(next.wrist?.hold_box,4) ||
@@ -192,21 +204,38 @@ function save(){
               <rect v-for="[name,roi] in samples" :key="name" :x="roi[0]" :y="roi[1]" :width="roi[2]" :height="roi[3]" :stroke="colors[name].swatch"/>
             </g>
           </svg>
-          <TableBoard v-else :table="table" :gray-context="step===2?context:undefined" />
+          <TableBoard v-else :table="table" :gray-context="step===2?context:undefined"
+                      :edit-drop="step===0&&!locked" @drop="p=>{ if(drop&&!locked)drop.xy=p }" />
         </div>
-        <p v-if="!report&&table.corner" class="meta">红框为玉石中心，紫框为盘心，虚线为完整搜索区。01–06 用于定位，07–09 独立复核。</p>
+        <p v-if="!report&&drop" class="meta">A 由全局摄像头识别。{{ step===0?'点击落点框设置 B，':'' }}青色十字为 B 点，周围虚线圈内留空。01–06 用于定位，07–09 独立复核。</p>
+        <p v-else-if="!report&&table.corner" class="meta">红框为玉石中心，紫框为盘心，虚线为完整搜索区。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report" class="meta">01–06 参与定位，07–09 独立复核。红色框为障碍物投影，坐标原点在底座右缘中点。</p>
-        <TableReadings v-if="report" :report="report" />
+        <TableReadings v-if="report" :report="report" :fixed="!!drop" />
       </section>
       <fieldset :disabled="locked">
         <template v-if="step===0">
+          <div class="tabs layout" aria-label="抓放方式">
+            <button data-testid="mode-fixed" :aria-pressed="!!drop" :class="{active:!!drop}" @click="emit('task',true)">定点抓放 A → B</button>
+            <button data-testid="mode-tray" :aria-pressed="!drop" :class="{active:!drop}" @click="emit('task',false)">同色盘分拣</button>
+          </div>
+          <div v-if="drop" class="destination">
+            <h3>B 点 · 从板左上角量 mm</h3>
+            <div class="fields two">
+              <label v-for="(v,i) in dropPosition" :key="i">{{ i?'向下':'向右' }}
+                <BoardMeasure :value="v" :aria-label="i?'B 点向下':'B 点向右'" :data-testid="i?'drop-down':'drop-right'"
+                              @incomplete="incomplete=$event" @change-value="editPoint(drop!.xy,i,$event)"/>
+              </label>
+            </div>
+            <p>机械臂 X / Y　{{ drop.xy.join(' / ') }} mm · 免灰卡 · 夹爪全开全合</p>
+            <p>只改当前草稿。先用离线演练验证，实机使用前须实测并保存。</p>
+          </div>
           <div class="tabs layout" aria-label="底板形状">
             <button data-testid="layout-rect" :aria-pressed="!table.corner" :class="{active:!table.corner}" @click="emit('layout',false)">矩形整板</button>
             <button data-testid="layout-corner" :aria-pressed="!!table.corner" :class="{active:!!table.corner}" @click="emit('layout',true)">左上角 L 形缺口</button>
           </div>
           <template v-if="table.corner">
             <h3>底板与卡口 · mm</h3>
-            <p>底座与板的上边、左边齐平。按实际卡住的底座或安装板测量，示例仅供试摆。</p>
+            <p>固定座 {{ 2*MOUNT_HALF_X_MM }} × {{ 2*MOUNT_HALF_Y_MM }} × {{ MOUNT_THICKNESS_MM }} mm，与机械臂底座同心。左边和上边齐平时，中心距左边 {{ MOUNT_HALF_X_MM }} mm、距上边 {{ MOUNT_HALF_Y_MM }} mm。</p>
             <div class="fields four">
               <label v-for="[k,title,id] in plateFields.slice(0,2)" :key="id">{{ title }}
                 <BoardMeasure :data-testid="id" :value="shape[k]" @incomplete="incomplete=$event" @change-value="resizeBoard(table,k,$event)"/>
@@ -218,15 +247,15 @@ function save(){
               <label v-for="[k,title,id] in plateFields.slice(2)" :key="id">{{ title }}
                 <BoardMeasure :data-testid="id" :value="shape[k]" @incomplete="incomplete=$event" @change-value="resizeBoard(table,k,$event)"/>
               </label>
-              <label>板面高差<input type="number" min="0" max="100" step="any" data-testid="surface-z" v-model.number="table.corner.surface_z_mm"></label>
+              <label>板面高差<input type="number" :min="-MOUNT_THICKNESS_MM" max="100" step="any" data-testid="surface-z" :value="table.corner.surface_z_mm" @input="updateSurface"></label>
             </div>
-            <p>中心指机械臂底座中心。板面高差从底座安装面向上量。调整中心时，取放区和标记跟随底板，请另行核对夹具及障碍物。</p>
+            <p>固定座顶面为 Z = 0。底板和固定座放在同一桌面时，板面高差填底板厚度减 {{ MOUNT_THICKNESS_MM }} mm。调整中心后请核对标记、取放区和障碍物。</p>
             <h3>中心范围 · 从板左上角向右、向下量 mm</h3>
             <div class="row head"><span>区域</span><span>左边</span><span>上边</span><span>右边</span><span>下边</span></div>
             <div v-for="(key,i) in zoneKeys" :key="key" class="row">
-              <span>{{ i?'盘心':'玉石' }}</span>
+              <span>{{ i?placeName:'玉石' }}</span>
               <BoardMeasure v-for="(v,j) in zoneLimits(table[key])" :key="j"
-                     :aria-label="(i?'盘心':'玉石')+['左边','上边','右边','下边'][j]" :value="v"
+                     :aria-label="(i?placeName:'玉石')+['左边','上边','右边','下边'][j]" :value="v"
                      @incomplete="incomplete=$event" @change-value="editPoint(table[key],j,$event,true)"/>
             </div>
           </template>
@@ -234,12 +263,12 @@ function save(){
             <h3>底板与中心候选范围 · mm</h3>
             <div class="row head"><span>区域</span><span>X 最小</span><span>Y 最小</span><span>X 最大</span><span>Y 最大</span></div>
             <div v-for="(key,i) in boardKeys" :key="key" class="row">
-              <span>{{ ['底板','取料','落盘'][i] }}</span>
-              <input v-for="(_,j) in table[key]" :key="j" type="number" step="any" :aria-label="['底板','取料','落盘'][i]+['X 最小','Y 最小','X 最大','Y 最大'][j]" v-model.number="table[key][j]">
+              <span>{{ ['底板','取料',drop?'落点':'落盘'][i] }}</span>
+              <input v-for="(_,j) in table[key]" :key="j" type="number" step="any" :aria-label="['底板','取料',drop?'落点':'落盘'][i]+['X 最小','Y 最小','X 最大','Y 最大'][j]" v-model.number="table[key][j]">
             </div>
           </template>
           <h3>物料与带载余量 · mm</h3>
-          <div class="fields"><label v-for="key in sizeKeys" :key="key">{{ fields[key] }}
+          <div class="fields"><label v-for="key in drop?fixedSizes:sizeKeys" :key="key">{{ fields[key] }}
             <input type="number" step="any" v-model.number="table[key]">
           </label></div>
           <div class="spread"><h3>固定障碍物 · mm</h3>
@@ -278,9 +307,10 @@ function save(){
         <template v-if="step===2">
           <div class="spread">
             <h3>双摄独立校色</h3>
-            <select aria-label="照明工位" v-model="context"><option v-for="(label,key) in contexts" :key="key" :value="key">{{ label }}</option></select>
+            <select aria-label="照明工位" v-model="context"><option v-for="(label,key) in contexts" :key="key" :value="key">{{ drop&&key==='front_place'?'全景落点':label }}</option></select>
           </div>
-          <label v-if="camera==='front'" class="check gray-mode">
+          <p v-if="drop">免灰卡模式使用白板上的中性区域。请确认两个取样框都避开标记、玉石和夹爪，且没有反光。</p>
+          <label v-else-if="camera==='front'" class="check gray-mode">
             <input type="checkbox" v-model="grayMode" data-testid="gray-mode">随底板定位灰块
           </label>
           <template v-if="profile.gray_board_mm">
@@ -313,7 +343,7 @@ function save(){
             </label>
           </div>
           <h3>色卡采样 · 可选</h3>
-          <p>选择色块，填写原图采样框。完成照明检查后移走色卡，灰块保留在画面内。</p>
+          <p>选择色块，填写原图采样框。完成照明检查后移走色卡。{{ grayMode?'灰块保留在画面内。':'' }}</p>
           <div class="tabs">
             <button v-for="(color,key) in colors" :key="key" :aria-pressed="!!profile.color_samples?.[key]"
                     :class="{active:!!profile.color_samples?.[key]}" @click="toggleSample(key)">{{ color.name }}</button>
@@ -326,9 +356,10 @@ function save(){
         </template>
         <template v-if="step===3">
           <h3>抓放高度（mm）与舵机位置（ticks）</h3>
+          <p v-if="drop">按指垫中心定位，模型修正 12.5 mm。指尖最低点约在抓取 Z 上方 4 mm，请实测复核。夹爪全开后合至关闭目标，实际开度取决于玉石。</p>
           <p v-if="table.corner">当前板面 Z 为 {{ table.corner.surface_z_mm }} mm。抓取、搬运和松爪 Z 均从底座安装面量，预抓抬高为相对距离。</p>
           <div class="fields"><label v-for="(label,key) in heights" :key="key">{{ label }}
-            <input type="number" step="any" v-model.number="config[key]">
+            <input type="number" step="any" v-model.number="config[key]" :disabled="!!drop&&(key==='open_tick'||key==='close_tick')">
           </label></div>
           <h3>夹爪持料复核框 · px</h3>
           <div class="fields four"><label v-for="(k,i) in ['左 U','顶 V','宽度','高度']" :key="k">{{ k }}
@@ -337,7 +368,12 @@ function save(){
           <h3>预抓平面像素换算</h3>
           <label>参考 J1 ° <input type="number" step="any" v-model.number="config.wrist.yaw_deg"></label>
         </template>
-        <template v-if="step===4">
+        <template v-if="step===4&&drop">
+          <h3>定点放置 · B 点</h3>
+          <p>用底板定位码复核落点。请保持 B 点周围空白，松爪后夹爪会撤离，由双摄核对空爪与落点。</p>
+          <p>在「底板与区域」调整 B 点，在「抓取参数」复核松爪高度和夹爪持料框。</p>
+        </template>
+        <template v-if="step===4&&!drop">
           <h3>带载放置 · 两帧复核</h3>
           <p>夹爪相机须同时看到盘沿和手中原石。分别在搬运高度、松爪高度标定，偏差超过限值则停止。</p>
           <div class="fields"><label v-for="(label,key) in correction" :key="key">{{ label }}
@@ -348,7 +384,7 @@ function save(){
             <button :class="{active:pose==='lower'}" @click="pose='lower'">松爪高度 {{ config.place_z }} mm</button>
           </div>
         </template>
-        <template v-if="step===3||step===4">
+        <template v-if="step===3||(step===4&&!drop)">
           <div class="fields two"><label v-for="(k,i) in ['参考中心 U','参考中心 V']" :key="k">{{ k }}
             <input type="number" step="any" v-model.number="optics.center[i]">
           </label></div>
@@ -359,7 +395,7 @@ function save(){
             </label>
           </div>
         </template>
-        <template v-if="step===4">
+        <template v-if="step===4&&!drop">
           <h3>复核视角</h3>
           <strong :class="{warn:!!table.release.external}">{{ table.release.external?'已指定全景见证标记':'夹爪相机' }}</strong>
           <p>如夹爪视野受阻，可在完整草稿配置 table.release.external，需另测工具和盘的独立标记。运行中不会自动切换。</p>
@@ -383,9 +419,9 @@ function save(){
             <button :class="{active:!simulation}" :disabled="locked" @click="simulation=false">实拍核对</button>
           </div>
           <p v-if="simulation" class="meta">仅用合成图像，测试不会打开设备或改写实机标定。</p>
-          <p v-else class="warn">实拍会使用所选相机和当前设置。请核对设备、灰卡和标记位置。</p>
+          <p v-else class="warn">实拍会使用所选相机和当前设置。请核对设备、取样框和标记位置。</p>
           <button v-if="step<=2" class="btn-industrial primary" data-testid="table-check" :disabled="locked||!!geometryError" @click="inspect">
-            <Camera/>{{ pending?'检查中…':step===2?'检查'+contexts[context]+'照明':'复核全景底板' }}
+            <Camera/>{{ pending?'检查中…':step===2?'检查'+(drop&&context==='front_place'?'全景落点':contexts[context])+'照明':'复核全景底板' }}
           </button>
           <p v-else class="meta">底板、相机和照明检查在前三项。可达图和离线演练使用当前草稿。</p>
         </section>
@@ -401,7 +437,7 @@ function save(){
         <section v-if="!simulation">
           <h3>更新实机标定</h3>
           <label class="check"><input type="checkbox" :disabled="locked||step===5" v-model="confirmed">
-            已实测底板、双摄、障碍物、物料尺寸和带载参数，确认覆盖原分拣标定</label>
+            已实测底板、双摄、障碍物、物料尺寸和{{ drop?'指垫中心、抓放高度及 B 点':'带载参数' }}，确认更新分拣标定</label>
           <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||step===5||!!geometryError" @click="save"><Save/>保存开放桌面标定</button>
         </section>
       </div>
@@ -424,6 +460,8 @@ h3 { font-size:14px; font-weight:600; }
 fieldset > h3:not(:first-child), fieldset > .spread:not(:first-child), fieldset > .tabs { margin-top:16px; }
 fieldset > .tabs.layout { margin-top:0; }
 .layout button.active { box-shadow:inset 0 0 0 1px #6092cb; }
+.destination { border:1px solid #325465; border-radius:6px; padding:10px; margin:10px 0; background:#142632; }
+.tabs.layout + .tabs.layout { margin-top:10px; }
 .spread { display:flex; justify-content:space-between; align-items:center; gap:6px; }
 .fields, .row, .marker { display:grid; gap:6px; align-items:end; margin-top:8px; grid-template-columns:repeat(3,minmax(0,1fr)); }
 .four { grid-template-columns:repeat(4,minmax(0,1fr)); }

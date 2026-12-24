@@ -11,10 +11,11 @@ from copy import deepcopy
 import cv2
 import numpy as np
 
-from . import color_vision as vision, table_vision
+from . import color_vision as vision, fixed_vision, table_vision
 from .bus_manager import default_urdf_calibration, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
-from .color_task import OPEN_STEPS, ColorCycle, check_scene, encode, preflight
+from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, preflight
+from .table_geometry import TIP_ABOVE_TCP_MM
 
 PAINT = {
     "red": (34, 32, 194),
@@ -33,8 +34,8 @@ def _point(xy):
     return tuple(np.rint(xy).astype(int))
 
 
-def _canvas():
-    return np.full((480, 640, 3), 100, np.uint8)
+def _canvas(level: int = 100) -> np.ndarray:
+    return np.full((480, 640, 3), level, np.uint8)
 
 
 def _camera_pose(table: dict) -> tuple[np.ndarray, float]:
@@ -101,20 +102,31 @@ class TableSimulation:
         """Create a private virtual arm, camera frames and placement scenario."""
         self.cfg = cfg
         self.table = cfg["table"]
+        self.fixed = self.table.get("fixed_drop")
         self.color = color
         self.scenario = scenario
-        self.paint = PAINT[color]
+        # The measured jade is pale green, well below the legacy saturated-colour threshold.
+        self.paint = (96, 106, 90) if self.fixed and color == "green" else PAINT[color]
         self.q = list(self.table["start_ticks"])
         self.cal = default_urdf_calibration()
+        # The test stone is 35 mm wide. Only encoder feedback is blocked by contact.
+        # The simulated bus still receives the full closure setpoint throughout transport.
+        self.width_mm = min(35.0, 2 * self.table["stone_radius_mm"])
+        gap = self.cal["jaw_max_travel_m"] * 2000
+        span = self.cal["gripper_closed_ticks"] - self.cal["gripper_open_ticks"]
+        self.contact_tick = round(self.cal["gripper_closed_ticks"] - self.width_mm / gap * span)
         self.limits = v1_joint_limits({})
         self.shift = 16 if scenario == "shift" else 0
         self.pick = _mid(self.table["pick_bounds"])
-        self.tray = _mid(self.table["place_bounds"])
+        self.tray = None if self.fixed else _mid(self.table["place_bounds"])
+        self.destination = np.array(self.fixed["xy"], dtype=float) if self.fixed else self.tray
         self.seed = None
         if scenario == "random":
             self.seed = seed if seed is not None else secrets.randbits(32)
             rng = np.random.default_rng(self.seed)
             for point, zone in [(self.pick, "pick_bounds"), (self.tray, "place_bounds")]:
+                if point is None:  # A can move between rehearsals but B is selected by the operator.
+                    continue
                 bounds = np.array(self.table[zone])
                 # Allow for pixel quantisation at the edges of the centre limits.
                 pad = np.minimum(3.0, (bounds[2:] - bounds[:2]) * 0.1)
@@ -128,7 +140,7 @@ class TableSimulation:
             "simulated": True,
             "phase": "idle",
             "step": "",
-            "steps": OPEN_STEPS,
+            "steps": FIXED_STEPS if self.fixed else OPEN_STEPS,
             "scan_id": "",
             "plan_id": "",
             "config": cfg,
@@ -145,7 +157,8 @@ class TableSimulation:
 
     def render_front(self):
         """Project board marks, stone and tray at their separate physical heights."""
-        frame = _canvas()
+        level = 175 if self.fixed else 100
+        frame = _canvas(level)
         centre, height = _camera_pose(self.table)
 
         def project(xy, z=0):
@@ -161,7 +174,8 @@ class TableSimulation:
                 [left, bottom], [left, tip_y], [tip_x, tip_y],
             ]
             frame.fill(70)
-            cv2.fillPoly(frame, [np.rint(project(np.array(shape))).astype(np.int32)], (115, 115, 115))
+            surface = level if self.fixed else 115
+            cv2.fillPoly(frame, [np.rint(project(np.array(shape))).astype(np.int32)], (surface,) * 3)
         left, _, _, top = self.table["board_bounds"]
         patches = {
             tuple(p["gray_board_mm"]) for p in self.table["profiles"].values() if p.get("gray_board_mm")
@@ -175,11 +189,20 @@ class TableSimulation:
         _tags(frame, self.table, project, self.scenario == "occluded")
 
         def draw(xy, z, rad, color):
-            cv2.circle(frame, _point(project(xy, z)), round(rad * 465 / (height - z)), color, -1)
+            scale = 465 / (height - z)
+            center = _point(project(xy, z))
+            if self.fixed and color == self.paint:
+                axes = _point(np.array([rad, self.width_mm / 2]) * scale)
+                cv2.ellipse(frame, center, axes, 0, 0, 360, color, -1)
+            else:
+                cv2.circle(frame, center, round(rad * scale), color, -1)
 
-        h = self.table["rim_height_mm"]
-        draw(self.tray, h, self.table["tray_radius_mm"], self.paint)
-        draw(self.tray, h, self.table["inner_radius_mm"], (100, 100, 100))
+        h = self.table["stone_height_mm"] if self.fixed else self.table["rim_height_mm"]
+        if self.tray is not None:
+            draw(self.tray, h, self.table["tray_radius_mm"], self.paint)
+            draw(self.tray, h, self.table["inner_radius_mm"], (100, 100, 100))
+        elif self.scenario == "occupied":
+            draw(self.destination, h, 15, (60, 60, 60))
         step = self.result["step"]
         if not self.grasped and self.drop is None:
             draw(self.pick, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
@@ -190,7 +213,7 @@ class TableSimulation:
         elif self.drop is not None:
             draw(self.drop, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
             if self.scenario == "covered":
-                draw(self.tray, h, self.table["inner_radius_mm"], (55, 55, 55))
+                draw(self.destination, h, 40 if self.fixed else self.table["inner_radius_mm"], (55, 55, 55))
         elif self.grasped and self.scenario in {"loaded", "sticky"}:
             x, y, z = self.planner.tcp(self.q)
             z -= (corner or {}).get("surface_z_mm", 0)
@@ -201,10 +224,10 @@ class TableSimulation:
 
     def render_wrist(self):
         """Render relative motion, including a possible loss of grip."""
-        frame = _canvas()
+        frame = _canvas(175 if self.fixed else 100)
         step = self.result["step"]
         # Neutral textured jaws give the focus check real edges even for isoluminant stones.
-        for x in (218, 398):
+        for x in ((144, 472) if self.fixed and not self.grasped else (218, 398)):
             cv2.rectangle(frame, (x, 185), (x + 24, 295), (35, 35, 35), -1)
             for y in range(192, 294, 12):
                 cv2.line(frame, (x + 4, y), (x + 20, y), (145, 145, 145), 2)
@@ -220,15 +243,26 @@ class TableSimulation:
             rot = np.array([[c, -s], [s, c]])
             if step == "夹爪视觉纠偏":
                 pos = pos + rot @ (self.pick - (tcp + [-4, 2])) / [scale, -scale]
-            if step in ("带载视觉纠偏", "松爪前复核"):
+            if self.tray is not None and step in ("带载视觉纠偏", "松爪前复核"):
                 scale = 0.25 if step == "带载视觉纠偏" else 0.2
                 uv = pos + rot @ (self.tray - (tcp + self.sag())) / [scale, -scale]
                 cv2.circle(frame, _point(uv), round(self.table["tray_radius_mm"] / scale), self.paint, -1)
                 cv2.circle(
                     frame, _point(uv), round(self.table["inner_radius_mm"] / scale), (100, 100, 100), -1
                 )
-        if self.grasped or step not in {"提起核验", "确认脱爪", "移出盘面", "复核落点"}:
-            cv2.circle(frame, _point(pos), round(self.table["stone_radius_mm"] / scale), self.paint, -1)
+        # Once a fixed-point transfer begins, a dropped stone must not reappear at
+        # the centre of the wrist image just because the arm has reached B.
+        over_stone = (
+            step in {"", "移至预抓高度", "夹爪视觉纠偏", "下降抓取"}
+            if self.fixed
+            else step not in {"提起核验", "确认脱爪", "移出盘面", "复核落点"}
+        )
+        if self.grasped or over_stone:
+            radius = round(self.table["stone_radius_mm"] / scale)
+            if self.fixed and self.grasped:
+                # Only the patch visible between the two finger pads remains in view.
+                radius = min(radius, 45)
+            cv2.circle(frame, _point(pos), radius, self.paint, -1)
         return frame
 
     def sag(self):
@@ -254,7 +288,9 @@ class TableSimulation:
             return
         self.grasped = False
         self.drop = np.array(self.planner.tcp(self.q)[:2]) + self.sag()
-        if self.scenario == "outside":
+        if self.fixed and self.scenario in ("outside", "rim"):
+            self.drop += [75 if self.scenario == "outside" else 35, 0]
+        elif self.scenario == "outside":
             self.drop += [self.table["tray_radius_mm"] + 2 * self.table["stone_radius_mm"], 0]
         elif self.scenario == "rim":
             self.drop += [self.table["inner_radius_mm"], 0]
@@ -267,6 +303,8 @@ class TableSimulation:
             if self.grasped and not self.release_count and step != "松爪" and q[5] != self.cfg["close_tick"]:
                 raise RuntimeError("模拟夹爪意外张开。")
             self.q = list(q)
+            if self.fixed and (step == "合爪" or self.grasped):
+                self.q[5] = min(self.q[5], self.contact_tick)
             self.writes += 1
             if i % 3 == 0:
                 feedback(q, self.q)
@@ -275,6 +313,11 @@ class TableSimulation:
             self.pick_error = float(np.linalg.norm(xy + [-4, 2] - self.pick))
             if self.pick_error > 2.5:
                 raise ValueError("模拟未抓住原石。")
+            if self.fixed:
+                surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
+                tip = self.planner.tcp(self.q)[2] + TIP_ABOVE_TCP_MM - surface
+                if not 0 < tip < self.table["stone_height_mm"] or self.q[5] < self.contact_tick:
+                    raise ValueError("模拟指尖未接触玉石，请复核高度和夹爪开度。")
             self.grasped = True
         if step == "松爪":
             self.release()
@@ -292,10 +335,12 @@ class TableSimulation:
                 board=board,
                 quality=quality,
                 image=encode(img),
-                mask_image=encode(vision.target_pixels(img, self.color).astype(np.uint8) * 255),
+                mask_image=encode(vision.target_pixels(img, self.color, rt).astype(np.uint8) * 255),
             )
             result["initial"] = {"image": result["image"], "scene": scene}
             check_scene(scene)
+            if self.fixed:
+                fixed_vision.require_empty(img, rt)
             self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg)
             preflight(self.planner, self.cfg, self.q.copy(), scene, lambda: None, board=board)
             cycle = ColorCycle(
@@ -312,7 +357,11 @@ class TableSimulation:
                 board,
             )
             cycle.run(self.q.copy())
-            result.update(phase="completed", message="离线演练完成，已按模拟释放位置复核落盘。")
+            message = (
+                "离线演练完成，已复核 A 点取走和 B 点放下。"
+                if self.fixed else "离线演练完成，已按模拟释放位置复核落盘。"
+            )
+            result.update(phase="completed", message=message)
         except (ValueError, RuntimeError, cv2.error) as error:
             result.update(phase="error", message=f"离线演练停止 · {error}")
         result["simulation"] = {
@@ -321,8 +370,9 @@ class TableSimulation:
             "release_count": self.release_count,
             "seed": self.seed,
             "pick_xy": self.pick.tolist(),
-            "tray_xy": self.tray.tolist(),
+            "tray_xy": None if self.fixed else self.tray.tolist(),
+            "destination_xy": self.destination.tolist(),
             "pick_error_mm": self.pick_error,
-            "release_error_mm": None if self.drop is None else math.dist(self.drop, self.tray),
+            "release_error_mm": None if self.drop is None else math.dist(self.drop, self.destination),
         }
         return result

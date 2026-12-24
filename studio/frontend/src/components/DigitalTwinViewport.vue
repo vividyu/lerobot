@@ -33,12 +33,13 @@ import {
   buildLightboxScene,
   computeRobotLightboxClearance,
   LINK_LABELS,
+  MOUNT_THICKNESS_MM,
   sampleLinkVertices,
   type BuiltLightboxScene,
   type ClearanceResult,
   type RobotLinkSample,
 } from '../utils/lightboxGeometry'
-import { buildTableScene } from '../utils/openTableGeometry'
+import { buildMountPlate, buildTableScene } from '../utils/openTableGeometry'
 import type { TableConfig } from '../services/colorSort'
 
 const props = withDefaults(
@@ -79,7 +80,7 @@ const loadError = ref('')
 const loadedMeshCount = ref(0)
 const cube = ref<HTMLElement>()
 const axes = ref<SVGSVGElement>()
-const showLightbox = ref(false)
+const showLightbox = ref(true)
 const showTable = ref(true)
 let board:THREE.Group|null=null
 const inspection = ref(false)
@@ -355,7 +356,7 @@ function fitRobot() {
   if (!cam || !ctrl || !robot || loading.value) return
   const box = new THREE.Box3().setFromObject(robot)
   if (ghostRobotRef.value?.visible) box.expandByObject(ghostRobotRef.value)
-  if (props.photo && lightboxBuiltRef.value) box.expandByObject(lightboxBuiltRef.value.cavityFrame)
+  if (lightboxBuiltRef.value?.root.visible) box.expandByObject(lightboxBuiltRef.value.cavityFrame)
   if (board?.visible) box.expandByObject(board)
   if (box.isEmpty()) return
   const direction =
@@ -401,6 +402,17 @@ function setCameraPreset(preset: View) {
   fitRobot()
 }
 
+function addPhotoTarget(root: THREE.Group) {
+  if (!props.photo || !props.plan?.target) return
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(0.014, 0.002, 10, 36),
+    new THREE.MeshBasicMaterial({ color: props.plan.collision ? 0xff3848 : 0x37f899, depthTest: false, transparent: true }),
+  )
+  ring.renderOrder = 9
+  ring.position.set(...computeTcpThreeMeters(props.plan.target))
+  root.add(ring)
+}
+
 function rebuildLightboxInScene(cfg: LightboxConfig) {
   const scene = sceneRef.value
   if (!scene) return
@@ -425,7 +437,10 @@ function rebuildLightboxInScene(cfg: LightboxConfig) {
     for(const mesh of [realClearanceLineRef,realClearanceStartDotRef,realClearanceEndDotRef,previewClearanceLineRef]){
       if(mesh.value)mesh.value.visible=false
     }
-    board=buildTableScene(props.table)
+    // The board mesh is in mm with a base offset. Keep the target in world metres.
+    board = new THREE.Group()
+    board.add(buildTableScene(props.table))
+    addPhotoTarget(board)
     board.visible=showTable.value
     scene.add(board)
     return
@@ -442,16 +457,7 @@ function rebuildLightboxInScene(cfg: LightboxConfig) {
       block.position.copy(panel.min).lerp(panel.max, 0.5)
       built.cavityFrame.add(block)
     }
-    if (props.plan?.target) {
-      const ring = new THREE.Mesh(
-        new THREE.TorusGeometry(0.014, 0.002, 10, 36),
-        new THREE.MeshBasicMaterial({ color: props.plan.collision ? 0xff3848 : 0x37f899, depthTest: false }),
-      )
-      ring.renderOrder = 9
-      ring.material.transparent = true
-      ring.position.set(...computeTcpThreeMeters(props.plan.target))
-      built.root.add(ring)
-    }
+    addPhotoTarget(built.root)
   }
   built.root.visible = showLightbox.value
   scene.add(built.root)
@@ -563,7 +569,8 @@ function initScene() {
   rimLight.position.set(-0.8, 0.65, -0.7)
   scene.add(rimLight)
 
-  // Workshop bench floor + precision 50mm / 10mm grids
+  // The workbench supports the plate. Keep both overlays below base_link.
+  const benchY = -MOUNT_THICKNESS_MM / 1000
   const benchGeo = new THREE.CircleGeometry(6, 96)
   const benchMat = new THREE.MeshStandardMaterial({
     color: 0x14191f,
@@ -573,13 +580,14 @@ function initScene() {
   })
   const bench = new THREE.Mesh(benchGeo, benchMat)
   bench.rotation.x = -Math.PI / 2
+  bench.position.y = benchY
   bench.receiveShadow = true
   scene.add(bench)
 
   const gridMajor = new THREE.GridHelper(4, 80, 0x8c9db3, 0x697c92)
   gridMajor.material.transparent = true
   gridMajor.material.opacity = 0.23
-  gridMajor.position.y = 0.001
+  gridMajor.position.y = benchY + 0.0002
   scene.add(gridMajor)
 
   // A soft footprint grounds the base without altering the manufacturer's mesh.
@@ -596,7 +604,7 @@ function initScene() {
     new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shade), transparent: true, depthWrite: false }),
   )
   footprint.rotation.x = -Math.PI / 2
-  footprint.position.y = 0.0015
+  footprint.position.y = benchY + 0.0004
   scene.add(footprint)
 
   // Real-time 3D minimum mesh-to-panel clearance connectors (separate Real vs Preview layers)
@@ -765,6 +773,7 @@ function initScene() {
   // Load real robot first, then instantiate ghost robot from cached STL geometries
   loadRobotInstance(false)
     .then((realRobot) => {
+      realRobot.add(buildMountPlate())
       scene.add(realRobot)
       realRobotRef.value = realRobot
       return loadRobotInstance(true)
@@ -964,6 +973,10 @@ onBeforeUnmount(() => {
   <div class="viewport" :class="{ photo, 'pose-stale': !fresh }">
     <div ref="containerRef" class="scene-mount" />
     <div class="view-info">
+      <span v-if="!photo" class="muted" data-testid="scene-label">
+        {{ table ? (table.surveyed ? '开放桌面 · 已标定' : '开放桌面 · 示意，未标定') :
+          (lightboxConfig.calibrated ? '灯箱 · 已标定' : '灯箱 · 示意，未标定') }}
+      </span>
       <div v-if="fresh" class="source-line">
         <i class="led on" />{{ stateBadge }}
         <span v-if="live" class="warn">实机控制 · {{ telemetry.follower_port }}</span>

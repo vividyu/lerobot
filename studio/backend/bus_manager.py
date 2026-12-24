@@ -120,6 +120,14 @@ def save_urdf_calibration(cfg: dict[str, Any], path: Path = URDF_CALIBRATION_PAT
     return clean
 
 
+# The mounting plate is concentric with base_link. Its upper face remains Z=0.
+# Keep the TCP datum at the original base casting, not at the wider plate edge.
+BASE_RIGHT_MID_X_MM = 55.7
+MOUNT_HALF_X_MM = 84.0
+MOUNT_HALF_Y_MM = 60.0
+MOUNT_THICKNESS_MM = 4.0
+
+
 def default_lightbox_config() -> dict[str, Any]:
     """Default open-front lightbox geometry: transverse midpoint aligns with robot base midpoint (Y=0)."""
     return {
@@ -144,8 +152,8 @@ def default_lightbox_config() -> dict[str, Any]:
         "frame_left_width_mm": 22.0,
         "frame_right_width_mm": 22.0,
         "curtain_drop_mm": 64.0,
-        "base_plate_half_x_mm": 55.0,
-        "base_plate_half_y_mm": 55.0,
+        "base_plate_half_x_mm": MOUNT_HALF_X_MM,
+        "base_plate_half_y_mm": MOUNT_HALF_Y_MM,
     }
 
 
@@ -187,6 +195,9 @@ def load_lightbox_config(path: Path = LIGHTBOX_CONFIG_PATH) -> dict[str, Any]:
                     cfg[k] = [float(raw[k][0]), float(raw[k][1])]
     except Exception:
         pass
+    # Older files only measured the upper pedestal. Preserve larger fixtures.
+    cfg["base_plate_half_x_mm"] = max(MOUNT_HALF_X_MM, cfg["base_plate_half_x_mm"])
+    cfg["base_plate_half_y_mm"] = max(MOUNT_HALF_Y_MM, cfg["base_plate_half_y_mm"])
     return cfg
 
 
@@ -212,8 +223,8 @@ def save_lightbox_config(cfg: dict[str, Any], path: Path = LIGHTBOX_CONFIG_PATH)
         "frame_left_width_mm": (0.0, 150.0),
         "frame_right_width_mm": (0.0, 150.0),
         "curtain_drop_mm": (0.0, 250.0),
-        "base_plate_half_x_mm": (20.0, 150.0),
-        "base_plate_half_y_mm": (20.0, 150.0),
+        "base_plate_half_x_mm": (MOUNT_HALF_X_MM, 150.0),
+        "base_plate_half_y_mm": (MOUNT_HALF_Y_MM, 150.0),
     }
     for k, (lo, hi) in bounds.items():
         if k in cfg and isinstance(cfg[k], (int, float)) and math.isfinite(float(cfg[k])):
@@ -305,16 +316,16 @@ _URDF_CHAIN: tuple[tuple[str, tuple[float, float, float], tuple[float, float, fl
     ("joint5", (0.049832, -0.018351, -0.00031098), (0.99998, 0.0, -0.0060546)),
 )
 _GRIPPER_TIP_OFFSET = (0.085, 0.0, -0.013)
-# 统一工作台坐标原点：从臂底座外沿右侧中点 (URDF base_link.STL X_max = +55.69 mm, Y = 0, Z = 0)
-BASE_RIGHT_MID_X_MM = 55.7
 
 
-def compute_tcp_pose(urdf_joints: dict[str, float]) -> dict[str, float]:
+def compute_tcp_pose(
+    urdf_joints: dict[str, float], *, tool_offset: tuple[float, float, float] = _GRIPPER_TIP_OFFSET
+) -> dict[str, float]:
     """Compute exact 3D TCP position (mm, origin at base right-edge midpoint) & orientation (deg)."""
     T = np.eye(4, dtype=np.float64)
     for jname, xyz, axis in _URDF_CHAIN:
         T = T @ _trans_matrix(xyz) @ _rot_axis_matrix(axis, float(urdf_joints.get(jname, 0.0)))
-    T = T @ _trans_matrix(_GRIPPER_TIP_OFFSET)
+    T = T @ _trans_matrix(tool_offset)
 
     R = T[:3, :3]
     sy = math.hypot(float(R[0, 0]), float(R[1, 0]))

@@ -188,6 +188,11 @@ def _zones(table: dict) -> list[tuple[str, np.ndarray, float]]:
         # Include the entire silhouette plus the 3 px edge rejection band.
         pad = _number(table.get(radius), 1, 200, "外接半径") + 8
         z = _number(table.get(height), 0, 250, "可见面高度")
+        if key == "place" and table.get("fixed_drop"):
+            # Observe the full landing footprint at the top of the stone.
+            x0, y0 = x1, y1 = table["fixed_drop"]["xy"]
+            pad = vision.DROP_RADIUS_MM + 8
+            z = _number(table.get("stone_height_mm"), 0, 250, "玉石高度")
         pts = [
             [x0 - pad, y1 + pad],
             [x1 + pad, y1 + pad],

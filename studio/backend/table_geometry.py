@@ -9,13 +9,35 @@ from typing import Any
 import numpy as np
 
 from . import photo_planner as physics
-from .bus_manager import _GRIPPER_TIP_OFFSET, BASE_RIGHT_MID_X_MM
+from .bus_manager import (
+    _GRIPPER_TIP_OFFSET,
+    BASE_RIGHT_MID_X_MM,
+    MOUNT_HALF_X_MM,
+    MOUNT_HALF_Y_MM,
+    MOUNT_THICKNESS_MM,
+)
+from .color_vision import DROP_RADIUS_MM
 from .photo_pose import MOTION_LIMITS
 
 _MARGIN = MOTION_LIMITS["margin_mm"]
 # ArUco and OpenCV use float32 coordinates. This epsilon is only used for
 # coplanar registration edges, never for collision clearance or path bounds.
 _EDGE_EPS = 1e-4
+
+# Measured on the URDF jaw meshes. The nominal TCP runs along one edge of
+# the pads. The centre is 12.5 mm further along link5 local Z, so the shift
+# must follow wrist yaw/roll, including in the swept payload volume.
+PAD_OFFSET = (*_GRIPPER_TIP_OFFSET[:2], _GRIPPER_TIP_OFFSET[2] + 0.0125)
+TIP_ABOVE_TCP_MM = 4.0
+
+
+def tool_offset(table: dict | None) -> tuple[float, float, float]:
+    return PAD_OFFSET if table and table.get("fixed_drop") else _GRIPPER_TIP_OFFSET
+
+
+def destination(scene: dict) -> dict:
+    """Distinguish a specified board point from an observed tray."""
+    return scene.get("destination") or scene["tray"]
 
 
 def _vector(values: Any, size: int, label: str) -> tuple[float, ...]:
@@ -55,29 +77,40 @@ def on_board(table: dict, points: np.ndarray) -> bool:
     return bool(low_x >= right - _EDGE_EPS or high_y <= bottom + _EDGE_EPS)
 
 
+def _mount_gap(x0: float, y0: float, x1: float, y1: float) -> float:
+    """Smallest inset of the centred mounting plate from a rectangle in Studio XY."""
+    return min(
+        -BASE_RIGHT_MID_X_MM - MOUNT_HALF_X_MM - x0,
+        x1 + BASE_RIGHT_MID_X_MM - MOUNT_HALF_X_MM,
+        -MOUNT_HALF_Y_MM - y0,
+        y1 - MOUNT_HALF_Y_MM,
+    )
+
+
 def _validate_mount(table: dict, cfg: dict) -> None:
-    bounds = table["board_bounds"]
+    x0, y0, x1, y1 = table["board_bounds"]
     cut = table.get("corner")
     if cut is None:
-        if _edge([-BASE_RIGHT_MID_X_MM, 0], bounds) <= 55 + _MARGIN:
-            raise ValueError("底板没有完整容纳机械臂底座。")
+        if _mount_gap(x0, y0, x1, y1) <= _MARGIN:
+            raise ValueError("底板没有完整容纳机械臂底座及下方固定座。")
         return
     if not isinstance(cut, dict):
         raise ValueError("左上角缺口配置无效。")
     width, depth, z = _vector(
         [cut.get(k) for k in ("width_mm", "depth_mm", "surface_z_mm")], 3, "左上角缺口"
     )
-    x0, y0, x1, y1 = bounds
     if not (0 < width < x1 - x0 and 0 < depth < y1 - y0):
         raise ValueError("左上角缺口宽、深必须大于零且小于底板宽、深。")
-    if not 0 <= z <= 100 or cfg["pick_z"] <= z:
-        raise ValueError("板面高差应为 0～100 mm，抓取 Z 必须高于板面。")
+    if not -MOUNT_THICKNESS_MM <= z <= 100 or cfg["pick_z"] <= z:
+        raise ValueError(f"板面高差应为 {-MOUNT_THICKNESS_MM:g}～100 mm，抓取 Z 必须高于板面。")
     # The fixed base can touch both datum edges. Its complete footprint must fit
     # in the missing rectangle, even when the mounting plate is offset or oversized.
-    half = BASE_RIGHT_MID_X_MM
     right, bottom = _notch_tip(table)
-    if min(-2 * half - x0, y1 - half, right, -half - bottom) < -1e-6:
-        raise ValueError("左上角缺口未完整容纳底座，请核对缺口宽深和底座中心距左、上边的距离。")
+    if _mount_gap(x0, bottom, right, y1) < -1e-6:
+        raise ValueError(
+            f"左上角缺口未完整容纳底座下方的 {2 * MOUNT_HALF_X_MM:g}×{2 * MOUNT_HALF_Y_MM:g} mm 固定座，"
+            "请核对缺口宽深和底座中心距左、上边的距离。"
+        )
 
 
 def _radius(value: Any) -> float:
@@ -110,8 +143,10 @@ def validate_table_geometry(table: dict, cfg: dict) -> None:
         "uncertainty_mm",
     ):
         _radius(table.get(key))
-    if table["inner_radius_mm"] >= table["tray_radius_mm"] or (
-        table["inner_radius_mm"] - table["stone_radius_mm"] < 12
+    fixed = table.get("fixed_drop")
+    if not fixed and (
+        table["inner_radius_mm"] >= table["tray_radius_mm"]
+        or table["inner_radius_mm"] - table["stone_radius_mm"] < 12
     ):
         raise ValueError("请核对盘子内外半径与原石余量。")
     reserve = table.get("reserve_mm")
@@ -127,7 +162,20 @@ def validate_table_geometry(table: dict, cfg: dict) -> None:
         bounds = _vector(item, 6, f"障碍物 {i + 1}")
         if any(bounds[j + 3] - bounds[j] < 0.1 for j in range(3)):
             raise ValueError("障碍物长宽高应大于等于 0.1 mm。")
-    if cfg["place_z"] - cfg["pick_z"] <= table["rim_height_mm"] + table["uncertainty_mm"] + _MARGIN:
+    if fixed is not None:
+        xy = _vector(fixed.get("xy"), 2, "B 点")
+        if _edge(xy, d) < 0:
+            raise ValueError("B 点超出已标定的放置区。")
+        check_footprint(xy, DROP_RADIUS_MM, table, "B 点")
+        surface = (table.get("corner") or {}).get("surface_z_mm", 0)
+        tip = cfg["pick_z"] - surface + TIP_ABOVE_TCP_MM
+        if tip <= _MARGIN or tip + table["uncertainty_mm"] >= table["stone_height_mm"]:
+            raise ValueError(f"指尖距板面约 {tip:.1f} mm，无法在保留净距的同时夹住玉石，请检查抓取高度。")
+        if cfg["place_z"] - cfg["pick_z"] <= table["uncertainty_mm"] + _MARGIN:
+            raise ValueError("B 点释放时玉石底面与底板的净距不足。")
+        if table["stone_radius_mm"] + _MARGIN + table["uncertainty_mm"] >= DROP_RADIUS_MM:
+            raise ValueError("B 点空白范围不足以覆盖玉石和误差余量。")
+    elif cfg["place_z"] - cfg["pick_z"] <= table["rim_height_mm"] + table["uncertainty_mm"] + _MARGIN:
         raise ValueError("原石底面与盘沿之间的释放净距不足，请检查高度和误差余量。")
 
 
@@ -143,8 +191,10 @@ def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> 
         if math.hypot(max(0, x - right), max(0, bottom - y)) <= budget:
             raise ValueError(f"{label}轮廓过于靠近左上角缺口。")
         surface = table["corner"]["surface_z_mm"]
-    if math.hypot(max(0, abs(x + BASE_RIGHT_MID_X_MM) - 55), max(0, abs(y) - 55)) <= budget:
-        raise ValueError(f"{label}过于靠近机械臂底座。")
+    dx = max(0, abs(x + BASE_RIGHT_MID_X_MM) - MOUNT_HALF_X_MM)
+    dy = max(0, abs(y) - MOUNT_HALF_Y_MM)
+    if math.hypot(dx, dy) <= budget:
+        raise ValueError(f"{label}过于靠近机械臂底座或固定座。")
     for x0, y0, z0, x1, y1, z1 in table["obstacles"]:
         if z1 <= surface or z0 > surface + max(table["stone_height_mm"], table["rim_height_mm"]) + _MARGIN:
             continue
@@ -154,35 +204,47 @@ def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> 
 
 def validate_targets(table: dict, pick: list, tray: list, stone_radius: float, tray_radius: float) -> None:
     """Validate the two actual objects, including their placement inside the surveyed areas."""
+    fixed = table.get("fixed_drop")
+    if fixed and math.dist(tray, fixed["xy"]) > _EDGE_EPS:
+        raise ValueError("B 点与已确认的落点不一致。")
     for label, xy, radius, bounds in (
         ("原石", pick, stone_radius, table["pick_bounds"]),
-        ("盘子", tray, tray_radius, table["place_bounds"]),
+        ("B 点" if fixed else "盘子", tray, tray_radius, table["place_bounds"]),
     ):
         check_footprint(xy, _radius(radius), table, label)
         if _edge(xy, bounds) < 0:
             raise ValueError(f"{label}超出开放桌面的标定中心范围。")
     if math.dist(pick, tray) <= stone_radius + tray_radius + _MARGIN:
-        raise ValueError("原石和盘子间距不足。")
+        raise ValueError("原石和落点间距不足。" if fixed else "原石和盘子间距不足。")
 
 
 def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0) -> None:
     """The actual tray remains a measurement. A correction only shifts the tool target."""
     x, y = _vector(xy, 2, "释放位置")
-    tray, stone = scene["tray"], scene["stone"]
-    inner = min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
+    tray, stone = destination(scene), scene["stone"]
+    fixed = table.get("fixed_drop")
+    inner = DROP_RADIUS_MM if fixed else min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
     radius = max(_radius(stone["radius_mm"]), table["stone_radius_mm"])
-    if table.get("corner") is not None:
+    if fixed or table.get("corner") is not None:
         check_footprint(xy, radius + reserve, table, "带载释放点")
     dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
+    if fixed and (math.dist(fixed["xy"], tray["xy"]) > _EDGE_EPS or dx > 6):
+        raise ValueError("实测夹持中心偏离指定 B 点，已禁止松爪。")
     if max(dx, reserve) + radius + _MARGIN + table["uncertainty_mm"] >= inner:
-        raise ValueError("带载预计落点与盘沿之间的余量不足。")
+        raise ValueError("B 点释放余量不足。" if fixed else "带载预计落点与盘沿之间的余量不足。")
 
 
 def scene_geometry(table: dict, scene: dict) -> tuple:
     """Resolve all other visible objects into conservative stationary cylinders."""
-    stone, tray = scene["stone"], scene["tray"]
+    stone, tray = scene["stone"], destination(scene)
+    if bool(table.get("fixed_drop")) != (tray.get("kind") == "fixed"):
+        raise ValueError("落点类型与当前任务不一致。")
     sr = max(_radius(stone["radius_mm"]), table["stone_radius_mm"])
-    tr = max(_radius(tray["outer_radius_mm"]), table["tray_radius_mm"])
+    tr = (
+        DROP_RADIUS_MM
+        if table.get("fixed_drop")
+        else max(_radius(tray["outer_radius_mm"]), table["tray_radius_mm"])
+    )
     validate_targets(table, stone["xy"], tray["xy"], sr, tr)
     release_target(tray["xy"], table, scene)
     if len(scene["items"]) > 32:
@@ -231,9 +293,9 @@ class TableWorld(physics.CollisionWorld):
         self.grasp_z = cfg["pick_z"] if grasp_z is None else grasp_z
         table = cfg["table"]
         uncertainty = table["uncertainty_mm"]
-        root = ET.fromstring(physics.robot_xml()[0])
+        cut = table.get("corner")
+        root = physics.mounted_robot(cutout=cut is not None)
         world = root.find("worldbody")
-        ET.SubElement(world, "geom", type="box", name="table", pos="0 0 -0.05", size="1 1 0.05")
 
         def box(name: str, bounds: list[float]) -> None:
             lo, hi = np.asarray(bounds, float).reshape(2, 3)
@@ -248,21 +310,24 @@ class TableWorld(physics.CollisionWorld):
             )
 
         x0, y0, x1, y1 = table["board_bounds"]
-        cut = table.get("corner")
         surface = cut["surface_z_mm"] if cut else 0.0
-        # Two non-overlapping solids make up the L. Keep the original support
-        # plane under the entire assembly, including the fixed mount in the cutout.
+        # Two non-overlapping solids make up the L. Both the mount and the
+        # board stand on the same desk, including when the board is thinner.
         panels = ("底板右侧", "底板左下侧")
+        desk = -MOUNT_THICKNESS_MM if cut else 0.0
         if cut:
             right, bottom = _notch_tip(table)
-            box(panels[0], [right, y0, -1, x1, y1, surface])
-            box(panels[1], [x0, y0, -1, right, bottom, surface])
-            box("卡口禁入区", [x0, bottom, 0, right, y1, 1000])
+            # At the bare desktop height MuJoCo still needs a positive volume.
+            # Extend downwards into the desk without raising the contact surface.
+            underside = min(desk, surface - 0.01)
+            box(panels[0], [right, y0, underside, x1, y1, surface])
+            box(panels[1], [x0, y0, underside, right, bottom, surface])
+            box("卡口禁入区", [x0, bottom, desk, right, y1, 1000])
         # Virtual fences prevent a sweep over the edge, not just out-of-bounds endpoints.
-        box("底板左边界", [x0 - 20, y0, 0, x0, y1, 1000])
-        box("底板右边界", [x1, y0, 0, x1 + 20, y1, 1000])
-        box("底板下边界", [x0, y0 - 20, 0, x1, y0, 1000])
-        box("底板上边界", [x0, y1, 0, x1, y1 + 20, 1000])
+        box("底板左边界", [x0 - 20, y0, desk, x0, y1, 1000])
+        box("底板右边界", [x1, y0, desk, x1 + 20, y1, 1000])
+        box("底板下边界", [x0, y0 - 20, desk, x1, y0, 1000])
+        box("底板上边界", [x0, y1, desk, x1, y1 + 20, 1000])
         for i, bounds in enumerate(table["obstacles"]):
             box(f"固定障碍物 {i + 1}", bounds)
         for i, (x, y, radius, height) in enumerate(extras):
@@ -276,16 +341,17 @@ class TableWorld(physics.CollisionWorld):
             )
         # The full plate is the forbidden volume up to the surveyed rim height.
         # Use a mocap body to share compiled geometry across goal positions without model mutation.
-        body = ET.SubElement(world, "body", name="放置盘", mocap="true")
-        half = table["rim_height_mm"] / 2000
-        ET.SubElement(
-            body,
-            "geom",
-            name="放置盘",
-            type="cylinder",
-            size=physics.vec([(tray_radius + uncertainty) / 1000, half]),
-            pos=physics.vec([0, 0, half + surface / 1000]),
-        )
+        if not table.get("fixed_drop"):
+            body = ET.SubElement(world, "body", name="放置盘", mocap="true")
+            half = table["rim_height_mm"] / 2000
+            ET.SubElement(
+                body,
+                "geom",
+                name="放置盘",
+                type="cylinder",
+                size=physics.vec([(tray_radius + uncertainty) / 1000, half]),
+                pos=physics.vec([0, 0, half + surface / 1000]),
+            )
 
         # At pick_z the bottom of the object rests on the table. Its centre need not
         # coincide with the TCP. The cylinder extends along the downward link5 X axis.
@@ -295,7 +361,7 @@ class TableWorld(physics.CollisionWorld):
         # changes the distance to the support plane, not the stone's height.
         mid_z = (self.grasp_z + cfg["pick_z"]) / 2
         half_height = (height + abs(self.grasp_z - cfg["pick_z"])) / 2
-        offset = np.array(_GRIPPER_TIP_OFFSET) + [(mid_z - surface - height / 2) / 1000, 0, 0]
+        offset = np.array(tool_offset(table)) + [(mid_z - surface - height / 2) / 1000, 0, 0]
         ET.SubElement(
             carrier,
             "geom",
@@ -341,6 +407,7 @@ class TableWorld(physics.CollisionWorld):
         if cut:
             supports.extend(model.geom(name).id for name in panels)
         avoid = [
+            model.geom("固定座").id,
             *(i for i in added if i not in supports),
             *(
                 i

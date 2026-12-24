@@ -9,6 +9,7 @@ from itertools import product
 
 from .color_planner import ColorPlanner, validate_table_geometry
 from .color_task import check_scene, preflight, route
+from .table_geometry import DROP_RADIUS_MM, destination
 
 _MAX_PAIRS = 40_000
 
@@ -32,7 +33,9 @@ def grid(cfg: dict, step_mm: float) -> tuple[list[list[float]], list[list[float]
             raise ValueError("采样点过多，请缩小范围或增大步长。")
         return [[x, y] for x, y in product(xs, ys)]
 
-    picks, places = points(table["pick_bounds"]), points(table["place_bounds"])
+    fixed = table.get("fixed_drop")
+    picks = points(table["pick_bounds"])
+    places = [fixed["xy"]] if fixed else points(table["place_bounds"])
     if len(picks) * len(places) > _MAX_PAIRS:
         raise ValueError("超过 40000 个取放组合，请缩小范围或增大步长。")
     return picks, places
@@ -45,9 +48,9 @@ class _CancelledError(Exception):
 def _probe_corrections(planner: ColorPlanner, cfg: dict, scene: dict, dx: float, dy: float) -> None:
     """Test a displaced pickup and loaded correction, keeping the measured tray fixed."""
     pick = scene["stone"]["xy"]
-    place = scene["tray"]["xy"]
+    place = destination(scene)["xy"]
     target = [pick[0] + dx, pick[1] + dy]
-    drop = [place[0] + dx, place[1] + dy]
+    drop = place if scene.get("destination") else [place[0] + dx, place[1] + dy]
     planner.set_scene({**scene, "stone": {**scene["stone"], "xy": target}})
     planner.check_release_target(drop, scene)
     current = cfg["table"]["start_ticks"]
@@ -92,6 +95,11 @@ def build_map(cfg: dict, cal: dict, limits: list, step_mm: float, cancel: thread
             "items": [],
             "reason": "",
         }
+        if table.get("fixed_drop"):
+            scene["tray"] = None
+            scene["destination"] = {
+                "kind": "fixed", "xy": place, "radius_mm": DROP_RADIUS_MM, "outer_radius_mm": DROP_RADIUS_MM,
+            }
         planner.min_mm = math.inf
         reason = ""
         try:

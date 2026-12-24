@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
-from . import color_vision as vision, table_vision
+from . import color_vision as vision, fixed_vision, table_vision
 from .bus_manager import (
     STUDIO_ROOT,
     URDF_CALIBRATION_PATH,
@@ -23,7 +23,9 @@ from .bus_manager import (
     v1_joint_limits,
 )
 from .color_planner import ColorPlanner
-from .color_task import OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, preflight
+from .color_task import (
+    FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, preflight,
+)
 from .photo_pose import StrictModel, fingerprint, read, store
 from .table_config import OpenTable, template, validate_open
 from .table_jobs import ReachJob
@@ -33,6 +35,7 @@ from .vision import CameraPool
 PREFIX = "/api/color-sort"
 Id = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Plane = Literal["pick", "place"]
+SceneType = Literal["lightbox", "open_table"]
 
 
 class Snapshot(StrictModel):
@@ -147,7 +150,7 @@ class Simulation(Scan):
     config: SortConfig
     scenario: Literal[
         "normal", "shift", "dark", "occluded", "slip", "random",
-        "loaded", "sticky", "outside", "rim", "covered",
+        "loaded", "sticky", "outside", "rim", "covered", "occupied",
     ] = "normal"
     seed: int | None = Field(default=None, ge=0, le=4294967295)
 
@@ -163,7 +166,18 @@ def _layout_key(config: dict) -> str:
     """Keep the last saved survey for each mounting arrangement on this machine."""
     if not config.get("table"):
         return "legacy"
-    return "corner" if config["table"].get("corner") else "table"
+    layout = "corner" if config["table"].get("corner") else "table"
+    return layout + ("_fixed" if config["table"].get("fixed_drop") else "")
+
+
+def _steps(config: dict) -> list[str]:
+    if not config.get("table"):
+        return STEPS
+    return FIXED_STEPS if config["table"].get("fixed_drop") else OPEN_STEPS
+
+
+def _scene_type(config: dict) -> SceneType:
+    return "open_table" if config.get("table") else "lightbox"
 
 
 def preview(frame, cfg, color, reference=None):
@@ -171,8 +185,14 @@ def preview(frame, cfg, color, reference=None):
     if not cfg.get("table"):
         return vision.scan(frame, cfg, color), {"image": encode(frame)}
     image, runtime, board, quality = table_vision.prepare_front(frame, cfg, reference)
-    mask = vision.target_pixels(image, color)
-    return vision.scan(image, runtime, color), {
+    mask = vision.target_pixels(image, color, runtime)
+    scene = vision.scan(image, runtime, color)
+    if cfg["table"].get("fixed_drop"):
+        try:
+            fixed_vision.require_empty(image, runtime)
+        except ValueError as exc:
+            scene["reason"] = str(exc)
+    return scene, {
         "board": board,
         "quality": quality,
         "raw_image": encode(frame),
@@ -184,7 +204,10 @@ def preview(frame, cfg, color, reference=None):
 class ColorSort:
     """Manage the single reviewed scene and its session-bound execution."""
 
-    def __init__(self, bus: NexArmBusManager, cameras: CameraPool, hardware: Callable, logs: Any):
+    def __init__(
+        self, bus: NexArmBusManager, cameras: CameraPool, hardware: Callable, logs: Any,
+        *, default_scene: SceneType | None = None,
+    ) -> None:
         """Load the local survey and mount the sorting routes."""
         self.bus, self.cameras, self.hardware, self.logs = bus, cameras, hardware, logs
         folder = STUDIO_ROOT / "data" if bus.cal_path == URDF_CALIBRATION_PATH else bus.cal_path.parent
@@ -195,7 +218,8 @@ class ColorSort:
         self.reach = ReachJob()
         self.state = {
             "phase": "idle",
-            "message": "请先完成双摄标定。",
+            "scene_type": default_scene or "lightbox",
+            "message": "请先完成开放桌面标定。" if default_scene == "open_table" else "请先完成灯箱双摄标定。",
             "config": None,
             "color": "green",
             "scan_id": "",
@@ -203,7 +227,7 @@ class ColorSort:
             "scene": None,
             "image": "",
             "wrist_image": "",
-            "steps": STEPS,
+            "steps": OPEN_STEPS if default_scene == "open_table" else STEPS,
             "corrections": [],
             "step": "",
         }
@@ -211,16 +235,23 @@ class ColorSort:
             saved = read(self.path)
             if saved:
                 cfg = validate_config(SortConfig.model_validate(saved["config"]))
-                self.state.update(
-                    config=cfg,
-                    steps=OPEN_STEPS if cfg.get("table") else STEPS,
-                    message="已读取分拣标定，请确认相机和工作面未移动。",
-                )
+                if default_scene and _scene_type(cfg) != default_scene:
+                    self.state["message"] = "已有标定属于另一场景，已保留原文件。请先标定当前工位。"
+                elif cfg.get("table") and not cfg["table"]["surveyed"]:
+                    self.state.update(scene_type="open_table", steps=OPEN_STEPS, message="请先完成开放桌面实测标定。")
+                else:
+                    self.state.update(
+                        config=cfg,
+                        scene_type=_scene_type(cfg),
+                        steps=_steps(cfg),
+                        message="已读取分拣标定，请确认相机和工作面未移动。",
+                    )
         except (KeyError, TypeError, ValueError, OSError):
             self.state.update(message="分拣标定文件异常，请重新核对标定。")
         self.router = router = APIRouter(prefix=PREFIX)
         router.get("/status")(self.status)
         router.get("/template")(template)
+        router.get("/saved-layout")(self.saved_layout)
         router.post("/board/check")(self.board_check)
         router.post("/lighting/check")(self.lighting_check)
         router.post("/simulate")(self.simulate)
@@ -231,6 +262,21 @@ class ColorSort:
         router.post("/draft/{plane}")(self.save_draft)
         for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
+
+    def saved_layout(self, layout: Literal["corner", "rect"], fixed: bool) -> dict:
+        """Recover only a draft. Never adopt a saved survey or issue approval IDs on read."""
+        key = ("corner" if layout == "corner" else "table") + ("_fixed" if fixed else "")
+        with checked(), self.lock:
+            for path in (self.path, self.path.with_name(f"color_sort_{key}.json")):
+                saved = read(path)
+                if not saved:
+                    continue
+                if not isinstance(saved, dict):
+                    raise ValueError("标定文件格式异常，请核对保存的标定。")
+                config = validate_config(SortConfig.model_validate(saved.get("config")))
+                if _layout_key(config) == key:
+                    return {"config": config}
+        return {"config": None}
 
     def _test_frame(self, cfg, simulate, name):
         if simulate:
@@ -276,6 +322,8 @@ class ColorSort:
         """Run an isolated virtual cycle without touching live state."""
         with checked():
             cfg = open_config(req.config)
+            if req.scenario == "occupied" and not cfg["table"].get("fixed_drop"):
+                raise ValueError("B 点占用演练仅适用于定点抓放。")
             # Simulation has no reference to the camera pool, active job, or a real bus.
             return TableSimulation(cfg, req.color, req.scenario, req.seed).run()
 
@@ -308,6 +356,17 @@ class ColorSort:
     def map_cancel(self, job_id: Id) -> dict:
         """Cancel only the specified map."""
         return self.reach.get(job_id, stop=True)
+
+    def scene_info(self) -> dict:
+        """The example board is for display only, never a source for planning."""
+        with self.lock:
+            scene = self.state["scene_type"]
+            table = (self.state["config"] or {}).get("table")
+            return {
+                "scene_type": scene,
+                "sort_table": table,
+                "scene_preview": template("corner")["table"] if scene == "open_table" and table is None else None,
+            }
 
     def busy(self) -> bool:
         """Return whether a plan or execution owns the sorting workspace."""
@@ -423,15 +482,22 @@ class ColorSort:
                 "devices": self.indices(),
                 "calibration": fingerprint(self.bus.get_calibration()),
             }
-            previous = read(self.path) if self.state.get("config") else None
-            if previous and _layout_key(previous["config"]) != _layout_key(config):
-                store(self.path.with_name(f"color_sort_{_layout_key(previous['config'])}.json"), previous)
+            # The active scene may be uncalibrated even with a different survey on disk.
+            previous = read(self.path)
+            if previous is not None:
+                old_config = previous.get("config") if isinstance(previous, dict) else None
+                if not isinstance(old_config, dict) or not isinstance(old_config.get("table") or {}, dict):
+                    raise ValueError("原分拣标定格式异常，请检查 color_sort.json，原文件未改动。")
+                old_layout = _layout_key(old_config)
+                if old_layout != _layout_key(config):
+                    store(self.path.with_name(f"color_sort_{old_layout}.json"), previous)
             store(self.path, saved)
             self.reach.invalidate()
             self.clear_observation(
                 "标定已保存，请选择颜色并识别。",
                 config=config,
-                steps=OPEN_STEPS if config.get("table") else STEPS,
+                scene_type=_scene_type(config),
+                steps=_steps(config),
             )
             return self.status()
 
@@ -474,7 +540,10 @@ class ColorSort:
                 scan_id="" if scene["reason"] else uuid4().hex,
                 **view,
                 scene=scene,
-                message=scene["reason"] or "已匹配同色玉石和盘子，请核对标记后预检。",
+                message=scene["reason"] or (
+                    "已识别 A 点玉石，B 点为空，请核对后预检。"
+                    if scene.get("destination") else "已匹配同色玉石和盘子，请核对标记后预检。"
+                ),
             )
             return self.status()
 
@@ -497,7 +566,7 @@ class ColorSort:
         """Begin read-only preflight against the reviewed scene."""
         with checked(), self.lock:
             if self.state["phase"] != "scanned" or self.state["scan_id"] != req.scan_id:
-                raise ValueError("请重新识别并核对玉石和盘子。")
+                raise ValueError("请重新识别并核对玉石和落点。")
             self.cancel = threading.Event()
             self.validate()
             self.source = self.bus.sort_source()
@@ -588,6 +657,8 @@ class ColorSort:
                 if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
                     raise RuntimeError("分拣已中断，请现场复核。")
                 message = "已确认脱爪和落盘，请核对画面。" if table else "已完成单次抓放，检测到盘内变化，请核对画面。"
+                if table and table.get("fixed_drop"):
+                    message = "已确认玉石离开 A 点、夹爪已松开，玉石落在 B 点范围内。"
                 self.state.update(phase="completed", message=message)
             self.logs.emit(f"按颜色分拣 · {message}", "ok")
         except Exception as exc:

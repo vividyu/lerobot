@@ -97,8 +97,8 @@ def test_absent_or_occluded_card_cannot_be_replaced_with_background_pixels(defec
 @pytest.mark.parametrize(
     "rect",
     [
-        [790, 170, 42, 42], [0, 0, 24, 24], [166, 40, 36, 48],
-        [245, 153, 20, 20], [530, 240, -1, 12], [520, 315, True, 24],
+        [790, 170, 42, 42], [0, 0, 24, 24], [205, 40, 36, 48],
+        [285, 153, 20, 20], [530, 240, -1, 12], [520, 315, True, 24],
     ],
 )
 def test_patch_shape_must_fit_material_and_avoid_markers_and_search_regions(rect):

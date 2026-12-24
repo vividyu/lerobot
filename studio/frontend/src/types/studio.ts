@@ -226,6 +226,11 @@ export interface LightboxConfig {
   base_plate_half_y_mm: number
 }
 
+// Millimetres about base_link. The top of this plate is the robot's Z datum.
+export const MOUNT_HALF_X_MM = 84
+export const MOUNT_HALF_Y_MM = 60
+export const MOUNT_THICKNESS_MM = 4
+
 export const DEFAULT_LIGHTBOX_CONFIG: LightboxConfig = {
   calibrated: false,
   ap_ratio: 0.5,
@@ -248,11 +253,13 @@ export const DEFAULT_LIGHTBOX_CONFIG: LightboxConfig = {
   frame_left_width_mm: 22.0,
   frame_right_width_mm: 22.0,
   curtain_drop_mm: 64.0,
-  base_plate_half_x_mm: 55.0,
-  base_plate_half_y_mm: 55.0,
+  base_plate_half_x_mm: MOUNT_HALF_X_MM,
+  base_plate_half_y_mm: MOUNT_HALF_Y_MM,
 }
 
 export interface HealthPayload {
+  scene_type?: import('../services/colorSort').SceneType
+  scene_preview?: import('../services/colorSort').TableConfig|null
   sort_table?: import('../services/colorSort').TableConfig|null
   status: string
   python: string

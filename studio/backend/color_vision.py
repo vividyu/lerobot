@@ -17,6 +17,7 @@ _NAMES = {"stone": "玉石", "tray": "盘子"}
 # The wrist refines the pick before descent. The drop has no such correction.
 PICK_CHECK_MM = 6.0
 PLACE_CHECK_MM = 3.0
+DROP_RADIUS_MM = 45.0
 
 
 def _array(data: Any, shape: tuple[int, ...], name: str) -> np.ndarray:
@@ -101,9 +102,13 @@ def validate(cfg: dict) -> None:
     _wrist(cfg)
 
 
-def _image(frame: np.ndarray, color: str) -> np.ndarray:
+def _check_frame(frame: np.ndarray) -> None:
     if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.shape != _SHAPE:
         raise ValueError("需要与标定一致的 640 × 480 彩色画面")
+
+
+def _image(frame: np.ndarray, color: str) -> np.ndarray:
+    _check_frame(frame)
     if color not in COLORS:
         raise ValueError("暂不支持此颜色")
     return cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -134,9 +139,37 @@ def _sharp(frame: np.ndarray, contour: np.ndarray) -> bool:
     return bool(np.median(slope) >= 18)
 
 
-def target_pixels(frame: np.ndarray, color: str) -> np.ndarray:
+def _stone_mask(frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None) -> np.ndarray:
+    """Supplement saturated green with a coherent jade silhouette on a neutral work surface."""
+    mask = _mask(hsv, color)
+    if color != "green" or not cfg or (cfg.get("table") or {}).get("fixed_drop") is None:
+        return mask
+
+    # On the neutral-normalised board the green stone is dark, with a mix of
+    # pale pixels, veins and highlights. Require green across its interior.
+    # Lowering saturation globally also selects parts of the arm and shadows.
+    green = cv2.inRange(hsv, (50, 25, 30), (83, 255, 255))
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    silhouette = cv2.inRange(gray, 28, 112) | mask
+    silhouette = cv2.morphologyEx(silhouette, cv2.MORPH_CLOSE, _KERNEL, iterations=2)
+    silhouette = cv2.morphologyEx(silhouette, cv2.MORPH_OPEN, _KERNEL)
+    for contour in cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        if cv2.contourArea(contour) < 30:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        crop = np.s_[y : y + h, x : x + w]
+        region = np.zeros((h, w), dtype=np.uint8)
+        cv2.drawContours(region, [contour], -1, 255, -1, offset=(-x, -y))
+        inner = cv2.erode(region, _KERNEL, borderValue=0)
+        if cv2.countNonZero(green[crop] & inner) >= 0.5 * max(1, cv2.countNonZero(inner)):
+            # Preserve holes for the centre and occlusion checks below.
+            mask[crop] |= silhouette[crop] & region
+    return mask
+
+
+def target_pixels(frame: np.ndarray, color: str, cfg: dict | None = None) -> np.ndarray:
     """Use the same colour criteria for a drop as for initial selection."""
-    return _mask(_image(frame, color), color) != 0
+    return _stone_mask(frame, _image(frame, color), color, cfg) != 0
 
 
 def _compact(contour: np.ndarray) -> bool:
@@ -199,14 +232,38 @@ def _item(
     }
 
 
+def _destination(cfg: dict, plane: tuple[np.ndarray, np.ndarray]) -> dict:
+    """Project the specified empty drop area. It is never a detected tray."""
+    pixels, transform = plane
+    xy = _array(cfg["table"]["fixed_drop"]["xy"], (2,), "B 点坐标")
+    radius = DROP_RADIUS_MM
+    boundary = xy + radius * np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]])
+    projected = cv2.perspectiveTransform(np.vstack([xy, boundary])[None], np.linalg.inv(transform))[0]
+    if not _in_frame(projected) or any(
+        cv2.pointPolygonTest(pixels, p.tolist(), False) < 0 for p in projected
+    ):
+        raise ValueError("B 点周围的空白区域超出标定视野")
+    return {
+        "kind": "fixed",
+        "xy": list(cfg["table"]["fixed_drop"]["xy"]),
+        "uv": projected[0].tolist(),
+        "box": list(cv2.boundingRect(projected[1:])),
+        "radius_mm": radius,
+        "outer_radius_mm": radius,
+    }
+
+
 def scan(frame: np.ndarray, cfg: dict, color: str) -> dict:
-    """Return a unique unoccluded object per surveyed plane. Always retain independent tray results."""
+    """Locate the target and either a measured tray or an explicitly configured B point."""
     hsv = _image(frame, color)
-    masks = {hue: _mask(hsv, hue) for hue in COLORS}
+    masks = {hue: _stone_mask(frame, hsv, hue, cfg) for hue in COLORS}
     items: list[dict[str, Any]] = []
     result: dict[str, Any] = {"items": items}
     errors = []
     for kind, (pixels, transform) in zip(_NAMES, _planes(cfg), strict=True):
+        if kind == "tray" and (cfg.get("table") or {}).get("fixed_drop") is not None:
+            result.update(tray=None, destination=_destination(cfg, (pixels, transform)))
+            continue
         region = np.zeros(_SHAPE[:2], dtype=np.uint8)
         cv2.fillConvexPoly(region, np.rint(pixels).astype(np.int32), 255)
         edge = cv2.subtract(region, cv2.erode(region, _KERNEL, iterations=3, borderValue=0))
@@ -265,8 +322,10 @@ def scan(frame: np.ndarray, cfg: dict, color: str) -> dict:
     return result
 
 
-def _near(frame: np.ndarray, color: str, box: np.ndarray | None = None) -> np.ndarray:
-    mask = _mask(_image(frame, color), color)
+def _near(
+    frame: np.ndarray, color: str, box: np.ndarray | None = None, cfg: dict | None = None
+) -> np.ndarray:
+    mask = _stone_mask(frame, _image(frame, color), color, cfg)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     matches = []
     for contour in contours:
@@ -299,7 +358,7 @@ def correction(frame: np.ndarray, cfg: dict, color: str, yaw_deg: float) -> dict
     center, matrix, reference, _ = _wrist(cfg)
     if not math.isfinite(yaw_deg):
         raise ValueError("当前夹爪参考角无效")
-    uv = _near(frame, color)
+    uv = _near(frame, color, cfg=cfg)
     # The URDF axis for J1 is (0, 0, -1). Increasing ticks rotate the
     # wrist's local XY correction clockwise in the base frame.
     theta = math.radians(reference - yaw_deg)
@@ -312,10 +371,20 @@ def holding(frame: np.ndarray, cfg: dict, color: str) -> bool:
     """Check for one compact same-color patch strictly between the fingers after lifting."""
     _, _, _, box = _wrist(cfg)
     try:
-        _near(frame, color, box)
+        _near(frame, color, box, cfg)
     except ValueError:
         return False
     return True
+
+
+def _neutral_background(bgr: np.ndarray, cfg: dict, context: str) -> bool:
+    """Exclude a uniform cover that would otherwise look like an empty board."""
+    target = cfg["table"]["profiles"][context]["target_gray"]
+    return bool(
+        min(bgr) >= max(55, 0.65 * target)
+        and max(bgr) <= min(235, 1.65 * target)
+        and np.ptp(bgr) <= 16
+    )
 
 
 def source_empty(frame: np.ndarray, cfg: dict, color: str, stone: dict) -> bool:
@@ -333,7 +402,7 @@ def source_empty(frame: np.ndarray, cfg: dict, color: str, stone: dict) -> bool:
     xy = cv2.perspectiveTransform(np.float32([[[u, v]]]), transform)[0, 0]
     if np.linalg.norm(xy - stone["xy"]) > 1:
         return False
-    if np.count_nonzero(_mask(hsv, color)[y : y + h, x : x + w]) > 0.02 * w * h:
+    if np.count_nonzero(_stone_mask(frame, hsv, color, cfg)[y : y + h, x : x + w]) > 0.02 * w * h:
         return False
     # Reject a covered lens or another object occupying the old footprint.
     # Estimate the bare surface from a narrow neighboring ring.
@@ -341,6 +410,8 @@ def source_empty(frame: np.ndarray, cfg: dict, color: str, stone: dict) -> bool:
     boundary = np.ones(crop.shape[:2], dtype=bool)
     boundary[3:-3, 3:-3] = False
     background = np.median(crop[boundary], axis=0)
+    if (cfg.get("table") or {}).get("fixed_drop") and not _neutral_background(background, cfg, "front_pick"):
+        return False
     if max(background) < 24:
         return False
     residual = np.max(np.abs(crop[3:-3, 3:-3] - background), axis=2)

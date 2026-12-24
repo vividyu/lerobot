@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -47,13 +48,15 @@ from backend.photo_pose import PhotoService  # noqa: E402
 from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, device_error, parse_mac  # noqa: E402
 from backend.instance import TITLE, gateway_lock  # noqa: E402
 from backend.mechanical import PREFIX as MECHANICAL_PREFIX, mechanical_router  # noqa: E402
-from backend.color_sort import PREFIX as SORT_PREFIX, ColorSort  # noqa: E402
+from backend.color_sort import PREFIX as SORT_PREFIX, ColorSort, SceneType  # noqa: E402
 from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 from backend.pick_capture import BUSY as PICK_BUSY, PickRecorder, PickStart, PickStop  # noqa: E402
 from backend.pick_dataset import inspect_dataset  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
+    MOUNT_HALF_X_MM,
+    MOUNT_HALF_Y_MM,
     URDF_DIR,
     NexArmBusManager,
     TakeoverBlocked,
@@ -62,6 +65,7 @@ from backend.bus_manager import (  # noqa: E402
 )
 
 FRONTEND_DIST = STUDIO_ROOT / "frontend" / "dist"
+PROJECT_ENV = (FINSH_ROOT.parent.parent if FINSH_ROOT.parent.name == "robot" else FINSH_ROOT) / ".env"
 DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
 DEFAULT_PAIRING_PATH = STUDIO_ROOT / "data" / "follower_pairing.json"
 
@@ -194,8 +198,8 @@ class LightboxConfigPayload(BaseModel):
     frame_left_width_mm: float = 22.0
     frame_right_width_mm: float = 22.0
     curtain_drop_mm: float = 64.0
-    base_plate_half_x_mm: float = 55.0
-    base_plate_half_y_mm: float = 55.0
+    base_plate_half_x_mm: float = MOUNT_HALF_X_MM
+    base_plate_half_y_mm: float = MOUNT_HALF_Y_MM
 
 
 class HardwareConfigPayload(BaseModel):
@@ -412,6 +416,26 @@ class ExternalJobManager:
 # ============================================================================
 
 
+def read_default_scene(logs: LogHub) -> SceneType | None:
+    """Resolve the startup preference once, without changing the process environment."""
+    key = "NEXARM_DEFAULT_SCENE"
+    value = os.environ.get(key)
+    if value is None:
+        try:
+            value = dotenv_values(PROJECT_ENV, encoding="utf-8-sig", interpolate=False).get(key)
+        except (OSError, UnicodeError):
+            logs.emit("无法读取 .env，沿用已保存场景，无标定时显示灯箱。", "warn")
+            return None
+    value = (value or "").strip().lower()
+    if value in ("lightbox", "灯箱"):
+        return "lightbox"
+    if value in ("open_table", "开放桌面"):
+        return "open_table"
+    if value:
+        logs.emit(f"{key} 应为 lightbox 或 open_table，沿用已保存场景，无标定时显示灯箱。", "warn")
+    return None
+
+
 def create_app(
     bus_manager: NexArmBusManager | None = None,
     *,
@@ -451,7 +475,10 @@ def create_app(
     pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
     photos = PhotoService(bus, log_hub)
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
-    sorting = ColorSort(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub)
+    sorting = ColorSort(
+        bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub,
+        default_scene=read_default_scene(log_hub),
+    )
     pick = PickRecorder(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
                         launcher_core.HF_LEROBOT_CACHE)
     ws_state_lock = threading.Lock()
@@ -671,7 +698,7 @@ def create_app(
             "job": jobs.status(),
             "yaml": hardware_yaml(tele),
             "sorting_config": sort_cfg,
-            "sort_table": (sorting.status().get("config") or {}).get("table"),
+            **sorting.scene_info(),
             "datasets": datasets,
             "policies": policies,
             "calibration": bus.get_calibration(),

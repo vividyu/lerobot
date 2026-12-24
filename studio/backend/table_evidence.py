@@ -49,7 +49,7 @@ def require_empty_jaws(frame: np.ndarray, cfg: dict, color: str) -> None:
     """Reject any substantial residual colour, including partial or clipped objects."""
     x, y, w, h = map(int, cfg["wrist"]["hold_box"])
     crop = frame[y : y + h, x : x + w]
-    mask = vision.target_pixels(frame, color)[y : y + h, x : x + w]
+    mask = vision.target_pixels(frame, color, cfg)[y : y + h, x : x + w]
     if np.count_nonzero(mask) >= max(8, 0.005 * w * h):
         raise ValueError("夹持区仍有目标颜色，可能粘爪或视线受阻。")
     # A dark cover or blown-out patch is not evidence of empty fingers.
@@ -60,11 +60,13 @@ def require_empty_jaws(frame: np.ndarray, cfg: dict, color: str) -> None:
 
 def require_clear_view(tcp: list, board: dict, table: dict, tray: dict) -> None:
     """Check actual withdrawal and its perspective projection, not just the commanded pose."""
-    center, scale = project_tool(tcp, board, table, table["rim_height_mm"])
-    radius = max(table["tray_radius_mm"], tray["outer_radius_mm"]) + table["uncertainty_mm"]
+    fixed = table.get("fixed_drop")
+    center, scale = project_tool(tcp, board, table, table["stone_height_mm" if fixed else "rim_height_mm"])
+    footprint = vision.DROP_RADIUS_MM if fixed else max(table["tray_radius_mm"], tray["outer_radius_mm"])
+    radius = footprint + table["uncertainty_mm"]
     # Reserve 35 mm about the tip for the open fingers in addition to the full tray.
     if math.dist(tcp[:2], tray["xy"]) <= radius + 35 or math.dist(center, tray["xy"]) <= radius + scale * 35:
-        raise ValueError("夹爪投影尚未离开盘面，无法确认落盘。")
+        raise ValueError("夹爪投影尚未离开 B 点。" if fixed else "夹爪投影尚未离开盘面，无法确认落盘。")
 
 
 def landed_center(before, after, tray, stone, table, board) -> np.ndarray:
