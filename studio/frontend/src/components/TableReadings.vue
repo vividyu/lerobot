@@ -35,6 +35,7 @@ const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ')
         <div>过曝占比 <b>{{ fmt(q.clip_pct) }}%</b></div>
         <div>偏色 <b>{{ fmt(q.cast_pct) }}%</b></div>
         <div>清晰度 <b>{{ fmt(q.sharpness) }}</b></div>
+        <div v-if="q.gray_quad_uv?.length===4">底板灰块 <b>原图青框内采样</b></div>
         <div v-if="q.gray_bgr">灰块 BGR <b>{{ q.gray_bgr.map(Math.round).join(' / ') }}</b></div>
         <div v-if="q.corrected_gray_bgr">校正后 <b>{{ q.corrected_gray_bgr.map(Math.round).join(' / ') }}</b></div>
         <template v-for="(sample,key) in q.sample_colors" :key="key">

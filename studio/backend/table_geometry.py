@@ -223,11 +223,12 @@ def scene_geometry(table: dict, scene: dict) -> tuple:
 class TableWorld(physics.CollisionWorld):
     """Immutable MuJoCo model with per-query tray placement and selectable payload pairs."""
 
-    def __init__(self, cal: dict, cfg: dict, shape: tuple, reserve: float):
+    def __init__(self, cal: dict, cfg: dict, shape: tuple, reserve: float, *, grasp_z: float | None = None):
         """Keep the standard robot geometry and add board, payload, stand and item pairs."""
         super().__init__(cal)
         stone_radius, tray_radius, extras = shape
         self.shape = shape
+        self.grasp_z = cfg["pick_z"] if grasp_z is None else grasp_z
         table = cfg["table"]
         uncertainty = table["uncertainty_mm"]
         root = ET.fromstring(physics.robot_xml()[0])
@@ -290,7 +291,11 @@ class TableWorld(physics.CollisionWorld):
         # coincide with the TCP. The cylinder extends along the downward link5 X axis.
         carrier = world.find(".//body[@name='link5']")
         height = table["stone_height_mm"]
-        offset = np.array(_GRIPPER_TIP_OFFSET) + [(cfg["pick_z"] - surface - height / 2) / 1000, 0, 0]
+        # Bound both calibrated and measured attachment heights. A raised panel
+        # changes the distance to the support plane, not the stone's height.
+        mid_z = (self.grasp_z + cfg["pick_z"]) / 2
+        half_height = (height + abs(self.grasp_z - cfg["pick_z"])) / 2
+        offset = np.array(_GRIPPER_TIP_OFFSET) + [(mid_z - surface - height / 2) / 1000, 0, 0]
         ET.SubElement(
             carrier,
             "geom",
@@ -299,7 +304,7 @@ class TableWorld(physics.CollisionWorld):
             pos=physics.vec(offset),
             zaxis="1 0 0",
             size=physics.vec(
-                [(stone_radius + uncertainty + reserve) / 1000, (height / 2 + uncertainty) / 1000]
+                [(stone_radius + uncertainty + reserve) / 1000, (half_height + uncertainty) / 1000]
             ),
         )
         model = physics.compile_model(ET.tostring(root, encoding="unicode"))
@@ -349,6 +354,11 @@ class TableWorld(physics.CollisionWorld):
             self._pairs.append((np.r_[a, against], np.r_[b, np.full_like(against, payload)]))
         self._mode = -1
         self.carry(False)
+
+    @property
+    def lifting(self) -> bool:
+        """Whether only the initial payload/support contact is exempt."""
+        return self._mode == 1
 
     def carry(self, loaded: bool, lifting: bool = False) -> None:
         """Switch collision pairs on grasp and permit only intentional initial support contact."""

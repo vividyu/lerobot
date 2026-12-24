@@ -100,6 +100,13 @@ const saved=computed(()=>state.value?.config?.table?.surveyed ? state.value.conf
 const fetching=ref(false)
 const inspecting=ref(false)
 const scenario=ref<Scenario>('normal')
+const expectations:Partial<Record<Scenario,string>>={
+  loaded:'预抓和提起时，夹爪与玉石暂时挡住原位。移开后应确认原位已空，再继续放置。',
+  sticky:'松爪后玉石仍粘在夹爪上。空爪确认应失败，不能报落盘成功。',
+  outside:'玉石落到盘外。松爪后应停止并提示核对落点。',
+  rim:'玉石压住盘沿。即使一部分落在盘内，也不能报成功。',
+  covered:'松爪后看不清盘面。无法确认落点时应停止，等待人工核对。',
+}
 const simColor=ref<Color>('green')
 const simulated=shallowRef<SortState>()
 const simBusy=ref(false)
@@ -295,8 +302,11 @@ function preview() {
 async function start() {
   if (!live.value || locked.value || reason.value || !approved.value || phase.value !== 'ready') return
   const expected = plan.value!
+  const review = state.value?.config?.table
+    ? '松爪并确认脱爪后，夹爪还会沿来路方向水平移开，复核玉石是否落在盘内。'
+    : ''
   const text = '从臂将张开夹爪，移动至' + name(target.value!) + '，进行视觉纠偏、夹取并放入' +
-    name(tray.value!) + '。请确认目标框和位置正确，夹爪空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
+    name(tray.value!) + '。' + review + '请确认目标框和位置正确，夹爪空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
   const ok = await props.confirmControl(text, '确认抓放', '开始实机分拣？')
   await nextTick()
   if (!ok) return
@@ -360,6 +370,7 @@ function stop() {
                 <option v-for="(name,key) in scenarios" :key="key" :value="key">{{ name }}</option>
               </select>
             </label>
+            <p v-if="expectations[scenario]" class="meta" data-testid="sim-expected">预期 · {{ expectations[scenario] }}</p>
             <div class="palette">
               <button v-for="(option,key) in colors" :key="key" :aria-pressed="simColor===key" :disabled="simBusy"
                       :class="{ chosen:simColor===key }" @click="simColor=key">
@@ -373,6 +384,7 @@ function stop() {
           </section>
           <section v-if="simulated?.simulation">
             <h3>{{ simulated.phase==='completed'?'演练完成':'演练停止' }}</h3>
+            <p v-if="simulated.phase!=='completed'&&simulated.step" class="warn">停止步骤 · {{ simulated.step }}</p>
             <p>{{ simulated.message }}</p>
             <template v-if="scenario==='random'">
               <p v-if="simulated.simulation.seed!=null">随机种子 {{ simulated.simulation.seed }}</p>

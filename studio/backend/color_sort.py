@@ -145,7 +145,10 @@ class Simulation(Scan):
     """Describe one virtual cycle, optionally with a reproducible random seed."""
 
     config: SortConfig
-    scenario: Literal["normal", "shift", "dark", "occluded", "slip", "random"] = "normal"
+    scenario: Literal[
+        "normal", "shift", "dark", "occluded", "slip", "random",
+        "loaded", "sticky", "outside", "rim", "covered",
+    ] = "normal"
     seed: int | None = Field(default=None, ge=0, le=4294967295)
 
 
@@ -411,6 +414,7 @@ class ColorSort:
                 board=None,
                 quality=None,
                 alignment=None,
+                verification=None,
                 wrist_quality=None,
                 drop_corrections=[],
                 mask_image="",
@@ -466,6 +470,7 @@ class ColorSort:
                 board=None,
                 quality=None,
                 alignment=None,
+                verification=None,
                 wrist_quality=None,
                 drop_corrections=[],
                 mask_image="",
@@ -532,7 +537,10 @@ class ColorSort:
                 if self.cancel.is_set() or self.bus.sort_source() != self.source:
                     raise RuntimeError("预检已取消，或控制权已改变。")
 
-            preflight(self.planner, config, self.start_ticks, self.state["scene"], guard)
+            preflight(
+                self.planner, config, self.start_ticks, self.state["scene"], guard,
+                board=self.state.get("board"),
+            )
             self.validate()
             with self.lock:
                 guard()
@@ -593,8 +601,9 @@ class ColorSort:
             with self.lock:
                 if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
                     raise RuntimeError("分拣已中断，请现场复核。")
-                self.state.update(phase="completed", message="已完成单次抓放，检测到盘内变化，请核对画面。")
-            self.logs.emit("按颜色分拣 · 已完成单次抓放，检测到盘内变化。", "ok")
+                message = "已确认脱爪和落盘，请核对画面。" if table else "已完成单次抓放，检测到盘内变化，请核对画面。"
+                self.state.update(phase="completed", message=message)
+            self.logs.emit(f"按颜色分拣 · {message}", "ok")
         except Exception as exc:
             self._failed(exc)
 

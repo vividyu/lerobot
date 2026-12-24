@@ -139,6 +139,15 @@ def _setup_table(harness, monkeypatch, scenario):
     cfg = template()
     cfg["table"]["surveyed"] = True
     sim = TableSimulation(cfg, scenario=scenario)
+    send = harness.mgr.sort_segment
+
+    def actuate(*args):
+        send(*args)
+        # Use the encoder result of the actual opening command once. Later
+        # camera frames must not move the landed stone along with the arm.
+        if harness.task.state["step"] == "松爪":
+            sim.q = harness.mgr.sort_read()
+            sim.release()
 
     def render(front):
         step = harness.task.state["step"]
@@ -148,11 +157,9 @@ def _setup_table(harness, monkeypatch, scenario):
             sim.q = harness.mgr.get_snapshot()["follower_ticks"]
             if step == "提起核验":
                 sim.grasped = True
-            if step == "复核落点":
-                sim.grasped = False
-                sim.drop = np.array(sim.planner.tcp(sim.q)[:2]) + sim.sag()
         return sim.render_front() if front else sim.render_wrist()
 
+    monkeypatch.setattr(harness.mgr, "sort_segment", actuate)
     monkeypatch.setattr(harness, "render", render)
     monkeypatch.setattr(harness.mgr, "get_lightbox_config", lambda: pytest.fail("unexpected lamp dependency"))
     assert harness.post("calibrate", config=cfg, confirmed=True).status_code == 200

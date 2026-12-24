@@ -50,6 +50,7 @@ const open = {
   },
 }
 const corner = structuredClone(open)
+for(const name of ['front_pick','front_place'])corner.table.profiles[name].gray_board_mm=[489,282,72,72]
 Object.assign(corner.table,{
   board_bounds:[-111.4,-544.3,688.6,55.7],corner:{width_mm:111.4,depth_mm:111.4,surface_z_mm:0},
   pick_bounds:[148.6,-174.3,218.6,-84.3],place_bounds:[-41.4,-229.3,68.6,-129.3],
@@ -59,6 +60,10 @@ Object.assign(corner.table,{
 })
 const board={ids:[1,2,3,4,5,6,7,8,9],fit_ids:[1,2,3,4,5,6],errors_mm:{7:0.5,8:0.9,9:1.3},max_error_mm:1.3}
 const quality={context:'front_pick',ok:true,gray_bgr:[91,92,94],corrected_gray_bgr:[98,99,100],cast_pct:2,clip_pct:0,sharpness:40}
+const quad=[[493,278],[520,277],[522,303],[492,305]]
+function qualityAt(table,context) {
+  return {...quality,context,gray_quad_uv:table.profiles[context].gray_board_mm?quad:undefined}
+}
 const job={id:'c'.repeat(32),phase:'running',message:'试算中',results:[],total:2}
 let mapDone=true
 const state = {
@@ -107,16 +112,20 @@ async function mock(route) {
   const body = request.postDataJSON()
   const action = url.slice(root.length + 1)
   writes.push({action, body, headers:request.headers()})
-  if (action === 'board/check') return json({image,raw_image:image,board,quality:{front_pick:quality},simulated:body.simulate})
-  if (action === 'lighting/check') return json({image,raw_image:image,quality:{...quality,context:body.context},simulated:body.simulate})
+  if (action === 'board/check') return json({image,raw_image:image,board,quality:{front_pick:qualityAt(body.config.table,'front_pick')},simulated:body.simulate})
+  if (action === 'lighting/check') return json({image,raw_image:image,quality:qualityAt(body.config.table,body.context),simulated:body.simulate})
   if (action === 'reachability/build') return json(job)
   if (action === 'reachability/'+job.id+'/cancel') return json({...job,phase:'stopped',message:'已取消试算'})
   if (action === 'simulate') {
-    const ok=['normal','shift','random'].includes(body.scenario)
+    const ok=['normal','random','shift','loaded'].includes(body.scenario)
+    const released=ok||['sticky','outside','rim','covered'].includes(body.scenario)
+    const sticky=body.scenario==='sticky'
+    const verification=released?{empty_frames:sticky?0:2,cleared:!sticky,tray_frames:ok?2:0}:undefined
     return json({...state,config:body.config,image,raw_image:image,mask_image:image,wrist_image:wrist,
-      simulated:true,simulation:{writes:ok?120:0,release_count:ok?1:0,release_error_mm:ok?1.2:null,seed:42,pick_xy:[154,100],tray_xy:[174,-150]},
+      verification,step:released?(sticky?'确认脱爪':'复核落点'):'',
+      simulated:true,simulation:{writes:released?120:0,release_count:released?1:0,release_error_mm:ok?1.2:null,seed:42,pick_xy:[154,100],tray_xy:[174,-150]},
       phase:ok?'completed':'error',message:ok?'已完成模拟抓放':'模拟拒绝 · '+body.scenario,board,
-      quality,alignment:ok?{stage:'释放高度',margin_mm:15,error_mm:1.2,delta:[1.2,0],stone_uv:[322,238],tray_uv:[327,238]}:null,
+      quality,alignment:released?{stage:'释放高度',margin_mm:15,error_mm:1.2,delta:[1.2,0],stone_uv:[322,238],tray_uv:[327,238]}:null,
       drop_corrections:ok?[[3.1,1.8]]:[]})
   }
   if (action === 'draft/pick') return json(pickDraft)
@@ -260,6 +269,8 @@ async function run() {
     if (out) await page.locator('button.notice').waitFor({state:'hidden'})
     await shot('sort-ready')
     await id('sort-start').click()
+    await id('confirm-action').waitFor()
+    assert.equal(await page.getByText(/沿来路方向水平移开/).count(),0)
     await id('cancel-action').click()
     assert.equal(writes.filter(w=>w.action==='start').length,0)
     await id('sort-start').click()
@@ -293,6 +304,7 @@ async function run() {
     const preCorner=writes.length
     await id('layout-corner').click()
     await id('board-width').waitFor()
+    assert.equal(await id('gray-patch').count(),1)
     const shape=()=>id('table-outline').first().evaluate(e=>Array.from(e.points,p=>[p.x,p.y].map(v=>+v.toFixed(2))))
     assert.deepEqual(await shape(),[[111.4,0],[800,0],[800,600],[0,600],[0,111.4],[111.4,111.4]])
     assert.equal(await id('base-left').inputValue(),'55.7')
@@ -343,6 +355,32 @@ async function run() {
     assert.deepEqual(draft.pick_bounds,[144.3,-170,214.3,-80])
     assert.deepEqual(draft.marker_xy[0],[49.3,14])
     assert.deepEqual(draft.corner,{width_mm:120,depth_mm:120,surface_z_mm:4})
+    assert.deepEqual(draft.profiles.front_pick.gray_board_mm,[489,282,72,72])
+    assert.equal(await id('gray-projection').count(),0)
+    await click('查看原图')
+    assert.equal(await id('gray-projection').getAttribute('points'),'493,278 520,277 522,303 492,305')
+    await click('照明校色')
+    assert.ok(await id('gray-mode').isChecked())
+    const grayX=page.getByLabel('灰块向右')
+    await grayX.fill('810')
+    assert.ok(await id('table-check').isDisabled())
+    await grayX.fill('490')
+    await click('复制灰块位置和尺寸到全景放盘')
+    await grayX.fill('492')
+    await page.getByLabel('照明工位').selectOption('front_place')
+    assert.equal(await grayX.inputValue(),'490')
+    await id('table-check').click()
+    await id('gray-projection').waitFor()
+    assert.equal(writes.at(-1).body.context,'front_place')
+    assert.deepEqual(writes.at(-1).body.config.table.profiles.front_place.gray_board_mm,[490,282,72,72])
+    await shot('gray-card')
+    await id('gray-mode').uncheck()
+    assert.equal(await id('gray-projection').count(),0)
+    await id('gray-mode').check()
+    assert.equal(await grayX.inputValue(),'490')
+    await page.getByLabel('照明工位').selectOption('wrist_pick')
+    assert.equal(await id('gray-mode').count(),0)
+    await click('底板与区域')
     await id('layout-rect').click()
     await id('board-width').waitFor({state:'hidden'})
     const widths=[1366,1920,2560]
@@ -359,6 +397,11 @@ async function run() {
     await click('查看原图')
     await click('标记与相机')
     await click('照明校色')
+    await page.getByLabel('照明工位').selectOption('front_pick')
+    assert.ok(!(await id('gray-mode').isChecked()))
+    await id('gray-mode').check()
+    assert.equal(await grayX.inputValue(),'132')
+    await id('gray-mode').uncheck()
     for (const context of contexts) {
       await page.getByLabel('照明工位').selectOption(context)
       if(context==='wrist_place') {
@@ -398,11 +441,15 @@ async function run() {
     await id('table-sim').click()
     assert.equal(await id('sort-scan').count(),0)
     assert.equal(await id('sort-start').count(),0)
-    for (const value of ['normal','random','shift','dark','occluded','slip']) {
+    for (const value of ['normal','random','shift','dark','occluded','slip','loaded','sticky','outside','rim','covered']) {
       await page.getByLabel('合成场景').selectOption(value)
       await id('sim-run').click()
       await id('sim-outcome').waitFor()
-      if (['normal','shift','random'].includes(value)) {
+      assert.equal(writes.at(-1).body.scenario,value)
+      if (['normal','shift','random','loaded'].includes(value)) {
+        await id('release-check').getByText('已移出盘面').waitFor()
+        assert.equal(await page.getByText('2 / 2 帧',{exact:true}).count(),2)
+        assert.equal(await id('release-manual').count(),0)
         if(value==='random') await page.getByText('随机种子 42').waitFor()
         await page.getByText('带载第 1 次').waitFor()
         await click('分割')
@@ -410,6 +457,13 @@ async function run() {
         await click('识别')
         if(value==='normal') await shot('open-sim')
       } else await page.getByText('模拟拒绝 · '+value).first().waitFor()
+      if(['sticky','outside','rim','covered'].includes(value)){
+        await id('release-manual').waitFor()
+        await id('sim-expected').waitFor()
+        await page.getByText('停止步骤 · '+(value==='sticky'?'确认脱爪':'复核落点')).waitFor()
+        assert.equal(await page.locator('svg[aria-label="夹爪复核快照"] .reticle').count(),0)
+        if(value==='sticky') await shot('sim-sticky')
+      }
     }
     for (const {action,body} of writes.slice(before)) {
       if(action==='simulate'||action.endsWith('/cancel'))continue
@@ -455,6 +509,9 @@ async function run() {
     await id('sort-scan').click()
     await id('sort-plan').click()
     await id('sort-start').waitFor()
+    await id('sort-start').click()
+    await page.getByText(/沿来路方向水平移开/).waitFor()
+    await id('cancel-action').click()
     await id('sort-start').waitFor({state:'hidden'})
     await page.getByText(/方案已过期/).waitFor()
     await id('nav-control').click()
@@ -464,7 +521,7 @@ async function run() {
     assert.equal(await page.locator('button[title="显示灯箱边界"]').count(),0)
     assert.equal(writes.filter(w=>w.action==='start').length,1)
     assert.deepEqual(errors,[])
-    console.log('PASS color sorting UI: offline calibration, two-point map, color matching, gated arm, review, session change and stop, open-table and corner geometry, four lighting profiles, map, six simulations and saved parameters')
+    console.log('PASS color sorting UI: offline calibration, two-point map, color matching, gated arm, review, session change and stop, open-table and corner geometry, gray projection, four lighting profiles, map, eleven simulations, release verification and saved parameters')
   } catch(e) {
     if (out && page) await page.screenshot({path:path.join(out,'failed.png')})
     console.error(errors)

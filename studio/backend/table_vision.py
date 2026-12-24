@@ -96,6 +96,25 @@ def _sample(roi: list) -> tuple[slice, slice]:
     return slice(v, v + height), slice(u, u + width)
 
 
+def _gray_card(table: dict, context: str) -> np.ndarray | None:
+    """Full card outline, registered on the tag plane rather than a particular camera pose."""
+    value = table["profiles"][context].get("gray_board_mm")
+    if value is None:
+        return None
+    if not context.startswith("front_"):
+        raise ValueError("板面灰块只适用于全景摄像头")
+    label = _LABELS[context] + "灰块"
+    u, v, w, h = _array(value, (4,), label)
+    if min(w, h) <= 0 or min(u, v) < 0:
+        raise ValueError(f"{label}应从底板左上角向右、向下测量，宽、深须大于零")
+    left, _, _, top = table["board_bounds"]
+    xy = np.array([left + u, top - v])
+    quad = xy + np.array([[0, 0], [w, 0], [w, -h], [0, -h]])
+    if not on_board(table, quad):
+        raise ValueError(f"{label}超出底板或进入左上角缺口")
+    return quad
+
+
 def _profile(table: dict, context: str) -> dict:
     profiles = table.get("profiles")
     profile = profiles.get(context) if isinstance(profiles, dict) else None
@@ -236,6 +255,12 @@ def validate_vision(table: dict) -> None:
             raise ValueError(f"定位码 {i + 1:02} 与其他码重叠或遮挡取放区域")
     for context in _LABELS:
         _profile(table, context)
+        card = _gray_card(table, context)
+        if card is not None and any(
+            cv2.intersectConvexConvex(card.astype("f"), poly.astype("f"))[0] > 0
+            for poly in [*_paper(marks), *(zone[1][:4] for zone in zones)]
+        ):
+            raise ValueError(f"{_LABELS[context]}灰块与搜索区域或标记纸重叠")
     for camera in ("front", "wrist"):
         _controls(table, camera)
 
@@ -351,15 +376,29 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
         centers_uv={str(i): pts.mean(axis=0).tolist() for i, pts in seen.items()},
     )
     drift = 0.0
+    gray_quads = {}
+    for ctx in ("front_pick", "front_place"):
+        card = _gray_card(table, ctx)
+        if card is None:
+            u, v, w, h = table["profiles"][ctx]["gray_roi"]
+            gray_quads[ctx] = np.float32([[u, v], [u + w, v], [u + w, v + h], [u, v + h]])
+            continue
+        uv = cv2.projectPoints(np.column_stack((card, np.zeros(4))), r, t, k, dist)[0][:, 0]
+        if not vision._in_frame(uv) or not cv2.isContourConvex(uv.astype("f")):
+            raise ValueError(f"{_LABELS[ctx]}灰块超出相机画面或投影异常")
+        if np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1).min() < 12:
+            raise ValueError(f"{_LABELS[ctx]}灰块投影太小，最短边至少需要 12 像素")
+        gray_quads[ctx] = uv.astype("f")
+        if reference is not None:
+            moved = _project(card, np.linalg.inv(_homography(reference, k, 0)) @ _homography(board, k, 0))
+            drift = max(drift, float(np.linalg.norm(moved - card, axis=1).max()))
     for _, points, z in _zones(table):
         if camera[2, 0] <= z + 50:
             raise ValueError("全景相机低于工作面")
         raw = cv2.projectPoints(np.column_stack((points, np.full(5, z))), r, t, k, dist)[0][:, 0]
         if not vision._in_frame(raw) or not vision._in_frame(_project(points, _homography(board, k, z))):
             raise ValueError("取放搜索范围超出相机画面")
-        for ctx in ("front_pick", "front_place"):
-            u, v, w, h = table["profiles"][ctx]["gray_roi"]
-            ref = np.float32([[u, v], [u + w, v], [u + w, v + h], [u, v + h]])
+        for ctx, ref in gray_quads.items():
             if cv2.intersectConvexConvex(ref, raw[:4].astype("f"))[0] > 0:
                 raise ValueError(f"{_LABELS[ctx]}灰块与搜索区域重叠，请重新取样")
         if reference is not None:
@@ -392,12 +431,65 @@ def _clip_pct(frame: np.ndarray) -> float:
     return 100.0 * cv2.countNonZero(white) / white.size
 
 
+def _sample_card(
+    frame: np.ndarray, table: dict, board: dict, card: np.ndarray
+) -> tuple[np.ndarray, list, bool]:
+    """Sample the central half on each axis and verify all four physical edges in the raw frame."""
+    k, dist = _camera(table)
+    r, t = np.asarray(board["rvec"]), np.asarray(board["tvec"])
+    centre = card.mean(axis=0)
+    inner = centre + (card - centre) / 2
+    along = np.linspace(0, 1, 16)[:, None]
+    grid = inner[0] + along * (inner[1] - inner[0]) + along[:, None] * (inner[3] - inner[0])
+    # Project an actual grid including lens distortion, not an enclosing pixel
+    # rectangle. A small rotation would otherwise admit the surrounding board.
+    edges = np.roll(card, -1, axis=0) - card
+    outline = card[:, None] + (0.2 + 0.6 * along) * edges[:, None]
+    xy = np.vstack([grid, outline]).reshape(-1, 2)
+    uv = cv2.projectPoints(np.column_stack((xy, np.zeros(len(xy)))), r, t, k, dist)[0].reshape(-1, 16, 2)
+    border = uv[16:]
+    direction = border[:, -1:] - border[:, :1]
+    normal = direction[:, :, ::-1] * [-1.0, 1.0]
+    normal *= 2.5 / np.maximum(np.linalg.norm(normal, axis=2, keepdims=True), 1e-6)
+    sites = np.vstack([uv[:16], border + normal, border - normal])
+    if not vision._in_frame(sites) or np.any(sites > [639, 479]):
+        raise ValueError("全景灰块边缘超出画面，请在四周留出至少 3 像素背景")
+    pixels = cv2.remap(frame, sites.astype("f"), None, cv2.INTER_LINEAR)
+    ref = pixels[:16]
+    # A missing card can have exactly the same chroma as the surrounding
+    # neutral board. In that case the grey value alone cannot confirm a sample.
+    inside, outside = np.split(pixels[16:].mean(axis=2), 2)
+    gray = np.median(ref.mean(axis=2))
+    contrast = np.abs(np.median(inside - outside, axis=1))
+    visible = np.all(contrast >= max(3.0, gray * 0.05)) and np.all(
+        np.abs(np.median(inside, axis=1) - gray) <= max(8.0, gray * 0.10)
+    )
+    quad = uv[[0, 0, 15, 15], [0, 15, 15, 0]]
+    return ref, quad.round(2).tolist(), bool(visible)
+
+
 def _lighting(
-    frame: np.ndarray, table: dict, context: str, *, card: bool = False, region: np.ndarray | None = None
+    frame: np.ndarray,
+    table: dict,
+    context: str,
+    *,
+    card: bool = False,
+    region: np.ndarray | None = None,
+    board: dict | None = None,
 ) -> tuple[np.ndarray, dict]:
     _check_frame(frame)
     profile = _profile(table, context)
-    ref = frame[_sample(profile["gray_roi"])]
+    gray_card = _gray_card(table, context)
+    warnings = []
+    quad = None
+    if gray_card is not None:
+        if board is None:
+            raise ValueError("无法定位板面灰块，请重新核对全景标记")
+        ref, quad, visible = _sample_card(frame, table, board, gray_card)
+        if not visible:
+            warnings.append("灰块边缘不清、移位或被遮挡，请核对位置和背景对比度")
+    else:
+        ref = frame[_sample(profile["gray_roi"])]
     gray = np.median(ref, axis=(0, 1))
     chroma = 100.0 * float(np.ptp(gray)) / max(float(np.mean(gray)), 1.0)
     target = profile["target_gray"]
@@ -410,7 +502,6 @@ def _lighting(
     # A saturated stone can match the gray board in luminance. Preserve chromatic edges.
     _, edge_std = cv2.meanStdDev(cv2.Laplacian(frame, cv2.CV_32F))
     sharp = float(edge_std.max() ** 2)
-    warnings = []
     if min(gray) < 28 or min(gray) < 0.55 * target:
         warnings.append("光照不足")
     elif max(gray) > 215 or max(gray) > 1.85 * target:
@@ -453,6 +544,8 @@ def _lighting(
         "sharpness": round(sharp, 2),
         "sample_colors": samples,
     }
+    if quad is not None:
+        quality["gray_quad_uv"] = quad
     return corrected, quality
 
 
@@ -469,11 +562,13 @@ def _zone_view(
 
 def lighting_check(frame: np.ndarray, table: dict, context: str) -> dict:
     """Read gray/colour references before a run. Never require colour cards during a pick."""
-    region = None
+    region = board = None
     if context in ("front_pick", "front_place"):
         try:
             board = locate(frame, table)
         except ValueError:
+            if _profile(table, context).get("gray_board_mm") is not None:
+                raise
             # A temporary colour card can obscure board markers. Exposure can
             # still be measured globally, but prepare_front always needs a pose.
             board = None
@@ -481,7 +576,7 @@ def lighting_check(frame: np.ndarray, table: dict, context: str) -> dict:
             k, dist = _camera(table)
             _, points, z = _zones(table)[0 if context == "front_pick" else 1]
             _, region = _zone_view(cv2.undistort(frame, k, dist), board, k, points, z, _view(table))
-    return _lighting(frame, table, context, card=True, region=region)[1]
+    return _lighting(frame, table, context, card=True, region=region, board=board)[1]
 
 
 def corrected_preview(frame: np.ndarray, quality: dict) -> np.ndarray:
@@ -521,7 +616,7 @@ def prepare_front(
         context = "front_" + key
         runtime[key] = _survey(points, projection)
         area, region = _zone_view(undistorted, board, k, points, z, projection)
-        corrected, report = _lighting(frame, table, context, region=region)
+        corrected, report = _lighting(frame, table, context, region=region, board=board)
         if not report["ok"]:
             raise ValueError(report["reason"])
         quality[context] = report
