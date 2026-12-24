@@ -63,11 +63,20 @@ class FixedDrop(StrictModel):
     xy: Pair
 
 
+class UnfoldSpace(StrictModel):
+    """Operator-verified free space to the left of the corner board, relative to mount Z=0."""
+
+    left_mm: float = Field(ge=50, le=500)
+    height_mm: float = Field(ge=200, le=800)
+
+
 class OpenTable(StrictModel):
     """Describe one board relative to the fixed arm datum."""
 
     surveyed: bool
     fixed_drop: FixedDrop | None = None
+    unfold: UnfoldSpace | None = None
+    trial_markers: Annotated[bool, Field(strict=True)] | None = None
     board_bounds: Rect
     corner: CornerCutout | None = None
     pick_bounds: Rect
@@ -92,8 +101,8 @@ class OpenTable(StrictModel):
     camera_controls: dict
 
 
-def template(layout: Literal["rect", "corner"] = "rect") -> dict:
-    """Return a fresh unsurveyed example for offline tests."""
+def template(layout: Literal["rect", "corner"] = "rect", fixed: bool = False) -> dict:
+    """Return a fresh draft. Only the corner fixed-drop variant uses the measured camera."""
     cfg = {
         "pick": [],
         "place": [],
@@ -138,12 +147,17 @@ def template(layout: Literal["rect", "corner"] = "rect") -> dict:
     }
     if layout == "corner":
         _corner_layout(cfg["table"])
+    if fixed:
+        _fixed_drop(cfg)
     return cfg
 
 
 def fixed_template(layout: Literal["rect", "corner"] = "corner") -> dict:
     """A non-authorising example for the 4 mm board and 20 mm tall jade."""
-    cfg = template(layout)
+    return template(layout, fixed=True)
+
+
+def _fixed_drop(cfg: dict) -> None:
     table = cfg["table"]
     x0, y0, x1, y1 = table["place_bounds"]
     table.update(
@@ -155,7 +169,46 @@ def fixed_template(layout: Literal["rect", "corner"] = "corner") -> dict:
         profile.pop("gray_board_mm", None)
         profile.update(gray_roi=[520, 130, 16, 16] if name.startswith("front") else [516, 140, 16, 16],
                        target_gray=128)
-    return cfg
+    if table.get("corner"):
+        _measured_vision(table)
+
+
+def _measured_vision(table: dict) -> None:
+    """46 mm black squares. Measurements are right/down from the uncut top-left corner."""
+    paper_mm = (
+        (241, 35), (365, 35), (482, 35),
+        (485, 427), (225, 435), (67, 432),
+        (320, 323), (150, 434), (476, 276),
+    )
+    left, _, _, top = table["board_bounds"]
+    table.update(
+        marker_xy=[[round(left + x, 3), round(top - y, 3)] for x, y in paper_mm],
+        camera={"fx": 272.18, "fy": 272.18, "cx": 320.0, "cy": 240.0, "dist": [0.010001, 0, 0, 0, 0]},
+        trial_markers=True,
+        surveyed=False,
+    )
+
+
+def legacy_fixed_vision(table: dict | None) -> bool:
+    """Match the old corner example as a set, never a lens or a single marker in isolation."""
+    if not table or not table.get("fixed_drop") or not table.get("corner"):
+        return False
+    if table.get("marker_corners") is not None or table.get("trial_markers") is not None:
+        return False
+    original = template("corner")["table"]
+    return table.get("marker_size_mm") == 46 and all(
+        table.get(field) == original[field] for field in ("camera", "marker_xy", "board_bounds")
+    )
+
+
+def restore_fixed_vision(cfg: dict) -> bool:
+    """Update only a parsed in-memory copy. Keep B, wrist, motion and obstacle settings intact."""
+    table = cfg.get("table")
+    if not legacy_fixed_vision(table):
+        return False
+    _measured_vision(table)
+    validate_open(cfg)
+    return True
 
 
 def _corner_layout(table: dict) -> None:
@@ -192,6 +245,8 @@ def _corner_layout(table: dict) -> None:
 def validate_open(cfg: dict) -> None:
     """Check cross-field constraints for vision, release and collision geometry."""
     table = cfg["table"]
+    if table.get("unfold") and not (table.get("corner") and table.get("fixed_drop")):
+        raise ValueError("折叠起姿展开仅适用于左上角开口底板的定点抓放。")
     validate_table_geometry(table, cfg)
     table_vision.validate_vision(table)
     if table.get("fixed_drop"):

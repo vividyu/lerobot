@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { Camera, Download, Plus, Save, Trash2, Upload } from 'lucide-vue-next'
 import { colorSort, contexts, colors, type Color, type Context, type TableCheck, type OpenConfig } from '../services/colorSort'
 import TableBoard from './TableBoard.vue'
@@ -7,16 +7,32 @@ import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
 import BoardMeasure from './BoardMeasure.vue'
 import GrayProjection from './GrayProjection.vue'
-import { dimensions, fixedHeights, layoutProblem, onBoard, onRobot, resizeBoard } from '../utils/tableLayout'
+import { dimensions, fixedHeights, layoutProblem, onBoard, onRobot, resizeBoard, restoreSurvey } from '../utils/tableLayout'
 import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
 const config=defineModel<OpenConfig>({required:true})
-const props=defineProps<{ disabled:boolean }>()
+const props=defineProps<{ disabled:boolean; needsReview?:boolean }>()
 const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[corner:boolean,reset?:boolean]; task:[fixed:boolean]; checking:[boolean]}>()
 const pages=['底板与区域','标记与相机','照明校色','抓取参数','带载放置','完整草稿']
 const step=ref(0)
 const table=computed(()=>config.value.table)
 const drop=computed(()=>table.value.fixed_drop)
+const allowUnfold=computed({
+  get:()=>!!table.value.unfold,
+  set:(enabled:boolean)=>{
+    if(enabled && table.value.corner && drop.value){
+      // Placeholders must never be persisted as surveyed clearances.
+      table.value.unfold={left_mm:Number.NaN,height_mm:Number.NaN}
+    }else delete table.value.unfold
+  },
+})
+const unfoldFields=[
+  ['left_mm','板左侧净空宽',50,500,'如 300'],
+  ['height_mm','固定座顶面以上净空高',200,800,'如 500'],
+] as const
+function setClearance(key:'left_mm'|'height_mm',event:Event){
+  if(table.value.unfold)table.value.unfold[key]=(event.target as HTMLInputElement).valueAsNumber
+}
 const dropPosition=computed(()=>drop.value?onBoard(table.value,drop.value.xy):[])
 const placeName=computed(()=>drop.value?'落点':'盘心')
 const fixedSizes=['stone_radius_mm','stone_height_mm','uncertainty_mm','reserve_mm'] as const
@@ -116,6 +132,22 @@ async function inspect(){
   finally { pending.value=false; emit('checking',false) }
 }
 
+async function restoreMarks(){
+  if(locked.value||!drop.value||!table.value.corner||table.value.marker_corners)return
+  const current=table.value
+  pending.value=true
+  emit('checking',true)
+  resetReport()
+  try{
+    const defaults=await colorSort.template(true,true)
+    if(current!==table.value)return
+    restoreSurvey(current,defaults.table)
+    await nextTick()
+    message.value='已载入实测九码和全局摄像头内参。请实拍复核后保存。'
+  }catch(e){ problem.value=(e as Error).message }
+  finally { pending.value=false; emit('checking',false) }
+}
+
 function download(){
   const item=document.createElement('a')
   item.href=URL.createObjectURL(new Blob([JSON.stringify(config.value,null,2)],{type:'application/json'}))
@@ -147,6 +179,8 @@ function checkShape(next:OpenConfig) {
     if(!numeric([t.corner.width_mm,t.corner.depth_mm,t.corner.surface_z_mm],3))
       throw new Error('请核对左上角缺口宽度、深度及板面高差。')
   }
+  if(t.unfold!==undefined && (!t.unfold || !numeric([t.unfold.left_mm,t.unfold.height_mm],2)))
+    throw new Error('请核对折叠展开的实测净空。')
   const invalid=layoutProblem(t,next.pick_z)
   if(invalid)throw new Error(invalid)
 }
@@ -226,7 +260,7 @@ function save(){
                               @incomplete="incomplete=$event" @change-value="editPoint(drop!.xy,i,$event)"/>
               </label>
             </div>
-            <p>机械臂 X / Y　{{ drop.xy.join(' / ') }} mm · 免灰卡 · 夹爪全开全合</p>
+            <p>机械臂 X / Y　{{ drop.xy.join(' / ') }} mm · 免灰卡 · 接触停爪</p>
             <p>只改当前草稿。先用离线演练验证，实机使用前须实测并保存。</p>
           </div>
           <div class="tabs layout" aria-label="底板形状">
@@ -279,10 +313,31 @@ function save(){
             <input v-for="(_,j) in obs" :key="j" type="number" step="any" :aria-label="'障碍物'+(i+1)+'坐标'+(j+1)" v-model.number="obs[j]">
             <button @click="table.obstacles.splice(i,1)" aria-label="删除障碍物"><Trash2/></button>
           </div>
+          <div v-if="drop&&table.corner" class="unfold">
+            <label class="check">
+              <input type="checkbox" v-model="allowUnfold" data-testid="allow-unfold">
+              允许从折叠位展开
+            </label>
+            <p>仅在核实板外净空、已将托盒和支架等计入固定障碍物后启用。托盒仍在承重时请勿启用。</p>
+            <template v-if="table.unfold">
+              <div class="fields two">
+                <label v-for="[key,label,min,max,hint] in unfoldFields" :key="key">{{ label }} · mm
+                  <input type="number" step="any" :data-testid="'unfold-'+key" :min="min" :max="max"
+                         :value="Number.isFinite(table.unfold[key])?table.unfold[key]:''" :placeholder="hint"
+                         @input="setClearance(key,$event)">
+                </label>
+              </div>
+              <p class="warn">请填写实测值，不可使用估算值。展开时保持当前夹爪开度，不自动卸力。</p>
+            </template>
+          </div>
           <h3>地图起姿 · J1 至 J6（ticks）</h3>
           <div class="fields"><input v-for="(_,j) in table.start_ticks" :key="j" type="number" :aria-label="'起姿 J'+(j+1)" v-model.number="table.start_ticks[j]"></div>
         </template>
         <template v-if="step===1">
+          <template v-if="table.corner && drop && !table.marker_corners">
+            <button data-testid="restore-survey" @click="restoreMarks">恢复实测九码和全局摄像头内参</button>
+            <p>只更新草稿中的九码中心、黑框边长、手贴码选项和相机内参。保留 B 点、板型和障碍物。</p>
+          </template>
           <h3>全景相机内参 · 640 × 480</h3>
           <div class="fields four">
             <label v-for="k in cameraKeys" :key="k">{{ k }} <input type="number" step="any" v-model.number="table.camera[k]"></label>
@@ -291,6 +346,11 @@ function save(){
             <label v-for="(k,i) in ['k1','k2','p1','p2','k3']" :key="k">{{ k }}<input type="number" step="any" v-model.number="table.camera.dist[i]"></label>
           </div>
           <h3>ArUco · DICT_4X4_50 · mm</h3>
+          <label v-if="drop && !table.marker_corners">
+            <input type="checkbox" v-model="table.trial_markers" data-testid="trial-markers">
+            手贴码试验（允许单张旋转 ≤ 4°）
+          </label>
+          <p v-if="table.trial_markers" class="meta">按黑框中心和实际方向复核四角。保留中心误差、移位和碰撞检查。换用印刷底板后可关闭。</p>
           <p v-if="table.corner">中心从底板左上角向右、向下量，单位 mm。黑框和留白均须避开缺口与搜索区。</p>
           <p>高级标定可在 JSON 填写 table.marker_corners，按左上、右上、右下、左下录入机械臂坐标 XY，板面局部 Z 为 0。填写后优先使用四角。</p>
           <p v-if="table.marker_corners" class="warn">已启用实测四角。需修改位置时请编辑完整草稿。</p>
@@ -356,7 +416,7 @@ function save(){
         </template>
         <template v-if="step===3">
           <h3>抓放高度（mm）与舵机位置（ticks）</h3>
-          <p v-if="drop">按指垫中心定位，模型修正 12.5 mm。指尖最低点约在抓取 Z 上方 4 mm，请实测复核。夹爪全开后合至关闭目标，实际开度取决于玉石。</p>
+          <p v-if="drop">按指垫中心定位，模型修正 12.5 mm。指尖最低点约在抓取 Z 上方 4 mm，请实测复核。J6 夹取值是全闭标定值。实机分步合拢，根据位置反馈判断接触并停止收紧。</p>
           <p v-if="table.corner">当前板面 Z 为 {{ table.corner.surface_z_mm }} mm。抓取、搬运和松爪 Z 均从底座安装面量，预抓抬高为相对距离。</p>
           <div class="fields"><label v-for="(label,key) in heights" :key="key">{{ label }}
             <input type="number" step="any" v-model.number="config[key]" :disabled="!!drop&&(key==='open_tick'||key==='close_tick')">
@@ -414,6 +474,9 @@ function save(){
       <div class="tool-forms setup-tools">
         <section>
           <h3>标定检查</h3>
+          <p v-if="props.needsReview" class="warn" data-testid="draft-review">
+            已用实测九码和内参更新旧示例草稿。请在「标记与相机」核对参数，切换「实拍核对」复核底板，再确认并保存。
+          </p>
           <div class="tabs">
             <button :class="{active:simulation}" :disabled="locked" @click="simulation=true">模拟样本</button>
             <button :class="{active:!simulation}" :disabled="locked" @click="simulation=false">实拍核对</button>
@@ -432,7 +495,7 @@ function save(){
             <button @click="file?.click()" :disabled="locked"><Upload/>导入</button>
             <button @click="download" :disabled="locked"><Download/>导出</button>
           </div>
-          <button :disabled="locked" @click="emit('layout',!!table.corner,true)">恢复示例参数</button>
+          <button :disabled="locked" data-testid="reset-table" @click="emit('layout',!!table.corner,true)">{{drop&&table.corner?'重置整份定点草稿':'恢复示例参数'}}</button>
         </section>
         <section v-if="!simulation">
           <h3>更新实机标定</h3>
@@ -481,6 +544,8 @@ textarea { height:calc(100% - 80px); min-height:160px; resize:vertical; tab-size
 .check { display:flex; align-items:flex-start; gap:6px; cursor:pointer; }
 .gray-mode,.copy-gray { margin-top:10px; color:#a9ceff; }
 .check input { margin-top:3px; }
+.unfold { margin-top:16px; border-top:1px solid var(--line); padding-top:12px; }
+.unfold label.check { color:var(--text); font-weight:600; }
 .setup-tools section { font-size:13px; gap:9px; }
 @media(max-width:1199px) {
   .cols { display:flex; flex-direction:column; }

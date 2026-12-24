@@ -36,6 +36,65 @@ def _frame(point: tuple[int, int] | None = None, color: tuple[int, int, int] = J
     return image
 
 
+def _soft_stone(
+    point: tuple[int, int], *, bright_from: int = 8, color: tuple[int, int, int] = (100, 110, 98)
+) -> np.ndarray:
+    # Partial shading of the white board gives a median gradient of 16.8 and a
+    # clear edge along the right side, like the rectified green stone replay.
+    image = _frame(point, color)
+    background = np.all(image == 128, axis=2)
+    background[:, : point[0] + bright_from] = False
+    image[background] = 152
+    return image
+
+
+def test_lifted_stone_magnification_is_local_to_the_confirmed_payload() -> None:
+    cfg = _cfg()
+    image = _frame()
+    cv2.ellipse(image, A, (23, 17), 0, 0, 360, JADE, -1)
+    center = np.asarray(vision.scan(_frame(A), cfg, "green")["stone"]["xy"])
+    for projection in (None, (center, 1.0), (center + 60, 1.25)):
+        result = vision.scan(image, cfg, "green", held_projection=projection)
+        assert result["stone"] is None and "尺寸" in result["reason"]
+    result = vision.scan(image, cfg, "green", held_projection=(center, 1.25))
+    assert result["stone"]["outer_radius_mm"] > 27.5  # Keep the footprint for the independent check.
+
+
+def test_only_fixed_pick_tolerates_a_partly_soft_edge() -> None:
+    cfg = _cfg()
+    image = _soft_stone(A)
+    scene = vision.scan(image, cfg, "green")
+    assert scene["reason"] == "" and scene["stone"]["uv"] == pytest.approx(A, abs=0.3)
+    with pytest.raises(ValueError, match="模糊"):
+        vision.wrist_center(image, cfg, "green")
+    with pytest.raises(ValueError, match="轮廓不清晰"):
+        fixed_vision.landed_center(image, _soft_stone(B), cfg, scene["stone"])
+    contour = cv2.findContours(
+        vision.target_pixels(image, "green", cfg).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )[0][0]
+    with pytest.raises(ValueError, match="轮廓不清晰"):
+        vision._item(image, contour, None, vision._planes(cfg)[0][1], "stone", "green")
+
+
+@pytest.mark.parametrize("fault", ["uniform", "highlight", "too_soft", "blur", "hole", "duplicate"])
+def test_insufficient_fixed_pick_evidence_still_rejected(fault: str) -> None:
+    image = _soft_stone(A)
+    if fault == "uniform":
+        image = _soft_stone(A, bright_from=40)
+    elif fault == "highlight":
+        image = _soft_stone(A, bright_from=19)
+    elif fault == "too_soft":
+        image = _soft_stone(A, color=(101, 112, 100))
+    elif fault == "blur":
+        image = cv2.GaussianBlur(image, (17, 17), 3)
+    elif fault == "hole":
+        cv2.circle(image, A, 9, (128, 128, 128), -1)
+    else:
+        cv2.circle(image, (230, 130), 9, JADE, -1)
+    scene = vision.scan(image, _cfg(), "green")
+    assert scene["stone"] is None and scene["reason"] and not scene.get("stone_missing")
+
+
 def test_registered_green_stone_and_explicit_b_without_tray():
     cfg = _cfg()
     previous = deepcopy(cfg)

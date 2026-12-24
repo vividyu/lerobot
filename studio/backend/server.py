@@ -571,7 +571,7 @@ def create_app(
     sample_path = MECHANICAL_PREFIX + "/sample"
     session_paths = {
         sample_path,
-        SORT_PREFIX + "/plan", SORT_PREFIX + "/start",
+        SORT_PREFIX + "/plan", SORT_PREFIX + "/start", SORT_PREFIX + "/auto",
         "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
         "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute", "/api/pick/start",
     }

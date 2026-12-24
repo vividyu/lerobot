@@ -144,6 +144,13 @@ def validate_table_geometry(table: dict, cfg: dict) -> None:
     ):
         _radius(table.get(key))
     fixed = table.get("fixed_drop")
+    space = table.get("unfold")
+    if space is not None:
+        if not (fixed and table.get("corner") and isinstance(space, dict)):
+            raise ValueError("左侧展开空间仅适用于缺口底板定点抓放。")
+        width, height = _vector([space.get("left_mm"), space.get("height_mm")], 2, "展开净空")
+        if not 50 <= width <= 500 or not 200 <= height <= 800:
+            raise ValueError("请核对左侧展开空间宽度和高度。")
     if not fixed and (
         table["inner_radius_mm"] >= table["tray_radius_mm"]
         or table["inner_radius_mm"] - table["stone_radius_mm"] < 12
@@ -285,7 +292,10 @@ def scene_geometry(table: dict, scene: dict) -> tuple:
 class TableWorld(physics.CollisionWorld):
     """Immutable MuJoCo model with per-query tray placement and selectable payload pairs."""
 
-    def __init__(self, cal: dict, cfg: dict, shape: tuple, reserve: float, *, grasp_z: float | None = None):
+    def __init__(
+        self, cal: dict, cfg: dict, shape: tuple, reserve: float, *,
+        grasp_z: float | None = None, unfolding: bool = False,
+    ):
         """Keep the standard robot geometry and add board, payload, stand and item pairs."""
         super().__init__(cal)
         stone_radius, tray_radius, extras = shape
@@ -294,6 +304,9 @@ class TableWorld(physics.CollisionWorld):
         table = cfg["table"]
         uncertainty = table["uncertainty_mm"]
         cut = table.get("corner")
+        space = table.get("unfold") if unfolding else None
+        if unfolding and not (cut and table.get("fixed_drop") and space):
+            raise ValueError("未核实左侧展开空间。")
         root = physics.mounted_robot(cutout=cut is not None)
         world = root.find("worldbody")
 
@@ -315,6 +328,16 @@ class TableWorld(physics.CollisionWorld):
         # board stand on the same desk, including when the board is thinner.
         panels = ("底板右侧", "底板左下侧")
         desk = -MOUNT_THICKNESS_MM if cut else 0.0
+        left = x0
+        # A surveyed overhead obstruction remains a limit after re-entry.
+        if table.get("unfold"):
+            height = table["unfold"]["height_mm"]
+            box("展开高度上限", [-1500, -1500, height, 1500, 1500, 1500])
+        if space:
+            # Only the empty, elevated departure has a surveyed extension on
+            # the left. Retain the physical desk, mount, board and all obstacles.
+            left -= space["left_mm"]
+            box("展开左界", [left - 1000, -1500, desk, left, 1500, 1000])
         if cut:
             right, bottom = _notch_tip(table)
             # At the bare desktop height MuJoCo still needs a positive volume.
@@ -322,12 +345,15 @@ class TableWorld(physics.CollisionWorld):
             underside = min(desk, surface - 0.01)
             box(panels[0], [right, y0, underside, x1, y1, surface])
             box(panels[1], [x0, y0, underside, right, bottom, surface])
-            box("卡口禁入区", [x0, bottom, desk, right, y1, 1000])
+            box("卡口禁入区", [x0, bottom, desk, right, y1, max(100, surface) if space else 1000])
         # Virtual fences prevent a sweep over the edge, not just out-of-bounds endpoints.
-        box("底板左边界", [x0 - 20, y0, desk, x0, y1, 1000])
+        if space:
+            box("底板左边界", [left, y0, desk, x0, y1, max(80, surface)])
+        else:
+            box("底板左边界", [x0 - 20, y0, desk, x0, y1, 1000])
         box("底板右边界", [x1, y0, desk, x1 + 20, y1, 1000])
-        box("底板下边界", [x0, y0 - 20, desk, x1, y0, 1000])
-        box("底板上边界", [x0, y1, desk, x1, y1 + 20, 1000])
+        box("底板下边界", [left, y0 - 20, desk, x1, y0, 1000])
+        box("底板上边界", [left, y1, desk, x1, y1 + 20, 1000])
         for i, bounds in enumerate(table["obstacles"]):
             box(f"固定障碍物 {i + 1}", bounds)
         for i, (x, y, radius, height) in enumerate(extras):

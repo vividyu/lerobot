@@ -236,6 +236,10 @@ def _survey(points: np.ndarray, view: np.ndarray) -> list[list[float]]:
 def validate_vision(table: dict) -> None:
     """Require independent placement of all nine tags and two non-overlapping search areas."""
     _camera(table)
+    if table.get("trial_markers") is True and (
+        not table.get("fixed_drop") or table.get("marker_corners") is not None
+    ):
+        raise ValueError("手贴码试验仅适用于按中心标定的定点抓放")
     _number(table.get("board_tol_mm"), 0.1, 3, "独立复核误差 (mm)")
     _number(table.get("drift_tol_mm"), 0.1, 3, "允许移位 (mm)")
     marks = _marks(table)
@@ -318,6 +322,17 @@ def _project(pts: np.ndarray, h: np.ndarray) -> np.ndarray:
     return xy
 
 
+def _sticker_rotation(expected: np.ndarray, measured: np.ndarray) -> tuple[np.ndarray, float]:
+    """Rotate a square about its surveyed centre. Never fit translation, scale or shear."""
+    centre = expected.mean(axis=0)
+    a = expected - centre
+    b = measured - measured.mean(axis=0)
+    cross = np.sum(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+    angle = np.arctan2(cross, np.sum(a * b))
+    c, s = np.cos(angle), np.sin(angle)
+    return centre + a @ np.array([[c, s], [-s, c]]), float(np.degrees(angle))
+
+
 def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
     k, dist = _camera(table)
     marks = _marks(table)
@@ -325,14 +340,16 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
     fit = sorted(i for i in seen if i <= 6)
     _spread(fit)
     undist = {i: cv2.undistortPoints(pts[:, None], k, dist, P=k)[:, 0] for i, pts in seen.items()}
-    # Exclude entire tags with discordant corners. Never feed held-out marks to PnP.
-    _, mask = cv2.findHomography(
-        np.vstack([marks[i - 1, :, :2] for i in fit]), np.vstack([undist[i] for i in fit]), cv2.RANSAC, 1.8
-    )
-    if mask is None:
-        raise ValueError("底板标记无法拟合")
-    fit = [i for i, valid in zip(fit, mask.reshape(-1, 4), strict=True) if valid.all()]
-    _spread(fit)
+    trial = table.get("trial_markers") is True
+    if not trial:
+        # Standard surveys expect each corner at the exact measured orientation.
+        _, mask = cv2.findHomography(
+            np.vstack([marks[i - 1, :, :2] for i in fit]), np.vstack([undist[i] for i in fit]), cv2.RANSAC, 1.8
+        )
+        if mask is None:
+            raise ValueError("底板标记无法拟合")
+        fit = [i for i, valid in zip(fit, mask.reshape(-1, 4), strict=True) if valid.all()]
+        _spread(fit)
     world = np.vstack([marks[i - 1] for i in fit])
     active = np.vstack([table["pick_bounds"], table["place_bounds"]]).reshape(-1, 2)
     if np.any(world[:, :2].min(axis=0) > active.min(axis=0)) or np.any(
@@ -341,6 +358,14 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
         raise ValueError("当前定位码分布范围不足以覆盖取放中心区域")
     pixels = np.vstack([seen[i] for i in fit])
     ok, r, t = cv2.solvePnP(world, pixels, k, dist, flags=cv2.SOLVEPNP_ITERATIVE)
+    if ok and trial:
+        # A single slanted edge can otherwise reject an entire sticker in RANSAC.
+        # Refine the pose with every visible 01–06 sticker. 07–09 never enter either fit.
+        back = np.linalg.inv(_homography({"rvec": r.ravel(), "tvec": t.ravel()}, k, 0))
+        for index, i in enumerate(fit):
+            square = world[4 * index : 4 * index + 4, :2]
+            square[:] = _sticker_rotation(square, _project(undist[i], back))[0]
+        ok, r, t = cv2.solvePnP(world, pixels, k, dist, flags=cv2.SOLVEPNP_ITERATIVE)
     if not ok:
         raise ValueError("无法确定相机位姿")
     rotation = cv2.Rodrigues(r)[0]
@@ -368,8 +393,24 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
         raise ValueError("全景角点重投影误差过大")
     back = np.linalg.inv(_homography(board, k, 0))
     errors = {}
+    if trial:
+        board.update(marker_angles_deg={}, center_errors_mm={})
     for i in seen:
-        delta = _project(undist[i], back) - marks[i - 1, :, :2]
+        measured = _project(undist[i], back)
+        expected = marks[i - 1, :, :2]
+        if trial:
+            center_error = float(np.linalg.norm(measured.mean(axis=0) - expected.mean(axis=0)))
+            expected, angle = _sticker_rotation(expected, measured)
+            if not center_error <= table["board_tol_mm"]:
+                raise ValueError(f"标记 {i:02} 中心误差 {center_error:.2f} mm 超限")
+            if not abs(angle) <= 4:
+                raise ValueError(f"标记 {i:02} 旋转 {angle:.2f}° 超过手贴码试验上限 4°")
+            edges = np.linalg.norm(measured - np.roll(measured, 1, axis=0), axis=1)
+            if np.max(abs(edges - table["marker_size_mm"])) > 0.1 * table["marker_size_mm"]:
+                raise ValueError(f"标记 {i:02} 边长或形状异常")
+            board["marker_angles_deg"][str(i)] = round(angle, 3)
+            board["center_errors_mm"][str(i)] = round(center_error, 3)
+        delta = measured - expected
         error = float(np.linalg.norm(delta, axis=1).max())
         if error > table["board_tol_mm"]:
             raise ValueError(f"标记 {i:02} 复核误差 {error:.2f} mm 超限")
@@ -473,6 +514,16 @@ def _sample_card(
     return ref, quad.round(2).tolist(), bool(visible)
 
 
+class ExposureError(ValueError):
+    """Only exposure failed. The caller may take another frame while stationary."""
+
+
+def _require_quality(report: dict) -> None:
+    if not report["ok"]:
+        error = ExposureError if report.get("exposure_only") else ValueError
+        raise error(report["reason"])
+
+
 def _lighting(
     frame: np.ndarray,
     table: dict,
@@ -538,6 +589,7 @@ def _lighting(
     quality = {
         "context": context,
         "ok": not warnings,
+        "exposure_only": bool(warnings) and set(warnings) <= {"光照不足", "灰块过亮", "过曝"},
         "reason": _LABELS[context] + " · " + "、".join(warnings) if warnings else "",
         "gray_bgr": gray.tolist(),
         "corrected_gray_bgr": levels.tolist(),
@@ -594,8 +646,7 @@ def prepare_wrist(frame: np.ndarray, cfg: dict, context: str) -> tuple[np.ndarra
     if context not in ("wrist_pick", "wrist_place"):
         raise ValueError("需要选定夹爪光照配置")
     calibrated, quality = _lighting(frame, cfg["table"], context)
-    if not quality["ok"]:
-        raise ValueError(quality["reason"])
+    _require_quality(quality)
     return calibrated, quality
 
 
@@ -622,8 +673,7 @@ def prepare_front(
         runtime[key] = _survey(points, projection)
         area, region = _zone_view(undistorted, board, k, points, z, projection)
         corrected, report = _lighting(frame, table, context, region=region, board=board)
-        if not report["ok"]:
-            raise ValueError(report["reason"])
+        _require_quality(report)
         quality[context] = report
         view[area] = corrected
     return view, runtime, board, quality

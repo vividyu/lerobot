@@ -1,4 +1,4 @@
-"""Deterministic tabletop renderer and ideal servo feedback. No physical IO or shared motor state."""
+"""Deterministic tabletop renderer and virtual servos. No physical IO or shared motor state."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def _canvas(level: int = 100) -> np.ndarray:
     return np.full((480, 640, 3), level, np.uint8)
 
 
-def _camera_pose(table: dict) -> tuple[np.ndarray, float]:
+def _camera_pose(table: dict, focal: float) -> tuple[np.ndarray, float]:
     """Simulate the sight line independently of the operator's intrinsic calibration."""
     if table.get("corner") is None:
         return np.array([100, 0]), 650.0
@@ -46,10 +46,10 @@ def _camera_pose(table: dict) -> tuple[np.ndarray, float]:
     centre = np.array([left + 280, top - 250])
     # A larger blank border needs no zoom. Allow for the shifted-camera test
     # and the different object heights if the targets or tags are moved.
-    height = 600.0
+    height = 600.0 * focal / 465
     tags = table_vision._paper(table_vision._marks(table)).reshape(-1, 2)
     for _, points, z in [("tags", tags, 0), *table_vision._zones(table)]:
-        distance = np.max(np.abs(points - centre) * 465 / [288, 224])
+        distance = np.max(np.abs(points - centre) * focal / [286, 222])
         height = max(height, float(distance) + z)
     return centre, height
 
@@ -100,6 +100,12 @@ class TableSimulation:
 
     def __init__(self, cfg, color="green", scenario="normal", seed=None):
         """Create a private virtual arm, camera frames and placement scenario."""
+        if scenario == "unfold":
+            cfg = deepcopy(cfg)
+            if not (cfg["table"].get("fixed_drop") and cfg["table"].get("corner")):
+                raise ValueError("折叠起姿演练只适用于缺口底板定点抓放。")
+            cfg["table"].setdefault("unfold", {"left_mm": 300, "height_mm": 500})
+            cfg["table"]["start_ticks"] = [972, 3044, 1071, 2078, 2052, 1198]
         self.cfg = cfg
         self.table = cfg["table"]
         self.fixed = self.table.get("fixed_drop")
@@ -109,8 +115,7 @@ class TableSimulation:
         self.paint = (96, 106, 90) if self.fixed and color == "green" else PAINT[color]
         self.q = list(self.table["start_ticks"])
         self.cal = default_urdf_calibration()
-        # The test stone is 35 mm wide. Only encoder feedback is blocked by contact.
-        # The simulated bus still receives the full closure setpoint throughout transport.
+        # The fingers stop on the stone. Commanded ticks and feedback then diverge.
         self.width_mm = min(35.0, 2 * self.table["stone_radius_mm"])
         gap = self.cal["jaw_max_travel_m"] * 2000
         span = self.cal["gripper_closed_ticks"] - self.cal["gripper_open_ticks"]
@@ -133,6 +138,8 @@ class TableSimulation:
                 point[:] = rng.uniform(bounds[:2] + pad, bounds[2:] - pad)
         self.drop = None
         self.grasped = False
+        self.grasp_attempts = 0
+        self._last_step = ""
         self.writes = 0
         self.release_count = 0
         self.pick_error = None
@@ -147,6 +154,10 @@ class TableSimulation:
             "color": color,
             "corrections": [],
             "drop_corrections": [],
+            "auto_run": False,
+            "contact": None,
+            "recovery_count": 0,
+            "recovery_message": "",
             "image": "",
             "wrist_image": "",
             "scene": None,
@@ -159,11 +170,16 @@ class TableSimulation:
         """Project board marks, stone and tray at their separate physical heights."""
         level = 175 if self.fixed else 100
         frame = _canvas(level)
-        centre, height = _camera_pose(self.table)
+        # The fixed notched rig uses a wide-angle lens. Its actual optics must
+        # stay independent of the calibration under test, including in a bad survey.
+        wide = self.fixed and self.table.get("corner")
+        focal, k1 = (272.18, 0.010001) if wide else (465, 0)
+        centre, height = _camera_pose(self.table, focal)
 
         def project(xy, z=0):
-            scale = 465 / (height - z)
-            return [320 + self.shift, 240] + (xy - centre) * [scale, -scale]
+            uv = (xy - centre) * [1, -1] / (height - z)
+            uv[..., 0] += self.shift / focal
+            return [320, 240] + focal * uv * (1 + k1 * np.sum(uv**2, axis=-1, keepdims=True))
 
         corner = self.table.get("corner")
         if corner is not None:
@@ -189,7 +205,7 @@ class TableSimulation:
         _tags(frame, self.table, project, self.scenario == "occluded")
 
         def draw(xy, z, rad, color):
-            scale = 465 / (height - z)
+            scale = focal / (height - z)
             center = _point(project(xy, z))
             if self.fixed and color == self.paint:
                 axes = _point(np.array([rad, self.width_mm / 2]) * scale)
@@ -253,7 +269,7 @@ class TableSimulation:
         # Once a fixed-point transfer begins, a dropped stone must not reappear at
         # the centre of the wrist image just because the arm has reached B.
         over_stone = (
-            step in {"", "移至预抓高度", "夹爪视觉纠偏", "下降抓取"}
+            step in {"", "移至预抓高度", "夹爪视觉纠偏", "下降至观察高度", "近距复核", "下降抓取", "合爪前预检"}
             if self.fixed
             else step not in {"提起核验", "确认脱爪", "移出盘面", "复核落点"}
         )
@@ -295,29 +311,61 @@ class TableSimulation:
         elif self.scenario == "rim":
             self.drop += [self.table["inner_radius_mm"], 0]
 
+    def fixed_feedback(self, step: str, goal: list[int]) -> list[int]:
+        """Apply a single A→B setpoint to the virtual jaws, including obstructed readback."""
+        self.q = list(goal)
+        if step == "合爪" and self._last_step != step:
+            self.grasp_attempts += 1
+            if self.scenario == "miss_once" and self.grasp_attempts == 1:
+                # The first pinch pushes the stone away. Both cameras now see its new centre.
+                self.pick += [8.0, 0.0]
+        self._last_step = step
+        if self.grasped:
+            if not self.release_count and step != "松爪" and goal[5] < self.contact_tick:
+                raise RuntimeError("模拟夹爪意外张开。")
+            self.q[5] = min(goal[5], self.contact_tick)
+            if step == "松爪" and goal[5] == self.cfg["open_tick"] and not self.release_count:
+                self.release()
+        elif step == "合爪":
+            if self.scenario == "blocked":
+                # A jam near full open cannot be a valid grip on the test stone.
+                self.q[5] = min(goal[5], self.cfg["open_tick"] + 10)
+            elif goal[5] >= self.contact_tick:
+                x, y, z = self.planner.tcp(self.q)
+                self.pick_error = math.dist([x - 4, y + 2], self.pick)
+                surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
+                tip = z + TIP_ABOVE_TCP_MM - surface
+                if (
+                    self.scenario != "empty"
+                    and self.pick_error <= 2.5
+                    and 0 < tip < self.table["stone_height_mm"]
+                ):
+                    self.grasped = True
+                    self.q[5] = self.contact_tick
+        return self.q.copy()
+
     def sort_segment(self, frames, guard, feedback):
         """Follow sampled targets and derive the release position from the simulated TCP."""
         step = self.result["step"]
         for i, q in enumerate(frames[1:], 1):
             guard()
-            if self.grasped and not self.release_count and step != "松爪" and q[5] != self.cfg["close_tick"]:
-                raise RuntimeError("模拟夹爪意外张开。")
-            self.q = list(q)
-            if self.fixed and (step == "合爪" or self.grasped):
-                self.q[5] = min(self.q[5], self.contact_tick)
+            if self.fixed:
+                self.fixed_feedback(step, q)
+            else:
+                if self.grasped and not self.release_count and step != "松爪" and q[5] != self.cfg["close_tick"]:
+                    raise RuntimeError("模拟夹爪意外张开。")
+                self.q = list(q)
             self.writes += 1
             if i % 3 == 0:
                 feedback(q, self.q)
-        xy = np.array(self.planner.tcp(self.q)[:2])
+        if self.fixed:
+            return
         if step == "合爪":
+            self.grasp_attempts += 1
+            xy = np.array(self.planner.tcp(self.q)[:2])
             self.pick_error = float(np.linalg.norm(xy + [-4, 2] - self.pick))
             if self.pick_error > 2.5:
                 raise ValueError("模拟未抓住原石。")
-            if self.fixed:
-                surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
-                tip = self.planner.tcp(self.q)[2] + TIP_ABOVE_TCP_MM - surface
-                if not 0 < tip < self.table["stone_height_mm"] or self.q[5] < self.contact_tick:
-                    raise ValueError("模拟指尖未接触玉石，请复核高度和夹爪开度。")
             self.grasped = True
         if step == "松爪":
             self.release()
@@ -368,6 +416,7 @@ class TableSimulation:
             "writes": self.writes,
             "scenario": self.scenario,
             "release_count": self.release_count,
+            "grasp_attempts": self.grasp_attempts,
             "seed": self.seed,
             "pick_xy": self.pick.tolist(),
             "tray_xy": None if self.fixed else self.tray.tolist(),

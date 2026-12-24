@@ -45,7 +45,9 @@ class _CancelledError(Exception):
     """Internal control flow so an aborted pair is not reported as unreachable."""
 
 
-def _probe_corrections(planner: ColorPlanner, cfg: dict, scene: dict, dx: float, dy: float) -> None:
+def _probe_corrections(
+    planner: ColorPlanner, cfg: dict, scene: dict, dx: float, dy: float, start: list[int],
+) -> None:
     """Test a displaced pickup and loaded correction, keeping the measured tray fixed."""
     pick = scene["stone"]["xy"]
     place = destination(scene)["xy"]
@@ -53,7 +55,7 @@ def _probe_corrections(planner: ColorPlanner, cfg: dict, scene: dict, dx: float,
     drop = place if scene.get("destination") else [place[0] + dx, place[1] + dy]
     planner.set_scene({**scene, "stone": {**scene["stone"], "xy": target}})
     planner.check_release_target(drop, scene)
-    current = cfg["table"]["start_ticks"]
+    current = start
     for step, (xyz, grip, vertical) in route(cfg, target, drop).items():
         try:
             if step == "接近玉石":
@@ -104,11 +106,12 @@ def build_map(cfg: dict, cal: dict, limits: list, step_mm: float, cancel: thread
         reason = ""
         try:
             check_scene(scene)
-            preflight(planner, cfg, table["start_ticks"], scene, guard)
+            departure = preflight(planner, cfg, table["start_ticks"], scene, guard)
             if reserve:
+                start = departure.targets[-1] if departure else table["start_ticks"]
                 for dx, dy in ((reserve, 0), (-reserve, 0), (0, reserve), (0, -reserve)):
                     guard()
-                    _probe_corrections(planner, cfg, scene, dx, dy)
+                    _probe_corrections(planner, cfg, scene, dx, dy, start)
             guard()
         except _CancelledError:
             return

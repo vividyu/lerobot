@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
-from . import color_vision as vision, fixed_vision, table_vision
+from . import color_vision as vision, fixed_vision, table_unfold, table_vision
 from .bus_manager import (
     STUDIO_ROOT,
     URDF_CALIBRATION_PATH,
@@ -24,15 +24,16 @@ from .bus_manager import (
 )
 from .color_planner import ColorPlanner
 from .color_task import (
-    FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, preflight,
+    FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, observe_at_rest, preflight,
 )
 from .photo_pose import StrictModel, fingerprint, read, store
-from .table_config import OpenTable, template, validate_open
+from .table_config import OpenTable, legacy_fixed_vision, restore_fixed_vision, template, validate_open
 from .table_jobs import ReachJob
 from .table_sim import TableSimulation
 from .vision import CameraPool
 
 PREFIX = "/api/color-sort"
+REVIEW_VISION = "已从旧示例恢复实测九码和全局摄像头内参。请复核双摄、固定障碍物和抓放高度后保存标定。"
 Id = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Plane = Literal["pick", "place"]
 SceneType = Literal["lightbox", "open_table"]
@@ -84,6 +85,13 @@ class Scan(StrictModel):
     """Select one colour for a single cycle."""
 
     color: Literal["green", "red", "blue", "yellow", "white"]
+
+
+class Automatic(Scan):
+    """One explicit approval for one fresh fixed-point cycle."""
+
+    confirmed: bool
+    calibration_id: str
 
 
 class Plan(StrictModel):
@@ -150,7 +158,7 @@ class Simulation(Scan):
     config: SortConfig
     scenario: Literal[
         "normal", "shift", "dark", "occluded", "slip", "random",
-        "loaded", "sticky", "outside", "rim", "covered", "occupied",
+        "loaded", "sticky", "outside", "rim", "covered", "occupied", "miss_once", "empty", "blocked", "unfold",
     ] = "normal"
     seed: int | None = Field(default=None, ge=0, le=4294967295)
 
@@ -221,6 +229,8 @@ class ColorSort:
             "scene_type": default_scene or "lightbox",
             "message": "请先完成开放桌面标定。" if default_scene == "open_table" else "请先完成灯箱双摄标定。",
             "config": None,
+            "calibration_id": "",
+            "needs_review": False,
             "color": "green",
             "scan_id": "",
             "plan_id": "",
@@ -229,6 +239,10 @@ class ColorSort:
             "wrist_image": "",
             "steps": OPEN_STEPS if default_scene == "open_table" else STEPS,
             "corrections": [],
+            "auto_run": False,
+            "contact": None,
+            "recovery_count": 0,
+            "recovery_message": "",
             "step": "",
         }
         try:
@@ -237,11 +251,17 @@ class ColorSort:
                 cfg = validate_config(SortConfig.model_validate(saved["config"]))
                 if default_scene and _scene_type(cfg) != default_scene:
                     self.state["message"] = "已有标定属于另一场景，已保留原文件。请先标定当前工位。"
+                elif restore_fixed_vision(cfg):
+                    self.state.update(
+                        config=cfg, needs_review=True, scene_type="open_table", steps=_steps(cfg),
+                        message=REVIEW_VISION,
+                    )
                 elif cfg.get("table") and not cfg["table"]["surveyed"]:
                     self.state.update(scene_type="open_table", steps=OPEN_STEPS, message="请先完成开放桌面实测标定。")
                 else:
                     self.state.update(
                         config=cfg,
+                        calibration_id=fingerprint(saved)[:32],
                         scene_type=_scene_type(cfg),
                         steps=_steps(cfg),
                         message="已读取分拣标定，请确认相机和工作面未移动。",
@@ -260,7 +280,7 @@ class ColorSort:
         router.post("/reachability/{job_id}/cancel")(self.map_cancel)
         router.get("/draft/{plane}")(self.load_draft)
         router.post("/draft/{plane}")(self.save_draft)
-        for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "stop"):
+        for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "auto", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
 
     def saved_layout(self, layout: Literal["corner", "rect"], fixed: bool) -> dict:
@@ -275,6 +295,8 @@ class ColorSort:
                     raise ValueError("标定文件格式异常，请核对保存的标定。")
                 config = validate_config(SortConfig.model_validate(saved.get("config")))
                 if _layout_key(config) == key:
+                    if restore_fixed_vision(config):
+                        return {"config": config, "needs_review": True, "message": REVIEW_VISION}
                     return {"config": config}
         return {"config": None}
 
@@ -324,6 +346,10 @@ class ColorSort:
             cfg = open_config(req.config)
             if req.scenario == "occupied" and not cfg["table"].get("fixed_drop"):
                 raise ValueError("B 点占用演练仅适用于定点抓放。")
+            if req.scenario in ("miss_once", "empty", "blocked") and not cfg["table"].get("fixed_drop"):
+                raise ValueError("夹爪接触与空夹恢复演练仅适用于定点抓放。")
+            if req.scenario == "unfold" and _layout_key(cfg) != "corner_fixed":
+                raise ValueError("折叠起姿展开演练仅适用于左上角开口底板的定点抓放。")
             # Simulation has no reference to the camera pool, active job, or a real bus.
             return TableSimulation(cfg, req.color, req.scenario, req.seed).run()
 
@@ -362,6 +388,8 @@ class ColorSort:
         with self.lock:
             scene = self.state["scene_type"]
             table = (self.state["config"] or {}).get("table")
+            if self.state["needs_review"]:
+                return {"scene_type": scene, "sort_table": None, "scene_preview": table}
             return {
                 "scene_type": scene,
                 "sort_table": table,
@@ -390,6 +418,8 @@ class ColorSort:
 
     def clear_observation(self, message: str, **updates: Any) -> None:
         """Forget camera-dependent images and approvals, keeping the saved survey."""
+        if self.state.get("config"):
+            updates.setdefault("steps", _steps(self.state["config"]))
         self.publish(
             phase="idle",
             message=message,
@@ -407,6 +437,10 @@ class ColorSort:
             scan_id="",
             plan_id="",
             corrections=[],
+            auto_run=False,
+            contact=None,
+            recovery_count=0,
+            recovery_message="",
             step="",
             **updates,
         )
@@ -475,6 +509,8 @@ class ColorSort:
             if not req.confirmed:
                 raise ValueError("请确认已核对双摄标定和抓放高度。")
             config = validate_config(req.config)
+            if legacy_fixed_vision(config.get("table")):
+                raise ValueError("检测到旧示例九码及全局焦距，请恢复定点默认参数，核实现场标定后再保存。")
             if config.get("table") and not config["table"]["surveyed"]:
                 raise ValueError("模拟模板不能作为现场标定，请先实测并核对底板、镜头、两处高度及带载误差。")
             saved = {
@@ -490,12 +526,17 @@ class ColorSort:
                     raise ValueError("原分拣标定格式异常，请检查 color_sort.json，原文件未改动。")
                 old_layout = _layout_key(old_config)
                 if old_layout != _layout_key(config):
-                    store(self.path.with_name(f"color_sort_{old_layout}.json"), previous)
+                    backup = self.path.with_name(f"color_sort_{old_layout}.json")
+                    # An unreviewed legacy example must not displace a previous field survey.
+                    if not backup.exists() or not legacy_fixed_vision(old_config.get("table")):
+                        store(backup, previous)
             store(self.path, saved)
             self.reach.invalidate()
             self.clear_observation(
                 "标定已保存，请选择颜色并识别。",
                 config=config,
+                calibration_id=fingerprint(saved)[:32],
+                needs_review=False,
                 scene_type=_scene_type(config),
                 steps=_steps(config),
             )
@@ -503,6 +544,8 @@ class ColorSort:
 
     def require_saved(self, cfg):
         """Verify that the selected devices and zero calibration still match disk."""
+        if self.state["needs_review"]:
+            raise ValueError(REVIEW_VISION)
         saved = read(self.path)
         if not saved or not cfg:
             raise ValueError("请先完成分拣双摄标定。")
@@ -592,7 +635,7 @@ class ColorSort:
                 if self.cancel.is_set() or self.bus.sort_source() != self.source:
                     raise RuntimeError("预检已取消，或控制权已改变。")
 
-            preflight(
+            departure = preflight(
                 self.planner, config, self.start_ticks, self.state["scene"], guard,
                 board=self.state.get("board"),
             )
@@ -601,7 +644,9 @@ class ColorSort:
                 guard()
                 self.expires = time.monotonic() + 60
                 self.state.update(
-                    phase="ready", plan_id=uuid4().hex, message="轨迹预检通过。请核对场景并在 60 秒内确认。"
+                    phase="ready", plan_id=uuid4().hex,
+                    steps=[*table_unfold.STEPS, *FIXED_STEPS] if departure else _steps(config),
+                    message=("将先从左侧展开。" if departure else "") + "轨迹预检通过。请核对场景并在 60 秒内确认。",
                 )
         except Exception as exc:
             self._failed(exc)
@@ -618,15 +663,52 @@ class ColorSort:
             if not req.confirmed or self.status()["phase"] != "ready" or self.state["plan_id"] != req.plan_id:
                 raise ValueError("请核对并确认当前有效的分拣预检。")
             self.validate()
-            self.state.update(
-                phase="running", message="执行前重新核对双摄画面和起姿。", scan_id="", plan_id=""
-            )
-            try:
-                self.bus.launch_sort(self.source, self.cancel, self._run)
-            except Exception as exc:
-                self._failed(exc)
-                raise
-            return dict(self.state)
+            self.state.update(phase="running", message="执行前重新核对双摄画面和起姿。", scan_id="", plan_id="")
+            return self._launch()
+
+    def auto(self, req: Automatic) -> dict:
+        """Reserve the same exclusive PC worker for scanning, preflight and motion."""
+        with checked(), self.lock:
+            if not req.confirmed or self.busy():
+                raise ValueError("请确认单次抓放，或等待当前任务结束。")
+            cfg = self.state["config"]
+            self.require_saved(cfg)
+            if not (cfg.get("table") or {}).get("fixed_drop"):
+                raise ValueError("一键抓放仅适用于已标定的定点抓放 A → B。")
+            if not req.calibration_id or req.calibration_id != self.state["calibration_id"]:
+                raise ValueError("定点抓放标定或 B 点已变化，请核对落点后重新确认。")
+            self.source = self.bus.sort_source()
+            self.stamp = self.signature()
+            self.reach.stop()
+            self.cancel = threading.Event()
+            self.clear_observation("正在重新识别 A 点玉石和 B 点空白区。", color=req.color)
+            self.state.update(phase="planning", auto_run=True)
+            return self._launch()
+
+    def _launch(self) -> dict:
+        try:
+            self.bus.launch_sort(self.source, self.cancel, self._run)
+        except Exception as exc:
+            self._failed(exc)
+            raise
+        return dict(self.state)
+
+    def _prepare_auto(self, front) -> None:
+        """Use fresh data exclusively. ColorCycle then repeats observations and checks the full route."""
+        def guard():
+            self.validate()
+            if not self.bus.pick_valid(self.cancel):
+                raise RuntimeError("电脑控制已失效，未启动抓放。")
+
+        guard()
+        cfg = self.state["config"]
+        scene, view = observe_at_rest(lambda: preview(fresh(front), cfg, self.state["color"]), self.cancel, guard)
+        self.publish(scene=scene, **view)
+        check_scene(scene)
+        self.start_ticks = self.bus.sort_read()
+        self.planner = ColorPlanner(**self.environment(), cfg=cfg)
+        self.validate()
+        self.publish(message="正在复核双摄、抓取、带载搬运和撤离路径。")
 
     def _run(self) -> None:
         try:
@@ -639,6 +721,8 @@ class ColorSort:
                 if table:
                     table_vision.configure_camera(front, table, "front")
                     table_vision.configure_camera(wrist, table, "wrist")
+                if self.state["auto_run"]:
+                    self._prepare_auto(front)
                 cycle = ColorCycle(
                     self.bus,
                     self.planner,

@@ -11,34 +11,69 @@ import pytest
 
 from studio.backend.table_config import fixed_template
 from studio.backend.table_sim import TableSimulation
-from tests.robots import test_nexarm_open_table as tabletop
 from tests.robots import test_nexarm_v1 as v1
-from tests.robots.test_nexarm_color_joint import rig  # noqa: F401
+from tests.robots.test_nexarm_color_joint import PREFIX, config, rig  # noqa: F401
 
 from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
 
 pytestmark = pytest.mark.base
 
 
+def _approval(rig) -> dict:
+    return {"color": "green", "confirmed": True, "calibration_id": rig.task.status()["calibration_id"]}
+
+
 @pytest.fixture
-def reviewed(rig, monkeypatch) -> tuple[TableSimulation, str]:  # noqa: F811
-    """A preflight with a user-selected B different from the centre of the drop zone."""
+def fixed(rig, monkeypatch) -> TableSimulation:  # noqa: F811
+    """Save the survey without scanning or authorising a movement."""
     cfg = fixed_template()
+    cfg["table"]["surveyed"] = True
     cfg["table"]["fixed_drop"]["xy"] = [24.0, -188.0]
-    rig.sim.step("POSE " + " ".join(map(str, cfg["table"]["start_ticks"])))
-    with monkeypatch.context() as patch:
-        patch.setattr(tabletop, "template", lambda: deepcopy(cfg))
-        scene, scan_id = tabletop._setup_table(rig, monkeypatch, "normal")
-    assert rig.post("plan", scan_id=scan_id).status_code == 200
+    scene = TableSimulation(cfg)
+    # Reproduce the real blocked encoder position instead of assuming a linear jaw scale.
+    scene.contact_tick = 1781
+    rig.sim.step("POSE " + " ".join(map(str, scene.q)))
+    write = rig.sim.write
+
+    def actuate(data: bytes) -> int:
+        sent = write(data)
+        if data[4] == CMD_WRITE_POS:
+            # Let the C++ controller process the unmodified USB command, then apply contact
+            # to its virtual AT32 before the next read. Its packet history retains the goal.
+            actual = rig.sim.step("STEP 0")["pos"]
+            measured = scene.fixed_feedback(rig.task.state["step"], actual)
+            if measured != actual:
+                rig.sim.step("POSE " + " ".join(map(str, measured)))
+        return sent
+
+    def render(front: bool):
+        scene.result["step"] = rig.task.state["step"]
+        if hasattr(rig.task, "planner"):
+            scene.planner = rig.task.planner
+        return scene.render_front() if front else scene.render_wrist()
+
+    monkeypatch.setattr(rig.sim, "write", actuate)
+    monkeypatch.setattr(rig, "render", render)
+    monkeypatch.setattr(rig.mgr, "get_lightbox_config", lambda: pytest.fail("unexpected lamp dependency"))
+    assert rig.post("calibrate", config=cfg, confirmed=True).status_code == 200
+    return scene
+
+
+@pytest.fixture
+def reviewed(rig, fixed) -> tuple[TableSimulation, str]:  # noqa: F811
+    """A preflight with a user-selected B different from the centre of the drop zone."""
+    scan = rig.post("scan", color="green").json()
+    assert scan["scan_id"], scan["message"]
+    assert rig.post("plan", scan_id=scan["scan_id"]).status_code == 200
     state = rig.wait()
     assert state["phase"] == "ready", state["message"]
     assert state["scene"]["tray"] is None
     assert state["scene"]["destination"]["xy"] == [24, -188]
     assert CMD_WRITE_POS not in rig.sim.history
-    return scene, state["plan_id"]
+    return fixed, state["plan_id"]
 
 
-def test_fixed_drop_full_stroke_and_leader_exclusion(rig, reviewed) -> None:  # noqa: F811
+def test_fixed_drop_contact_hold_and_leader_exclusion(rig, reviewed) -> None:  # noqa: F811
     scene, ticket = reviewed
     assert rig.post("start", plan_id=ticket, confirmed=False).status_code == 409
     assert CMD_WRITE_POS not in rig.sim.history
@@ -54,9 +89,14 @@ def test_fixed_drop_full_stroke_and_leader_exclusion(rig, reviewed) -> None:  # 
     goals = [struct.unpack("<6h", data) for cmd, data in rig.sim.payloads if cmd == CMD_WRITE_POS]
     grip = [q[5] for q in goals]
     opened, closed = scene.cal["gripper_open_ticks"], scene.cal["gripper_closed_ticks"]
-    assert min(grip) == opened and max(grip) == closed
-    assert grip.index(opened) < grip.index(closed) and grip[-1] == opened
-    held = [q for q in goals if q[5] == closed]
+    contact = result["contact"]
+    assert contact["actual"] == scene.contact_tick
+    hold = contact["hold"]
+    assert hold == contact["target"] and 55 < hold - contact["actual"] <= 135
+    assert min(grip) == opened and max(grip) == hold < closed
+    assert grip.index(opened) < grip.index(hold) and grip[-1] == opened
+    held = goals[grip.index(hold) : len(goals) - grip[::-1].index(hold)]
+    assert all(q[5] == hold for q in held)
     assert math.dist(scene.planner.tcp(held[-1]), [24, -188, scene.cfg["place_z"]]) < 1
     assert abs(scene.planner.tcp(held[0])[2] - scene.cfg["pick_z"]) < 1
 
@@ -78,17 +118,112 @@ def test_fixed_drop_full_stroke_and_leader_exclusion(rig, reviewed) -> None:  # 
     rig.sim.step(v1.LEADER.replace("1180", "1300"))
     assert rig.sim.step("STEP 20")["pos"][2] == 1300
     assert rig.post("plan", scan_id=scan["scan_id"]).status_code == 409
+    assert rig.post("auto", **_approval(rig)).status_code == 409
     assert rig.sim.history.count(CMD_WRITE_POS) == len(goals)
 
 
-def test_fixed_drop_estop_interrupts_first_write(rig, reviewed) -> None:  # noqa: F811
+def test_auto_requires_saved_fixed_drop(rig) -> None:  # noqa: F811
+    assert rig.post("auto", **_approval(rig)).status_code == 409
+    assert rig.post("calibrate", config=config(), confirmed=True).status_code == 200
+    assert rig.post("auto", **_approval(rig)).status_code == 409
+    assert not rig.captures and CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("scenario", ["normal", "miss_once"])
+def test_auto_scans_plans_and_transfers_once(rig, fixed, scenario: str) -> None:  # noqa: F811
+    fixed.scenario = scenario
+    request = _approval(rig)
+    assert not rig.task.status()["scan_id"] and not rig.task.status()["plan_id"]
+    assert rig.api.post(PREFIX + "/auto", json=request).status_code == 409
+    assert rig.post("auto", **dict(request, confirmed=False)).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history
+    rig.sim.step(v1.LEADER)  # Radio updates must not displace a PC-controlled follower.
+    response = rig.post("auto", **request)
+    assert response.status_code == 200, response.text[:300]
+    assert rig.post("auto", **request).status_code == 409
+    result = rig.wait()
+    assert result["phase"] == "completed", (result["step"], result["message"])
+    assert result["auto_run"] and not result["scan_id"] and not result["plan_id"]
+    assert result["corrections"] and result["verification"]["cleared"]
+    assert result["contact"]["actual"] == fixed.contact_tick
+    assert result["recovery_count"] == int(scenario == "miss_once")
+    assert fixed.grasp_attempts == result["recovery_count"] + 1
+    assert fixed.release_count == 1 and math.dist(fixed.drop, fixed.destination) < 7
+    assert math.dist(result["verification"]["landed_xy"], fixed.drop) < 2
+    goals = [struct.unpack("<6h", data)[5] for cmd, data in rig.sim.payloads if cmd == CMD_WRITE_POS]
+    assert max(goals) <= 2180 and goals[-1] == fixed.cfg["open_tick"]
+    assert rig.sim.step("STEP 20")["pos"] == fixed.q
+
+
+def test_auto_rejects_obstructed_transfer_before_first_write(rig, fixed) -> None:  # noqa: F811
+    cfg = deepcopy(fixed.cfg)
+    x, y = (fixed.pick + fixed.destination) / 2
+    # The stone reaches below the fingertips by the nominal pickup height.
+    height = cfg["transit_z"] - cfg["pick_z"]
+    cfg["table"]["obstacles"] = [[x - 6, y - 6, 0, x + 6, y + 6, height]]
+    assert rig.post("calibrate", config=cfg, confirmed=True).status_code == 200
+    assert rig.post("auto", **_approval(rig)).status_code == 200
+    state = rig.wait()
+    assert state["phase"] == "error" and "固定障碍物" in state["message"], state["message"]
+    assert CMD_WRITE_POS not in rig.sim.history and not fixed.release_count
+
+
+FOLDED = [972, 3044, 1071, 2078, 2052, 1198]
+
+
+def _folded(rig, scene, *, support=False, verified=True):
+    scene.q = FOLDED.copy()
+    rig.sim.step("POSE " + " ".join(map(str, scene.q)))
+    cfg = deepcopy(scene.cfg)
+    if verified:
+        cfg["table"]["unfold"] = {"left_mm": 300, "height_mm": 500}
+    if support:
+        cfg["table"]["obstacles"] = [[-425, -151, -4, -155, 77, 112]]
+    response = rig.post("calibrate", config=cfg, confirmed=True)
+    assert response.status_code == 200, response.text[:300]
+
+
+@pytest.mark.parametrize("scenario", ["clear", "support", "unverified"])
+def test_auto_folded_oem_departure(rig, fixed, scenario: str) -> None:  # noqa: F811
+    _folded(rig, fixed, support=scenario == "support", verified=scenario != "unverified")
+    rig.sim.step(v1.LEADER)
+    assert rig.post("auto", **_approval(rig)).status_code == 200
+    result = rig.wait()
+    goals = [struct.unpack("<6h", data) for cmd, data in rig.sim.payloads if cmd == CMD_WRITE_POS]
+    if scenario != "clear":
+        assert result["phase"] == "error" and not goals and not fixed.release_count
+        assert ("固定障碍物" if scenario == "support" else "净空") in result["message"]
+        return
+    assert result["phase"] == "completed", (result["step"], result["message"])
+    assert fixed.release_count == 1 and result["verification"]["cleared"]
+    assert math.dist(fixed.drop, fixed.destination) < 7
+    assert result["steps"][0] == "展开 · 抬肘"
+    shoulder = next(i for i, q in enumerate(goals) if q[1] != FOLDED[1])
+    assert shoulder > 0 and goals[shoulder - 1][2] >= FOLDED[2] + 150
+    assert all(list(q[:2] + q[3:]) == FOLDED[:2] + FOLDED[3:] for q in goals[:shoulder])
+    opened = next(i for i, q in enumerate(goals) if q[5] != FOLDED[5])
+    assert opened > shoulder and all(q[5] == FOLDED[5] for q in goals[:opened])
+    assert rig.sim.step("STEP 0")["pos"] == fixed.q
+
+
+@pytest.mark.parametrize("automatic, folded", [(False, False), (True, False), (True, True)])
+def test_fixed_drop_estop_interrupts_first_write(rig, reviewed, automatic: bool, folded: bool) -> None:  # noqa: F811
     scene, ticket = reviewed
+    if folded:
+        _folded(rig, scene)
     sim = rig.sim
     sim.pause = CMD_WRITE_POS
     thread = threading.Thread(target=rig.api.post, args=(v1.STOP,))
     try:
-        assert rig.post("start", plan_id=ticket, confirmed=True).status_code == 200
-        assert sim.paused.wait(5)
+        response = (
+            rig.post("auto", **_approval(rig))
+            if automatic
+            else rig.post("start", plan_id=ticket, confirmed=True)
+        )
+        assert response.status_code == 200
+        assert sim.paused.wait(8)
+        if folded:
+            assert rig.task.status()["step"] == "展开 · 抬肘"
         thread.start()
         assert rig.mgr._estop_requested.wait(2)
     finally:
@@ -99,17 +234,21 @@ def test_fixed_drop_estop_interrupts_first_write(rig, reviewed) -> None:  # noqa
     assert rig.mgr.get_snapshot()["estop"] and not scene.release_count
     assert rig.task.status()["phase"] in ("stopped", "error")
     assert rig.post("start", plan_id=ticket, confirmed=True).status_code == 409
+    assert rig.post("auto", **_approval(rig)).status_code == 409
     assert sim.history.count(CMD_WRITE_POS) == 1
 
 
 def test_selecting_a_new_b_revokes_previous_plan(rig, reviewed) -> None:  # noqa: F811
     scene, ticket = reviewed
+    previous = _approval(rig)
     revised = deepcopy(scene.cfg)
     revised["table"]["fixed_drop"]["xy"] = [15.0, -185.0]
     response = rig.post("calibrate", config=revised, confirmed=True)
     assert response.status_code == 200
     state = response.json()
     assert not state["plan_id"] and not state["scan_id"] and state["scene"] is None
+    assert state["calibration_id"] != previous["calibration_id"]
+    assert rig.post("auto", **previous).status_code == 409
     assert rig.post("start", plan_id=ticket, confirmed=True).status_code == 409
     assert CMD_WRITE_POS not in rig.sim.history
 
@@ -125,5 +264,5 @@ def test_fixed_drop_recheck_before_pick_and_release(rig, reviewed, scenario: str
         assert "B 点" in result["message"] and CMD_WRITE_POS not in rig.sim.history
     else:
         assert result["step"] == "松爪前复核"
-        assert rig.sim.step("STEP 0")["pos"][5] == scene.cfg["close_tick"]
+        assert rig.sim.step("STEP 0")["pos"][5] == result["contact"]["actual"] == scene.contact_tick
     assert rig.post("start", plan_id=ticket, confirmed=True).status_code == 409

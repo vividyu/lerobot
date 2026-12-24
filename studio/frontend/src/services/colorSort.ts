@@ -24,7 +24,7 @@ export const scenarios = {
   normal: '正常抓放', random: '随机摆放', shift: '全景偏移', dark: '光照不足', occluded: '标记遮挡', slip: '带载滑移',
   loaded: '提起时遮住原位', sticky: '松爪后粘连', outside: '玉石落在盘外', rim: '玉石压住盘沿', covered: '盘面被遮挡',
 } as const
-export type Scenario = keyof typeof scenarios | 'occupied'
+export type Scenario = keyof typeof scenarios | 'occupied' | 'miss_once' | 'empty' | 'blocked' | 'unfold'
 export type Context = keyof typeof contexts
 export type Optics = { center: number[]; matrix: number[][] }
 export interface LightingProfile {
@@ -39,6 +39,8 @@ export interface LightingProfile {
 }
 export interface TableConfig {
   surveyed: boolean
+  trial_markers?: boolean
+  unfold?: { left_mm:number; height_mm:number }
   // Optional upper-left cut-out, dimensions in mm from the board's outer corner.
   corner?: { width_mm:number; depth_mm:number; surface_z_mm:number }
   board_bounds: number[]
@@ -137,9 +139,15 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
 
 export interface SortState extends TableCheck {
   scene_type?: SceneType
+  needs_review?: boolean
   phase: 'idle' | 'scanned' | 'planning' | 'ready' | 'running' | 'completed' | 'stopped' | 'error'
+  auto_run?: boolean
+  contact?: { target: number; actual: number; hold: number } | null
+  recovery_count?: number
+  recovery_message?: string
   message: string
   config: SortConfig | null
+  calibration_id: string
   color: Color | ''
   scan_id: string
   plan_id: string
@@ -174,10 +182,11 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
 }
 
 export const colorSort = {
-  template: (corner=false) => requestJson<OpenConfig>(root+'/template'+(corner?'?layout=corner':''), {
+  template: (corner=false, fixed=false) => requestJson<OpenConfig>(
+    root+'/template?layout='+(corner?'corner':'rect')+(fixed?'&fixed=true':''), {
     cache:'no-store', signal:AbortSignal.timeout(5000),
   }),
-  savedLayout: (corner:boolean, fixed:boolean) => requestJson<{config:OpenConfig|null}>(
+  savedLayout: (corner:boolean, fixed:boolean) => requestJson<{config:OpenConfig|null;needs_review?:boolean}>(
     root+'/saved-layout?layout='+(corner?'corner':'rect')+'&fixed='+fixed,
     {cache:'no-store',signal:AbortSignal.timeout(5000)},
   ),
@@ -195,5 +204,6 @@ export const colorSort = {
   scan: (color: Color) => post('/scan', { color }),
   plan: (scan_id: string) => post('/plan', { scan_id }, 30000),
   start: (plan_id: string) => post('/start', { plan_id, confirmed: true }),
+  auto: (color: Color, calibration_id: string) => post('/auto', { color, calibration_id, confirmed: true }),
   stop: () => post('/stop', {}, 5000),
 }

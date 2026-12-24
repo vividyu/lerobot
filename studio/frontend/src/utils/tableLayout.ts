@@ -28,13 +28,15 @@ export function fixedHeights(config:OpenConfig) {
   config.place_z=mm(config.pick_z+10)
 }
 
-export function fixedDraft(source:OpenConfig,template:boolean) {
+// Switching from a custom tray survey keeps its measured camera and markers.
+// A newly created board instead uses the gateway's fixed-point template.
+export function fixedDraft(source:OpenConfig) {
   const cfg=JSON.parse(JSON.stringify(source)) as OpenConfig
   const t=cfg.table
   const [x,y,X,Y]=t.place_bounds
   t.fixed_drop={xy:[mm((x+X)/2),mm((y+Y)/2)]}
   t.surveyed=false
-  if(template&&!t.marker_corners)t.marker_size_mm=46
+  delete t.unfold
   t.stone_height_mm=20
   t.stone_radius_mm=23
   cfg.open_tick=1195
@@ -46,6 +48,20 @@ export function fixedDraft(source:OpenConfig,template:boolean) {
     p.target_gray=128
   }
   return cfg
+}
+
+export function restoreSurvey(table:TableConfig, defaults:TableConfig) {
+  if (!table.fixed_drop || !table.corner || table.marker_corners || !defaults.fixed_drop ||
+      !defaults.corner || defaults.marker_xy.length !== 9) {
+    throw new Error('无法载入实测九码，请核对板型和四角标定。')
+  }
+  table.marker_xy=defaults.marker_xy.map(point=>{
+    const [right,down]=onBoard(defaults,point)
+    return onRobot(table,right,down)
+  })
+  table.marker_size_mm=defaults.marker_size_mm
+  table.trial_markers=defaults.trial_markers
+  table.camera=structuredClone(defaults.camera)
 }
 
 export function dropAllowed(table:TableConfig,[x,y]:number[]) {
@@ -105,6 +121,12 @@ export function layoutProblem(table:TableConfig,pickZ:number) {
   const fits=(x:number,y:number,X:number,Y:number)=>
     x>=0&&y>=0&&X<=width&&Y<=depth&&(!c||x>=c.width_mm||y>=c.depth_mm)
   const drop=table.fixed_drop
+  if(table.unfold!==undefined){
+    if(!drop||!c)return '折叠展开仅适用于左上角 L 形缺口的定点抓放。'
+    const {left_mm,height_mm}=table.unfold??{}
+    if(!Number.isFinite(left_mm)||left_mm<50||left_mm>500||!Number.isFinite(height_mm)||height_mm<200||height_mm>800)
+      return '请填写实测展开净空，左侧宽 50–500 mm，高 200–800 mm。无法核实时请关闭折叠展开。'
+  }
   if(drop){
     if(!dropAllowed(table,drop.xy))return 'B 点超出落点范围。请在俯视图的落点框内重新选择。'
     const [right,down]=onBoard(table,drop.xy)

@@ -59,6 +59,15 @@ Object.assign(corner.table,{
   marker_xy:[[215,46],[310,46],[460,48],[460,460],[260,460],[50,460],[355,365],[125,385],[436,208]]
     .map(([u,v])=>[u-139.7,60-v]),
 })
+const measured=structuredClone(corner)
+const paper=[[241,35],[365,35],[482,35],[485,427],[225,435],[67,432],[320,323],[150,434],[476,276]]
+Object.assign(measured,{open_tick:1195,close_tick:2833,pick_z:5,place_z:15})
+Object.assign(measured.table,{
+  fixed_drop:{xy:[13.6,-179.3]},trial_markers:true,marker_size_mm:46,stone_height_mm:20,stone_radius_mm:23,
+  camera:{fx:272.18,fy:272.18,cx:320,cy:240,dist:[.010001,0,0,0,0]},
+  marker_xy:paper.map(([u,v])=>[u-139.7,60-v]),
+})
+for(const p of Object.values(measured.table.profiles))delete p.gray_board_mm
 const board={ids:[1,2,3,4,5,6,7,8,9],fit_ids:[1,2,3,4,5,6],errors_mm:{7:0.5,8:0.9,9:1.3},max_error_mm:1.3}
 const quality={context:'front_pick',ok:true,gray_bgr:[91,92,94],corrected_gray_bgr:[98,99,100],cast_pct:2,clip_pct:0,sharpness:40}
 const quad=[[493,278],[520,277],[522,303],[492,305]]
@@ -70,12 +79,17 @@ let mapDone=true
 const surveys=new Map()
 const surveyKey=table=>(table.corner?'corner':'rect')+'-'+!!table.fixed_drop
 const state = {
-  scene_type: health.scene_type,
+  scene_type: health.scene_type, calibration_id:'',
   phase:'idle', config:null, message:'请先完成双摄标定。', scene:null, scan_id:'', plan_id:'', image:'', wrist_image:'',
   steps:['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降抓取','合爪','提起核验','搬运至同色盘','下降至释放高度','松爪','垂直撤离','复核落点'],
   corrections:[], color:'green', step:'',
 }
 const stone = { kind:'stone', color:'green', uv:[154,221], xy:[183,-14], radius_mm:15, box:[137,204,34,34] }
+const fixedSteps = ['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降至观察高度','近距复核',
+  '下降抓取','合爪前预检','合爪','试提核验','提起核验','搬运至 B 点','释放前缓降','下降至释放高度',
+  '松爪前复核','松爪','垂直撤离','确认脱爪','移出落点','复核落点']
+const contact = {target:1891, actual:1781, hold:1891}
+const retry = {recovery_count:1, recovery_message:'首次空抓，复核通过后重新夹取。'}
 function fixedScene(table) {
   const destination={kind:'fixed',uv:[125,192],xy:table.fixed_drop.xy,radius_mm:45,outer_radius_mm:45,box:[89,156,72,72]}
   const a={...stone,xy:[184,-128],uv:[260,150],box:[243,133,34,34]}
@@ -99,7 +113,16 @@ async function mock(route) {
   if (url === '/api/follower/pairing') return json({mac:''})
   if (url === '/api/follower/pulse') return json({ok:true})
   if (url === '/api/pick/status') return json({phase:'idle'})
-  if (url === root + '/template') return json(new URL(request.url()).searchParams.get('layout')==='corner'?corner:open)
+  if (url === root + '/template') {
+    const query=new URL(request.url()).searchParams
+    const shaped=query.get('layout')==='corner'
+    if(query.get('fixed')!=='true')return json(shaped?corner:open)
+    if(shaped)return json(measured)
+    const rect=structuredClone(open)
+    Object.assign(rect,{open_tick:1195,close_tick:2833,pick_z:5,place_z:15})
+    Object.assign(rect.table,{fixed_drop:{xy:[135,-110]},marker_size_mm:46})
+    return json(rect)
+  }
   if (url === root + '/saved-layout') {
     const query=new URL(request.url()).searchParams
     return json({config:surveys.get(query.get('layout')+'-'+query.get('fixed'))??null})
@@ -113,7 +136,7 @@ async function mock(route) {
   if (url === root + '/draft/place' && request.method() === 'GET')
     return route.fulfill({status:409, json:{detail:'还没有这个平面的草稿。'}})
   if (url === root + '/status') {
-    if (state.phase === 'planning' && !holdPlan) Object.assign(state, {
+    if (state.phase === 'planning' && !state.auto_run && !holdPlan) Object.assign(state, {
       phase:'ready', plan_id:'b'.repeat(32), expires_in_ms:state.config?.table?1300:60000, message:'预检通过。'
     })
     return json(state)
@@ -132,12 +155,15 @@ async function mock(route) {
   if (action === 'simulate') {
     if(body.config.table.fixed_drop) {
       const scene=fixedScene(body.config.table)
-      const ok=body.scenario!=='occupied'
-      return json({...state,config:body.config,simulated:true,phase:ok?'completed':'error',
+      const failure={occupied:'B 点有物体，未执行',blocked:'夹爪过早受阻',empty:'重抓后仍为空爪'}[body.scenario]
+      const ok=!failure
+      const steps=body.scenario==='unfold'?['展开 · 抬肘','展开 · 抬肩','展开 · 对正底座','展开 · 转入板内','展开 · 预定位',...fixedSteps]:fixedSteps
+      return json({...state,config:body.config,simulated:true,phase:ok?'completed':'error',steps,
         scene,initial:{scene,image},image,raw_image:image,mask_image:image,wrist_image:wrist,
-        simulation:{destination_xy:scene.destination.xy,tray_xy:null,writes:ok?100:0,release_count:ok?1:0,release_error_mm:ok?1:null},
+        contact:ok?contact:null,...(['miss_once','empty'].includes(body.scenario)?retry:{}),
+        simulation:{destination_xy:scene.destination.xy,tray_xy:null,writes:body.scenario==='occupied'?0:100,release_count:ok?1:0,release_error_mm:ok?1:null},
         verification:ok?{empty_frames:2,cleared:true,tray_frames:2,landed_xy:scene.destination.xy}:null,
-        message:ok?'模拟已确认 B 点落地':'B 点有物体，未执行'})
+        message:failure||'模拟已确认 B 点落地'})
     }
     const ok=['normal','random','shift','loaded'].includes(body.scenario)
     const released=ok||['sticky','outside','rim','covered'].includes(body.scenario)
@@ -156,13 +182,20 @@ async function mock(route) {
     const scene_type = body.config.table ? 'open_table' : 'lightbox'
     if (body.config.table) surveys.set(surveyKey(body.config.table),body.config)
     Object.assign(health, {scene_type, sort_table:body.config.table ?? null, scene_preview:null})
-    Object.assign(state, {scene_type, config:body.config, phase:'idle',scene:null,scan_id:'',plan_id:'',image:'', message:'已保存标定'})
+    Object.assign(state, {scene_type, config:body.config, needs_review:false,phase:'idle',scene:null,scan_id:'',plan_id:'',image:'',wrist_image:'',corrections:[],
+      message:'已保存标定',calibration_id:'a'.repeat(32),step:'',steps:body.config.table?.fixed_drop?fixedSteps:state.steps})
   } else if (action === 'scan') {
     const valid = body.color === 'green'
     Object.assign(state, {phase:'scanned', image, color:body.color, scan_id: valid ? 'a'.repeat(32) : '', plan_id:'', message:'请核对识别结果。', scene:state.config.table?.fixed_drop?fixedScene(state.config.table):{
       stone:valid ? stone : null, tray:valid ? tray : null, items, reason:valid ? '' : '未找到同色盘子',
     }})
   } else if (action === 'plan') Object.assign(state, {phase:'planning',message:'正在预检'})
+  else if (action === 'auto') {
+    if (body.calibration_id!==state.calibration_id) return route.fulfill({status:409,json:{detail:'请重新确认标定。'}})
+    Object.assign(state, {phase:'planning',message:'自动识别并预检路径',auto_run:true,color:body.color,
+      plan_id:'',scan_id:'',image:'',wrist_image:'',step:'',scene:null,corrections:[],contact:null,recovery_count:0,
+      recovery_message:'',verification:null})
+  }
   else if (action === 'start') {
     Object.assign(state, {phase:'running', plan_id:'', scan_id:'', wrist_image:wrist, step:'夹爪视觉纠偏', message:'夹爪视觉纠偏',corrections:[[2.3,-1.4]]})
     Object.assign(telemetry, {state:'JOG_CONTROL',motion_label:'按颜色分拣'})
@@ -220,6 +253,7 @@ async function run() {
       await expectScene(true)
       await Promise.all([page.waitForResponse('**/api/color-sort/status'), id('nav-sorting').click()])
       assert.ok(await id('sort-scan').isDisabled())
+      assert.equal(await id('sort-auto').count(),0)
       await click(isTable ? '标定开放桌面' : '标定灯箱')
       if (isTable) {
         await id('table-calibration').waitFor()
@@ -230,7 +264,39 @@ async function run() {
         await id('drop-marker').waitFor()
         await click('标记与相机')
         assert.equal(await page.getByLabel('标记黑框边长').inputValue(),'46')
+        assert.equal(await page.getByLabel('fx',{exact:true}).inputValue(),'272.18')
+        assert.equal(await page.getByLabel('fy',{exact:true}).inputValue(),'272.18')
+        assert.equal(await page.getByLabel('k1',{exact:true}).inputValue(),'0.010001')
+        assert.ok(await id('trial-markers').isChecked())
+        for(const [i,[x,y]] of paper.entries()){
+          assert.equal(await page.getByLabel((i+1)+' 号向右',{exact:true}).inputValue(),String(x))
+          assert.equal(await page.getByLabel((i+1)+' 号向下',{exact:true}).inputValue(),String(y))
+        }
+        await page.getByLabel('fx',{exact:true}).fill('355')
+        await id('trial-markers').uncheck()
         await click('底板与区域')
+        await id('drop-right').fill('155')
+        await id('mode-tray').click()
+        await id('gray-patch').waitFor()
+        await id('mode-fixed').click()
+        await id('drop-marker').waitFor()
+        await click('标记与相机')
+        assert.equal(await page.getByLabel('fx',{exact:true}).inputValue(),'355')
+        assert.ok(!await id('trial-markers').isChecked())
+        await id('restore-survey').click()
+        await page.getByText(/已载入实测九码/).waitFor()
+        assert.equal(await page.getByLabel('fx',{exact:true}).inputValue(),'272.18')
+        assert.ok(await id('trial-markers').isChecked())
+        await click('底板与区域')
+        assert.equal(await id('drop-right').inputValue(),'155')
+        await id('layout-rect').click()
+        await id('board-width').waitFor({state:'hidden'})
+        assert.equal(await id('allow-unfold').count(),0)
+        await id('layout-corner').click()
+        await id('board-width').waitFor()
+        await id('reset-table').click()
+        await page.getByText(/机械臂 X .*13.6/).waitFor()
+        assert.equal(await id('drop-right').inputValue(),'153.3')
         await id('mode-tray').click()
         await id('gray-patch').waitFor()
       } else {
@@ -532,6 +598,8 @@ async function run() {
     await id('table-sim').click()
     assert.equal(await id('sort-scan').count(),0)
     assert.equal(await id('sort-start').count(),0)
+    assert.equal(await id('sort-auto').count(),0)
+    assert.equal(await page.getByLabel('合成场景').locator('option[value="miss_once"]').count(),0)
     for (const value of ['normal','random','shift','dark','occluded','slip','loaded','sticky','outside','rim','covered']) {
       await page.getByLabel('合成场景').selectOption(value)
       await id('sim-run').click()
@@ -658,6 +726,16 @@ async function run() {
     await page.getByLabel('合成场景').selectOption('occupied')
     await id('sim-run').click()
     await page.getByText('B 点有物体，未执行').first().waitFor()
+    for (const scenario of ['miss_once','empty','blocked']) {
+      await page.getByLabel('合成场景').selectOption(scenario)
+      await id('sim-run').click()
+      await id('sim-outcome').waitFor()
+      assert.equal(writes.at(-1).body.scenario,scenario)
+      assert.equal(await id('sort-auto').count(),0)
+      assert.equal(await id('sort-recovery').count(),scenario==='blocked'?0:1)
+      assert.equal(await id('sort-contact').count(),scenario==='miss_once'?1:0)
+      assert.equal(await id('release-check').count(),scenario==='miss_once'?1:0)
+    }
     await id('table-back').click()
     assert.ok(await id('sort-scan').isDisabled())
     assert.equal(await id('sort-start').count(),0)
@@ -667,6 +745,7 @@ async function run() {
     await id('table-save').click()
     await id('confirm-action').click()
     await id('saved-drop').waitFor()
+    await shot('fixed-saved')
     await id('sort-scan').click()
     await id('observed-b').waitFor()
     await id('sort-plan').click()
@@ -678,23 +757,161 @@ async function run() {
     await id('drop-down').fill('245')
     await id('table-back').click()
     assert.ok(await id('sort-scan').isDisabled())
+    assert.ok(await id('sort-auto').isDisabled())
     assert.equal(await id('sort-start').count(),0)
     await id('restore-saved').click()
+    assert.deepEqual(writes.slice(beforeFixed).map(w=>w.action),[...Array(5).fill('simulate'),'calibrate','scan','plan'])
+    // Automatic entry needs a live session and an unchanged survey. No separate
+    // scan, plan or motion requests should be sent by the client.
+    const beforeAuto=writes.length
+    state.calibration_id=''
+    await id('auto-reason').filter({hasText:/无法核对已保存的标定/}).waitFor()
+    assert.ok(await id('sort-auto').isDisabled())
+    state.calibration_id='a'.repeat(32)
+    await page.locator('[data-testid=sort-auto]:enabled').waitFor()
+    telemetry.telemetry_stale=true
+    await page.locator('[data-testid=sort-auto]:disabled').waitFor()
+    telemetry.telemetry_stale=false
+    await id('sort-auto').click()
+    await page.getByText(/重新识别一块绿色玉石.*155.7.*235.*最多重抓一次/).waitFor()
+    await id('cancel-action').click()
+    await id('sort-auto').click()
+    await id('confirm-action').waitFor()
+    telemetry.firmware.session++
+    await id('confirm-action').waitFor({state:'hidden'})
+    await id('sort-auto').click()
+    await id('confirm-action').waitFor()
+    state.calibration_id='b'.repeat(32)
+    state.config.table.fixed_drop.xy[0]++
+    await id('saved-drop').filter({hasText:/156.7/}).waitFor()
+    await id('confirm-action').click()
+    await page.getByText(/标定、目标或控制状态已变化/).waitFor()
+    state.calibration_id='c'.repeat(32)
+    state.config.table.fixed_drop.xy[0]--
+    await id('saved-drop').filter({hasText:/155.7/}).waitFor()
+    assert.equal(writes.length,beforeAuto)
+    await id('sort-auto').click()
+    await id('confirm-action').click()
+    await id('sort-progress').filter({hasText:/一键抓放.*正在规划/}).waitFor()
+    assert.equal(await id('estop').isEnabled(),true)
+    assert.equal(await id('sort-auto').count(),0)
+    assert.equal(await id('sort-start').count(),0)
+    await id('sort-stop').click()
+    await id('sort-auto').click()
+    await id('confirm-action').click()
+    await id('sort-progress').filter({hasText:/一键抓放.*正在规划/}).waitFor()
+    assert.deepEqual(writes.slice(beforeAuto).map(w=>w.action),['auto','stop','auto'])
+    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:'c'.repeat(32),confirmed:true})
+    assert.equal(writes.at(-1).headers['x-nexarm-session'],String(telemetry.firmware.session))
+    assert.equal(writes.at(-1).headers['x-nexarm-page'].length,32)
+    Object.assign(telemetry,{state:'JOG_CONTROL',motion_label:'按颜色分拣'})
+    Object.assign(state,{phase:'running',step:'空夹撤离',message:'空夹撤离',recovery_message:'正在预检撤离路径。'})
+    await id('sort-recovery').filter({hasText:/重抓 0 \/ 1 次.*正在预检撤离路径/}).waitFor()
+    Object.assign(state,{phase:'running',scene:fixedScene(state.config.table),image,wrist_image:wrist,contact,...retry,
+      step:'提起核验',message:'接触停爪后提起核验',corrections:[[1.25,-2.3]]})
+    await id('sort-contact').waitFor()
+    assert.match(await id('sort-progress').innerText(),/一键抓放.*提起核验/)
+    assert.match(await id('sort-recovery').innerText(),/重抓 1 \/ 1 次.*首次空抓/)
+    await page.getByText('1891 / 1781',{exact:true}).waitFor()
+    await page.getByText('1891',{exact:true}).waitFor()
+    await page.getByText('1.3 / -2.3',{exact:true}).waitFor()
+    await shot('sort-auto')
+    await id('nav-control').click()
+    await id('sort-stop').click()
+    await id('nav-sorting').click()
+    await id('sort-interrupted').waitFor()
+    assert.deepEqual(writes.slice(beforeAuto).map(w=>w.action),['auto','stop','auto','stop'])
+    await id('sort-auto').click()
+    await id('confirm-action').click()
+    await id('sort-progress').filter({hasText:/一键抓放.*正在规划/}).waitFor()
+    assert.equal(await id('sort-contact').count(),0)
+    assert.equal(await id('sort-recovery').count(),0)
+    Object.assign(state,{phase:'completed',step:'复核落点',message:'已确认玉石落在 B 点范围内。',
+      scene:fixedScene(state.config.table),image,wrist_image:wrist,contact,
+      verification:{empty_frames:2,cleared:true,tray_frames:2,landed_xy:[15,-174]}})
+    await id('release-check').getByText('已移出落点').waitFor()
+    await page.getByText('15.0 / -174.0 mm',{exact:true}).waitFor()
+    assert.equal(await id('sort-interrupted').count(),0)
+    assert.equal(await id('sort-stop').count(),0)
+    assert.deepEqual(writes.slice(beforeAuto).map(w=>w.action),['auto','stop','auto','stop','auto'])
     await id('fixed-setup').click()
     assert.equal(await id('drop-down').inputValue(),'235')
     await id('mode-tray').click()
     await id('gray-patch').waitFor()
     assert.equal(await id('board-width').inputValue(),'820')
     assert.equal(await id('surface-z').inputValue(),'4')
-    assert.deepEqual(writes.slice(beforeFixed).map(w=>w.action),['simulate','simulate','calibrate','scan','plan'])
     await id('nav-control').click()
     await id('table-overlay').waitFor()
     assert.match(await id('table-overlay').getAttribute('title'),/左上角 L 形缺口/)
     await id('table-overlay').click()
     assert.equal(await page.locator('button[title="显示灯箱边界"]').count(),0)
     assert.equal(writes.filter(w=>w.action==='start').length,1)
+    // Standalone upgrade from the former synthetic profile: preview only,
+    // no restored ticket, no guessed clearance, and no automatic calibration.
+    const beforeReview=writes.length
+    Object.assign(health,{scene_type:'open_table',sort_table:null,scene_preview:measured.table})
+    Object.assign(state,{config:measured,calibration_id:'',needs_review:true,phase:'idle',auto_run:false,
+      image:'',scene:null,wrist_image:'',contact:null,verification:null,step:'',message:'请复核标定。'})
+    await page.reload()
+    await id('nav-sorting').click()
+    await id('survey-review').waitFor()
+    assert.ok(await id('sort-auto').isDisabled())
+    assert.ok(await id('sort-scan').isDisabled())
+    assert.equal(await id('saved-drop').count(),0)
+    await id('fixed-setup').click()
+    await id('draft-review').waitFor()
+    assert.ok(!await id('allow-unfold').isChecked())
+    await id('allow-unfold').check()
+    assert.equal(await id('unfold-left_mm').inputValue(),'')
+    assert.equal(await id('unfold-height_mm').inputValue(),'')
+    await id('table-geometry-error').waitFor()
+    await id('unfold-left_mm').fill('49')
+    await id('unfold-height_mm').fill('500')
+    assert.ok(await id('table-check').isDisabled())
+    await id('unfold-left_mm').fill('300')
+    await id('table-geometry-error').waitFor({state:'hidden'})
+    await id('mode-tray').click()
+    await id('gray-patch').waitFor()
+    assert.equal(await id('allow-unfold').count(),0)
+    await id('mode-fixed').click()
+    await id('allow-unfold').waitFor()
+    assert.ok(!await id('allow-unfold').isChecked())
+    await id('table-back').click()
+    assert.equal(await id('restore-saved').count(),0)
+    assert.equal(writes.length,beforeReview)
+    await id('table-sim').click()
+    await page.getByLabel('合成场景').selectOption('unfold')
+    await id('sim-run').click()
+    await id('sim-outcome').waitFor()
+    await page.getByText(/展开 · 抬肘/).waitFor()
+    await page.getByText(/展开 · 对正底座/).waitFor()
+    assert.equal(writes.at(-1).body.scenario,'unfold')
+    assert.equal(writes.at(-1).body.config.table.unfold,undefined)
+    await id('table-setup').click()
+    await id('allow-unfold').check()
+    await id('unfold-left_mm').fill('310')
+    await id('unfold-height_mm').fill('470')
+    await click('实拍核对')
+    await id('table-check').click()
+    await page.getByLabel(/已实测底板/).check()
+    await id('table-save').click()
+    const unfoldWarning=/抬肘、抬肩，对正底座后转入板内并预定位。请确认夹爪空置、无托盒等承托接触，底板左侧 310 mm、固定座顶面以上 470 mm 均无障碍/
+    await page.getByText(unfoldWarning).waitFor()
+    await id('confirm-action').click()
+    await id('saved-drop').waitFor()
+    assert.equal(await id('survey-review').count(),0)
+    assert.deepEqual(writes.at(-1).body.config.table.unfold,{left_mm:310,height_mm:470})
+    await id('sort-auto').click()
+    await page.getByText(unfoldWarning).waitFor()
+    await id('cancel-action').click()
+    await id('sort-scan').click()
+    await id('sort-plan').click()
+    await id('sort-start').click()
+    await page.getByText(unfoldWarning).waitFor()
+    await id('cancel-action').click()
+    assert.deepEqual(writes.slice(beforeReview).map(w=>w.action),['simulate','board/check','calibrate','scan','plan'])
     assert.deepEqual(errors,[])
-    console.log('PASS color sorting UI: lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, full travel, empty board checks, gated planning, review, session change, stop, geometry, gray projection, lighting, map, simulations and release verification')
+    console.log('PASS color sorting UI: lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {
     if (out && page) await page.screenshot({path:path.join(out,'failed.png')})
     console.error(errors)

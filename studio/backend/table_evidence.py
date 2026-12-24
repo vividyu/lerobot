@@ -49,7 +49,8 @@ def require_empty_jaws(frame: np.ndarray, cfg: dict, color: str) -> None:
     """Reject any substantial residual colour, including partial or clipped objects."""
     x, y, w, h = map(int, cfg["wrist"]["hold_box"])
     crop = frame[y : y + h, x : x + w]
-    mask = vision.target_pixels(frame, color, cfg)[y : y + h, x : x + w]
+    pixels, _ = vision.wrist_mask(frame, color, cfg)
+    mask = pixels[y : y + h, x : x + w]
     if np.count_nonzero(mask) >= max(8, 0.005 * w * h):
         raise ValueError("夹持区仍有目标颜色，可能粘爪或视线受阻。")
     # A dark cover or blown-out patch is not evidence of empty fingers.

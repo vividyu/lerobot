@@ -121,6 +121,7 @@ class ColorPlanner:
         self.limits = np.asarray(limits)
         self.roll = cfg["roll_tick"]
         self.closed = cfg["close_tick"]
+        self.contact: dict[str, int] | None = None
         self.zeros = np.asarray(cal["zero_ticks"][:5])
         self.signs = np.asarray(cal["sign"][:5])
         self.offsets = np.radians(cal["offset_deg"][:5])
@@ -186,6 +187,23 @@ class ColorPlanner:
         """Validate the corrected release, leaving the measured destination unchanged."""
         if self.table:
             release_target(xy, self.table, scene, self.reserve)
+
+    def measured_lift(self, actual: list[int], scene: dict) -> dict:
+        """Continue vertically above a verified pickup without extending the support exemption."""
+        if not self.fixed or not self.contact or self.world is None:
+            raise ValueError("缺少接触证据，无法确认试提。")
+        self.world.carry(True)
+        self.check(actual)
+        x, y, z = self.tcp(actual)
+        stone = scene["stone"]
+        if z - stone["grasp_z_mm"] < 8:
+            raise RuntimeError("试提实际上升不足 8 mm，已停止搬运。")
+        if math.dist([x, y], stone["xy"]) > min(6, stone["radius_mm"] * 0.65):
+            raise RuntimeError("试提横向偏移过大，已停止搬运。")
+        measured = deepcopy(scene)
+        measured["stone"]["xy"] = [x, y]
+        scene_geometry(self.table, measured)
+        return measured
 
     def validate_scene(self, pick_xy: list[float], tray_xy: list[float], radius_mm: float) -> None:
         """Check either the board's two work zones or the legacy lamp aperture."""
@@ -330,6 +348,11 @@ class ColorPlanner:
         # A held stone prevents the fingers reaching their closed setpoint. Keep the
         # last close command throughout transfer instead of releasing at each leg.
         carrying = xyz is not None and grip == self.closed
+        if carrying and self.contact:
+            # A collision-checked close request is not an instruction to keep
+            # squeezing after contact. Keep the payload active at this aperture.
+            grip = self.contact["hold"]
+            self._check_limits([*start[:5], grip])
         initial = np.asarray([*start[:5], grip if carrying else start[5]])
         source = np.asarray(self.tcp(start))
         if self.table:
@@ -342,7 +365,8 @@ class ColorPlanner:
                 and vertical
                 and math.dist(xyz[:2], self._pick) < 0.01
                 and math.dist(source[:2], self._pick) <= 2
-                and xyz[2] >= self.cfg["transit_z"]
+                and (xyz[2] >= self.cfg["transit_z"] or (self.fixed and xyz[2] == self.cfg["pick_z"] + 21))
+                and (not self.fixed or source[2] <= self.world.grasp_z + 2)
                 and xyz[2] > source[2]
             )
             self.world.carry(carrying, lift)
@@ -414,8 +438,11 @@ class ColorPlanner:
         jaw_radius = 0.0
         if carrying:
             # Check all openings between the obstructed feedback and the command.
-            swept[:, 5] = (start[5] + grip) / 2
-            jaw_radius = abs(start[5] - grip) / 2
+            openings = [start[5], grip]
+            if self.contact:
+                openings.append(self.contact["actual"])
+            swept[:, 5] = (min(openings) + max(openings)) / 2
+            jaw_radius = (max(openings) - min(openings)) / 2
         for a, b in zip(swept, swept[1:], strict=False):
             self._sweep(a, b, jaw_radius)
         return frames

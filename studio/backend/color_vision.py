@@ -126,17 +126,25 @@ def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
     return cv2.morphologyEx(result, cv2.MORPH_CLOSE, _KERNEL)
 
 
-def _sharp(frame: np.ndarray, contour: np.ndarray) -> bool:
+def _sharp(frame: np.ndarray, contour: np.ndarray, *, band: int = 1, fixed_pick: bool = False) -> bool:
     """Require a visible color step on the object's own boundary, even against a textured backdrop."""
     x, y, w, h = cv2.boundingRect(contour)
-    x, y = max(x - 2, 0), max(y - 2, 0)
-    crop = frame[y : y + h + 4, x : x + w + 4]
+    pad = band + 1
+    x, y = max(x - pad, 0), max(y - pad, 0)
+    crop = frame[y : y + h + 2 * pad, x : x + w + 2 * pad]
     dx = cv2.Sobel(crop, cv2.CV_32F, 1, 0, scale=1 / 8)
     dy = cv2.Sobel(crop, cv2.CV_32F, 0, 1, scale=1 / 8)
     i, j = contour[:, 0, 1] - y, contour[:, 0, 0] - x
     # Chroma subsampling may shift the HSV boundary by one pixel.
-    slope = cv2.dilate(np.hypot(dx, dy).max(axis=2), _KERNEL)[i, j]
-    return bool(np.median(slope) >= 18)
+    kernel = _KERNEL if band == 1 else cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * band + 1,) * 2)
+    slope = cv2.dilate(np.hypot(dx, dy).max(axis=2), kernel)[i, j]
+    median = float(np.median(slope))
+    if median >= 18:
+        return True
+    # Warping a small stone into the A plane softened its median edge to 16.5–17.3
+    # in the overhead replay. Require clear edges on at least a quarter of the
+    # perimeter so a uniformly blurred target or a single highlight cannot qualify.
+    return fixed_pick and median >= 16 and np.count_nonzero(slope >= 24) * 4 >= slope.size
 
 
 def _stone_mask(frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None) -> np.ndarray:
@@ -195,16 +203,26 @@ def _item(
     transform: np.ndarray,
     kind: str,
     color: str,
+    *,
+    fixed_pick: bool = False,
+    held_projection: tuple[np.ndarray, float] | None = None,
 ) -> dict:
     shape = cv2.perspectiveTransform(contour.astype(np.float32), transform)
-    if not _compact(shape) or not _sharp(frame, contour):
+    if not _compact(shape) or not _sharp(frame, contour, fixed_pick=fixed_pick):
         raise ValueError("轮廓不清晰、遮挡或形状异常")
     center = _centroid(shape)
     if kind == "stone":
         if hole is not None:
             raise ValueError("中心为空，无法确定抓点")
         radius = float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max())
-        if not 4 <= radius <= 27.5 or cv2.pointPolygonTest(shape, center, True) < radius * 0.35:
+        # A lifted stone is closer to the lens. Correct its apparent size only
+        # where the measured gripper projects, never during pickup selection.
+        scale = 1.0
+        if held_projection is not None:
+            projected, magnification = held_projection
+            if magnification > 1 and math.dist(center, projected) <= radius:
+                scale = magnification
+        if not 4 <= radius / scale <= 27.5 or cv2.pointPolygonTest(shape, center, True) < radius * 0.35:
             raise ValueError("玉石尺寸或抓点异常")
     else:
         # An outlined plate has an observable inner boundary. For a solid color
@@ -253,15 +271,18 @@ def _destination(cfg: dict, plane: tuple[np.ndarray, np.ndarray]) -> dict:
     }
 
 
-def scan(frame: np.ndarray, cfg: dict, color: str) -> dict:
+def scan(
+    frame: np.ndarray, cfg: dict, color: str, *, held_projection: tuple[np.ndarray, float] | None = None,
+) -> dict:
     """Locate the target and either a measured tray or an explicitly configured B point."""
     hsv = _image(frame, color)
     masks = {hue: _stone_mask(frame, hsv, hue, cfg) for hue in COLORS}
     items: list[dict[str, Any]] = []
     result: dict[str, Any] = {"items": items}
     errors = []
+    fixed = (cfg.get("table") or {}).get("fixed_drop") is not None
     for kind, (pixels, transform) in zip(_NAMES, _planes(cfg), strict=True):
-        if kind == "tray" and (cfg.get("table") or {}).get("fixed_drop") is not None:
+        if kind == "tray" and fixed:
             result.update(tray=None, destination=_destination(cfg, (pixels, transform)))
             continue
         region = np.zeros(_SHAPE[:2], dtype=np.uint8)
@@ -290,7 +311,10 @@ def scan(frame: np.ndarray, cfg: dict, color: str) -> dict:
                         break
                     child = tree[0, child, 0]
                 try:
-                    item = _item(frame, contour, hole, transform, kind, hue)
+                    item = _item(
+                        frame, contour, hole, transform, kind, hue, fixed_pick=fixed and kind == "stone",
+                        held_projection=held_projection if fixed and hue == color else None,
+                    )
                     if kind == "stone" and not mask[round(item["uv"][1]), round(item["uv"][0])]:
                         raise ValueError("玉石中心不可见")
                     objects.append((item, contour))
@@ -322,10 +346,36 @@ def scan(frame: np.ndarray, cfg: dict, color: str) -> dict:
     return result
 
 
+def wrist_mask(frame: np.ndarray, color: str, cfg: dict | None) -> tuple[np.ndarray, np.ndarray | None]:
+    """Rejoin dark green veins at wrist scale only. Keep independent candidates and central holes."""
+    hsv = _image(frame, color)
+    mask = _stone_mask(frame, hsv, color, cfg)
+    if color != "green" or not cfg or not (cfg.get("table") or {}).get("fixed_drop"):
+        return mask, None
+    # The fingers and cast shadows can be nearly black. Require both a majority
+    # of green pixels and a separate high-contrast green core on the raw image.
+    b, g, r = cv2.split(frame.astype(np.int16))
+    green = cv2.inRange(hsv, (45, 46, 4), (84, 255, 135))
+    green[(g - r < 3) | (g < b)] = 0
+    core = (g - r >= 8) & (g - b >= 2) & (g >= 12)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+    shade = cv2.morphologyEx(cv2.medianBlur(green, 5), cv2.MORPH_CLOSE, kernel)
+    shade = cv2.morphologyEx(shade, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    dark = np.zeros_like(mask)
+    for contour in cv2.findContours(shade, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        if cv2.contourArea(contour) < 4000:
+            continue
+        inside = cv2.drawContours(np.zeros_like(mask), [contour], -1, 255, -1) != 0
+        if (np.mean(g[inside] < 30) >= 0.20 and np.mean(green[inside] != 0) >= 0.60
+                and np.mean(core[inside]) >= 0.20):
+            dark[inside] = shade[inside]
+    return mask | dark, dark
+
+
 def _near(
     frame: np.ndarray, color: str, box: np.ndarray | None = None, cfg: dict | None = None
 ) -> np.ndarray:
-    mask = _stone_mask(frame, _image(frame, color), color, cfg)
+    mask, dark = wrist_mask(frame, color, cfg)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     matches = []
     for contour in contours:
@@ -342,9 +392,12 @@ def _near(
                 continue
         if min(x, y, 640 - x - w, 480 - y - h) < 3 or w * h > 640 * 480 / 4:
             raise ValueError("夹爪画面中目标贴边、过大或背景同色")
-        if not _compact(contour) or not _sharp(frame, contour):
-            raise ValueError("夹爪画面中目标轮廓模糊或遮挡")
+        # At close range veins fragment the thresholded edge. Require the same
+        # raw edge strength within six pixels only for the reconstructed patch.
         center = _centroid(contour)
+        shadow = dark is not None and dark[round(center[1]), round(center[0])]
+        if not _compact(contour) or not _sharp(frame, contour, band=6 if shadow else 1):
+            raise ValueError("夹爪画面中目标轮廓模糊或遮挡")
         if mask[round(center[1]), round(center[0])] == 0:
             raise ValueError("夹爪画面中目标中心为空")
         matches.append(center)
@@ -353,12 +406,17 @@ def _near(
     return np.asarray(matches[0])
 
 
+def wrist_center(frame: np.ndarray, cfg: dict, color: str) -> np.ndarray:
+    """Locate a unique visible target without applying a different height's hand-eye transform."""
+    return _near(frame, color, cfg=cfg)
+
+
 def correction(frame: np.ndarray, cfg: dict, color: str, yaw_deg: float) -> dict:
     """Map image residual into base XY at the calibrated height and a fixed wrist roll."""
     center, matrix, reference, _ = _wrist(cfg)
     if not math.isfinite(yaw_deg):
         raise ValueError("当前夹爪参考角无效")
-    uv = _near(frame, color, cfg=cfg)
+    uv = wrist_center(frame, cfg, color)
     # The URDF axis for J1 is (0, 0, -1). Increasing ticks rotate the
     # wrist's local XY correction clockwise in the base frame.
     theta = math.radians(reference - yaw_deg)

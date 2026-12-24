@@ -22,13 +22,17 @@ const dest=computed(()=>scene.value?.destination)
 const fixed=computed(()=>!!props.state?.config?.table?.fixed_drop||!!dest.value)
 const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scene?.stone:null),dest.value??tray.value])
 const alignment=computed(()=>props.state?.alignment)
+const contact=computed(()=>props.state?.contact)
 const verification=computed(()=>props.state?.verification)
+const interrupted=computed(()=>phase.value==='error'||phase.value==='stopped')
 const verifyManually=computed(()=>verification.value &&
-  (phase.value==='error'||phase.value==='stopped') &&
+  interrupted.value &&
   (verification.value.empty_frames<2||!verification.value.cleared||verification.value.tray_frames<2))
 const external=computed(()=>!!props.state?.config?.table?.release.external)
 
-watch(()=>props.state?.scan_id,()=>layer.value='识别')
+watch([()=>props.state?.scan_id,phase],([id,current],[previous])=>{
+  if(id!==previous||current==='planning')layer.value='识别'
+})
 const result=(n:number|null)=>n==null?'—':n.toFixed(2)+' mm'
 function matched(item: SortItem) {
   const match = item.kind === 'stone' ? target.value : tray.value
@@ -73,7 +77,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </svg>
             <div v-else class="empty">
               <Crosshair />
-              <strong>{{ state?.simulated ? '演练无可用快照' : state?.config ? '请选择颜色并识别目标' : openTable ? '开放桌面分拣' : '灯箱分拣' }}</strong>
+              <strong>{{ state?.simulated ? '演练无可用快照' : activeTask ? state?.message : state?.config ? '请选择颜色并识别目标' : openTable ? '开放桌面分拣' : '灯箱分拣' }}</strong>
               <p>{{ fixed?'全局画面需同时看清玉石、空白 B 点和定位码。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
               <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">
                 {{ openTable ? '标定开放桌面' : '标定灯箱' }}
@@ -104,6 +108,11 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <div><span>空爪确认</span><b>{{ verification.empty_frames }} / 2 帧</b></div>
               <div><span>{{ fixed?'玉石在 B 点':'玉石在盘内' }}</span><b>{{ verification.tray_frames }} / 2 帧</b></div>
               <div v-if="fixed&&verification.landed_xy"><span>实测落点 X / Y</span><b>{{ xy(verification.landed_xy) }} mm</b></div>
+            </template>
+            <template v-if="contact">
+              <h3 data-testid="sort-contact">接触停爪 <small>J6 · ticks</small></h3>
+              <div><span>合爪目标 / 实测</span><b>{{ contact.target }} / {{ contact.actual }}</b></div>
+              <div><span>保持目标</span><b>{{ contact.hold }}</b></div>
             </template>
             <div v-if="state?.simulation" data-testid="sim-outcome">
               <span>模拟释放偏差</span>
@@ -137,11 +146,21 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
         </div>
       </div>
       <section class="progress">
-        <strong :class="{ warn: phase === 'error' || phase === 'stopped', ok: phase === 'completed' }">
+        <strong role="status" :class="{ warn: interrupted, ok: phase === 'completed' }">
+          <template v-if="interrupted && state?.step">{{ state.step }} · </template>
           {{ stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
+        <p v-if="state?.recovery_message || state?.recovery_count" role="status" data-testid="sort-recovery">
+          <template v-if="interrupted && !state.recovery_count">空抓恢复已中断，未重抓。</template>
+          <template v-else>
+            重抓 {{ state.recovery_count ?? 0 }} / 1 次<template v-if="state.recovery_message"> · {{ state.recovery_message }}</template>
+          </template>
+        </p>
         <p v-if="verifyManually" role="alert" class="warn" data-testid="release-manual">
           {{ fixed?'未能确认落在 B 点，请核对夹爪和落点。':state?.simulated?'模拟已发出松爪指令，未能确认落盘。':'未能确认落盘，请人工核对夹爪和盘内玉石。' }}
+        </p>
+        <p v-else-if="interrupted && fixed && state?.step && !state.simulated" role="alert" class="warn" data-testid="sort-interrupted">
+          已中断，不会自动续跑。请确认夹爪、玉石和落点状态，再开始新任务。
         </p>
         <div v-if="state?.steps?.length" aria-label="分拣步骤">
           <span v-for="(step, i) in state.steps" :key="i"
