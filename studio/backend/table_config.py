@@ -160,6 +160,8 @@ def _corner_layout(table: dict) -> None:
     )
     for key in ("front_pick", "front_place"):
         table["profiles"][key]["gray_roi"] = [503, 286, 14, 14]
+        # Measured right/down from the uncut corner. The sample follows the board.
+        table["profiles"][key]["gray_board_mm"] = [489, 282, 72, 72]
 
 
 def validate_open(cfg: dict) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from copy import deepcopy
 
 import numpy as np
 
@@ -132,10 +133,39 @@ class ColorPlanner:
         """Bind only the observed scene. Corrected destinations remain separate."""
         if self.table:
             geometry = scene_geometry(self.table, scene)
-            if self.world is None or self.world.shape != geometry:
-                self.world = TableWorld(self.cal, self.cfg, geometry, self.reserve)
+            grasp_z = scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
+            if self.world is None or self.world.shape != geometry or self.world.grasp_z != grasp_z:
+                self.world = TableWorld(self.cal, self.cfg, geometry, self.reserve, grasp_z=grasp_z)
             self.world.place_tray(scene["tray"]["xy"])
             self._pick = list(scene["stone"]["xy"])
+
+    def measured_pick(self, start: list[int], scene: dict) -> dict:
+        """Re-anchor the remaining route at the measured, still-open grasp pose."""
+        if not self.table or self.world is None:
+            raise ValueError("合爪前需要已核对的开放桌面场景。")
+        self._check_limits(start)
+        x, y, z = self.tcp(start)
+        stone = scene["stone"]
+        error = math.dist([x, y], stone["xy"])
+        allowed = min(6, stone["radius_mm"] * 0.65)
+        if not math.isfinite(error) or error > allowed:
+            raise ValueError(f"合爪前横向偏差 {error:.2f} mm，超过 {allowed:.2f} mm，请重新定位。")
+        surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
+        if not math.isfinite(z) or z <= surface or abs(z - self.cfg["pick_z"]) > 9:
+            raise ValueError(f"合爪前实测高度 {z:.1f} mm 异常，请复核板面和抓取高度。")
+        if abs(start[5] - self.cfg["open_tick"]) > 65:
+            raise ValueError("合爪前夹爪开度发生变化，请重新定位。")
+        # A higher grip leaves a longer object hanging below the TCP. Never
+        # shrink the nominal clearance envelope when the grip is lower.
+        if z > self.cfg["pick_z"]:
+            try:
+                validate_table_geometry(self.table, {**self.cfg, "pick_z": z})
+            except ValueError as exc:
+                raise ValueError(f"合爪前实测高度 {z:.1f} mm，{exc}") from exc
+        measured = deepcopy(scene)
+        measured["stone"].update(xy=[x, y], grasp_z_mm=z)
+        scene_geometry(self.table, measured)
+        return measured
 
     def check_release_target(self, xy: list[float], scene: dict) -> None:
         """Validate the corrected release, leaving the measured destination unchanged."""
@@ -183,6 +213,17 @@ class ColorPlanner:
     def check(self, ticks: list[int]) -> None:
         """Reject an invalid joint pose or inadequate collision clearance."""
         self._check_limits(ticks)
+        if self.table and self.world is not None and self.world.lifting:
+            x, y, z = self.tcp(ticks)
+            if math.dist([x, y], self._pick) > 2 or z < self.world.grasp_z - self.table["uncertainty_mm"]:
+                # Off-axis feedback no longer qualifies for initial contact.
+                # Do not impose the pickup tolerance once the payload clears the board.
+                self.world.carry(True)
+                try:
+                    self._distance(ticks)
+                finally:
+                    self.world.carry(True, lifting=True)
+                return
         self._distance(ticks)
 
     def _distance(self, ticks: list[int] | np.ndarray) -> float:

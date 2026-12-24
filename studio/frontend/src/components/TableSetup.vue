@@ -6,6 +6,7 @@ import TableBoard from './TableBoard.vue'
 import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
 import BoardMeasure from './BoardMeasure.vue'
+import GrayProjection from './GrayProjection.vue'
 import { dimensions, layoutProblem, onBoard, onRobot, resizeBoard } from '../utils/tableLayout'
 
 const config=defineModel<OpenConfig>({required:true})
@@ -16,6 +17,20 @@ const step=ref(0)
 const table=computed(()=>config.value.table)
 const context=ref<Context>('front_pick')
 const profile=computed(()=>table.value.profiles[context.value])
+const grayLabels=['向右','向下','宽度','深度']
+const peer=computed(()=>context.value==='front_pick'?'front_place':'front_pick')
+const grayDrafts=new WeakMap<object,number[]>()
+const grayMode=computed({
+  get:()=>!!profile.value.gray_board_mm,
+  set:(enabled:boolean)=>{
+    const p=profile.value
+    if(!enabled){
+      if(p.gray_board_mm)grayDrafts.set(p,p.gray_board_mm)
+      delete p.gray_board_mm
+    } else p.gray_board_mm=grayDrafts.get(p)??table.value.profiles[peer.value].gray_board_mm?.slice()
+      ?? (table.value.corner?[489,282,72,72]:[132,144,20,20])
+  },
+})
 const camera=computed(()=>context.value.startsWith('front')?'front' as const:'wrist' as const)
 const controls=computed(()=>table.value.camera_controls[camera.value])
 const hardwareFields={exposure:'曝光',white_balance:'白平衡',gain:'增益',focus:'焦距'}
@@ -112,15 +127,16 @@ function checkShape(next:OpenConfig) {
     !Object.keys(contexts).every(k=>{
       const p=t.profiles?.[k as Context]
       return p && numeric(p.gray_roi,4)&&numeric(p.gain_bgr,3)&&
+        (p.gray_board_mm==null||(k.startsWith('front')&&numeric(p.gray_board_mm,4)))&&
         Object.entries(p.color_samples??{}).every(([name,roi])=>Object.hasOwn(colors,name)&&numeric(roi,4))
     }))
     throw new Error('草稿缺少开放桌面、相机或带载标定参数。')
   if(t.corner!=null) {
     if(!numeric([t.corner.width_mm,t.corner.depth_mm,t.corner.surface_z_mm],3))
       throw new Error('请核对左上角缺口宽度、深度及板面高差。')
-    const invalid=layoutProblem(t,next.pick_z)
-    if(invalid)throw new Error(invalid)
   }
+  const invalid=layoutProblem(t,next.pick_z)
+  if(invalid)throw new Error(invalid)
 }
 function applyDraft(text:string){
   if(locked.value) return
@@ -170,12 +186,13 @@ function save(){
           <svg v-if="report?.image" viewBox="0 0 640 480" role="img" :aria-label="raw?'原图':'校正图'">
             <image :href="raw && report.raw_image || report.image" width="640" height="480"/>
             <BoardMarks v-if="!raw && report.board" :table="table" :board="report.board"/>
+            <GrayProjection v-if="raw||step===2" :quality="report.quality"/>
             <g v-if="step===2" fill="none" stroke-width="2">
-              <rect :x="profile.gray_roi[0]" :y="profile.gray_roi[1]" :width="profile.gray_roi[2]" :height="profile.gray_roi[3]" stroke="#f3f4f8"/>
+              <rect v-if="!grayMode" :x="profile.gray_roi[0]" :y="profile.gray_roi[1]" :width="profile.gray_roi[2]" :height="profile.gray_roi[3]" stroke="#f3f4f8"/>
               <rect v-for="[name,roi] in samples" :key="name" :x="roi[0]" :y="roi[1]" :width="roi[2]" :height="roi[3]" :stroke="colors[name].swatch"/>
             </g>
           </svg>
-          <TableBoard v-else :table="table" />
+          <TableBoard v-else :table="table" :gray-context="step===2?context:undefined" />
         </div>
         <p v-if="!report&&table.corner" class="meta">红框为玉石中心，紫框为盘心，虚线为完整搜索区。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report" class="meta">01–06 参与定位，07–09 独立复核。红色框为障碍物投影，坐标原点在底座右缘中点。</p>
@@ -263,10 +280,25 @@ function save(){
             <h3>双摄独立校色</h3>
             <select aria-label="照明工位" v-model="context"><option v-for="(label,key) in contexts" :key="key" :value="key">{{ label }}</option></select>
           </div>
-          <p>同一灰卡分别在四个工位取样。灰块范围按 640 × 480 原始画面像素填写。</p>
-          <div class="fields four"><label v-for="(k,i) in ['左 U','顶 V','宽度','高度']" :key="k">{{ k }}
-            <input v-model.number="profile.gray_roi[i]" type="number">
-          </label></div>
+          <label v-if="camera==='front'" class="check gray-mode">
+            <input type="checkbox" v-model="grayMode" data-testid="gray-mode">随底板定位灰块
+          </label>
+          <template v-if="profile.gray_board_mm">
+            <p>从板左上角量到灰块左上角，填写整块尺寸（mm）。系统每帧重新定位，青框内是实际采样区。</p>
+            <div class="fields four"><label v-for="(k,i) in grayLabels" :key="k">{{ k }}
+              <input type="number" min="0" step="any" :aria-label="'灰块'+k" v-model.number="profile.gray_board_mm[i]">
+            </label></div>
+            <p>取料与放盘分别设置。灰块避开标记与取放区，四边须清晰，原图每边外留至少 3 像素背景。</p>
+            <button class="copy-gray" :disabled="!!geometryError" @click="table.profiles[peer].gray_board_mm=profile.gray_board_mm.slice()">
+              复制灰块位置和尺寸到{{ contexts[peer] }}
+            </button>
+          </template>
+          <template v-else>
+            <p>按 640 × 480 原图填写固定采样框（px）。<template v-if="camera==='front'">相机移动后需重新核对。</template></p>
+            <div class="fields four"><label v-for="(k,i) in ['左 U','顶 V','宽度','高度']" :key="k">{{ k }}
+              <input v-model.number="profile.gray_roi[i]" type="number">
+            </label></div>
+          </template>
           <div class="fields"><label v-for="(k,i) in ['蓝增益','绿增益','红增益']" :key="k">{{ k }}
             <input v-model.number="profile.gain_bgr[i]" type="number" step=".01">
           </label></div>
@@ -409,6 +441,7 @@ input[type=number] { appearance:textfield; }
 input[type=number]::-webkit-inner-spin-button { appearance:none; }
 textarea { height:calc(100% - 80px); min-height:160px; resize:vertical; tab-size:2; }
 .check { display:flex; align-items:flex-start; gap:6px; cursor:pointer; }
+.gray-mode,.copy-gray { margin-top:10px; color:#a9ceff; }
 .check input { margin-top:3px; }
 .setup-tools section { font-size:13px; gap:9px; }
 @media(max-width:1199px) {

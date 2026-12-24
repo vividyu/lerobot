@@ -255,6 +255,8 @@ def scan(frame: np.ndarray, cfg: dict, color: str) -> dict:
         if len(candidates) > 1:
             problem = "存在多个同色目标"
         if not candidates or problem:
+            if kind == "stone" and not candidates and not problem:
+                result["stone_missing"] = True
             errors.append(f"{name}区 · {problem or '未找到指定颜色'}")
             result[kind] = None
         else:

@@ -21,12 +21,14 @@ export const contexts = {
 } as const
 export const scenarios = {
   normal: '正常抓放', random: '随机摆放', shift: '全景偏移', dark: '光照不足', occluded: '标记遮挡', slip: '带载滑移',
+  loaded: '提起时遮住原位', sticky: '松爪后粘连', outside: '玉石落在盘外', rim: '玉石压住盘沿', covered: '盘面被遮挡',
 } as const
 export type Scenario = keyof typeof scenarios
 export type Context = keyof typeof contexts
 export type Optics = { center: number[]; matrix: number[][] }
 export interface LightingProfile {
   gray_roi: number[]
+  gray_board_mm?: number[]
   target_gray: number
   gain_bgr: number[]
   max_clip_pct: number
@@ -75,6 +77,7 @@ export interface Quality {
   ok: boolean
   reason: string
   gray_bgr: number[]
+  gray_quad_uv?: number[][]
   corrected_gray_bgr: number[]
   gain_bgr: number[]
   clip_pct: number
@@ -134,6 +137,7 @@ export interface SortState extends TableCheck {
   scene: { stone: SortItem | null; tray: SortItem | null; items: SortItem[]; reason: string } | null
   wrist_image: string
   wrist_quality?: Quality
+  verification?: { empty_frames:number; tray_frames:number; cleared:boolean }
   alignment?: { error_mm: number; delta:number[]; stone_uv:number[]; tray_uv:number[]; stage:string; margin_mm?:number }
   drop_corrections?: number[][]
   expires_in_ms?: number

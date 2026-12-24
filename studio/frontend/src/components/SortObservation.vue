@@ -4,6 +4,7 @@ import { Camera, Crosshair } from 'lucide-vue-next'
 import { colors, type SortItem, type SortState } from '../services/colorSort'
 import TableReadings from './TableReadings.vue'
 import BoardMarks from './BoardMarks.vue'
+import GrayProjection from './GrayProjection.vue'
 const props = defineProps<{ state?:SortState; stale?:boolean; activeTask?:boolean; locked?:boolean }>()
 const emit = defineEmits<{ setup:[] }>()
 const phase=computed(()=>props.state?.phase)
@@ -19,6 +20,10 @@ const target=computed(()=>scene.value?.stone)
 const tray=computed(()=>scene.value?.tray)
 const points=computed(()=>[target.value,tray.value])
 const alignment=computed(()=>props.state?.alignment)
+const verification=computed(()=>props.state?.verification)
+const verifyManually=computed(()=>verification.value &&
+  (phase.value==='error'||phase.value==='stopped') &&
+  (verification.value.empty_frames<2||!verification.value.cleared||verification.value.tray_frames<2))
 const external=computed(()=>!!props.state?.config?.table?.release.external)
 
 watch(()=>props.state?.scan_id,()=>layer.value='识别')
@@ -45,6 +50,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             <svg v-if="state?.image" viewBox="0 0 640 480" role="img" aria-label="全局识别框">
               <image :href="sources[layer] || state.image" width="640" height="480" />
               <BoardMarks v-if="(layer==='识别'||layer==='取料前')&&state.board&&state.config?.table" :board="state.board" :table="state.config.table"/>
+              <GrayProjection v-if="layer==='原图'" :quality="state.quality"/>
               <g v-for="(item, i) in layer === '原图' ? [] : scene?.items" :key="i" :class="{ chosen: matched(item) }"
                 :style="{ '--target': colors[item.color].swatch }">
                 <rect :x="item.box[0]" :y="item.box[1]" :width="item.box[2]" :height="item.box[3]" rx="4" />
@@ -53,7 +59,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 </text>
                 <path v-if="matched(item)" :transform="'translate('+item.uv.join(' ')+')'" d="M-8 0H8M0-8V8" />
               </g>
-              <g v-if="layer!=='原图'&&layer!=='取料前'&&external&&alignment?.stone_uv&&alignment.tray_uv" class="reticle">
+              <g v-if="!verification&&layer==='识别'&&external&&alignment?.stone_uv&&alignment.tray_uv" class="reticle">
                 <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="9" stroke="#ffb857"/>
                 <circle :cx="alignment.tray_uv[0]" :cy="alignment.tray_uv[1]" r="18" stroke="#72f2ff"/>
               </g>
@@ -72,7 +78,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             <div class="canvas">
               <svg v-if="state?.wrist_image" viewBox="0 0 640 480" role="img" aria-label="夹爪复核快照">
                 <image :href="state.wrist_image" width="640" height="480" />
-                <g v-if="alignment?.stone_uv && alignment?.tray_uv && !external" class="reticle">
+                <g v-if="!verification && alignment?.stone_uv && alignment?.tray_uv && !external" class="reticle">
                   <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="13" stroke="#ffb857" />
                   <circle :cx="alignment.tray_uv[0]" :cy="alignment.tray_uv[1]" r="25" stroke="#72f2ff"/>
                   <line :x1="alignment.stone_uv[0]" :x2="alignment.tray_uv[0]" :y1="alignment.stone_uv[1]" :y2="alignment.tray_uv[1]" stroke="white"/>
@@ -82,6 +88,13 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
           </section>
           <section class="readings">
+            <template v-if="verification">
+              <h3 data-testid="release-check">松爪后复核
+                <small>{{ verification.cleared?'已移出盘面':'尚未移出盘面' }}</small>
+              </h3>
+              <div><span>空爪确认</span><b>{{ verification.empty_frames }} / 2 帧</b></div>
+              <div><span>玉石在盘内</span><b>{{ verification.tray_frames }} / 2 帧</b></div>
+            </template>
             <div v-if="state?.simulation" data-testid="sim-outcome">
               <span>模拟释放偏差</span>
               <b>{{ result(state.simulation.release_error_mm) }}</b>
@@ -90,11 +103,11 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <span>模拟抓取偏差</span><b>{{ result(state.simulation.pick_error_mm) }}</b>
             </div>
             <template v-if="alignment">
-              <h3>放置对准 <small>{{ alignment.stage }}</small></h3>
+              <h3>{{ verification?'松爪前对准':'放置对准' }} <small>{{ alignment.stage }}</small></h3>
               <div><span>落点到盘心</span><b>{{ result(alignment.error_mm) }}</b></div>
               <div v-if="alignment.margin_mm != null"><span>盘内余量</span><b>{{ result(alignment.margin_mm) }}</b></div>
               <div v-if="alignment.delta"><span>偏移 X / Y</span><b>{{ xy(alignment.delta) }} mm</b></div>
-              <p class="meta">{{ external ? '全景标记对准 · ' : '' }}青圈为盘心，橙圈为预计落点</p>
+              <p v-if="!verification" class="meta">{{ external ? '全景标记对准 · ' : '' }}青圈为盘心，橙圈为预计落点</p>
             </template>
             <div v-for="(d,i) in state?.drop_corrections" :key="'d'+i">
               <span>带载第 {{ i+1 }} 次</span><b>{{ xy(d) }} mm</b>
@@ -117,9 +130,13 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
         <strong :class="{ warn: phase === 'error' || phase === 'stopped', ok: phase === 'completed' }">
           {{ stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
+        <p v-if="verifyManually" role="alert" class="warn" data-testid="release-manual">
+          {{ state?.simulated?'模拟已发出松爪指令，未能确认落盘。':'未能确认落盘，请人工核对夹爪和盘内玉石。' }}
+        </p>
         <div v-if="state?.steps?.length" aria-label="分拣步骤">
           <span v-for="(step, i) in state.steps" :key="i"
-            :class="{ current: step === state.step && activeTask, done: phase === 'completed' || state.steps.indexOf(state.step) > i }">
+            :class="{ current: step === state.step && activeTask, failed: step === state.step && (phase==='error'||phase==='stopped'),
+                      done: phase === 'completed' || state.steps.indexOf(state.step) > i }">
             {{ i+1 }} {{ step }}
           </span>
         </div>
@@ -153,6 +170,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .progress > div { display: flex; flex-wrap: wrap; gap: 4px 6px; }
 .progress span { font-size: 12px; color: #b4bfcc; padding: 3px 6px; background: var(--panel); border-radius: 4px; }
 .progress .current { color: #b2d1ff; background: #23406b; }
+.progress .failed { color: #ffca71; background: #4f341e; }
 .progress .done { color: #65ddb3; }
 @media(max-width: 1024px) {
   .feeds { grid-template-columns: 1fr; min-height: 740px; }

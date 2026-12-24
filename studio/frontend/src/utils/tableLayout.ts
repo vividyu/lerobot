@@ -61,8 +61,17 @@ export function paperCorners(table:TableConfig,i:number){
 
 export function layoutProblem(table:TableConfig,pickZ:number) {
   const c=table.corner
-  if (!c)return ''
   const {width,depth,left,top}=dimensions(table)
+  const fits=(x:number,y:number,X:number,Y:number)=>
+    x>=0&&y>=0&&X<=width&&Y<=depth&&(!c||x>=c.width_mm||y>=c.depth_mm)
+  for (const key of ['front_pick','front_place'] as const) {
+    const box=table.profiles[key].gray_board_mm
+    if(!box)continue
+    const [x,y,w,h]=box
+    if(box.length!==4||!box.every(Number.isFinite)||w<=0||h<=0||!fits(x,y,x+w,y+h))
+      return (key==='front_pick'?'全景取料':'全景放盘')+'灰块尺寸无效、超出板面或进入缺口，请在「照明校色」中核对。'
+  }
+  if (!c)return ''
   if (![width,depth,left,top,c.width_mm,c.depth_mm,c.surface_z_mm].every(Number.isFinite) ||
       width<=0||depth<=0||c.width_mm<=0||c.depth_mm<=0||c.width_mm>=width||c.depth_mm>=depth)
     return '请填写有效的底板和缺口尺寸。缺口宽、深必须分别小于板宽、板深。'
@@ -70,8 +79,6 @@ export function layoutProblem(table:TableConfig,pickZ:number) {
   if (!Number.isFinite(pickZ)||pickZ<=c.surface_z_mm)return '抓取 Z 必须高于板面。请在「抓取参数」核对各高度，均从底座安装面量起。'
   if (Math.min(left,top,c.width_mm-left,c.depth_mm-top)<base-1e-6)
     return '缺口需完整容纳底座。底座中心到缺口四边的距离均不得小于 '+base+' mm。'
-  const fits=(x:number,y:number,X:number,Y:number)=>
-    x>=0&&y>=0&&X<=width&&Y<=depth&&(x>=c.width_mm||y>=c.depth_mm)
   for(const k of ['pick','place'] as const){
     const [x,y,X,Y]=k==='pick'?table.pick_bounds:table.place_bounds
     const [u,v]=onBoard(table,[x,Y]), [U,V]=onBoard(table,[X,y])

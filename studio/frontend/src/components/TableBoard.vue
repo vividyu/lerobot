@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue'
-import type { TableConfig, Combination, BoardCheck } from '../services/colorSort'
+import type { TableConfig, Combination, BoardCheck, Context } from '../services/colorSort'
 import { dimensions, onBoard, outline, paperCorners } from '../utils/tableLayout'
 
 const props = defineProps<{
   table: TableConfig
+  grayContext?: Context
   board?: BoardCheck
   picks?: number[][]
   selected?: number[]
@@ -23,6 +24,15 @@ const size=computed(()=>dimensions(props.table))
 const width = computed(() => size.value.width)
 const height = computed(() => size.value.depth)
 const corner=computed(()=>props.table.corner)
+const grayPatches=computed(()=>{
+  const keys=props.grayContext?[props.grayContext]:['front_pick','front_place'] as const
+  const boxes=new Map<string,number[]>()
+  for(const key of keys){
+    const box=props.table.profiles[key].gray_board_mm
+    if(box?.every(Number.isFinite)&&box[2]>0&&box[3]>0)boxes.set(box.join(','),box)
+  }
+  return [...boxes.values()]
+})
 const canDraw=computed(()=>width.value>0&&height.value>0&&(!corner.value||
   (corner.value.width_mm>0&&corner.value.width_mm<width.value&&corner.value.depth_mm>0&&corner.value.depth_mm<height.value)))
 const regions = computed(() => [
@@ -54,6 +64,11 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
     </defs>
     <polygon data-testid="table-outline" :points="polygon" stroke="#74879b" stroke-width="2" :fill="'url(#'+gridId+')'"/>
     <path v-if="corner" :d="'M0 '+corner.depth_mm+'V0H'+corner.width_mm" stroke="#ffbd73" stroke-width="2" stroke-dasharray="6 6" fill="none"/>
+    <g v-for="([x,y,w,h],idx) in grayPatches" :key="'gray'+idx" data-testid="gray-patch">
+      <title>底板灰块（{{ x }}, {{ y }}）· {{ w }} × {{ h }} mm</title>
+      <rect :x="x" :y="y" :width="w" :height="h" fill="#717986" stroke="#abbdcb" stroke-width="1.5"/>
+      <rect :x="x+w/4" :y="y+h/4" :width="w/2" :height="h/2" fill="none" stroke="#68f6ea" stroke-width="1.5"/>
+    </g>
     <g :transform="loc([0,0])">
       <rect x="-111.4" y="-55.7" width="111.4" height="111.4" rx="12" :fill="corner?'#684528':'#49586a'" :stroke="corner?'#ffbd73':'#91a3b5'" />
       <circle cx="-55.7" r="41" fill="#1b2734" :stroke="corner?'#ffbd73':'#91a3b5'" stroke-width="6" />
