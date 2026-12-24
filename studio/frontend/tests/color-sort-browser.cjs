@@ -63,6 +63,8 @@ const tray = { kind:'tray', color:'green', uv:[480,200], xy:[186,139], radius_mm
 const items = [stone, {...stone, color:'red', uv:[90,95], box:[73,78,34,34]}, {...stone, color:'white', uv:[228,356], box:[211,339,34,34]}, tray,
   {...tray, color:'blue', uv:[410,88], box:[366,44,88,88]}, {...tray, color:'yellow', uv:[522,354], box:[467,299,110,110]}]
 let image, wrist, holdPlan = false
+const pickDraft = {points: [[348.16,99.27,347,48],[445.9,134.91,349,-170],[404.94,181.45,190,-165],
+  [305.5,133.81,192,40],[379.09,133.58,280,-65]], error_mm:5.248}
 async function mock(route) {
   const request = route.request()
   const { hostname, pathname: url } = new URL(request.url())
@@ -81,6 +83,9 @@ async function mock(route) {
       {pick:[75,60],place:[65,-160],ok:true,min_mm:3.4},
       {pick:[75,60],place:[205,-60],ok:false,min_mm:-2,reason:'盘沿干涉'},
     ]}:job)
+  if (url === root + '/draft/pick' && request.method() === 'GET') return json(pickDraft)
+  if (url === root + '/draft/place' && request.method() === 'GET')
+    return route.fulfill({status:409, json:{detail:'还没有这个平面的草稿。'}})
   if (url === root + '/status') {
     if (state.phase === 'planning' && !holdPlan) Object.assign(state, {
       phase:'ready', plan_id:'b'.repeat(32), expires_in_ms:state.config?.table?1300:60000, message:'预检通过。'
@@ -106,6 +111,7 @@ async function mock(route) {
       quality,alignment:ok?{stage:'释放高度',margin_mm:15,error_mm:1.2,delta:[1.2,0],stone_uv:[322,238],tray_uv:[327,238]}:null,
       drop_corrections:ok?[[3.1,1.8]]:[]})
   }
+  if (action === 'draft/pick') return json(pickDraft)
   if (action === 'snapshot') return json({image:body.camera === 'front' ? image : wrist})
   if (action === 'calibrate') Object.assign(state, {config:body.config,message:'已保存标定'})
   else if (action === 'scan') {
@@ -177,6 +183,23 @@ async function run() {
     await id('nav-sorting').click()
     await id('sort-setup').click()
     assert.equal(writes.length,0)
+    assert.equal(await btn('校验并暂存').isDisabled(),true)
+    await click('载入玉石草稿')
+    await page.getByText(/已载入玉石平面草稿.*5.25 mm/).waitFor()
+    assert.equal(await page.getByLabel('玉石平面第1点U').inputValue(),'348.16')
+    assert.equal(await page.getByLabel('玉石平面第5点Y').inputValue(),'-65')
+    await click('校验并暂存')
+    await page.getByText(/已保存玉石平面草稿/).waitFor()
+    assert.equal(writes.length,1)
+    assert.deepEqual(writes[0].body, {points:pickDraft.points})
+    assert.equal(state.config,null)
+    await shot('pick-draft')
+    await click('下一步')
+    await click('载入盘子草稿')
+    await page.getByText(/还没有这个平面的草稿/).waitFor()
+    assert.equal(await page.getByLabel('盘子平面第1点U').inputValue(),'')
+    await click('上一步')
+    assert.equal(await page.getByLabel('玉石平面第5点Y').inputValue(),'-65')
     await id('sort-snapshot').click()
     await id('sort-mark').click({position:{x:20,y:20}})
     assert.ok(Number(await page.getByLabel('玉石平面第1点U').inputValue()) > 0)
@@ -200,7 +223,7 @@ async function run() {
     await click('下一步')
     await click('保存标定')
     await id('cancel-action').click()
-    assert.equal(writes.length,2)
+    assert.deepEqual(writes.map(w=>w.action),['draft/pick','snapshot','snapshot'])
     await click('保存标定')
     await id('confirm-action').click()
     await id('sort-scan').waitFor()

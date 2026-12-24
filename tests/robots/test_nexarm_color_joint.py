@@ -30,6 +30,9 @@ INITIAL = [1024, 1730, 2089, 2803, 2048, 1550]
 
 def config():
     cfg = images.fixture_config()
+    # The fifth point is a holdout. This residual must not shift the four-point
+    # map or replace the independent wrist feedback in the simulated scene.
+    cfg["pick"][4][2] += 5.25
     for row in cfg["place"]:
         row[2] -= 48.75
         row[3] -= 130
@@ -64,6 +67,10 @@ class Scene:
             x, y, _ = self.task.planner.tcp(ticks)
             yaw = ticks_to_urdf_joints(ticks, self.mgr.get_calibration())["joint1"]
             dx, dy = (261 - x, 0 - y) if self.fail != "drift" else (8, 0)
+            if self.fail == "second_frame" and self.residuals and self.residuals[-1] <= 2:
+                # Only the confirming frame is off target, still within the global 6 mm allowance.
+                dx, dy = 4, 0
+                self.writes_at_failure = self.sim.history.count(97)
             u = 320 + (math.cos(yaw) * dx - math.sin(yaw) * dy) / 0.2
             v = 240 - (math.sin(yaw) * dx + math.cos(yaw) * dy) / 0.2
             self.residuals.append(math.hypot(dx, dy))
@@ -97,8 +104,8 @@ class Scene:
         headers = {"X-NexArm-Session": str(v1.session(self.mgr)), "X-NexArm-Page": v1.PAGE}
         return self.api.post(PREFIX + "/" + action, json=body, headers=headers)
 
-    def plan(self):
-        ok = self.post("calibrate", config=config(), confirmed=True)
+    def preflight(self, cfg: dict) -> dict:
+        ok = self.post("calibrate", config=cfg, confirmed=True)
         assert ok.status_code == 200, ok.text[:300]
         result = self.post("scan", color="green").json()
         assert result["scan_id"] and len(result["scene"]["items"]) == 6, result["message"]
@@ -106,7 +113,10 @@ class Scene:
         assert result["scene"]["tray"]["xy"] == pytest.approx([120, -130], abs=0.1)
         result = self.post("plan", scan_id=result["scan_id"])
         assert result.status_code == 200, result.text[:300]
-        state = self.wait()
+        return self.wait()
+
+    def plan(self) -> str:
+        state = self.preflight(config())
         assert state["phase"] == "ready", state["message"]
         return state["plan_id"]
 
@@ -181,6 +191,7 @@ def test_joint_pc_feedback_sort_and_radio_exclusion(rig):
     status = rig.start(token)
     assert status["phase"] == "completed", (status["step"], status["message"], rig.residuals)
     assert 1 <= len(status["corrections"]) <= 4
+    assert len(rig.residuals) == len(status["corrections"]) + 2
     assert 5 < rig.residuals[0] < 7 and max(rig.residuals[-2:]) <= 2
     assert rig.sim.history.count(97) > 100
     assert rig.sim.step("STEP 0")["pos"][-1] == 1550
@@ -204,11 +215,19 @@ def test_joint_pc_feedback_sort_and_radio_exclusion(rig):
     assert rig.sim.history.count(97) == old
 
 
+def test_coarse_pick_still_rejects_curtain_collision_before_motion(rig: Scene) -> None:
+    state = rig.preflight(config() | {"transit_z": 128})
+    assert state["phase"] == "error" and "top_curtain" in state["message"], state["message"]
+    assert not state["plan_id"]
+    assert 97 not in rig.sim.history
+
+
 @pytest.mark.parametrize(
     ("fault", "stage", "message"),
     [
         ("stale", "", "过期"),
         ("blind", "夹爪视觉纠偏", "目标"),
+        ("second_frame", "夹爪视觉纠偏", "连续两帧"),
         ("drift", "夹爪视觉纠偏", "纠偏"),
         ("miss", "提起核验", "夹住"),
         ("empty", "搬运至同色盘", "原位"),
@@ -226,6 +245,10 @@ def test_feedback_fault_never_claims_success(rig, fault, stage, message):
     assert not result["plan_id"]
     if fault == "stale":
         assert 97 not in rig.sim.history
+    if fault == "second_frame":
+        assert result["corrections"] and rig.residuals[-2] <= 2 < rig.residuals[-1]
+        assert rig.sim.history.count(97) == rig.writes_at_failure
+        assert rig.sim.step("STEP 0")["pos"][5] == config()["open_tick"]
     if fault in ("empty", "plate", "miss", "late"):
         assert rig.sim.step("STEP 0")["pos"][5] == config()["close_tick"]
 
@@ -253,6 +276,37 @@ def test_scene_and_calibration_changes_invalidate_review(rig):
     assert 97 not in rig.sim.history
 
 
+def test_plane_drafts_are_separate_checked_and_have_no_hardware_authority(rig: Scene) -> None:
+    url = PREFIX + "/draft/"
+    api = rig.api
+    cfg = config()
+    assert api.get(url + "pick").status_code == 409
+    assert rig.post("draft/other", points=cfg["pick"]).status_code == 422
+    for key, error in (("pick", 5.25), ("place", 0)):
+        saved = rig.post("draft/" + key, points=cfg[key])
+        assert saved.status_code == 200
+        assert saved.json()["error_mm"] == pytest.approx(error, abs=0.001)
+    assert rig.post("draft/place", points=cfg["pick"]).status_code == 409
+    assert rig.post("draft/pick", points=cfg["pick"][:4]).status_code == 409
+    for key in ("pick", "place"):
+        assert api.get(url + key).json()["points"] == cfg[key]
+    assert not rig.task.path.exists() and rig.task.status()["config"] is None
+    assert rig.post("scan", color="green").status_code == 409
+    assert rig.post("calibrate", config=cfg, confirmed=True).status_code == 200
+    original = rig.task.path.read_bytes()
+    assert rig.post("draft/pick", points=images.fixture_config()["pick"]).status_code == 200
+    assert rig.task.path.read_bytes() == original and rig.task.status()["config"] == cfg
+    rig.hw.front_cam = 92
+    assert api.get(url + "pick").status_code == 409
+    rig.hw.front_cam = 90
+    draft = rig.task.path.with_name("color_sort_pick_draft.json")
+    edited = json.loads(draft.read_text(encoding="utf-8"))
+    edited["points"][4][2] += 7
+    draft.write_text(json.dumps(edited), encoding="utf-8")
+    assert api.get(url + "pick").status_code == 409
+    assert not rig.captures and 97 not in rig.sim.history
+
+
 def test_camera_and_calibration_contract(rig):
     assert rig.post("scan", color="green").status_code == 409
     assert not rig.captures
@@ -260,6 +314,11 @@ def test_camera_and_calibration_contract(rig):
     assert rig.post("calibrate", config=config(), confirmed=False).status_code == 409
     for change in ({"pick": []}, {"hover_mm": 130}, {"close_tick": 1540}, {"open_tick": 9}, {"wrist": {}}):
         assert rig.post("calibrate", config=config() | change, confirmed=True).status_code in (409, 422)
+    for plane, excess in (("pick", 1), ("place", 5.25)):
+        invalid = config()
+        invalid[plane][4][2] += excess
+        rejected = rig.post("calibrate", config=invalid, confirmed=True)
+        assert rejected.status_code == 409 and "第五点复核" in rejected.json()["detail"]
     assert not rig.task.path.exists()
     assert rig.post("calibrate", config=config(), confirmed=True).status_code == 200
     assert rig.post("snapshot", camera="wrist").json()["image"].startswith("data:image/jpeg;base64,")

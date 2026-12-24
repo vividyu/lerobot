@@ -32,12 +32,17 @@ from .vision import CameraPool
 
 PREFIX = "/api/color-sort"
 Id = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+Plane = Literal["pick", "place"]
 
 
 class Snapshot(StrictModel):
     """Select a camera for a read-only calibration frame."""
 
     camera: Literal["front", "wrist"]
+
+
+class PlaneDraft(StrictModel):
+    points: list[list[float]]
 
 
 class WristCalibration(StrictModel):
@@ -212,6 +217,8 @@ class ColorSort:
         router.post("/reachability/build")(self.map_build)
         router.get("/reachability/{job_id}")(self.map_status)
         router.post("/reachability/{job_id}/cancel")(self.map_cancel)
+        router.get("/draft/{plane}")(self.load_draft)
+        router.post("/draft/{plane}")(self.save_draft)
         for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
 
@@ -343,6 +350,32 @@ class ColorSort:
         """Read one fresh frame from the shared camera pool."""
         with checked(), self.cameras.acquire(self.indices()[req.camera]) as camera:
             return {"image": encode(fresh(camera))}
+
+    def _draft_context(self, plane: Plane) -> dict:
+        return {
+            "plane": plane,
+            "front": self.indices()["front"],
+            "resolution": [640, 480],
+            "calibration": fingerprint(self.bus.get_calibration()),
+        }
+
+    def load_draft(self, plane: Plane) -> dict:
+        """Drafts never enter the active configuration, scan or plan."""
+        with checked(), self.lock:
+            saved = read(self.path.with_name(f"color_sort_{plane}_draft.json"))
+            if saved is None:
+                raise ValueError("还没有这个平面的草稿。")
+            if not isinstance(saved, dict) or saved.get("context") != self._draft_context(plane):
+                raise ValueError("草稿无效，或全局摄像头、关节零位已变化，请重新标定。")
+            _, _, error = vision.check_plane(saved.get("points"), plane)
+            return {"points": saved["points"], "error_mm": error, "note": saved.get("note", "")}
+
+    def save_draft(self, plane: Plane, req: PlaneDraft) -> dict:
+        with checked(), self.lock:
+            _, _, error = vision.check_plane(req.points, plane)
+            saved = {"context": self._draft_context(plane), "points": req.points, "error_mm": error}
+            store(self.path.with_name(f"color_sort_{plane}_draft.json"), saved)
+            return {"points": req.points, "error_mm": error}
 
     def calibrate(self, req: Calibration) -> dict:
         """Replace the active survey and invalidate old reviews and maps."""
