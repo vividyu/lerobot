@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { contexts, colors, type TableCheck, type Quality, type Color } from '../services/colorSort'
-const props = defineProps<{ report:TableCheck; wrist?:Quality; compact?:boolean }>()
+const props = defineProps<{ report:TableCheck; wrist?:Quality; compact?:boolean; fixed?:boolean }>()
 const list = computed<Quality[]>(() => {
   const q = props.report.quality
   const all = !q ? [] : 'context' in q ? [q] : Object.values(q)
@@ -28,7 +28,7 @@ const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ')
       </details>
     </section>
     <section v-for="q in list" :key="q.context">
-      <strong>{{ contexts[q.context] || q.context }} <small :class="q.ok ? 'ok' : 'warn'">{{ q.ok ? '光照正常' : '需调整' }}</small></strong>
+      <strong>{{ fixed&&q.context==='front_place'?'全景落点':contexts[q.context] || q.context }} <small :class="q.ok ? 'ok' : 'warn'">{{ q.ok ? '光照正常' : '需调整' }}</small></strong>
       <p v-if="q.reason" class="warn">{{ q.reason }}</p>
       <details :open="!compact">
         <summary>画面指标</summary>
@@ -36,7 +36,7 @@ const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ')
         <div>偏色 <b>{{ fmt(q.cast_pct) }}%</b></div>
         <div>清晰度 <b>{{ fmt(q.sharpness) }}</b></div>
         <div v-if="q.gray_quad_uv?.length===4">底板灰块 <b>原图青框内采样</b></div>
-        <div v-if="q.gray_bgr">灰块 BGR <b>{{ q.gray_bgr.map(Math.round).join(' / ') }}</b></div>
+        <div v-if="q.gray_bgr">{{ fixed?'中性取样':'灰块' }} BGR <b>{{ q.gray_bgr.map(Math.round).join(' / ') }}</b></div>
         <div v-if="q.corrected_gray_bgr">校正后 <b>{{ q.corrected_gray_bgr.map(Math.round).join(' / ') }}</b></div>
         <template v-for="(sample,key) in q.sample_colors" :key="key">
           <div v-if="sample">{{ colors[key as Color].name }} HSV

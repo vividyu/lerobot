@@ -54,6 +54,7 @@ MIN_CU128_DRIVER = 570.0
 
 # Studio 的导入名与 pip 包名。单独修复网关时无需重新解析训练环境或更换 PyTorch。
 STUDIO_PACKAGES = {
+    "dotenv": "python-dotenv>=1,<2",
     "fastapi": "fastapi>=0.110,<1",
     "pydantic": "pydantic>=2,<3",
     "psutil": "psutil>=6",

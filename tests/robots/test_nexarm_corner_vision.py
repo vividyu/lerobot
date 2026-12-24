@@ -24,7 +24,7 @@ def test_corner_rectified_view_preserves_measurements(scenario, color):
     view, rt, pose, lighting = table_vision.prepare_front(raw, cfg)
     assert cfg == previous
     assert pose["ids"] == list(range(1, 10))
-    assert pose["preview"]["origin"] == pytest.approx([89.12, 44.56])
+    assert pose["preview"]["origin"] == pytest.approx([111.76, 48])
     assert pose["preview"]["scale"] == pytest.approx(0.8)
     assert set(pose["errors_mm"]) == {"7", "8", "9"}
     assert pose["max_error_mm"] <= 3
@@ -34,17 +34,17 @@ def test_corner_rectified_view_preserves_measurements(scenario, color):
     check_scene(scene)
     assert scene["stone"]["xy"] == pytest.approx([183.6, -129.3], abs=1.8)
     assert scene["tray"]["xy"] == pytest.approx([13.6, -179.3], abs=1.8)
-    assert scene["stone"]["uv"] == pytest.approx([295 * 0.8, 185 * 0.8], abs=1.5)
-    assert scene["tray"]["uv"] == pytest.approx([125 * 0.8, 235 * 0.8], abs=1.5)
+    assert scene["stone"]["uv"] == pytest.approx([323.3 * 0.8, 189.3 * 0.8], abs=1.5)
+    assert scene["tray"]["uv"] == pytest.approx([153.3 * 0.8, 239.3 * 0.8], abs=1.5)
     assert not sim.writes
 
 
 def test_resize_with_remote_tag_keeps_preview_registered(monkeypatch):
     cfg = template("corner")
     table = cfg["table"]
-    table["board_bounds"] = [-111.4, -664.3, 848.6, 55.7]  # 960 x 720
-    table["corner"].update(width_mm=124, depth_mm=125, surface_z_mm=3)
-    table["marker_xy"][3] = [840 - 111.4, 55.7 - 445]
+    table["board_bounds"] = [-139.7, -660, 820.3, 60]  # 960 x 720
+    table["corner"].update(width_mm=180, depth_mm=125, surface_z_mm=3)
+    table["marker_xy"][3] = [840 - 139.7, 60 - 445]
     # Surveyed tag corners, not the rough marker centres, define the map.
     table["marker_corners"] = table_vision._marks(table).tolist()
     table["marker_xy"][3][0] -= 120
@@ -70,18 +70,18 @@ def test_resize_with_remote_tag_keeps_preview_registered(monkeypatch):
     assert alignment["stone_uv"][0] - alignment["tray_uv"][0] == pytest.approx(pose["preview"]["scale"])
 
 
-@pytest.mark.parametrize("x,y", [(140, 46), (165, 29), (268, 95)])
+@pytest.mark.parametrize("x,y", [(195, 46), (215, 29), (380, 99)])
 def test_corner_rejects_white_border_crossing_notch_edge_or_search_area(x, y):
     table = template("corner")["table"]
     # Black border fits, but the extra 8 mm per side do not.
-    table["marker_xy"][0] = [x - 111.4, 55.7 - y]
+    table["marker_xy"][0] = [x - 139.7, 60 - y]
     with pytest.raises(ValueError, match="缺口|底板|遮挡"):
         table_vision.validate_vision(table)
 
 
 def test_search_pad_cannot_enter_cutout_even_when_plate_centres_fit():
     table = template("corner")["table"]
-    table["corner"]["depth_mm"] = 135  # plate centres start at 185; its full search starts at 132
+    table["corner"]["depth_mm"] = 140  # plate centres start at 189.3; full search starts at 136.3
     with pytest.raises(ValueError, match="完整搜索区域.*缺口"):
         table_vision.validate_vision(table)
 
@@ -92,8 +92,8 @@ def test_corner_obscured_localisers_and_three_pairs():
     # Blank the arm-side 01 and 02 and the default objects; paint three surveyed pairs.
     sim.grasped = True
     frame = sim.render_front()
-    frame[63:120, 202:372] = 115
-    frame[176:268, 147:245] = 115
+    frame[54:115, 235:372] = 115
+    frame[187:276, 174:265] = 115
 
     def disk(xy, z, radius, color):
         scale = 465 / (600 - z)
@@ -101,9 +101,9 @@ def test_corner_obscured_localisers_and_three_pairs():
         cv2.circle(frame, tuple(np.rint(uv).astype(int)), round(radius * scale), color, -1)
 
     pairs = [
-        ("green", (266, 150), (75, 190)),
-        ("red", (325, 150), (175, 190)),
-        ("blue", (295, 215), (125, 280)),
+        ("green", (294.3, 154.3), (103.3, 194.3)),
+        ("red", (353.3, 154.3), (203.3, 194.3)),
+        ("blue", (323.3, 219.3), (153.3, 284.3)),
     ]
     for name, stone, plate in pairs:
         disk(stone, 18, 9, PAINT[name])
@@ -116,7 +116,7 @@ def test_corner_obscured_localisers_and_three_pairs():
         check_scene(scene)
         assert len(scene["items"]) == 6
         for kind, (x, y) in [("stone", stone), ("tray", plate)]:
-            assert scene[kind]["xy"] == pytest.approx([x - 111.4, 55.7 - y], abs=1.8)
+            assert scene[kind]["xy"] == pytest.approx([x - 139.7, 60 - y], abs=1.8)
 
 
 @pytest.mark.parametrize("scenario", ["normal", "shift", "occluded", "dark"])

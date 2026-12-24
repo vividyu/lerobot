@@ -11,9 +11,10 @@ import numpy as np
 
 from . import photo_planner as physics
 from .bus_manager import (
-    _GRIPPER_TIP_OFFSET,
     _URDF_CHAIN,
     BASE_RIGHT_MID_X_MM,
+    MOUNT_HALF_X_MM,
+    MOUNT_HALF_Y_MM,
     TICKS_TO_RAD,
     _rot_axis_matrix,
     compute_tcp_pose,
@@ -21,9 +22,13 @@ from .bus_manager import (
 )
 from .photo_pose import MOTION_LIMITS
 from .table_geometry import (
+    DROP_RADIUS_MM,
+    TIP_ABOVE_TCP_MM,
     TableWorld,
+    destination,
     release_target,
     scene_geometry,
+    tool_offset,
     validate_table_geometry,
     validate_targets,
 )
@@ -51,9 +56,8 @@ class _SortWorld(physics.CollisionWorld):
     def __init__(self, cal: dict, lamp: dict):
         super().__init__(cal)
         front, basis = _lamp_frame(lamp)
-        root = ET.fromstring(physics.robot_xml()[0])
+        root = physics.mounted_robot()
         world = root.find("worldbody")
-        ET.SubElement(world, "geom", type="box", name="table", pos="0 0 -0.05", size="1 1 0.05")
         for name, x0, x1, y0, y1, z0, z1 in physics.obstacles(lamp):
             size = np.array([x1 - x0, y1 - y0, z1 - z0]) / 2000
             if np.any(size <= 0):
@@ -102,6 +106,8 @@ class ColorPlanner:
     ):
         """Choose the explicitly surveyed workspace; never fall back from a broken calibration."""
         self.table = cfg.get("table")
+        self.fixed = bool(self.table and self.table.get("fixed_drop"))
+        self.tool = tool_offset(self.table)
         if self.table is not None:
             validate_table_geometry(self.table, cfg)
         elif not lamp or lamp.get("calibrated") is not True:
@@ -126,6 +132,10 @@ class ColorPlanner:
         if gap < 2 or not 0 < cal["jaw_max_travel_m"] <= 0.06:
             raise ValueError("请先校准夹爪开度范围。")
         self.jaw_step = cal["jaw_max_travel_m"] / gap
+        if self.fixed and (cfg["open_tick"], cfg["close_tick"]) != (
+            cal["gripper_open_ticks"], cal["gripper_closed_ticks"]
+        ):
+            raise ValueError("定点抓放的开合目标与当前夹爪行程标定不符，请核对全开和全合位置。")
         self.world = _SortWorld(cal, lamp) if self.lamp else None
         self._pick: list[float] | None = None
 
@@ -136,7 +146,8 @@ class ColorPlanner:
             grasp_z = scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
             if self.world is None or self.world.shape != geometry or self.world.grasp_z != grasp_z:
                 self.world = TableWorld(self.cal, self.cfg, geometry, self.reserve, grasp_z=grasp_z)
-            self.world.place_tray(scene["tray"]["xy"])
+            if not self.fixed:
+                self.world.place_tray(destination(scene)["xy"])
             self._pick = list(scene["stone"]["xy"])
 
     def measured_pick(self, start: list[int], scene: dict) -> dict:
@@ -153,6 +164,10 @@ class ColorPlanner:
         surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
         if not math.isfinite(z) or z <= surface or abs(z - self.cfg["pick_z"]) > 9:
             raise ValueError(f"合爪前实测高度 {z:.1f} mm 异常，请复核板面和抓取高度。")
+        if self.fixed and (
+            z - surface + TIP_ABOVE_TCP_MM + self.table["uncertainty_mm"] >= self.table["stone_height_mm"]
+        ):
+            raise ValueError("实测指尖过高，可能空夹，已停止合爪。")
         if abs(start[5] - self.cfg["open_tick"]) > 65:
             raise ValueError("合爪前夹爪开度发生变化，请重新定位。")
         # A higher grip leaves a longer object hanging below the TCP. Never
@@ -181,7 +196,8 @@ class ColorPlanner:
             raise ValueError("玉石或盘子坐标无效。")
         if self.table:
             sr = self.world.shape[0] if self.world is not None else self.table["stone_radius_mm"]
-            validate_targets(self.table, pick_xy, tray_xy, sr, max(radius_mm, self.table["tray_radius_mm"]))
+            outer = DROP_RADIUS_MM if self.fixed else max(radius_mm, self.table["tray_radius_mm"])
+            validate_targets(self.table, pick_xy, tray_xy, sr, outer)
             return
         c = self.lamp
         front, basis = _lamp_frame(c)
@@ -193,14 +209,15 @@ class ColorPlanner:
         dy = max(abs(ty) - half - wall, 0)
         if math.hypot(dx, dy) <= radius_mm + _MARGIN:
             raise ValueError("盘子需要完整放在灯箱外，避开门槛和侧壁。")
-        bx = abs(tray_xy[0] + BASE_RIGHT_MID_X_MM) - c["base_plate_half_x_mm"]
-        by = abs(tray_xy[1]) - c["base_plate_half_y_mm"]
+        # Old surveys can describe just the pedestal. Preserve any larger surveyed keep-out.
+        bx = abs(tray_xy[0] + BASE_RIGHT_MID_X_MM) - max(MOUNT_HALF_X_MM, c["base_plate_half_x_mm"])
+        by = abs(tray_xy[1]) - max(MOUNT_HALF_Y_MM, c["base_plate_half_y_mm"])
         if math.hypot(max(0, bx), max(0, by)) <= radius_mm + _MARGIN:
             raise ValueError("盘子过于靠近机械臂底座。")
 
     def tcp(self, ticks: list[int]) -> list[float]:
         """Return tool position in the Studio coordinate frame, in millimetres."""
-        pose = compute_tcp_pose(ticks_to_urdf_joints(ticks, self.cal))
+        pose = compute_tcp_pose(ticks_to_urdf_joints(ticks, self.cal), tool_offset=self.tool)
         return [pose["x_mm"], pose["y_mm"], pose["z_mm"]]
 
     def _check_limits(self, ticks: list[int]) -> None:
@@ -272,7 +289,7 @@ class ColorPlanner:
     ) -> list[int]:
         """Invert the calibrated yaw, planar shoulder/elbow/wrist and the tilted J5 roll axis."""
         q5 = self.offsets[4] + (roll - self.zeros[4]) * self.signs[4] * TICKS_TO_RAD
-        tool = _ROLL + _rot_axis_matrix(_URDF_CHAIN[4][2], q5)[:3, :3] @ _GRIPPER_TIP_OFFSET * 1000
+        tool = _ROLL + _rot_axis_matrix(_URDF_CHAIN[4][2], q5)[:3, :3] @ self.tool * 1000
         x, y, z = xyz + [BASE_RIGHT_MID_X_MM, 0, 0] - _BASE
         lateral = _SHOULDER[1] + _ELBOW[1] + _WRIST[1] + tool[1]
         radial2 = x * x + y * y - lateral * lateral

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Camera, Crosshair } from 'lucide-vue-next'
-import { colors, type SortItem, type SortState } from '../services/colorSort'
+import { colors, type FixedDestination, type SortItem, type SortState } from '../services/colorSort'
 import TableReadings from './TableReadings.vue'
 import BoardMarks from './BoardMarks.vue'
 import GrayProjection from './GrayProjection.vue'
-const props = defineProps<{ state?:SortState; stale?:boolean; activeTask?:boolean; locked?:boolean }>()
+const props = defineProps<{ state?:SortState; stale?:boolean; activeTask?:boolean; locked?:boolean; openTable?:boolean }>()
 const emit = defineEmits<{ setup:[] }>()
 const phase=computed(()=>props.state?.phase)
 const sources=computed(()=>({
@@ -18,7 +18,9 @@ const layer=ref<keyof typeof sources.value>('识别')
 const scene=computed(()=>layer.value==='取料前'?props.state?.initial?.scene:props.state?.scene)
 const target=computed(()=>scene.value?.stone)
 const tray=computed(()=>scene.value?.tray)
-const points=computed(()=>[target.value,tray.value])
+const dest=computed(()=>scene.value?.destination)
+const fixed=computed(()=>!!props.state?.config?.table?.fixed_drop||!!dest.value)
+const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scene?.stone:null),dest.value??tray.value])
 const alignment=computed(()=>props.state?.alignment)
 const verification=computed(()=>props.state?.verification)
 const verifyManually=computed(()=>verification.value &&
@@ -32,7 +34,7 @@ function matched(item: SortItem) {
   const match = item.kind === 'stone' ? target.value : tray.value
   return !!match && match.color === item.color && match.uv[0] === item.uv[0] && match.uv[1] === item.uv[1]
 }
-const name = (item: SortItem) => colors[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
+const name = (item: SortItem | FixedDestination) => item.kind==='fixed'?'指定位置':colors[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
 const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 
 </script>
@@ -55,9 +57,14 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 :style="{ '--target': colors[item.color].swatch }">
                 <rect :x="item.box[0]" :y="item.box[1]" :width="item.box[2]" :height="item.box[3]" rx="4" />
                 <text :x="Math.min(534, item.box[0]+1)" :y="item.box[1] > 22 ? item.box[1] - 6 : 18">
-                  {{ matched(item) ? (item.kind === 'stone' ? '取 · ' : '放 · ') : '' }}{{ name(item) }}
+                  {{ matched(item) ? (fixed?'A · ':item.kind === 'stone' ? '取 · ' : '放 · ') : '' }}{{ name(item) }}
                 </text>
                 <path v-if="matched(item)" :transform="'translate('+item.uv.join(' ')+')'" d="M-8 0H8M0-8V8" />
+              </g>
+              <g v-if="dest&&layer!=='原图'" data-testid="observed-b" class="reticle" :transform="'translate('+dest.uv.join(' ')+')'">
+                <circle r="14" stroke="#68efff" stroke-width="2"/>
+                <path d="M-9 0H9M0-9V9"/>
+                <text x="18" y="6">B · 落点</text>
               </g>
               <g v-if="!verification&&layer==='识别'&&external&&alignment?.stone_uv&&alignment.tray_uv" class="reticle">
                 <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="9" stroke="#ffb857"/>
@@ -66,9 +73,11 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </svg>
             <div v-else class="empty">
               <Crosshair />
-              <strong>{{ state?.simulated ? '演练无可用快照' : state?.config ? '请选择颜色并识别目标' : '开放式桌面分拣' }}</strong>
-              <p>{{ state?.config && !state.config.table ? '全局画面需同时看清灯箱内的原石和桌面盘子。':'全景画面需同时看清原石、盘沿与固定标记。' }}</p>
-              <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">标定开放桌面</button>
+              <strong>{{ state?.simulated ? '演练无可用快照' : state?.config ? '请选择颜色并识别目标' : openTable ? '开放桌面分拣' : '灯箱分拣' }}</strong>
+              <p>{{ fixed?'全局画面需同时看清玉石、空白 B 点和定位码。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
+              <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">
+                {{ openTable ? '标定开放桌面' : '标定灯箱' }}
+              </button>
             </div>
           </div>
         </section>
@@ -90,10 +99,11 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
           <section class="readings">
             <template v-if="verification">
               <h3 data-testid="release-check">松爪后复核
-                <small>{{ verification.cleared?'已移出盘面':'尚未移出盘面' }}</small>
+                <small>{{ verification.cleared?'已移出':'尚未移出' }}{{ fixed?'落点':'盘面' }}</small>
               </h3>
               <div><span>空爪确认</span><b>{{ verification.empty_frames }} / 2 帧</b></div>
-              <div><span>玉石在盘内</span><b>{{ verification.tray_frames }} / 2 帧</b></div>
+              <div><span>{{ fixed?'玉石在 B 点':'玉石在盘内' }}</span><b>{{ verification.tray_frames }} / 2 帧</b></div>
+              <div v-if="fixed&&verification.landed_xy"><span>实测落点 X / Y</span><b>{{ xy(verification.landed_xy) }} mm</b></div>
             </template>
             <div v-if="state?.simulation" data-testid="sim-outcome">
               <span>模拟释放偏差</span>
@@ -102,7 +112,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             <div v-if="state?.simulation?.pick_error_mm!=null">
               <span>模拟抓取偏差</span><b>{{ result(state.simulation.pick_error_mm) }}</b>
             </div>
-            <template v-if="alignment">
+            <template v-if="alignment&&!fixed">
               <h3>{{ verification?'松爪前对准':'放置对准' }} <small>{{ alignment.stage }}</small></h3>
               <div><span>落点到盘心</span><b>{{ result(alignment.error_mm) }}</b></div>
               <div v-if="alignment.margin_mm != null"><span>盘内余量</span><b>{{ result(alignment.margin_mm) }}</b></div>
@@ -114,7 +124,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
             <h3>识别结果 <small>机器人 X / Y · mm</small></h3>
             <div v-for="(p, i) in points" :key="i">
-              <span>{{ i ? '放' : '取' }} · {{ p ? name(p) : i ? '盘子' : '玉石' }}</span>
+              <span>{{ fixed?(i?'B':'A'):(i ? '放' : '取') }} · {{ p ? name(p) : i ? (fixed?'指定位置':'盘子') : '玉石' }}</span>
               <b>{{ p ? xy(p.xy) : '—' }}</b>
             </div>
             <h3>抓取纠偏 <small>ΔX / ΔY · mm</small></h3>
@@ -122,7 +132,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <span>第 {{ i+1 }} 次</span><b>{{ xy(d) }}</b>
             </div>
             <p v-if="!state?.corrections?.length" class="meta">暂无纠偏记录</p>
-            <TableReadings v-if="state" :report="state" :wrist="state.wrist_quality" compact />
+            <TableReadings v-if="state" :report="state" :wrist="state.wrist_quality" :fixed="fixed" compact />
           </section>
         </div>
       </div>
@@ -131,7 +141,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
           {{ stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
         <p v-if="verifyManually" role="alert" class="warn" data-testid="release-manual">
-          {{ state?.simulated?'模拟已发出松爪指令，未能确认落盘。':'未能确认落盘，请人工核对夹爪和盘内玉石。' }}
+          {{ fixed?'未能确认落在 B 点，请核对夹爪和落点。':state?.simulated?'模拟已发出松爪指令，未能确认落盘。':'未能确认落盘，请人工核对夹爪和盘内玉石。' }}
         </p>
         <div v-if="state?.steps?.length" aria-label="分拣步骤">
           <span v-for="(step, i) in state.steps" :key="i"

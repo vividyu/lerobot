@@ -13,6 +13,7 @@ import {
 
 const props = defineProps<{
   active: boolean
+  openTable: boolean
   panel: boolean
   telemetry: TelemetrySnapshot
   fresh: boolean
@@ -63,6 +64,12 @@ const problem = computed(() => actionError.value || statusError.value || status.
 // health response must not replace a task or frequency already being edited.
 const editedId = ref(false)
 const editingDetails = ref(false)
+// Keep new table demonstrations separate from the original lightbox dataset.
+watch(() => props.openTable, open => {
+  if (editedId.value || editingDetails.value || busy.value || status.value?.repo_id) return
+  draft.repo_id = open ? 'local/jade_pick_table_v1' : 'local/jade_pick_place_v1'
+  draft.task = open ? '从开放桌面上夹起白色玉石，移到固定垫上方，松开夹爪。' : defaultTask
+}, { immediate: true })
 watch(() => draft.repo_id, () => { editingDetails.value = false }, { flush: 'sync' })
 const known = computed(() => props.datasets.find(d => d.pick_fps && d.repo_id === draft.repo_id.trim()))
 const preset = computed(() => editingDetails.value ? undefined : known.value)
@@ -256,7 +263,7 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
           <div v-else class="pick-empty" :class="{ warn: faults[camera] }">
             <CameraOff />
             {{ cameraBusy ? '任务独占摄像头' : faults[camera] ? '预览失败，检查设备后重新打开' :
-              camera === 'front' ? '检查玉石、灯箱前沿和固定落点' : '检查两指尖与玉石边缘' }}
+              camera === 'wrist' ? '检查两指尖与玉石边缘' : openTable ? '检查玉石、底板和固定落点' : '检查玉石、灯箱前沿和固定落点' }}
           </div>
         </div>
       </section>

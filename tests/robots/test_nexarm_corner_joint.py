@@ -23,8 +23,8 @@ def corner(rig):  # noqa: F811
     cfg = response.json()
     table = cfg["table"]
     assert not table["surveyed"]
-    assert table["board_bounds"] == pytest.approx([-111.4, -544.3, 688.6, 55.7])
-    assert table["corner"] == {"width_mm": 111.4, "depth_mm": 111.4, "surface_z_mm": 0}
+    assert table["board_bounds"] == pytest.approx([-139.7, -540, 660.3, 60])
+    assert table["corner"] == {"width_mm": 168, "depth_mm": 120, "surface_z_mm": 0}
     return cfg
 
 
@@ -32,7 +32,7 @@ def _resize(cfg):
     table = cfg["table"]
     table["board_bounds"][2] += 20
     table["board_bounds"][1] -= 10
-    table["corner"].update(width_mm=116, depth_mm=115, surface_z_mm=4)
+    table["corner"].update(width_mm=172, depth_mm=124, surface_z_mm=4)
     for key in ("pick_z", "place_z", "transit_z"):
         cfg[key] += 4
 
@@ -61,8 +61,8 @@ def test_corner_survey_rejects_unsafe_edits_without_overwriting_saved_geometry(r
     assert response.status_code == 200, response.text[:300]
     saved = rig.task.path.read_bytes()
     assert json.loads(saved)["config"]["table"] == table
-    for change in ({"width_mm": 75}, {"depth_mm": 150}):
-        # The first cutout intersects the base. The second clips the tray search region.
+    for change in ({"width_mm": 167.9}, {"depth_mm": 119.9}, {"depth_mm": 150}):
+        # Either side can clip the mount. A deep notch clips the tray search region.
         invalid = deepcopy(corner)
         invalid["table"]["corner"].update(change)
         assert rig.post("calibrate", config=invalid, confirmed=True).status_code in (409, 422)
@@ -112,7 +112,7 @@ def test_corner_cycle_and_leader_exclusion(rig, corner, monkeypatch, raised):  #
 
 
 def test_corner_preflight_checks_measured_start_against_upper_edge(rig, corner, monkeypatch):  # noqa: F811
-    _, state = _plan(rig, monkeypatch, corner, pose=INITIAL)
+    _, state = _plan(rig, monkeypatch, corner, pose=[1015, *INITIAL[1:]])
     assert state["phase"] == "error" and not state["plan_id"]
     assert "底板上边界" in state["message"], state["message"]
 

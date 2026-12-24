@@ -9,6 +9,7 @@ export const colors = {
   white: { name: '白色', swatch: '#eef1f7' },
 } as const
 export type Color = keyof typeof colors
+export type SceneType = 'lightbox' | 'open_table'
 type Plane = 'pick' | 'place'
 interface PlaneDraft {
   points: number[][]
@@ -23,7 +24,7 @@ export const scenarios = {
   normal: '正常抓放', random: '随机摆放', shift: '全景偏移', dark: '光照不足', occluded: '标记遮挡', slip: '带载滑移',
   loaded: '提起时遮住原位', sticky: '松爪后粘连', outside: '玉石落在盘外', rim: '玉石压住盘沿', covered: '盘面被遮挡',
 } as const
-export type Scenario = keyof typeof scenarios
+export type Scenario = keyof typeof scenarios | 'occupied'
 export type Context = keyof typeof contexts
 export type Optics = { center: number[]; matrix: number[][] }
 export interface LightingProfile {
@@ -43,6 +44,8 @@ export interface TableConfig {
   board_bounds: number[]
   pick_bounds: number[]
   place_bounds: number[]
+  // Coordinates are in the robot frame. Absence keeps the saved tray workflow.
+  fixed_drop?: { xy:number[] }
   stone_radius_mm: number
   tray_radius_mm: number
   inner_radius_mm: number
@@ -127,17 +130,23 @@ export interface SortItem {
   box: [number, number, number, number]
 }
 
+export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
+  kind: 'fixed'
+  outer_radius_mm: number
+}
+
 export interface SortState extends TableCheck {
+  scene_type?: SceneType
   phase: 'idle' | 'scanned' | 'planning' | 'ready' | 'running' | 'completed' | 'stopped' | 'error'
   message: string
   config: SortConfig | null
   color: Color | ''
   scan_id: string
   plan_id: string
-  scene: { stone: SortItem | null; tray: SortItem | null; items: SortItem[]; reason: string } | null
+  scene: { stone: SortItem | null; tray: SortItem | null; destination?: FixedDestination | null; items: SortItem[]; reason: string } | null
   wrist_image: string
   wrist_quality?: Quality
-  verification?: { empty_frames:number; tray_frames:number; cleared:boolean }
+  verification?: { empty_frames:number; tray_frames:number; cleared:boolean; landed_xy?:number[] }
   alignment?: { error_mm: number; delta:number[]; stone_uv:number[]; tray_uv:number[]; stage:string; margin_mm?:number }
   drop_corrections?: number[][]
   expires_in_ms?: number
@@ -150,7 +159,8 @@ export interface SortState extends TableCheck {
     release_count:number
     seed?: number|null
     pick_xy?:number[]
-    tray_xy?:number[]
+    tray_xy?:number[]|null
+    destination_xy?:number[]
   }
   mask_image?: string
   steps: string[]
@@ -167,6 +177,10 @@ export const colorSort = {
   template: (corner=false) => requestJson<OpenConfig>(root+'/template'+(corner?'?layout=corner':''), {
     cache:'no-store', signal:AbortSignal.timeout(5000),
   }),
+  savedLayout: (corner:boolean, fixed:boolean) => requestJson<{config:OpenConfig|null}>(
+    root+'/saved-layout?layout='+(corner?'corner':'rect')+'&fixed='+fixed,
+    {cache:'no-store',signal:AbortSignal.timeout(5000)},
+  ),
   board: (config:OpenConfig, simulate:boolean) => post<TableCheck>('/board/check', {config,simulate}),
   light: (config:OpenConfig, simulate:boolean, context:Context) => post<TableCheck>('/lighting/check',{config,simulate,context}),
   simulate: (config:OpenConfig, color:Color, scenario:Scenario) => post<SortState>('/simulate',{config,color,scenario},30000),

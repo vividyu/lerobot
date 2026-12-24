@@ -1,5 +1,6 @@
-import type { TableConfig } from '../services/colorSort'
+import type { OpenConfig, TableConfig } from '../services/colorSort'
 import { BASE_RIGHT_MID_X_MM as base } from './lightboxGeometry'
+import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
 // The board's measurement origin is its missing upper-left corner. Persist all
 // points in the existing robot frame (+X right, +Y away from the operator).
@@ -20,6 +21,44 @@ export function onRobot(table:TableConfig,x:number,y:number) {
   return [mm(b[0]+x),mm(b[3]-y)]
 }
 
+export const FIXED_CLEARANCE_MM = 45
+
+export function fixedHeights(config:OpenConfig) {
+  config.pick_z=Math.max(5,mm((config.table.corner?.surface_z_mm??0)+5))
+  config.place_z=mm(config.pick_z+10)
+}
+
+export function fixedDraft(source:OpenConfig,template:boolean) {
+  const cfg=JSON.parse(JSON.stringify(source)) as OpenConfig
+  const t=cfg.table
+  const [x,y,X,Y]=t.place_bounds
+  t.fixed_drop={xy:[mm((x+X)/2),mm((y+Y)/2)]}
+  t.surveyed=false
+  if(template&&!t.marker_corners)t.marker_size_mm=46
+  t.stone_height_mm=20
+  t.stone_radius_mm=23
+  cfg.open_tick=1195
+  cfg.close_tick=2833
+  fixedHeights(cfg)
+  for(const [key,p] of Object.entries(t.profiles)){
+    delete p.gray_board_mm
+    p.gray_roi=key.startsWith('front')?[520,130,16,16]:[516,140,16,16]
+    p.target_gray=128
+  }
+  return cfg
+}
+
+export function dropAllowed(table:TableConfig,[x,y]:number[]) {
+  const [left,bottom,right,top]=table.place_bounds
+  return Number.isFinite(x)&&Number.isFinite(y)&&x>=left&&x<=right&&y>=bottom&&y<=top
+}
+
+export function describeDrop(table:TableConfig) {
+  if(!table.fixed_drop)return ''
+  const [right,down]=onBoard(table,table.fixed_drop.xy)
+  return `从板左上角向右 ${right}、向下 ${down} mm`
+}
+
 export function resizeBoard(table:TableConfig,key:keyof ReturnType<typeof dimensions>,value:number) {
   const size=dimensions(table)
   size[key]=value
@@ -37,6 +76,7 @@ export function resizeBoard(table:TableConfig,key:keyof ReturnType<typeof dimens
     shift(rect)
     shift(rect,2)
   }
+  if(table.fixed_drop)shift(table.fixed_drop.xy)
   for(const point of table.marker_xy)shift(point)
   for(const corners of table.marker_corners??[])for(const point of corners)shift(point)
 }
@@ -64,6 +104,15 @@ export function layoutProblem(table:TableConfig,pickZ:number) {
   const {width,depth,left,top}=dimensions(table)
   const fits=(x:number,y:number,X:number,Y:number)=>
     x>=0&&y>=0&&X<=width&&Y<=depth&&(!c||x>=c.width_mm||y>=c.depth_mm)
+  const drop=table.fixed_drop
+  if(drop){
+    if(!dropAllowed(table,drop.xy))return 'B 点超出落点范围。请在俯视图的落点框内重新选择。'
+    const [right,down]=onBoard(table,drop.xy)
+    const pad=FIXED_CLEARANCE_MM+8
+    if(!fits(right-pad,down-pad,right+pad,down+pad))return 'B 点靠近板边或缺口，请向板内移动。'
+    if(table.profiles.front_pick.gray_board_mm||table.profiles.front_place.gray_board_mm)
+      return '定点抓放使用免灰卡识别，请移除底板灰块设置。'
+  }
   for (const key of ['front_pick','front_place'] as const) {
     const box=table.profiles[key].gray_board_mm
     if(!box)continue
@@ -75,13 +124,20 @@ export function layoutProblem(table:TableConfig,pickZ:number) {
   if (![width,depth,left,top,c.width_mm,c.depth_mm,c.surface_z_mm].every(Number.isFinite) ||
       width<=0||depth<=0||c.width_mm<=0||c.depth_mm<=0||c.width_mm>=width||c.depth_mm>=depth)
     return '请填写有效的底板和缺口尺寸。缺口宽、深必须分别小于板宽、板深。'
-  if (c.surface_z_mm<0||c.surface_z_mm>100)return '板面高差应在 0 到 100 mm 之间。'
+  if (c.surface_z_mm < -MOUNT_THICKNESS_MM || c.surface_z_mm>100)
+    return `板面高差应在 -${MOUNT_THICKNESS_MM} 到 100 mm 之间。`
   if (!Number.isFinite(pickZ)||pickZ<=c.surface_z_mm)return '抓取 Z 必须高于板面。请在「抓取参数」核对各高度，均从底座安装面量起。'
-  if (Math.min(left,top,c.width_mm-left,c.depth_mm-top)<base-1e-6)
-    return '缺口需完整容纳底座。底座中心到缺口四边的距离均不得小于 '+base+' mm。'
+  if (Math.min(left,c.width_mm-left) < MOUNT_HALF_X_MM-1e-6)
+    return `缺口需容纳整个固定座，中心距左右两边均须至少 ${MOUNT_HALF_X_MM} mm。`
+  if (Math.min(top,c.depth_mm-top) < MOUNT_HALF_Y_MM-1e-6)
+    return `缺口需容纳整个固定座，中心距上下两边均须至少 ${MOUNT_HALF_Y_MM} mm。`
   for(const k of ['pick','place'] as const){
     const [x,y,X,Y]=k==='pick'?table.pick_bounds:table.place_bounds
     const [u,v]=onBoard(table,[x,Y]), [U,V]=onBoard(table,[X,y])
+    if(k==='place'&&drop){
+      if(!(u<U&&v<V&&fits(u,v,U,V)))return '请核对 B 点可选范围和底板边界。'
+      continue
+    }
     const r=k==='pick'?table.stone_radius_mm:table.tray_radius_mm
     const pad=r+8, label=k==='pick'?'玉石':'放盘'
     if(!(u<U&&v<V&&Number.isFinite(r)&&r>0))return '请核对'+label+'中心范围及半径。'

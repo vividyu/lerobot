@@ -49,6 +49,9 @@ def test_new_layout_is_opt_in_and_preserves_rectangular_contract():
     cfg = template("corner")
     table = validate_config(SortConfig(**cfg))["table"]
     assert not table["surveyed"]
+    # The mount changes the outer board datum, not the TCP or the taught zones.
+    assert table["board_bounds"] == pytest.approx([-139.7, -540, 660.3, 60])
+    assert table["marker_xy"][0] == pytest.approx([75.3, 14])
     assert table["pick_bounds"] == pytest.approx([148.6, -174.3, 218.6, -84.3])
     assert table["place_bounds"] == pytest.approx([-41.4, -229.3, 68.6, -129.3])
     del table["corner"]
@@ -59,8 +62,8 @@ def test_new_layout_is_opt_in_and_preserves_rectangular_contract():
 @pytest.mark.parametrize(
     "bad",
     [
-        {"width_mm": 111.3}, {"depth_mm": 111.3}, {"width_mm": 800}, {"depth_mm": 600},
-        {"depth_mm": -1}, {"surface_z_mm": -1}, {"width_mm": float("inf")},
+        {"width_mm": 167.9}, {"depth_mm": 119.9}, {"width_mm": 800}, {"depth_mm": 600},
+        {"depth_mm": -1}, {"surface_z_mm": -4.1}, {"width_mm": float("inf")},
         {"width_mm": True}, {"surface_z_mm": 20}, {"surface_z_mm": 101},
     ],
 )
@@ -72,17 +75,27 @@ def test_invalid_cutouts_are_rejected_even_in_direct_offline_planning(bad):
         validate_table_geometry(table, cfg)
 
 
+@pytest.mark.parametrize("width,depth,z", [(168, 120, -4), (169, 120, -1), (168, 121, 0)])
+def test_mount_accepts_flush_or_larger_notches_and_lower_board_surfaces(
+    width: float, depth: float, z: float
+) -> None:
+    cfg = template("corner")
+    cfg["table"]["corner"].update(width_mm=width, depth_mm=depth, surface_z_mm=z)
+    saved = validate_config(SortConfig(**cfg))
+    assert saved["table"]["corner"] == cfg["table"]["corner"]
+
+
 def test_offset_mount_and_resize_must_preserve_full_base_and_both_panel_arms():
     cfg = template("corner")
     table = cfg["table"]
-    table["board_bounds"] = [-125.7, -580, 574.3, 70]
+    table["board_bounds"] = [-145.7, -580, 554.3, 70]
     with pytest.raises(ValueError, match="底座"):
         validate_table_geometry(table, cfg)
-    table["corner"].update(width_mm=130, depth_mm=130)
+    table["corner"].update(width_mm=180, depth_mm=130)
     validate_table_geometry(table, cfg)
     assert not on_board(table, np.array([[-30, -80], [120, -10]]))
     assert on_board(table, np.array([[-30, -80], [120, -60]]))
-    assert on_board(table, np.array([[5, -80], [120, -10]]))
+    assert on_board(table, np.array([[35, -80], [120, -10]]))
     table["pick_bounds"] = [-30, -80, 120, -10]
     with pytest.raises(ValueError, match="缺口"):
         validate_table_geometry(table, cfg)
@@ -90,12 +103,12 @@ def test_offset_mount_and_resize_must_preserve_full_base_and_both_panel_arms():
 
 def test_footprints_measure_distance_to_cutout_including_the_concave_vertex():
     table = template("corner")["table"]
-    table["corner"].update(width_mm=145, depth_mm=140)
+    table["corner"].update(width_mm=180, depth_mm=140)
     # The plate's centre is below and to the right of the missing material.
     # 30 mm on each axis leaves less than the required 45 + 5 + 2 mm radially.
     with pytest.raises(ValueError, match="缺口"):
-        check_footprint([63.6, -114.3], 45, table, "盘子")
-    check_footprint([73.6, -124.3], 45, table, "盘子")
+        check_footprint([70.3, -110], 45, table, "盘子")
+    check_footprint([80.3, -120], 45, table, "盘子")
     scene = {"tray": {"xy": [50, -85], "radius_mm": 35}, "stone": {"radius_mm": 9}}
     with pytest.raises(ValueError, match="缺口"):
         release_target([48, -85], table, scene)
@@ -141,13 +154,14 @@ def test_contact_exclusions_do_not_disable_moving_links_payload_or_fixture_check
 
 
 @physics
-def test_nominal_corner_grid_and_blocked_legacy_pose():
+def test_nominal_corner_grid_and_blocked_upper_edge_pose():
     cfg = template("corner")
     cal, limits = default_urdf_calibration(), v1_joint_limits({})
     rows = list(build_map(cfg, cal, limits, 0, Event()))
     assert len(rows) == 81
     assert all(row["ok"] and row["min_mm"] >= 5 for row in rows)
-    cfg["table"]["start_ticks"][0] = 1024
+    # The 120 mm mount gives the jaws an extra 4.3 mm at the top edge.
+    cfg["table"]["start_ticks"][0] = 1015
     first = next(build_map(cfg, cal, limits, 0, Event()))
     assert not first["ok"] and "底板上边界" in first["reason"]
 
@@ -163,15 +177,15 @@ def test_three_stones_three_trays_include_four_neighbors_on_each_route():
         stone = kind == "stone"
         return {
             "kind": kind,
-            "xy": [u - 111.4, 55.7 - v],
+            "xy": [u - 139.7, 60 - v],
             "uv": [u * 0.8, v * 0.8],
             "color": colors[i],
             "radius_mm": 9 if stone else 35,
             "outer_radius_mm": 9 if stone else 45,
         }
 
-    stones = [item("stone", *p, i) for i, p in enumerate([(266, 150), (325, 150), (295, 215)])]
-    trays = [item("tray", *p, i) for i, p in enumerate([(75, 190), (175, 190), (125, 280)])]
+    stones = [item("stone", *p, i) for i, p in enumerate([(294.3, 154.3), (353.3, 154.3), (323.3, 219.3)])]
+    trays = [item("tray", *p, i) for i, p in enumerate([(103.3, 194.3), (203.3, 194.3), (153.3, 284.3)])]
     for i, j in product(range(3), repeat=2):
         for k, tray in enumerate(trays):
             tray["color"] = colors[(k - j + i) % 3]

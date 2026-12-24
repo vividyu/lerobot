@@ -81,6 +81,7 @@ export const LINK_LABELS: Record<string, string> = {
 
 /** Robot base outer right-edge midpoint in URDF mm (base_link.STL X_max = +55.69 mm, Y = 0, Z = 0). */
 export const BASE_RIGHT_MID_X_MM = 55.7
+export { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
 /** Convert URDF millimeter coordinates (x, y, z) into Three.js meters (x, z, -y) / 1000. */
 export function urdfMmToThree(xMm: number, yMm: number, zMm: number): THREE.Vector3 {

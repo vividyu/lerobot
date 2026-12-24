@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { Camera, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square } from 'lucide-vue-next'
 import { colorSort, colors, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot } from '../types/studio'
+import { describeDrop, fixedDraft, layoutProblem } from '../utils/tableLayout'
 import TableSetup from './TableSetup.vue'
 import TableReach from './TableReach.vue'
 import SortObservation from './SortObservation.vue'
@@ -11,6 +12,7 @@ import ColorCalibration from './ColorCalibration.vue'
 
 const props = defineProps<{
   active: boolean
+  openTable: boolean
   panel: boolean
   telemetry: TelemetrySnapshot
   canOperate: boolean
@@ -33,6 +35,8 @@ const labels = {
   completed: '已完成', stopped: '已停止', error: '未完成',
 }
 const state = shallowRef<SortState>()
+const useTable = computed(() => state.value?.config ? !!state.value.config.table :
+  state.value?.scene_type ? state.value.scene_type === 'open_table' : props.openTable)
 const selected = ref<Color>('green')
 const phase = computed(() => state.value?.phase ?? 'idle')
 const scene = computed(() => state.value?.scene)
@@ -51,6 +55,13 @@ const calibrating = computed(() => setup.value && !activeTask.value)
 const cameras = computed(() => [props.yaml.front_cam, props.yaml.wrist_cam].join('/'))
 const target = computed(() => scene.value?.stone)
 const tray = computed(() => scene.value?.tray)
+const fixed = computed(()=>state.value?.config?.table?.fixed_drop)
+const sameDestination=computed(()=>{
+  const xy=fixed.value?.xy
+  const b=scene.value?.destination
+  if(!xy)return !!tray.value && tray.value.color===selected.value&&!b
+  return !tray.value && b?.kind==='fixed'&&b.xy.length===2&&b.xy.every((v,i)=>Math.abs(v-xy[i])<.001)
+})
 
 const plan = ref<{ id: string; session: number; scan: string; until: number }>()
 const approved = computed(() => !!plan.value?.id && plan.value.id === state.value?.plan_id &&
@@ -60,14 +71,15 @@ const remaining = computed(() => plan.value ? Math.max(0, Math.ceil((plan.value.
 const selectedHere = computed(() => !!state.value && color.value === selected.value)
 const currentScan = ref('')
 const hasScan = computed(() => !!state.value?.scan_id && state.value.scan_id === currentScan.value &&
-  !!target.value && !!tray.value && !scene.value?.reason && selectedHere.value &&
-  target.value.color === selected.value && tray.value.color === selected.value)
+  !!target.value && sameDestination.value && !scene.value?.reason && selectedHere.value &&
+  target.value.color === selected.value)
 const stale = computed(() => (phase.value === 'ready' && (!approved.value || !remaining.value)) ||
   (phase.value === 'scanned' && !!state.value?.scan_id && !hasScan.value))
 const scanReason = computed(() => {
   if (props.locked) return '请先结束当前操作或任务。'
+  if (unsavedFixed.value) return '定点抓放草稿尚未保存。请先复核并保存，或恢复已保存设置。'
   if (props.yaml.front_cam === props.yaml.wrist_cam) return '请在设置中为两个摄像头选择不同设备。'
-  if (!state.value?.config) return '首次使用请先完成双摄标定。'
+  if (!state.value?.config) return useTable.value ? '请先完成开放桌面标定。' : '请先完成灯箱双摄标定。'
   if (state.value.config.table && !state.value.config.table.surveyed) return '请核对实测参数并保存开放桌面标定。'
   return ''
 })
@@ -77,7 +89,7 @@ const reason = computed(() => {
   if (phase.value === 'completed') return '请核对落点。下一次抓取前请重新识别。'
   if (stale.value) return '方案已过期或控制会话已变化，请重新识别。'
   if (scene.value?.reason) return scene.value.reason
-  if (!hasScan.value) return '请重新识别一块目标玉石和一个同色盘。'
+  if (!hasScan.value) return fixed.value?'请识别 A 点玉石并检查 B 点是否空闲。':'请重新识别一块目标玉石和一个同色盘。'
   if (!props.canOperate || !session.value) return props.disabledReason || '请先在控制页切到电脑控制、上电并等待就绪。'
   return ''
 })
@@ -94,9 +106,19 @@ watch(activeTask, value => emit('busy', value))
 type Mode='live'|'map'|'table'|'simulate'
 const mode=ref<Mode>('live')
 const draft=ref<OpenConfig>()
-// Switching layouts preserves the in-progress measurements for the other board.
-let alternateDraft:OpenConfig|undefined
+// Mode and board changes never write a survey or overwrite another mode's draft.
+const drafts=new Map<string,OpenConfig>()
+const examples=new WeakSet<TableConfig>()
+const keyFor=(corner:boolean,fixed:boolean)=>[corner,fixed].join('/')
+const draftFixed=computed(()=>!!draft.value?.table.fixed_drop)
+const draftError=computed(()=>draft.value?layoutProblem(draft.value.table,draft.value.pick_z):'')
 const saved=computed(()=>state.value?.config?.table?.surveyed ? state.value.config as OpenConfig : undefined)
+const unsavedFixed=computed(()=>{
+  if(!draft.value||!state.value?.config||(!fixed.value&&!draftFixed.value))return false
+  if(!saved.value)return true
+  const reviewed={...saved.value,table:{...saved.value.table,surveyed:false}}
+  return JSON.stringify(reviewed)!==JSON.stringify(draft.value)
+})
 const fetching=ref(false)
 const inspecting=ref(false)
 const scenario=ref<Scenario>('normal')
@@ -107,6 +129,19 @@ const expectations:Partial<Record<Scenario,string>>={
   rim:'玉石压住盘沿。即使一部分落在盘内，也不能报成功。',
   covered:'松爪后看不清盘面。无法确认落点时应停止，等待人工核对。',
 }
+const fixedScenarios:Partial<Record<Scenario,string>>={
+  ...scenarios, random:'随机放置玉石', outside:'玉石偏离 B 点', covered:'B 点被遮挡', occupied:'B 点被占用',
+}
+delete fixedScenarios.rim
+const availableScenarios=computed<Partial<Record<Scenario,string>>>(()=>draftFixed.value?fixedScenarios:scenarios)
+const fixedExpectations:Partial<Record<Scenario,string>>={
+  loaded:expectations.loaded,
+  sticky:'松爪后仍粘在夹爪上，空爪确认应失败。',
+  occupied:'B 点被占用，应在移动前停止。',
+  outside:'玉石偏离指定位置，应提示核对 B 点。',
+  covered:'松爪后看不清 B 点，应提示人工复核。',
+}
+const expectation=computed(()=>(draftFixed.value?fixedExpectations:expectations)[scenario.value])
 const simColor=ref<Color>('green')
 const simulated=shallowRef<SortState>()
 const simBusy=ref(false)
@@ -114,11 +149,12 @@ const offlineBusy=computed(()=>fetching.value||inspecting.value||simBusy.value)
 const toolsLocked=computed(()=>offlineBusy.value||activeTask.value||!!pending.value)
 const live=computed(()=>mode.value==='live'&&!calibrating.value)
 const titles={live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定'}
-const title=computed(()=>calibrating.value?'灯箱双摄标定':titles[mode.value])
+const title=computed(()=>calibrating.value?'灯箱双摄标定':live.value&&fixed.value?'定点抓放 A → B':titles[mode.value])
 const stage=ref<HTMLElement>()
 
-watch(()=>JSON.stringify(state.value?.config?.table??null),()=>{
-  if (state.value) emit('table',state.value.config?.table??null)
+// A missing survey must not replace the startup preview with a lightbox.
+watch(()=>state.value?.config && JSON.stringify(state.value.config.table ?? null),()=>{
+  if (state.value?.config) emit('table',state.value.config.table ?? null)
 })
 watch(live, value=>emit('tools',!value))
 watch([title,()=>props.active],async()=>{
@@ -127,12 +163,16 @@ watch([title,()=>props.active],async()=>{
   stage.value.scrollTop=0
   document.getElementById('sorting-tools')?.parentElement?.scrollTo(0,0)
 })
-watch([scenario,simColor,draft],()=>{ simulated.value=undefined },{deep:true})
+watch([scenario,simColor,draft],()=>{
+  simulated.value=undefined
+  if(!availableScenarios.value[scenario.value])scenario.value='normal'
+},{deep:true})
+watch(()=>JSON.stringify(state.value?.config),invalidate)
 watch(activeTask,running=>{
   if(running) { mode.value='live'; setup.value=false }
 })
 
-async function openMode(next:Mode) {
+async function openMode(next:Mode,chooseFixed=false) {
   if(toolsLocked.value)return
   problem.value=''
   invalidate()
@@ -141,35 +181,65 @@ async function openMode(next:Mode) {
     fetching.value=true
     try {
       const current=state.value?.config
-      const cfg=current?.table ? structuredClone(current) as OpenConfig : await colorSort.template()
+      const cfg=current?.table ? structuredClone(current) as OpenConfig : await colorSort.template(chooseFixed||useTable.value)
       cfg.table.surveyed=false
       draft.value=cfg
+      if(!current?.table)examples.add(draft.value.table)
     } catch(e){ problem.value=(e as Error).message; return }
     finally { fetching.value=false }
   }
-  if(!toolsLocked.value&&props.active) mode.value=next
+  if(!toolsLocked.value&&props.active){
+    mode.value=next
+    if(chooseFixed&&!draftFixed.value)await changeTask(true)
+  }
 }
 
-async function changeLayout(corner:boolean, reset=false) {
+function restoreSaved(){
+  if(!live.value||toolsLocked.value)return
+  invalidate()
+  draft.value=undefined
+  drafts.clear()
+}
+async function changeTask(fixed:boolean) {
+  if(draft.value)await changeLayout(!!draft.value.table.corner,false,fixed)
+}
+
+async function changeLayout(corner:boolean, reset=false, fixed=draftFixed.value) {
   const current=draft.value
-  if(!current||toolsLocked.value||mode.value!=='table'||(!reset&&!!current.table.corner===corner))return
+  const old=keyFor(!!current?.table.corner,draftFixed.value)
+  const key=keyFor(corner,fixed)
+  if(!current||toolsLocked.value||mode.value!=='table'||(!reset&&old===key))return
   fetching.value=true
   invalidate()
   problem.value=''
   try {
-    const next=!reset&&alternateDraft&&!!alternateDraft.table.corner===corner
-      ? alternateDraft : await colorSort.template(corner)
-    if(!!next.table?.corner!==corner)throw new Error('网关未返回所选板型，请检查工控台版本。')
+    let next=reset?undefined:drafts.get(key)
+    let example=false
+    if(!reset&&!next&&(fixed||draftFixed.value)){
+      const {config}=await colorSort.savedLayout(corner,fixed)
+      if(config)next=config
+    }
+    if(!next){
+      const fromCurrent=fixed&&!reset&&!!current.table.corner===corner&&!draftFixed.value
+      const base=fromCurrent?current:await colorSort.template(corner)
+      example=!fromCurrent||examples.has(current.table)
+      next=fixed?fixedDraft(base,example&&base.table.marker_size_mm===48):base
+    }
+    if(!next.table||!!next.table.corner!==corner||!!next.table.fixed_drop!==fixed)
+      throw new Error('网关未返回所选板型和抓放方式，请检查工控台版本。')
     if(!props.active||mode.value!=='table'||draft.value!==current)return
-    if(!reset)alternateDraft=current
+    if(!reset)drafts.set(old,current)
+    drafts.delete(key)
     next.table.surveyed=false
     draft.value=next
+    if(example)examples.add(draft.value.table)
   } catch(e){ problem.value=(e as Error).message }
   finally { fetching.value=false }
 }
 
 async function simulate(){
   if(!draft.value||mode.value!=='simulate'||toolsLocked.value)return
+  if(draftError.value||!availableScenarios.value[scenario.value])return
   problem.value=''
   simulated.value=undefined
   simBusy.value=true
@@ -262,7 +332,7 @@ async function send(action: string, submit: () => Promise<SortState>) {
       setup.value = false
       mode.value='live'
       draft.value=undefined
-      alternateDraft=undefined
+      drafts.clear()
       emit('notify', '已保存双摄标定。请重新识别。', 'ok')
     }
   } catch (e) {
@@ -289,7 +359,10 @@ async function save(config: SortConfig) {
   if (locked.value) return
   if (config.table ? mode.value!=='table'||!config.table.surveyed : !calibrating.value)return
   const source = cameras.value
-  const ok = await props.confirmControl('请确认两台摄像头、两个工作面、夹爪映射与高度均已实测。保存会替换分拣标定并使原方案失效，不移动机械臂。', '保存标定', '更新双摄标定？')
+  const text=config.table?.fixed_drop
+    ? '启用定点抓放，B 点'+describeDrop(config.table)+'。请确认已实测板面、双摄、指垫中心和高度。保存会使原方案失效，不移动机械臂。'
+    : '请确认两台摄像头、两个工作面、夹爪映射与高度均已实测。保存会替换分拣标定并使原方案失效，不移动机械臂。'
+  const ok = await props.confirmControl(text, '保存标定', '更新双摄标定？')
   await nextTick()
   if (ok && props.active && !locked.value && (config.table ? mode.value==='table' : calibrating.value) && cameras.value === source) {
     await send('calibrate', () => colorSort.calibrate(config))
@@ -309,11 +382,13 @@ function preview() {
 async function start() {
   if (!live.value || locked.value || reason.value || !approved.value || phase.value !== 'ready') return
   const expected = plan.value!
-  const review = state.value?.config?.table
+  const review = fixed.value ? '松爪后夹爪会撤离，复核玉石是否落在 B 点。' : state.value?.config?.table
     ? '松爪并确认脱爪后，夹爪还会沿来路方向水平移开，复核玉石是否落在盘内。'
     : ''
-  const text = '从臂将张开夹爪，移动至' + name(target.value!) + '，进行视觉纠偏、夹取并放入' +
-    name(tray.value!) + '。' + review + '请确认目标框和位置正确，夹爪空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
+  const action=fixed.value
+    ? '从臂将全开夹爪，纠偏后合爪夹取 A 点'+name(target.value!)+'，放至 B 点（'+describeDrop(state.value!.config!.table!)+'）。'
+    : '从臂将张开夹爪，移动至' + name(target.value!) + '，进行视觉纠偏、夹取并放入' + name(tray.value!) + '。'
+  const text = action + review + '请确认目标框和位置正确，夹爪空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
   const ok = await props.confirmControl(text, '确认抓放', '开始实机分拣？')
   await nextTick()
   if (!ok) return
@@ -356,14 +431,16 @@ function stop() {
     <ColorCalibration v-if="calibrating" :config="state?.config?.table ? null : state?.config ?? null" :pending="!!pending" :disabled="locked"
       @save="save" @close="setup = false; problem = ''" />
     <TableSetup v-else-if="mode==='table'&&draft" v-model="draft" :disabled="locked||fetching"
-                @checking="inspecting=$event" @save="save" @layout="changeLayout"/>
+                @checking="inspecting=$event" @save="save" @layout="changeLayout" @task="changeTask"/>
     <TableReach v-else-if="mode==='map'&&draft" :draft="draft" :saved="saved"/>
     <template v-else-if="mode==='simulate'&&draft">
       <SortObservation v-if="simulated" :state="simulated" locked />
       <div v-else class="sim">
         <TableBoard :table="draft.table"/>
         <section>
-          <h2>{{ simBusy?'正在模拟抓放…':scenarios[scenario] }}</h2>
+          <h2>{{ simBusy?'正在模拟抓放…':availableScenarios[scenario] }}</h2>
+          <p v-if="draftFixed">定点抓放 · B 点{{ describeDrop(draft.table) }}。夹爪全开全合，按指垫中心定位。</p>
+          <p v-if="draftError" class="warn">{{ draftError }}</p>
           <p>用合成的底板和双摄图像验证识别、抓取与带载放置。查看每步是否通过，异常时检查停止原因。</p>
           <p>模拟使用本次草稿。实机分拣另用已保存的标定和现场预检结果。</p>
         </section>
@@ -374,17 +451,17 @@ function stop() {
             <h3>演练条件</h3>
             <label>合成场景
               <select v-model="scenario" :disabled="simBusy" aria-label="合成场景">
-                <option v-for="(name,key) in scenarios" :key="key" :value="key">{{ name }}</option>
+                <option v-for="(name,key) in availableScenarios" :key="key" :value="key">{{ name }}</option>
               </select>
             </label>
-            <p v-if="expectations[scenario]" class="meta" data-testid="sim-expected">预期 · {{ expectations[scenario] }}</p>
+            <p v-if="expectation" class="meta" data-testid="sim-expected">预期 · {{ expectation }}</p>
             <div class="palette">
               <button v-for="(option,key) in colors" :key="key" :aria-pressed="simColor===key" :disabled="simBusy"
                       :class="{ chosen:simColor===key }" @click="simColor=key">
                 <i :style="{background:option.swatch}"></i>{{ option.name }}
               </button>
             </div>
-            <button class="btn-industrial primary" data-testid="sim-run" :disabled="toolsLocked" @click="simulate">
+            <button class="btn-industrial primary" data-testid="sim-run" :disabled="toolsLocked||!!draftError" @click="simulate">
               <Play/>{{ simBusy?'演练中…':'开始离线演练' }}
             </button>
             <p class="meta">不调用相机、串口或实机执行接口。模拟结果不用于实机授权。</p>
@@ -393,6 +470,7 @@ function stop() {
             <h3>{{ simulated.phase==='completed'?'演练完成':'演练停止' }}</h3>
             <p v-if="simulated.phase!=='completed'&&simulated.step" class="warn">停止步骤 · {{ simulated.step }}</p>
             <p>{{ simulated.message }}</p>
+            <p v-if="draftFixed&&simulated.simulation.destination_xy">B 点 X / Y　{{ simulated.simulation.destination_xy.map(n=>n.toFixed(1)).join(' / ') }} mm</p>
             <template v-if="scenario==='random'">
               <p v-if="simulated.simulation.seed!=null">随机种子 {{ simulated.simulation.seed }}</p>
               <p v-if="simulated.simulation.pick_xy">原石 X / Y　{{ simulated.simulation.pick_xy.map(n=>n.toFixed(1)).join(' / ') }} mm</p>
@@ -404,11 +482,17 @@ function stop() {
       </Teleport>
     </template>
     <template v-else>
-      <SortObservation :state="state" :stale="stale" :active-task="activeTask" :locked="locked" @setup="openMode('table')"/>
+      <SortObservation :state="state" :stale="stale" :active-task="activeTask" :locked="locked"
+                       :open-table="useTable" @setup="useTable ? openMode('table') : openSetup()"/>
       <Teleport defer to="#sorting-tools">
         <div class="tool-forms sort-controls">
           <section>
-            <h3>目标颜色 <small>只抓一块，放入同色盘</small></h3>
+            <button v-if="!activeTask" class="btn-industrial" data-testid="fixed-setup" :disabled="toolsLocked" @click="openMode('table',true)">
+              <MapPin />{{ fixed?'调整 B 点':draftFixed?'继续设置定点抓放':'定点抓放 A → B' }}
+            </button>
+            <p v-if="fixed&&state?.config?.table" class="meta" data-testid="saved-drop">已保存 B 点{{ describeDrop(state.config.table) }}。请保持落点空白。</p>
+            <button v-if="unsavedFixed&&!activeTask" :disabled="toolsLocked" data-testid="restore-saved" @click="restoreSaved">放弃草稿，恢复已保存设置</button>
+            <h3>目标颜色 <small>{{ fixed?'识别 A 点，放到指定 B 点':'只抓一块，放入同色盘' }}</small></h3>
             <div class="palette">
               <button v-for="(option, key) in colors" :key="key" :aria-pressed="selected === key" :disabled="locked"
                 :class="{ chosen: selected === key }" @click="selected = key">
@@ -417,7 +501,7 @@ function stop() {
             </div>
             <template v-if="!activeTask">
               <button class="btn-industrial" data-testid="sort-scan" :disabled="locked || !!scanReason" @click="scan">
-                <Camera />{{ pending === 'scan' ? '正在识别…' : '识别' + colors[selected].name + '玉石和盘子' }}
+                <Camera />{{ pending === 'scan' ? '正在识别…' : '识别' + colors[selected].name + (fixed?'玉石并检查 B 点':'玉石和盘子') }}
               </button>
               <p v-if="reason" class="meta">{{ reason }}</p>
               <template v-if="phase === 'ready' && approved && remaining">
@@ -430,7 +514,7 @@ function stop() {
                   :disabled="locked || !!reason || phase !== 'scanned'" @click="preview">
                 <Route />预检抓放路径
               </button>
-              <p class="meta">识别和预检不移动从臂。目标、相机或盘子移动后请重新识别。</p>
+              <p class="meta">识别和预检不移动从臂。目标、相机或{{ fixed?'落点变化':'盘子移动' }}后请重新识别。</p>
             </template>
             <template v-else>
               <strong>{{ pending === 'plan' ? '正在预检路径…' : state?.step || labels[phase] }}</strong>

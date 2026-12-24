@@ -12,7 +12,14 @@ from typing import Any
 
 import numpy as np
 
-from .bus_manager import TICKS_TO_RAD, URDF_DIR, ticks_to_urdf_joints
+from .bus_manager import (
+    MOUNT_HALF_X_MM,
+    MOUNT_HALF_Y_MM,
+    MOUNT_THICKNESS_MM,
+    TICKS_TO_RAD,
+    URDF_DIR,
+    ticks_to_urdf_joints,
+)
 
 PLAN_HZ = 60
 RETURN_SLEW_FRACTION = 0.25
@@ -128,6 +135,26 @@ def compile_model(xml: str) -> Any:
     return mj.MjModel.from_xml_string(xml, assets=robot_xml()[1])
 
 
+def mounted_robot(*, cutout: bool = False) -> ET.Element:
+    """Keep the URDF at the mount's upper face and add the centred plate below it."""
+    root = ET.fromstring(robot_xml()[0])
+    world = root.find("worldbody")
+    half_z = MOUNT_THICKNESS_MM / 2000
+    ET.SubElement(
+        world,
+        "geom",
+        name="固定座",
+        type="box",
+        pos=vec([0, 0, -half_z]),
+        size=vec([MOUNT_HALF_X_MM / 1000, MOUNT_HALF_Y_MM / 1000, half_z]),
+    )
+    # Only a surveyed L-shaped board supplies its own surface solids. Elsewhere
+    # retain the conservative Z=0 plane used for photos, return and rectangular tables.
+    top = -2 * half_z if cutout else 0.0
+    ET.SubElement(world, "geom", type="box", name="table", pos=vec([0, 0, top - 0.05]), size="1 1 0.05")
+    return root
+
+
 class CollisionWorld:
     """MuJoCo distance queries in metres; all API geometry is in mm."""
 
@@ -136,9 +163,7 @@ class CollisionWorld:
         if mj is None:
             raise RuntimeError("请先运行 python nexarm.py --setup-planner")
         _ = cfg  # Lightbox geometry stays visual-only in 3D preview; does not block planned trajectories.
-        root = ET.fromstring(robot_xml()[0])
-        world = root.find("worldbody")
-        ET.SubElement(world, "geom", type="box", name="table", pos="0 0 -0.05", size="1 1 0.05")
+        root = mounted_robot()
         self.model = m = compile_model(ET.tostring(root, encoding="unicode"))
         self.data = mj.MjData(m)
         self.cal = cal
@@ -150,7 +175,7 @@ class CollisionWorld:
         pairs = []
         for i, j in combinations(range(m.ngeom), 2):
             if not m.geom_bodyid[i]:
-                if not m.geom_bodyid[j] or (names[i] == "table" and names[j] == "base_link"):
+                if not m.geom_bodyid[j] or (names[i] in {"table", "固定座"} and names[j] == "base_link"):
                     continue
             elif abs(groups.get(names[i], 5) - groups.get(names[j], 5)) <= 1:
                 continue

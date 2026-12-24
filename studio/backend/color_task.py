@@ -13,9 +13,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import color_vision as vision, table_evidence, table_vision
+from . import color_vision as vision, fixed_vision, table_evidence, table_vision
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
+from .table_geometry import DROP_RADIUS_MM, destination
 from .table_release import measure_release
 
 STEPS = [
@@ -37,6 +38,11 @@ STEPS = [
 OPEN_STEPS = [
     *STEPS[:5], "合爪前预检", *STEPS[5:8], "带载视觉纠偏", STEPS[8], "松爪前复核",
     *STEPS[9:11], "确认脱爪", "移出盘面", STEPS[11],
+]
+
+FIXED_STEPS = [
+    *STEPS[:5], "合爪前预检", *STEPS[5:7], "搬运至 B 点", STEPS[8], "松爪前复核",
+    *STEPS[9:11], "确认脱爪", "移出落点", STEPS[11],
 ]
 
 
@@ -85,10 +91,13 @@ def fresh(camera: Any) -> np.ndarray:
 
 def check_scene(scene: dict, reference: dict | None = None) -> None:
     """Check target uniqueness, physical room and agreement with a previous scan."""
-    stone, tray = scene["stone"], scene["tray"]
+    stone, tray = scene["stone"], destination(scene)
+    fixed = scene.get("destination") is not None
     if scene["reason"] or not stone or not tray:
-        raise ValueError(scene["reason"] or "未找到唯一的同色玉石和盘子。")
-    if tray["radius_mm"] < stone["radius_mm"] + 12:
+        raise ValueError(scene["reason"] or ("请核对玉石和 B 点。" if fixed else "未找到唯一的同色玉石和盘子。"))
+    if fixed and (scene.get("tray") is not None or tray.get("kind") != "fixed"):
+        raise ValueError("指定 B 点与盘子检测冲突。")
+    if not fixed and tray["radius_mm"] < stone["radius_mm"] + 12:
         raise ValueError("盘内可用半径不足，请换用更大的盘子。")
     for item in scene["items"]:
         if (
@@ -98,7 +107,10 @@ def check_scene(scene: dict, reference: dict | None = None) -> None:
         ):
             raise ValueError("玉石间距不足，请分开摆放，给两指留出空间。")
     if reference:
-        for key, label in (("tray", "盘子"), ("stone", "玉石")):
+        if fixed != bool(reference.get("destination")) or (fixed and destination(reference)["xy"] != tray["xy"]):
+            raise ValueError("指定 B 点已变化，请重新识别。")
+        checks = (("stone", "玉石"),) if fixed else (("tray", "盘子"), ("stone", "玉石"))
+        for key, label in checks:
             a, b = scene[key], reference[key]
             if math.dist(a["xy"], b["xy"]) > 4 or abs(a["radius_mm"] - b["radius_mm"]) > 4:
                 raise ValueError(f"{label}位置或尺寸已改变，请重新识别。")
@@ -107,6 +119,7 @@ def check_scene(scene: dict, reference: dict | None = None) -> None:
 def route(cfg: dict, pick: list, place: list) -> dict[str, tuple]:
     """Build ordered TCP waypoints and gripper setpoints for one transfer."""
     opened, closed = cfg["open_tick"], cfg["close_tick"]
+    fixed = (cfg.get("table") or {}).get("fixed_drop")
     high, z = cfg["transit_z"], cfg["pick_z"]
     stages = {
         "张开夹爪": (None, opened, False),
@@ -115,7 +128,7 @@ def route(cfg: dict, pick: list, place: list) -> dict[str, tuple]:
         "下降抓取": ([*pick, z], opened, True),
         "合爪": (None, closed, False),
         "提起核验": ([*pick, high], closed, True),
-        "搬运至同色盘": ([*place, high], closed, False),
+        "搬运至 B 点" if fixed else "搬运至同色盘": ([*place, high], closed, False),
         "下降至释放高度": ([*place, cfg["place_z"]], closed, True),
         "松爪": (None, opened, False),
         "垂直撤离": ([*place, high], opened, True),
@@ -127,9 +140,9 @@ def route(cfg: dict, pick: list, place: list) -> dict[str, tuple]:
         length = math.hypot(*direction)
         if length < 1:
             raise ValueError("取放点过近，无法规划移出盘面的路径。")
-        offset = cfg["table"]["tray_radius_mm"] + 70
+        offset = (DROP_RADIUS_MM if fixed else cfg["table"]["tray_radius_mm"]) + 70
         clear = (place + direction * (offset / length)).tolist()
-        stages["移出盘面"] = ([*clear, high], opened, True)
+        stages["移出落点" if fixed else "移出盘面"] = ([*clear, high], opened, True)
     return stages
 
 
@@ -145,7 +158,7 @@ def preflight(
     board: dict | None = None,
 ) -> None:
     """Check the entire remaining route before committing to a new pick or drop point."""
-    pick, tray = scene["stone"]["xy"], scene["tray"]
+    pick, tray = scene["stone"]["xy"], destination(scene)
     if cfg.get("table"):
         planner.set_scene(scene)
         planner.check_release_target(release_xy or tray["xy"], scene)
@@ -157,7 +170,7 @@ def preflight(
         xyz, grip, straight = stages[step]
         try:
             current = planner.segment(current, xyz, grip, vertical=straight)[-1]
-            if step == "移出盘面" and board is not None:
+            if step in ("移出盘面", "移出落点") and board is not None:
                 table_evidence.require_clear_view(planner.tcp(current), board, cfg["table"], tray)
         except ValueError as exc:
             raise ValueError(f"{step} · {exc}") from exc
@@ -210,6 +223,7 @@ class ColorCycle:
         self.front, self.wrist = front, wrist
         self.corrections: list[list[float]] = []
         self.table = cfg.get("table")
+        self.fixed = (self.table or {}).get("fixed_drop")
         self.board = board
         self.reviewed = deepcopy(scene)
         self.release_xy = None
@@ -225,7 +239,7 @@ class ColorCycle:
         self.runtime_cfg = cfg
         self.latest_raw, self.latest_board = raw, board
         result = vision.scan(image, cfg, self.color)
-        mask = vision.target_pixels(image, self.color)
+        mask = vision.target_pixels(image, self.color, cfg)
         self.publish(
             board=board,
             quality=quality,
@@ -276,7 +290,7 @@ class ColorCycle:
         self.report(before.get(step, step) if self.table else step)
         self.validate()
         p = self.scene["stone"]["xy"]
-        t = self.release_xy or self.scene["tray"]["xy"]
+        t = self.release_xy or destination(self.scene)["xy"]
         if correction is not None:
             if step not in ("夹爪视觉纠偏", "带载视觉纠偏"):
                 raise RuntimeError("纠偏阶段不匹配。")
@@ -360,9 +374,8 @@ class ColorCycle:
             candidate = [x + dx for x, dx in zip(pick, d, strict=True)]
             if math.dist(candidate, origin) > 18:
                 raise RuntimeError("累计纠偏超出范围，请重新标定。")
-            self.planner.validate_scene(
-                candidate, self.scene["tray"]["xy"], self.scene["tray"]["outer_radius_mm"]
-            )
+            goal = destination(self.scene)
+            self.planner.validate_scene(candidate, goal["xy"], goal["outer_radius_mm"])
             pick[:] = candidate
             check_scene(self.scene)
             self.corrections.append(d)
@@ -378,10 +391,30 @@ class ColorCycle:
             if not vision.holding(frame, self.cfg, self.color):
                 raise RuntimeError("夹爪画面未确认夹住目标，已停止。请检查夹持情况。")
 
+    def fixed_frame(self, frame, scene, *, update, over_pick):
+        """Check the unobstructed destination before transport, and the source after leaving it."""
+        if not scene.get("destination") or destination(scene)["xy"] != self.fixed["xy"]:
+            raise RuntimeError("B 点与预检不一致。")
+        original = self.reviewed["stone"]
+        if over_pick is not None:
+            fixed_vision.require_empty(frame, self.runtime_cfg)
+            table_evidence.check_pick_view(
+                scene, original, self.planner.tcp(over_pick), self.latest_board, self.table, lifted=update
+            )
+            if not update and scene["stone"] is not None:
+                check_scene(scene, self.reviewed)
+        elif not scene.get("stone_missing") or not vision.source_empty(
+            frame, self.runtime_cfg, self.color, original
+        ):
+            raise RuntimeError("A 点仍有目标或视线受阻，请检查夹持状态。")
+        return frame
+
     def tray_frame(self, *, update: bool = False, over_pick: list | None = None) -> np.ndarray:
         """Require a matching plate within the permitted drift."""
         frame, scene = self.front_frame()
         self.publish(image=encode(frame), scene=scene)
+        if self.fixed:
+            return self.fixed_frame(frame, scene, update=update, over_pick=over_pick)
         tray, ref = scene["tray"], self.scene["tray"]
         if not tray or abs(tray["radius_mm"] - ref["radius_mm"]) > 4:
             raise RuntimeError("同色盘被遮挡或尺寸改变，请检查落点。")
@@ -480,9 +513,14 @@ class ColorCycle:
                     self.planner, self.cfg, start, self.scene, self.guard, "松爪",
                     release_xy=self.release_xy, board=self.latest_board,
                 )
-            result = self.measure("lower", start)
-            if result["error_mm"] > spec["tolerance_mm"] or result["margin_mm"] <= 0:
-                raise RuntimeError("预计落点偏离盘心或余量不足，已禁止松爪。")
+            if self.fixed:
+                image = self.wrist_frame("wrist_place")
+                if not vision.holding(image, self.cfg, self.color):
+                    raise RuntimeError("B 点松爪前未确认持物，请检查夹爪。")
+            else:
+                result = self.measure("lower", start)
+                if result["error_mm"] > spec["tolerance_mm"] or result["margin_mm"] <= 0:
+                    raise RuntimeError("预计落点偏离盘心或余量不足，已禁止松爪。")
         if max(abs(i - j) for i, j in zip(start, self.bus.sort_read(), strict=True)) > 5:
             raise RuntimeError("复核时夹爪位置变化，请检查夹持情况。")
         self.report("松爪")
@@ -499,24 +537,28 @@ class ColorCycle:
             proof["empty_frames"] = i + 1
             self.report("确认脱爪", verification=proof.copy())
 
-        self.move("移出盘面")
+        self.move("移出落点" if self.fixed else "移出盘面")
         self.report("复核落点")
         last = None
         for i in range(2):
             self.guard()
             self.validate()
             after = self.tray_frame()
-            tray = self.scene["tray"]
+            tray = destination(self.scene)
             actual = self.bus.sort_read()
             self.planner.check(actual)
             table_evidence.require_clear_view(self.planner.tcp(actual), self.latest_board, self.table, tray)
             proof["cleared"] = True
             self.report("复核落点", verification=proof.copy())
-            if not drop_change(before, after, tray, original):
-                raise RuntimeError("盘内变化不足或落点不在可用范围。")
-            center = table_evidence.landed_center(
-                before, after, tray, original, self.table, self.latest_board
-            )
+            if self.fixed:
+                center = fixed_vision.landed_center(before, after, self.runtime_cfg, original)
+                proof["landed_xy"] = [round(float(x), 2) for x in center]
+            else:
+                if not drop_change(before, after, tray, original):
+                    raise RuntimeError("盘内变化不足或落点不在可用范围。")
+                center = table_evidence.landed_center(
+                    before, after, tray, original, self.table, self.latest_board
+                )
             if last is not None and math.dist(last, center) > self.table["drift_tol_mm"]:
                 raise RuntimeError("连续两帧的落点不稳定。")
             last = center
@@ -535,14 +577,18 @@ class ColorCycle:
             frame, scene = self.front_frame()
             self.publish(image=encode(frame), scene=scene)
             check_scene(scene, self.scene)
+            if self.fixed:
+                fixed_vision.require_empty(frame, self.runtime_cfg)
         actual = self.bus.sort_read()
         if max(abs(x - y) for x, y in zip(actual, start, strict=True)) > 18:
             raise RuntimeError("起姿已改变，请重新规划。")
         original = deepcopy(self.scene["stone"])
         preflight(self.planner, self.cfg, actual, self.scene, self.guard, board=self.board)
         if self.table:
-            _, review = self.front_frame()
+            frame, review = self.front_frame()
             check_scene(review, self.reviewed)
+            if self.fixed:
+                fixed_vision.require_empty(frame, self.runtime_cfg)
         self.move("张开夹爪")
         self.move("接近玉石")
         hover = self.move("移至预抓高度")
@@ -558,9 +604,19 @@ class ColorCycle:
         raised = self.move("提起核验")
         self.verify_hold()
         before = self.tray_frame(update=True, over_pick=raised)
-        preflight(self.planner, self.cfg, raised, self.scene, self.guard, "搬运至同色盘")
-        self.move("搬运至同色盘")
-        if self.table:
+        transport = "搬运至 B 点" if self.fixed else "搬运至同色盘"
+        preflight(
+            self.planner, self.cfg, raised, self.scene, self.guard, transport,
+            board=self.latest_board if self.fixed else None,
+        )
+        if self.fixed:
+            before = self.tray_frame(update=True, over_pick=raised)
+        arrival = self.move(transport)
+        if self.fixed:
+            self.planner.check_release_target(self.planner.tcp(arrival)[:2], self.scene)
+            self.verify_hold()
+            preflight(self.planner, self.cfg, arrival, self.scene, self.guard, "下降至释放高度", board=self.latest_board)
+        elif self.table:
             self.align_loaded()
         else:
             self.verify_hold()
@@ -569,10 +625,10 @@ class ColorCycle:
             raise RuntimeError("原位仍有目标颜色，无法确认玉石已取走。")
         place = self.move("下降至释放高度")
         self.tray_frame()
-        tray = self.scene["tray"]
+        tray = destination(self.scene)
         offset = math.dist(self.planner.tcp(place)[:2], tray["xy"])
         if offset + original["radius_mm"] + 5 >= tray["radius_mm"]:
-            raise RuntimeError("落点偏离盘内安全区，已停止松爪。")
+            raise RuntimeError("已偏离 B 点，禁止松爪。" if self.fixed else "落点偏离盘内安全区，已停止松爪。")
         self.move("松爪")
         if self.table:
             try:
