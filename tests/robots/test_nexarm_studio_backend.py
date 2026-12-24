@@ -27,12 +27,14 @@ from backend.bus_manager import (  # noqa: E402
     NexArmBusManager,
     compute_limit_status,
     compute_tcp_pose,
+    default_lightbox_config,
     default_urdf_calibration,
     load_urdf_calibration,
     save_urdf_calibration,
     ticks_to_urdf_joints,
 )
 from backend.follower_v1 import FollowerLink  # noqa: E402
+from backend.vision import vision_router  # noqa: E402
 from backend.server import create_app  # noqa: E402
 import nexarm as launcher  # noqa: E402
 
@@ -594,6 +596,129 @@ def test_bus_manager_rejects_leader_port_as_follower_and_switches_ports(tmp_path
 PROBE = "/api/ports/probe"
 QUERY_STATUS = {"query_status": True}
 OLD_PORTS = {"follower_port": "COM70", "leader_port": "COM71"}
+
+
+@pytest.fixture
+def camera_settings(tmp_path, monkeypatch):
+    """Exercise the actual YAML reader and writer against isolated configuration files."""
+    paths = []
+    for key in ("TELEOP_YAML", "RECORD_YAML", "INFERENCE_YAML"):
+        path = tmp_path / getattr(launcher, key).name
+        path.write_text(
+            "robot:\n  port: COM70\n  cameras:\n"
+            "    front:\n      index_or_path: 1\n"
+            "    wrist:\n      index_or_path: 2\n"
+            "teleop:\n  port: COM71\nfps: 30\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(launcher, key, path)
+        paths.append(path)
+    monkeypatch.setattr(launcher, "discover_local_datasets", lambda: [])
+    monkeypatch.setattr(launcher, "discover_trained_policies", lambda: [])
+    monkeypatch.setattr(
+        "backend.bus_manager.qt.resolve_ports_from_yaml", lambda: {**OLD_PORTS, "baudrate": 1_000_000}
+    )
+    monkeypatch.setattr("backend.bus_manager.load_lightbox_config", lambda _: default_lightbox_config())
+    monkeypatch.setattr("backend.vision.cv2.VideoCapture", lambda *args: pytest.fail("unexpected camera open"))
+    mgr, buses = _make_manager(tmp_path)
+    monkeypatch.setattr(mgr, "start_background_poll", lambda: None)
+    with TestClient(create_app(mgr, auto_connect_on_startup=False, audit_log_path=None)) as api:
+        yield api, paths, mgr.config_path
+    assert not buses
+
+
+@pytest.mark.parametrize("front,wrist", [("2", "1"), (" 0 ", " 3 "), (" 3 ", " 0 ")])
+def test_camera_settings_reload_and_invalidate_old_observations(camera_settings, front, wrist):
+    api, paths, _ = camera_settings
+    sorting = api.app.state.color_sort
+    sorting.expires = time.monotonic() + 60
+    sorting.publish(
+        phase="ready",
+        config={"pick_z": 21},
+        scene={"stone": {}},
+        scan_id="old-scan",
+        plan_id="old-plan",
+        image="old-front",
+        raw_image="old-raw",
+        wrist_image="old-wrist",
+        mask_image="old-mask",
+    )
+    result = api.post("/api/config/hardware", json={**OLD_PORTS, "front_cam": front, "wrist_cam": wrist})
+    assert result.status_code == 200, result.text
+    expected = {**OLD_PORTS, "front_cam": front.strip(), "wrist_cam": wrist.strip(), "fps": 30}
+    assert result.json()["yaml"] == api.get("/api/health").json()["yaml"] == expected
+    for path in paths:
+        saved = launcher.read_nexarm_yaml(path)
+        assert (saved.front_cam, saved.wrist_cam) == (front.strip(), wrist.strip())
+    status = api.get("/api/color-sort/status").json()
+    assert status["config"] == {"pick_z": 21}
+    assert status["phase"] != "ready" and status["scene"] is None
+    for key in ("scan_id", "plan_id", "image", "raw_image", "wrist_image", "mask_image"):
+        assert not status.get(key), key
+
+
+@pytest.mark.parametrize("front,wrist", [("-1", "3"), ("0", "abc"), (" ", "2"), ("4", "1\nfps: 5")])
+def test_camera_settings_invalid_id_leaves_all_files_unchanged(camera_settings, front, wrist):
+    api, paths, config = camera_settings
+    original = {path: path.read_bytes() for path in [*paths, config]}
+    result = api.post("/api/config/hardware", json={**OLD_PORTS, "front_cam": front, "wrist_cam": wrist})
+    assert result.status_code in (400, 422), result.text
+    for path, content in original.items():
+        assert path.read_bytes() == content, path
+
+
+def test_camera_settings_switch_live_mjpeg_after_save(camera_settings, monkeypatch):
+    """Keep a subscription alive across the same save that the settings panel performs."""
+    api, paths, _ = camera_settings
+    sort = api.app.state.color_sort
+    pool = sort.cameras
+    opened, released = [], []
+
+    class Device:
+        def __init__(self, index, backend):
+            self.index = index
+            opened.append(index)
+
+        def isOpened(self):
+            return True
+
+        def set(self, *args):
+            pass
+
+        def read(self):
+            return True, str(self.index).encode()
+
+        def release(self):
+            released.append(self.index)
+
+    monkeypatch.setattr("backend.vision.cv2.VideoCapture", Device)
+    monkeypatch.setattr("backend.vision.jade.encode_jpeg_bgr", lambda frame, quality: frame)
+    router = vision_router(pool, lambda: launcher.read_nexarm_yaml(paths[0]), sort.bus, sort.logs)
+    stream = next(route.endpoint for route in router.routes if route.name == "stream")
+    response = stream("front")
+    assert "no-store" in response.headers["cache-control"]
+    frames = response.body_iterator
+
+    def frame():
+        return api.portal.call(anext, frames).split(b"\r\n\r\n")[1].strip()
+
+    try:
+        assert frame() == b"1"
+        # A separate subscriber on 2 must neither be stopped nor opened twice.
+        with pool.acquire(2) as other:
+            payload = {**OLD_PORTS, "front_cam": "2", "wrist_cam": "1"}
+            assert api.post("/api/config/hardware", json=payload).status_code == 200
+            assert frame() == b"2"
+            assert released == [1] and not other.stopped.is_set()
+            assert opened == [1, 2]
+        assert api.post("/api/config/hardware", json=payload).status_code == 200
+        assert frame() == b"2"
+        assert opened == [1, 2]
+        assert api.post("/api/config/hardware", json={**payload, "front_cam": "0"}).status_code == 200
+        assert frame() == b"0"
+        assert released == [1, 2]
+    finally:
+        api.portal.call(frames.aclose)
 
 
 def _probe_row(port, role, firmware=None):

@@ -9,8 +9,9 @@ const out = process.argv[3]
 const errors = []
 let releaseInitial
 const initial = new Promise(resolve => { releaseInitial = resolve })
-const savedTask = 'Place the stone on the tray outside the lightbox.'
-const newTask = 'Place the stone on a fixed dark pad.'
+const defaultTask = '从灯箱里夹起白色玉石，移到灯箱外的固定垫上方，松开夹爪。'
+const savedTask = 'Pick up the white jade stone from the lightbox and release it onto the fixed pad outside.'
+const newTask = '把玉石放到固定的深色垫子上。'
 const starts = [], stops = [], jobs = [], cameras = []
 const telemetry = {
   ts: 1, state: 'IDLE_MONITOR', sync_mode: 'pc', estop: false,
@@ -26,7 +27,8 @@ const telemetry = {
   error: '', motion_label: '', motion_progress: 0, record_frames: 0, record_fps: 0,
 }
 const health = {
-  job: telemetry.job, telemetry, yaml: { front_cam: '1', wrist_cam: '2', fps: 30 },
+  job: telemetry.job, telemetry,
+  yaml: { follower_port: 'SIM_F', leader_port: 'SIM_L', front_cam: '1', wrist_cam: '2', fps: 30 },
   sorting_config: {}, policies: [],
   datasets: [{ repo_id: 'local/tray', root: 'sim-cache/local/tray', pick_fps: 15, pick_task: savedTask }],
   calibration: {
@@ -52,12 +54,22 @@ async function mock(route) {
   }
   if (url === '/api/health' || url === '/api/pick/status') await initial
   if (url === '/api/health') return json(health)
+  if (url === '/api/config/hardware') {
+    const { front_cam, wrist_cam, open_gripper } = request.postDataJSON()
+    health.yaml = { ...health.yaml, front_cam, wrist_cam }
+    return json({ yaml: health.yaml, joint_limits: telemetry.joint_limits, open_gripper, telemetry })
+  }
   if (url === '/api/photo-pose') return json({ available: false })
   if (url === '/api/follower/pairing') return json({ mac: '' })
   if (url === '/api/follower/pulse') return json({ ok: true })
   if (url === '/api/pick/status') return json(status)
   if (url.startsWith('/api/cameras/')) {
-    cameras.push(url)
+    const stream = new URL(request.url())
+    cameras.push(stream)
+    const role = url.split('/')[3]
+    if (stream.searchParams.get('device') !== health.yaml[role + '_cam']) {
+      errors.push('Preview does not match saved device: ' + stream.href)
+    }
     return route.fulfill({ contentType: 'image/svg+xml',
       body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#264159"/><text x="58" y="226" font-size="22" fill="white">' + url + '</text></svg>' })
   }
@@ -110,6 +122,7 @@ async function run() {
     await page.goto('https://studio.invalid/')
     assert.equal(await id('nav-trajectory').count(), 0)
     await click('nav-pick')
+    assert.equal(await id('pick-task').inputValue(), defaultTask)
     await id('pick-repo').fill('local/tray')
     await id('pick-task').fill(newTask)
     releaseInitial()
@@ -123,7 +136,7 @@ async function run() {
     await id('pick-repo').fill('local/tray')
     await expectDisabled('pick-fps', true)
     assert.equal(await id('pick-task').isEditable(), false)
-    assert.equal(await id('pick-task').inputValue(), savedTask)
+    assert.equal(await id('pick-task').inputValue(), defaultTask)
     assert.equal(await id('pick-fps').inputValue(), '15')
     await id('pick-repo').fill('local/tray2')
     await expectDisabled('pick-fps', false)
@@ -131,8 +144,8 @@ async function run() {
     assert.equal(await id('pick-fps').inputValue(), '10')
     assert.deepEqual(cameras, [])
     await click('pick-preview')
-    await page.getByText('640 × 480').first().waitFor()
-    assert.deepEqual(cameras.sort(), ['/api/cameras/front/stream', '/api/cameras/wrist/stream'])
+    await page.getByText('640 × 480').nth(1).waitFor()
+    assert.deepEqual(cameras.map(stream => stream.pathname).sort(), ['/api/cameras/front/stream', '/api/cameras/wrist/stream'])
     await page.locator('.pick-joints').getByText('1612').waitFor()
     await page.locator('.pick-joints').getByText('1601').waitFor()
     await shot('setup')
@@ -161,6 +174,7 @@ async function run() {
     assert.equal(starts.length, 1)
     const { body, headers } = starts[0]
     assert.equal(body.repo_id, 'local/test_set')
+    assert.equal(body.task, newTask)
     assert.equal(body.fps, 10)
     assert.equal(body.confirmed, true)
     assert.equal(body.session, 42)
@@ -234,8 +248,64 @@ async function run() {
     await id('pick-start').waitFor()
     assert.deepEqual(stops[2], { recording_id: 'test-4', save: false })
     await expectDisabled('pick-start', true)
+
+    // Reopening the same preview must not reuse a previous MJPEG request.
+    await click('nav-vision')
+    const frontToggle = page.getByRole('button', { name: '全局摄像头开关' })
+    const frontImage = page.getByAltText('全局摄像头')
+    const openFront = async () => {
+      const count = cameras.length
+      await frontToggle.click()
+      await page.locator('.vision-stage').getByText('640 × 480').waitFor()
+      assert.equal(cameras.length, count + 1)
+      const stream = cameras[count]
+      assert.equal(stream.pathname, '/api/cameras/front/stream')
+      assert.equal(await frontImage.evaluate(img => img.src), stream.href)
+      return stream
+    }
+    const first = await openFront()
+    const oldImage = await frontImage.elementHandle()
+    await frontToggle.click()
+    await frontImage.waitFor({ state: 'detached' })
+    assert.notEqual(await oldImage.evaluate(img => img.src), first.href)
+    await oldImage.dispose()
+    const reopened = await openFront()
+    assert.notEqual(reopened.href, first.href)
+    assert.equal(reopened.searchParams.get('device'), '1')
+
+    // Swap the two physical cameras without a page reload or a gateway restart.
+    await click('nav-settings')
+    await page.getByLabel('全局摄像头', { exact: true }).fill('2')
+    await page.getByLabel('夹爪摄像头', { exact: true }).fill('1')
+    const save = page.getByRole('button', { name: '保存并同步硬件配置' })
+    await Promise.all([page.waitForResponse('**/api/config/hardware'), save.click()])
+    await page.getByRole('status').filter({ hasText: /已保存.*硬件配置/ }).waitFor()
+    assert.equal(health.yaml.front_cam, '2')
+    assert.equal(health.yaml.wrist_cam, '1')
+    await click('nav-vision')
+    assert.equal((await openFront()).searchParams.get('device'), '2')
+    await page.getByRole('button', { name: '夹爪摄像头开关' }).click()
+    await page.locator('.vision-stage').getByText('640 × 480').nth(1).waitFor()
+    assert.equal(cameras.at(-1).pathname, '/api/cameras/wrist/stream')
+    assert.equal(cameras.at(-1).searchParams.get('device'), '1')
+    await click('nav-pick')
+    const beforePick = cameras.length
+    await click('pick-preview')
+    await page.locator('.pick-cameras').getByText('640 × 480').nth(1).waitFor()
+    assert.deepEqual(cameras.slice(beforePick).map(s => [s.pathname, s.searchParams.get('device')]).sort(),
+      [['/api/cameras/front/stream', '2'], ['/api/cameras/wrist/stream', '1']])
+    // The translated label must not change the task identity of an existing dataset.
+    telemetry.follower_connected = true
+    await id('pick-repo').fill('local/tray')
+    await expectDisabled('pick-start', false)
+    assert.equal(await id('pick-task').inputValue(), defaultTask)
+    await click('pick-start')
+    await click('confirm-action')
+    await id('pick-discard').waitFor()
+    assert.equal(starts.at(-1).body.task, savedTask)
+    await click('pick-discard')
     assert.deepEqual(errors, [])
-    console.log('PASS grasp UI, offline HTTP + WS, 1366x768, start/cancel/save/discard/training')
+    console.log('PASS grasp UI, offline HTTP + WS, 1366x768, start/cancel/save/discard/training, camera reload')
   } catch (e) {
     if (out && page) await page.screenshot({ path: path.join(out, 'failed.png') })
     console.error(errors)

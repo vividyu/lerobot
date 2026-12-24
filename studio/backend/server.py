@@ -208,6 +208,25 @@ class HardwareConfigPayload(BaseModel):
     open_gripper: int = 1550
 
 
+def camera_id(value: str, name: str) -> str:
+    """Canonical OpenCV device number for all three hardware YAML files."""
+    value = value.strip()
+    if not value.isascii() or not value.isdigit() or len(value) > 10 or int(value) > 2**31 - 1:
+        raise HTTPException(400, f"{name}摄像头 ID 必须是非负整数")
+    return str(int(value))
+
+
+def hardware_yaml(tele: launcher_core.NexArmYamlSummary) -> dict[str, Any]:
+    """Expose the same persisted settings on startup and after saving."""
+    return {
+        "follower_port": tele.follower_port,
+        "leader_port": tele.leader_port,
+        "front_cam": tele.front_cam or "0",
+        "wrist_cam": tele.wrist_cam or "1",
+        "fps": int(tele.fps) if str(tele.fps).isdigit() else 30,
+    }
+
+
 class ExternalJobRequest(BaseModel):
     kind: str = Field(..., pattern="^(train|jade_sorting|check_backend|classify_once)$")
     params: dict[str, Any] = Field(default_factory=dict)
@@ -650,13 +669,7 @@ def create_app(
             "python": sys.executable,
             "telemetry": telemetry(),
             "job": jobs.status(),
-            "yaml": {
-                "follower_port": tele.follower_port,
-                "leader_port": tele.leader_port,
-                "front_cam": tele.front_cam or "0",
-                "wrist_cam": tele.wrist_cam or "1",
-                "fps": int(tele.fps) if str(tele.fps).isdigit() else 30,
-            },
+            "yaml": hardware_yaml(tele),
             "sorting_config": sort_cfg,
             "sort_table": (sorting.status().get("config") or {}).get("table"),
             "datasets": datasets,
@@ -747,13 +760,25 @@ def create_app(
 
         if (new_f, new_l) != (prev_f, prev["leader_port"]) and prev["follower_connected"]:
             raise HTTPException(409, "请先断开机械臂再更换串口")
+        front = camera_id(req.front_cam, "全局")
+        wrist = camera_id(req.wrist_cam, "夹爪")
+        previous = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
         updated = launcher_core.sync_hardware_to_all_yamls(
             follower_port=new_f,
             leader_port=new_l,
-            front_cam=req.front_cam,
-            wrist_cam=req.wrist_cam,
+            front_cam=front,
+            wrist_cam=wrist,
             fps=req.fps,
         )
+        saved = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
+        if previous.front_cam != saved.front_cam:
+            pool.rebind_preview("front")
+        if previous.wrist_cam != saved.wrist_cam:
+            pool.rebind_preview("wrist")
+        if (previous.front_cam, previous.wrist_cam) != (saved.front_cam, saved.wrist_cam):
+            sorting.clear_observation("摄像头编号已更改，请复核双摄标定并重新识别。")
+        if (saved.front_cam, saved.wrist_cam) != (front, wrist):
+            raise HTTPException(409, "摄像头 ID 写入后校验失败，请检查 teleoperate.yaml 的相机配置。")
         cfg = qt.load_sorting_config(bus.config_path)
         limits = [list(p) for p in qt.get_joint_limits(cfg)]
         limits[1][1] = max(1500, min(4095, int(req.id2_max_limit)))
@@ -764,10 +789,12 @@ def create_app(
         bus.update_ports(follower_port=new_f, leader_port=new_l)
 
         log_hub.emit(
-            f"✓ 已保存硬件配置 (从臂={new_f}, 主臂={new_l}) 并同步 YAML ({', '.join(updated) or '已一致'})，软限位 ID2≤{limits[1][1]}。",
+            f"✓ 已保存硬件配置 (从臂={new_f}, 主臂={new_l}, 全局摄像头={front}, 夹爪摄像头={wrist}) "
+            f"并同步 YAML ({', '.join(updated) or '已一致'})，软限位 ID2≤{limits[1][1]}。",
             "ok",
         )
         return {
+            "yaml": hardware_yaml(saved),
             "updated_yamls": updated,
             "joint_limits": limits,
             "open_gripper": cfg["open_gripper"],

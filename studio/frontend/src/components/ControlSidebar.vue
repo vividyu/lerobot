@@ -525,14 +525,16 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
           <label class="space-y-1">
             <span class="text-xs text-slate-400">{{ CAMERA_LABELS.front }}</span>
             <input
-              v-model="hwFrontCam"
+              v-model.trim="hwFrontCam"
+              inputmode="numeric"
               class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200"
             />
           </label>
           <label class="space-y-1">
             <span class="text-xs text-slate-400">{{ CAMERA_LABELS.wrist }}</span>
             <input
-              v-model="hwWristCam"
+              v-model.trim="hwWristCam"
+              inputmode="numeric"
               class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-slate-200"
             />
           </label>
