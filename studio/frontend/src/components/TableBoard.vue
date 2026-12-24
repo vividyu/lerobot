@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, useId } from 'vue'
 import type { TableConfig, Combination, BoardCheck } from '../services/colorSort'
+import { dimensions, onBoard, outline, paperCorners } from '../utils/tableLayout'
 
 const props = defineProps<{
   table: TableConfig
@@ -11,37 +12,60 @@ const props = defineProps<{
   current?: Combination
 }>()
 const emit = defineEmits<{ pick: [point:number[]]; place: [pair:Combination] }>()
-const fmt = (n: number) => Math.round(n)
+const gridId=useId()
+const polygon=computed(()=>outline(props.table).map(point=>point.join(',')).join(' '))
+const paper=computed(()=>props.table.marker_xy.map((_,i)=>
+  paperCorners(props.table,i).map(p=>onBoard(props.table,p).join(',')).join(' ')))
 const markers=computed(()=>props.table.marker_corners?.map(corners=>
   [0,1].map(i=>corners.reduce((sum,p)=>sum+p[i],0)/4)
 )??props.table.marker_xy)
-const origin = computed(() => props.table.board_bounds)
-const width = computed(() => origin.value[2] - origin.value[0])
-const height = computed(() => origin.value[3] - origin.value[1])
+const size=computed(()=>dimensions(props.table))
+const width = computed(() => size.value.width)
+const height = computed(() => size.value.depth)
+const corner=computed(()=>props.table.corner)
+const canDraw=computed(()=>width.value>0&&height.value>0&&(!corner.value||
+  (corner.value.width_mm>0&&corner.value.width_mm<width.value&&corner.value.depth_mm>0&&corner.value.depth_mm<height.value)))
 const regions = computed(() => [
-  { bounds:props.table.pick_bounds, name:'取料', color:'#40d6ac' },
-  { bounds:props.table.place_bounds, name:'落盘', color:'#ffbb66' },
+  { bounds:props.table.pick_bounds, name:'取料', color:corner.value?'#ff6982':'#40d6ac', pad:+props.table.stone_radius_mm+8 },
+  { bounds:props.table.place_bounds, name:'落盘', color:corner.value?'#bb96ff':'#ffbb66', pad:+props.table.tray_radius_mm+8 },
 ])
-const px = (p:number[]) => p[0] - origin.value[0]
-const py = (p:number[]) => origin.value[3] - p[1]
-const loc = (p:number[]) => 'translate(' + px(p) + ' ' + py(p) + ')'
+function regionLabel([x,y,X,Y]:number[],pad:number) {
+  if(!corner.value)return {x:0,y:-15}
+  // Keep names off the interactive points. Narrow search margins have no
+  // space for a caption, so put the name just outside their right edge.
+  if(props.picks?.length){
+    if(pad<36)return {x:X-x+pad+9,y:(Y-y)/2+6}
+    return {x:(X-x)/2,y:6-pad/2,'text-anchor':'middle'}
+  }
+  return {x:(X-x)/2,y:(Y-y)/2+6,'text-anchor':'middle'}
+}
+const loc = (p:number[]) => 'translate(' + onBoard(props.table,p).join(' ') + ')'
 const equal = (a:number[], b?:number[]) => b && a[0] === b[0] && a[1] === b[1]
 const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
 </script>
 
 <template>
-  <svg class="board" v-if="width > 0 && height > 0" :viewBox="[-16,-16,width+32,height+32].join(' ')"
+  <svg class="board" v-if="canDraw" :viewBox="[-16,-16,width+32,height+32].join(' ')"
        role="group" aria-label="开放式桌面俯视图">
-    <rect :width="width" :height="height" rx="9" stroke="#66798d" stroke-width="2" fill="#1b2734" />
-    <path v-for="i in 19" :key="i" :d="'M0 '+height*i/20+'h'+width+' M'+width*i/20+' 0v'+height"
-          stroke="#2a3949" stroke-width="1" />
+    <defs>
+      <pattern :id="gridId" width="50" height="50" patternUnits="userSpaceOnUse">
+        <rect width="50" height="50" fill="#1b2734" stroke="#2a3949" stroke-width="1"/>
+      </pattern>
+    </defs>
+    <polygon data-testid="table-outline" :points="polygon" stroke="#74879b" stroke-width="2" :fill="'url(#'+gridId+')'"/>
+    <path v-if="corner" :d="'M0 '+corner.depth_mm+'V0H'+corner.width_mm" stroke="#ffbd73" stroke-width="2" stroke-dasharray="6 6" fill="none"/>
     <g :transform="loc([0,0])">
-      <rect x="-111.4" y="-55" width="111" height="110" rx="6" fill="#49586a" stroke="#91a3b5" />
-      <circle cx="-55.7" r="41" fill="#1b2734" stroke="#91a3b5" stroke-width="6" />
+      <rect x="-111.4" y="-55.7" width="111.4" height="111.4" rx="12" :fill="corner?'#684528':'#49586a'" :stroke="corner?'#ffbd73':'#91a3b5'" />
+      <circle cx="-55.7" r="41" fill="#1b2734" :stroke="corner?'#ffbd73':'#91a3b5'" stroke-width="6" />
       <text x="-55.7" y="6" text-anchor="middle">底座</text>
-      <path d="M0 -68V0H47" stroke="#93baff" stroke-width="3" fill="none" />
-      <text x="5" y="-54">+Y</text>
-      <text x="52" y="6">+X</text>
+      <g v-if="!corner">
+        <path d="M0 -68V0H47" stroke="#93baff" stroke-width="3" fill="none" />
+        <text x="5" y="-54">+Y</text>
+        <text x="52" y="6">+X</text>
+      </g>
+    </g>
+    <g v-if="corner" stroke="#d9e5f6" fill="#d9e5f611" stroke-width="1">
+      <polygon v-for="(points,i) in paper" :key="i" :points="points"/>
     </g>
     <g v-for="(mark, i) in markers" :key="i" :transform="loc(mark)">
       <rect :x="-table.marker_size_mm/2" :y="-table.marker_size_mm/2" :width="table.marker_size_mm"
@@ -49,12 +73,15 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
             :stroke="board && !board.ids.includes(i+1) ? '#ef6565' : i<6 ? '#6faaff' : '#c59df8'" />
       <text y="7" text-anchor="middle">{{ String(i+1).padStart(2,'0') }}</text>
     </g>
-    <g v-for="{bounds,name,color} in regions" :key="name" :transform="loc([bounds[0],bounds[3]])">
+    <g v-for="{bounds,name,color,pad} in regions" :key="name" :transform="loc([bounds[0],bounds[3]])">
+      <rect v-if="corner" :x="-pad" :y="-pad"
+            :width="Math.max(0,bounds[2]-bounds[0]+pad*2)" :height="Math.max(0,bounds[3]-bounds[1]+pad*2)"
+            fill="none" :stroke="color" stroke-width="2" stroke-dasharray="6 5"/>
       <rect :width="Math.max(0,bounds[2]-bounds[0])" :height="Math.max(0,bounds[3]-bounds[1])"
-            :fill="color" fill-opacity=".11" :stroke="color" stroke-width="2" stroke-dasharray="6 5" />
-      <text x="0" y="-15" :style="{fill:color}">{{ name }}</text>
+            :fill="color" fill-opacity=".11" :stroke="color" stroke-width="2" :stroke-dasharray="corner?'none':'6 5'" />
+      <text v-bind="regionLabel(bounds,pad)" :style="{fill:color}" pointer-events="none">{{ name }}</text>
     </g>
-    <rect v-for="(obs,i) in table.obstacles" :key="i" :x="px(obs)" :y="py([0,obs[4]])"
+    <rect v-for="(obs,i) in table.obstacles" :key="i" :transform="loc([obs[0],obs[4]])"
           :width="Math.max(0,obs[3]-obs[0])" :height="Math.max(0,obs[4]-obs[1])" fill="#f85e5540" stroke="#ff8b81" />
     <g v-for="p in picks" :key="'p'+label(p)" :transform="loc(p)" role="button" tabindex="0"
        class="dot" :aria-label="'取料点 '+label(p)" @click="emit('pick',p)" @keydown.enter="emit('pick',p)">
@@ -67,7 +94,10 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
       <title>{{ label(pair.place) }} · {{ pair.reason || '通过' }}</title>
       <circle :r="current === pair ? 11 : 8" :fill="pair.ok ? '#47d294' : '#ff7676'" :stroke="current === pair?'white':'#1b2734'" stroke-width="3" />
     </g>
-    <text x="14" :y="height/2+78">{{ fmt(width) }} × {{ fmt(height) }} mm</text>
+    <g pointer-events="none" text-anchor="end">
+      <text :x="width-14" :y="height-16">{{ width }} × {{ height }} mm</text>
+      <text v-if="corner" :x="width-14" :y="height-45" style="fill:#ffbd73">缺口 {{ corner.width_mm }} × {{ corner.depth_mm }}</text>
+    </g>
   </svg>
   <p v-else class="warn">请检查板面边界。</p>
 </template>

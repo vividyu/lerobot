@@ -36,6 +36,8 @@ export interface LightingProfile {
 }
 export interface TableConfig {
   surveyed: boolean
+  // Optional upper-left cut-out, dimensions in mm from the board's outer corner.
+  corner?: { width_mm:number; depth_mm:number; surface_z_mm:number }
   board_bounds: number[]
   pick_bounds: number[]
   place_bounds: number[]
@@ -59,6 +61,7 @@ export interface TableConfig {
   camera_controls: Record<CameraName, Partial<Record<'exposure'|'gain'|'white_balance'|'focus', number>>>
 }
 export interface BoardCheck {
+  preview?: { scale:number; origin:number[] }
   ids: number[]
   fit_ids: number[]
   rms_px?: number
@@ -157,7 +160,9 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
 }
 
 export const colorSort = {
-  template: () => requestJson<OpenConfig>(root+'/template', { cache:'no-store', signal:AbortSignal.timeout(5000) }),
+  template: (corner=false) => requestJson<OpenConfig>(root+'/template'+(corner?'?layout=corner':''), {
+    cache:'no-store', signal:AbortSignal.timeout(5000),
+  }),
   board: (config:OpenConfig, simulate:boolean) => post<TableCheck>('/board/check', {config,simulate}),
   light: (config:OpenConfig, simulate:boolean, context:Context) => post<TableCheck>('/lighting/check',{config,simulate,context}),
   simulate: (config:OpenConfig, color:Color, scenario:Scenario) => post<SortState>('/simulate',{config,color,scenario},30000),

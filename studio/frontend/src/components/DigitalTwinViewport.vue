@@ -1026,7 +1026,7 @@ onBeforeUnmount(() => {
         {{ name }}
       </button>
       <i />
-      <button v-if="table" title="开放桌面 · 绿色取料、橙色落盘、红色障碍物" data-testid="table-overlay"
+      <button v-if="table" :title="table.corner?'左上角 L 形缺口 · 红色取料、紫色落盘、橙红障碍物':'开放桌面 · 绿色取料、橙色落盘、红色障碍物'" data-testid="table-overlay"
               :class="{active:showTable}" @click="showTable=!showTable"><Box/>桌面</button>
       <button v-else title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
         <Box />边界

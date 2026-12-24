@@ -5,10 +5,12 @@ import { colorSort, contexts, colors, type Color, type Context, type TableCheck,
 import TableBoard from './TableBoard.vue'
 import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
+import BoardMeasure from './BoardMeasure.vue'
+import { dimensions, layoutProblem, onBoard, onRobot, resizeBoard } from '../utils/tableLayout'
 
 const config=defineModel<OpenConfig>({required:true})
 const props=defineProps<{ disabled:boolean }>()
-const emit=defineEmits<{save:[cfg:OpenConfig]; reset:[]; checking:[boolean]}>()
+const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[corner:boolean,reset?:boolean]; checking:[boolean]}>()
 const pages=['底板与区域','标记与相机','照明校色','抓取参数','带载放置','完整草稿']
 const step=ref(0)
 const table=computed(()=>config.value.table)
@@ -35,6 +37,22 @@ const fields={
   inner_radius_mm:'有效内半径',rim_height_mm:'盘沿高度',uncertainty_mm:'剩余误差上界',reserve_mm:'地图纠偏预留',
 }
 const boardKeys=['board_bounds','pick_bounds','place_bounds'] as const
+const zoneKeys=['pick_bounds','place_bounds'] as const
+const plateFields=[
+  ['width','底板宽','board-width'],['depth','底板深','board-depth'],
+  ['left','中心距左边','base-left'],['top','中心距上边','base-top'],
+] as const
+const shape=computed(()=>dimensions(table.value))
+const incomplete=ref(false)
+const geometryError=computed(()=>incomplete.value?'请填写数值，清空后离开此栏会恢复原值。':layoutProblem(table.value,config.value.pick_z))
+function zoneLimits(bounds:number[]){
+  return [...onBoard(table.value,[bounds[0],bounds[3]]),...onBoard(table.value,[bounds[2],bounds[1]])]
+}
+function editPoint(row:number[],axis:number,value:number,zone=false){
+  const k=axis%2
+  const index=zone?[0,3,2,1][axis]:k
+  row[index]=onRobot(table.value,value,value)[k]
+}
 const cameraKeys=['fx','fy','cx','cy'] as const
 const tagKeys=['marker_size_mm','board_tol_mm','drift_tol_mm'] as const
 const sizeKeys=['stone_radius_mm','stone_height_mm','tray_radius_mm','inner_radius_mm','rim_height_mm','uncertainty_mm','reserve_mm'] as const
@@ -44,6 +62,7 @@ const thresholds={target_gray:'目标灰度',max_clip_pct:'过曝上限 %',min_s
 function resetReport(){ report.value=undefined; raw.value=false; confirmed.value=false; problem.value=message.value='' }
 watch([step,context,pose,simulation],resetReport)
 watch(config,resetReport,{deep:true})
+watch(config,()=>{simulation.value=true;step.value=0;incomplete.value=false})
 function go(i:number) {
   step.value=i
   if(i===5) json.value=JSON.stringify(config.value,null,2)
@@ -96,6 +115,12 @@ function checkShape(next:OpenConfig) {
         Object.entries(p.color_samples??{}).every(([name,roi])=>Object.hasOwn(colors,name)&&numeric(roi,4))
     }))
     throw new Error('草稿缺少开放桌面、相机或带载标定参数。')
+  if(t.corner!=null) {
+    if(!numeric([t.corner.width_mm,t.corner.depth_mm,t.corner.surface_z_mm],3))
+      throw new Error('请核对左上角缺口宽度、深度及板面高差。')
+    const invalid=layoutProblem(t,next.pick_z)
+    if(invalid)throw new Error(invalid)
+  }
 }
 function applyDraft(text:string){
   if(locked.value) return
@@ -133,6 +158,7 @@ function save(){
       <button v-for="(title,i) in pages" :key="title" :class="{active:i===step}" :disabled="locked" @click="go(i)">{{ title }}</button>
     </div>
     <p class="warn" v-if="problem" role="alert">{{ problem }}</p>
+    <p v-if="geometryError" class="warn" role="alert" data-testid="table-geometry-error">{{ geometryError }}</p>
     <p v-if="message" class="ok">{{ message }}</p>
     <div class="cols">
       <section class="sample">
@@ -151,17 +177,50 @@ function save(){
           </svg>
           <TableBoard v-else :table="table" />
         </div>
-        <p v-if="!report" class="meta">01–06 参与定位，07–09 独立复核。红色框为障碍物投影，坐标原点在底座右缘中点。</p>
+        <p v-if="!report&&table.corner" class="meta">红框为玉石中心，紫框为盘心，虚线为完整搜索区。01–06 用于定位，07–09 独立复核。</p>
+        <p v-else-if="!report" class="meta">01–06 参与定位，07–09 独立复核。红色框为障碍物投影，坐标原点在底座右缘中点。</p>
         <TableReadings v-if="report" :report="report" />
       </section>
       <fieldset :disabled="locked">
         <template v-if="step===0">
-          <h3>底板与中心候选范围 · mm</h3>
-          <div class="row head"><span>区域</span><span>X 最小</span><span>Y 最小</span><span>X 最大</span><span>Y 最大</span></div>
-          <div v-for="(key,i) in boardKeys" :key="key" class="row">
-            <span>{{ ['底板','取料','落盘'][i] }}</span>
-            <input v-for="(_,j) in table[key]" :key="j" type="number" step="any" :aria-label="['底板','取料','落盘'][i]+['X 最小','Y 最小','X 最大','Y 最大'][j]" v-model.number="table[key][j]">
+          <div class="tabs layout" aria-label="底板形状">
+            <button data-testid="layout-rect" :aria-pressed="!table.corner" :class="{active:!table.corner}" @click="emit('layout',false)">矩形整板</button>
+            <button data-testid="layout-corner" :aria-pressed="!!table.corner" :class="{active:!!table.corner}" @click="emit('layout',true)">左上角 L 形缺口</button>
           </div>
+          <template v-if="table.corner">
+            <h3>底板与卡口 · mm</h3>
+            <p>底座与板的上边、左边齐平。按实际卡住的底座或安装板测量，示例仅供试摆。</p>
+            <div class="fields four">
+              <label v-for="[k,title,id] in plateFields.slice(0,2)" :key="id">{{ title }}
+                <BoardMeasure :data-testid="id" :value="shape[k]" @incomplete="incomplete=$event" @change-value="resizeBoard(table,k,$event)"/>
+              </label>
+              <label>缺口宽<input type="number" min="0" step="any" data-testid="notch-width" v-model.number="table.corner.width_mm"></label>
+              <label>缺口深<input type="number" min="0" step="any" data-testid="notch-depth" v-model.number="table.corner.depth_mm"></label>
+            </div>
+            <div class="fields">
+              <label v-for="[k,title,id] in plateFields.slice(2)" :key="id">{{ title }}
+                <BoardMeasure :data-testid="id" :value="shape[k]" @incomplete="incomplete=$event" @change-value="resizeBoard(table,k,$event)"/>
+              </label>
+              <label>板面高差<input type="number" min="0" max="100" step="any" data-testid="surface-z" v-model.number="table.corner.surface_z_mm"></label>
+            </div>
+            <p>中心指机械臂底座中心。板面高差从底座安装面向上量。调整中心时，取放区和标记跟随底板，请另行核对夹具及障碍物。</p>
+            <h3>中心范围 · 从板左上角向右、向下量 mm</h3>
+            <div class="row head"><span>区域</span><span>左边</span><span>上边</span><span>右边</span><span>下边</span></div>
+            <div v-for="(key,i) in zoneKeys" :key="key" class="row">
+              <span>{{ i?'盘心':'玉石' }}</span>
+              <BoardMeasure v-for="(v,j) in zoneLimits(table[key])" :key="j"
+                     :aria-label="(i?'盘心':'玉石')+['左边','上边','右边','下边'][j]" :value="v"
+                     @incomplete="incomplete=$event" @change-value="editPoint(table[key],j,$event,true)"/>
+            </div>
+          </template>
+          <template v-else>
+            <h3>底板与中心候选范围 · mm</h3>
+            <div class="row head"><span>区域</span><span>X 最小</span><span>Y 最小</span><span>X 最大</span><span>Y 最大</span></div>
+            <div v-for="(key,i) in boardKeys" :key="key" class="row">
+              <span>{{ ['底板','取料','落盘'][i] }}</span>
+              <input v-for="(_,j) in table[key]" :key="j" type="number" step="any" :aria-label="['底板','取料','落盘'][i]+['X 最小','Y 最小','X 最大','Y 最大'][j]" v-model.number="table[key][j]">
+            </div>
+          </template>
           <h3>物料与带载余量 · mm</h3>
           <div class="fields"><label v-for="key in sizeKeys" :key="key">{{ fields[key] }}
             <input type="number" step="any" v-model.number="table[key]">
@@ -169,7 +228,7 @@ function save(){
           <div class="spread"><h3>固定障碍物 · mm</h3>
             <button :disabled="table.obstacles.length>=48" @click="table.obstacles.push([0,0,0,0,0,0])"><Plus/>增加</button>
           </div>
-          <p>按 X / Y / Z 顺序填每个支架、灯架的最小和最大坐标。</p>
+          <p>按 X / Y / Z 顺序填夹具、支架等实体的最小和最大坐标。<template v-if="table.corner">此处用底座右缘中点为原点的机械臂坐标，向右、向后、向上为正。</template></p>
           <div v-for="(obs,i) in table.obstacles" :key="i" class="row obstacle">
             <input v-for="(_,j) in obs" :key="j" type="number" step="any" :aria-label="'障碍物'+(i+1)+'坐标'+(j+1)" v-model.number="obs[j]">
             <button @click="table.obstacles.splice(i,1)" aria-label="删除障碍物"><Trash2/></button>
@@ -186,12 +245,17 @@ function save(){
             <label v-for="(k,i) in ['k1','k2','p1','p2','k3']" :key="k">{{ k }}<input type="number" step="any" v-model.number="table.camera.dist[i]"></label>
           </div>
           <h3>ArUco · DICT_4X4_50 · mm</h3>
-          <p>高级标定可在 JSON 填写 table.marker_corners，按左上、右上、右下、左下录入四角 XYZ，Z 为 0。填写后优先使用四角。</p>
+          <p v-if="table.corner">中心从底板左上角向右、向下量，单位 mm。黑框和留白均须避开缺口与搜索区。</p>
+          <p>高级标定可在 JSON 填写 table.marker_corners，按左上、右上、右下、左下录入机械臂坐标 XY，板面局部 Z 为 0。填写后优先使用四角。</p>
           <p v-if="table.marker_corners" class="warn">已启用实测四角。需修改位置时请编辑完整草稿。</p>
           <div class="fields"><label v-for="k in tagKeys" :key="k">{{ fields[k] }}<input v-model.number="table[k]" type="number" step="any"></label></div>
           <div v-for="(m,i) in table.marker_xy" :key="i" class="marker">
             <span>{{ i+1 }} 号 · {{ i<6?'定位':'复核' }}</span>
-            <label v-for="(k,j) in ['中心 X','中心 Y']" :key="k">{{ k }}<input type="number" step="any" v-model.number="m[j]" :disabled="!!table.marker_corners"></label>
+            <label v-for="(k,j) in table.corner?['向右','向下']:['中心 X','中心 Y']" :key="k">{{ k }}
+              <BoardMeasure v-if="table.corner" :value="onBoard(table,m)[j]" :aria-label="(i+1)+' 号'+k" :disabled="!!table.marker_corners"
+                            @incomplete="incomplete=$event" @change-value="editPoint(m,j,$event)"/>
+              <input v-else type="number" step="any" v-model.number="m[j]" :disabled="!!table.marker_corners">
+            </label>
           </div>
         </template>
         <template v-if="step===2">
@@ -230,6 +294,7 @@ function save(){
         </template>
         <template v-if="step===3">
           <h3>抓放高度（mm）与舵机位置（ticks）</h3>
+          <p v-if="table.corner">当前板面 Z 为 {{ table.corner.surface_z_mm }} mm。抓取、搬运和松爪 Z 均从底座安装面量，预抓抬高为相对距离。</p>
           <div class="fields"><label v-for="(label,key) in heights" :key="key">{{ label }}
             <input type="number" step="any" v-model.number="config[key]">
           </label></div>
@@ -287,7 +352,7 @@ function save(){
           </div>
           <p v-if="simulation" class="meta">仅用合成图像，测试不会打开设备或改写实机标定。</p>
           <p v-else class="warn">实拍会使用所选相机和当前设置。请核对设备、灰卡和标记位置。</p>
-          <button v-if="step<=2" class="btn-industrial primary" data-testid="table-check" :disabled="locked" @click="inspect">
+          <button v-if="step<=2" class="btn-industrial primary" data-testid="table-check" :disabled="locked||!!geometryError" @click="inspect">
             <Camera/>{{ pending?'检查中…':step===2?'检查'+contexts[context]+'照明':'复核全景底板' }}
           </button>
           <p v-else class="meta">底板、相机和照明检查在前三项。可达图和离线演练使用当前草稿。</p>
@@ -299,13 +364,13 @@ function save(){
             <button @click="file?.click()" :disabled="locked"><Upload/>导入</button>
             <button @click="download" :disabled="locked"><Download/>导出</button>
           </div>
-          <button :disabled="locked" @click="emit('reset')">恢复示例参数</button>
+          <button :disabled="locked" @click="emit('layout',!!table.corner,true)">恢复示例参数</button>
         </section>
         <section v-if="!simulation">
           <h3>更新实机标定</h3>
           <label class="check"><input type="checkbox" :disabled="locked||step===5" v-model="confirmed">
             已实测底板、双摄、障碍物、物料尺寸和带载参数，确认覆盖原分拣标定</label>
-          <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||step===5" @click="save"><Save/>保存开放桌面标定</button>
+          <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||step===5||!!geometryError" @click="save"><Save/>保存开放桌面标定</button>
         </section>
       </div>
     </Teleport>
@@ -325,6 +390,8 @@ button.active { color:#abd0ff; background:#1d375b; }
 .picture > * { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
 h3 { font-size:14px; font-weight:600; }
 fieldset > h3:not(:first-child), fieldset > .spread:not(:first-child), fieldset > .tabs { margin-top:16px; }
+fieldset > .tabs.layout { margin-top:0; }
+.layout button.active { box-shadow:inset 0 0 0 1px #6092cb; }
 .spread { display:flex; justify-content:space-between; align-items:center; gap:6px; }
 .fields, .row, .marker { display:grid; gap:6px; align-items:end; margin-top:8px; grid-template-columns:repeat(3,minmax(0,1fr)); }
 .four { grid-template-columns:repeat(4,minmax(0,1fr)); }

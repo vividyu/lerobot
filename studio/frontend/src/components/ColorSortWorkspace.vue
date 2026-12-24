@@ -94,6 +94,8 @@ watch(activeTask, value => emit('busy', value))
 type Mode='live'|'map'|'table'|'simulate'
 const mode=ref<Mode>('live')
 const draft=ref<OpenConfig>()
+// Switching layouts preserves the in-progress measurements for the other board.
+let alternateDraft:OpenConfig|undefined
 const saved=computed(()=>state.value?.config?.table?.surveyed ? state.value.config as OpenConfig : undefined)
 const fetching=ref(false)
 const inspecting=ref(false)
@@ -123,22 +125,40 @@ watch(activeTask,running=>{
   if(running) { mode.value='live'; setup.value=false }
 })
 
-async function openMode(next:Mode, reset=false) {
+async function openMode(next:Mode) {
   if(toolsLocked.value)return
   problem.value=''
   invalidate()
   emit('show-panel')
-  if(next!=='live'&&(!draft.value||reset)){
+  if(next!=='live'&&!draft.value){
     fetching.value=true
     try {
       const current=state.value?.config
-      const cfg=current?.table&&!reset ? structuredClone(current) as OpenConfig : await colorSort.template()
+      const cfg=current?.table ? structuredClone(current) as OpenConfig : await colorSort.template()
       cfg.table.surveyed=false
       draft.value=cfg
     } catch(e){ problem.value=(e as Error).message; return }
     finally { fetching.value=false }
   }
   if(!toolsLocked.value&&props.active) mode.value=next
+}
+
+async function changeLayout(corner:boolean, reset=false) {
+  const current=draft.value
+  if(!current||toolsLocked.value||mode.value!=='table'||(!reset&&!!current.table.corner===corner))return
+  fetching.value=true
+  invalidate()
+  problem.value=''
+  try {
+    const next=!reset&&alternateDraft&&!!alternateDraft.table.corner===corner
+      ? alternateDraft : await colorSort.template(corner)
+    if(!!next.table?.corner!==corner)throw new Error('网关未返回所选板型，请检查工控台版本。')
+    if(!props.active||mode.value!=='table'||draft.value!==current)return
+    if(!reset)alternateDraft=current
+    next.table.surveyed=false
+    draft.value=next
+  } catch(e){ problem.value=(e as Error).message }
+  finally { fetching.value=false }
 }
 
 async function simulate(){
@@ -228,6 +248,7 @@ async function send(action: string, submit: () => Promise<SortState>) {
       setup.value = false
       mode.value='live'
       draft.value=undefined
+      alternateDraft=undefined
       emit('notify', '已保存双摄标定。请重新识别。', 'ok')
     }
   } catch (e) {
@@ -318,7 +339,7 @@ function stop() {
     <ColorCalibration v-if="calibrating" :config="state?.config?.table ? null : state?.config ?? null" :pending="!!pending" :disabled="locked"
       @save="save" @close="setup = false; problem = ''" />
     <TableSetup v-else-if="mode==='table'&&draft" v-model="draft" :disabled="locked||fetching"
-                @checking="inspecting=$event" @save="save" @reset="openMode('table',true)"/>
+                @checking="inspecting=$event" @save="save" @layout="changeLayout"/>
     <TableReach v-else-if="mode==='map'&&draft" :draft="draft" :saved="saved"/>
     <template v-else-if="mode==='simulate'&&draft">
       <SortObservation v-if="simulated" :state="simulated" locked />
@@ -398,7 +419,7 @@ function stop() {
             </template>
           </section>
           <section v-if="state?.config">
-            <h3>{{ state.config.table?'开放桌面':'灯箱双摄' }} <small>全局 {{ yaml.front_cam }} · 夹爪 {{ yaml.wrist_cam }}</small></h3>
+            <h3>{{ state.config.table?.corner?'左上角 L 形缺口':state.config.table?'开放桌面':'灯箱双摄' }} <small>全局 {{ yaml.front_cam }} · 夹爪 {{ yaml.wrist_cam }}</small></h3>
             <p class="meta">抓取 Z {{ state.config.pick_z }} · 松爪 Z {{ state.config.place_z }} · 搬运 Z {{ state.config.transit_z }} mm</p>
           </section>
         </div>

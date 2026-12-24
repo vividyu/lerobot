@@ -156,6 +156,13 @@ def open_config(data: SortConfig) -> dict:
     return validate_config(data)
 
 
+def _layout_key(config: dict) -> str:
+    """Keep the last saved survey for each mounting arrangement on this machine."""
+    if not config.get("table"):
+        return "legacy"
+    return "corner" if config["table"].get("corner") else "table"
+
+
 def preview(frame, cfg, color, reference=None):
     """Return detections and the matching operator views from one exposure."""
     if not cfg.get("table"):
@@ -391,11 +398,8 @@ class ColorSort:
                 "calibration": fingerprint(self.bus.get_calibration()),
             }
             previous = read(self.path) if self.state.get("config") else None
-            if previous and bool(previous["config"].get("table")) != bool(config.get("table")):
-                name = (
-                    "color_sort_table.json" if previous["config"].get("table") else "color_sort_legacy.json"
-                )
-                store(self.path.with_name(name), previous)
+            if previous and _layout_key(previous["config"]) != _layout_key(config):
+                store(self.path.with_name(f"color_sort_{_layout_key(previous['config'])}.json"), previous)
             store(self.path, saved)
             self.reach.invalidate()
             self.publish(
