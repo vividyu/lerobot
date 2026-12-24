@@ -97,8 +97,42 @@ def test_projective_mapping_uses_metric_center_and_independent_checkpoint():
     result = vision.scan(frame, cfg, "green")
     assert result["stone"]["xy"] == pytest.approx(world[4], abs=0.25)
     cfg["pick"][4][3] += 3.5
+    vision.validate(cfg)
+    assert vision.scan(frame, cfg, "green")["stone"]["xy"] == result["stone"]["xy"]
+    cfg["pick"][4][3] += 3
     with pytest.raises(ValueError, match="第五点复核"):
         vision.validate(cfg)
+
+
+@pytest.mark.parametrize(("plane", "limit"), [("pick", 6), ("place", 3)])
+def test_independent_check_limits_apply_to_validation_and_scan(plane, limit):
+    cfg = fixture_config()
+    cfg[plane][4][2] += limit
+    vision.validate(cfg)
+    assert not vision.scan(scene(), cfg, "green")["reason"]
+    cfg[plane][4][2] += 0.01
+    for check in (vision.validate, lambda data: vision.scan(scene(), data, "green")):
+        with pytest.raises(ValueError, match=f"超过 {limit} mm"):
+            check(cfg)
+
+
+def test_measured_pick_checkpoint_is_not_used_to_fit_the_plane():
+    # 640 x 480 camera, upper edge at X=137 mm. The last row is a held-out measurement.
+    pick = [
+        [348.16, 99.27, 347, 48],
+        [445.90, 134.91, 349, -170],
+        [404.94, 181.45, 190, -165],
+        [305.50, 133.81, 192, 40],
+        [379.09, 133.58, 280, -65],
+    ]
+    cfg = dict(fixture_config(), pick=pick)
+    vision.validate(cfg)
+    _, transform, error = vision.check_plane(pick, "pick")
+    assert error == pytest.approx(5.248, abs=0.001)
+    check = cv2.perspectiveTransform(np.float32([[pick[-1][:2]]]), transform)
+    assert check[0, 0] == pytest.approx([276.82, -69.17], abs=0.01)
+    with pytest.raises(ValueError, match="盘子区.*超过 3 mm"):
+        vision.check_plane(pick, "place")
 
 
 @pytest.mark.parametrize("kind", ["stone", "tray"])

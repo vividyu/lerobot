@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -14,6 +14,9 @@ COLORS = (*_HUE, "white")
 _SHAPE = (480, 640, 3)
 _KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _NAMES = {"stone": "玉石", "tray": "盘子"}
+# The wrist refines the pick before descent. The drop has no such correction.
+PICK_CHECK_MM = 6.0
+PLACE_CHECK_MM = 3.0
 
 
 def _array(data: Any, shape: tuple[int, ...], name: str) -> np.ndarray:
@@ -29,7 +32,9 @@ def _in_frame(points: np.ndarray) -> bool:
     return bool(np.all(points >= 0) and np.all(points < [640, 480]))
 
 
-def _plane(data: Any, name: str) -> tuple[np.ndarray, np.ndarray]:
+def check_plane(data: Any, kind: Literal["pick", "place"]) -> tuple[np.ndarray, np.ndarray, float]:
+    """Fit only corners 1–4 and independently check point 5 in millimetres."""
+    name, limit = ("玉石区", PICK_CHECK_MM) if kind == "pick" else ("盘子区", PLACE_CHECK_MM)
     points = _array(data, (5, 4), name)
     pixels = points[:4, :2].copy()
     world = points[:4, 2:].copy()
@@ -51,14 +56,14 @@ def _plane(data: Any, name: str) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError(f"{name} 视角或毫米比例异常，请核对标定点")
     measured = cv2.perspectiveTransform(points[None, 4:, :2], transform)[0, 0]
     error = float(np.linalg.norm(measured - points[4, 2:]))
-    if error > 3:
-        raise ValueError(f"{name} 第五点复核误差 {error:.2f} mm，超过 3 mm")
-    return pixels, transform
+    if not math.isfinite(error) or error > limit:
+        raise ValueError(f"{name} 第五点复核误差 {error:.2f} mm，超过 {limit:g} mm")
+    return pixels, transform, error
 
 
 def _planes(cfg: dict) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
-    pick = _plane(cfg.get("pick"), "玉石区")
-    place = _plane(cfg.get("place"), "盘子区")
+    pick = check_plane(cfg.get("pick"), "pick")[:2]
+    place = check_plane(cfg.get("place"), "place")[:2]
     if cv2.intersectConvexConvex(pick[0], place[0])[0] > 0:
         raise ValueError("玉石区与盘子区不能在画面中重叠")
     return pick, place

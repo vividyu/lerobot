@@ -9,6 +9,12 @@ export const colors = {
   white: { name: '白色', swatch: '#eef1f7' },
 } as const
 export type Color = keyof typeof colors
+type Plane = 'pick' | 'place'
+interface PlaneDraft {
+  points: number[][]
+  error_mm: number
+  note?: string
+}
 
 export const contexts = {
   front_pick: '全景取料', front_place: '全景放盘', wrist_pick: '夹爪取料', wrist_place: '夹爪放置',
@@ -159,6 +165,8 @@ export const colorSort = {
   reachStatus: (id:string) => requestJson<Reach>(root+'/reachability/'+encodeURIComponent(id), {cache:'no-store',signal:AbortSignal.timeout(8000)}),
   reachCancel: (id:string) => post<Reach>('/reachability/'+encodeURIComponent(id)+'/cancel',{}),
   status: () => requestJson<SortState>(root + '/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
+  loadPlane: (plane: Plane) => requestJson<PlaneDraft>(root + '/draft/' + plane, { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
+  savePlane: (plane: Plane, points: number[][]) => post<PlaneDraft>('/draft/' + plane, { points }),
   snapshot: (camera: CameraName) => post<{ image: string }>('/snapshot', { camera }),
   calibrate: (config: SortConfig) => post('/calibrate', { config, confirmed: true }),
   scan: (color: Color) => post('/scan', { color }),

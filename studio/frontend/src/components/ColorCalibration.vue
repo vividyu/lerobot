@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Camera, ChevronLeft, ChevronRight, Download, Save, Upload } from 'lucide-vue-next'
 import { CAMERA_LABELS, type CameraName } from '../types/studio'
 import { colorSort, type SortConfig } from '../services/colorSort'
@@ -11,10 +11,12 @@ const step = ref(0)
 const marker = ref(0)
 const message = ref('')
 const capturing = ref(false)
+const draftPending = ref(false)
+const planeResult = ref('')
 const frames = ref({ front: '', wrist: '' })
 const camera = computed<CameraName>(() => step.value === 2 ? 'wrist' : 'front')
 const image = computed(() => frames.value[camera.value])
-const blocked = computed(() => props.disabled || props.pending || capturing.value)
+const blocked = computed(() => props.disabled || props.pending || capturing.value || draftPending.value)
 const file = ref<HTMLInputElement>()
 const settings = {
   pick_z: ['抓取高度 Z', 'mm'], place_z: ['松爪高度 Z', 'mm'], hover_mm: ['预抓相对抬高', 'mm'],
@@ -35,6 +37,7 @@ const draft = ref<Draft>(props.config ? structuredClone(props.config) : {
   pick_z: '', place_z: '', hover_mm: '', transit_z: '', open_tick: '', close_tick: '', roll_tick: '',
 })
 const points = computed(() => step.value === 0 ? draft.value.pick : draft.value.place)
+watch(points, () => { planeResult.value = '' }, { deep: true, flush: 'sync' })
 const wrist = computed(() => draft.value.wrist)
 const box = computed(() => wrist.value.hold_box)
 const offsets = ref([Array<Numeric>(4).fill(''), Array<Numeric>(4).fill('')])
@@ -65,7 +68,7 @@ function solve() {
 function okRow(row: Numeric[], size: number) {
   return Array.isArray(row) && row.length === size && row.every(Number.isFinite)
 }
-function validPlane(points: Numeric[][]) {
+function validPlane(points: Numeric[][]): points is number[][] {
   return Array.isArray(points) && points.length === 5 && points.every(row =>
     okRow(row, 4) && Number(row[0]) >= 0 && Number(row[0]) < 640 && Number(row[1]) >= 0 && Number(row[1]) < 480)
 }
@@ -92,6 +95,35 @@ function validate(c: Draft) {
   return ''
 }
 const issue = computed(() => validate(draft.value))
+
+async function planeDraft(action: 'save' | 'load') {
+  if (blocked.value || step.value > 1) return
+  const plane = step.value === 0 ? 'pick' : 'place'
+  const rows = points.value
+  message.value = planeResult.value = ''
+  draftPending.value = true
+  try {
+    let result
+    if (action === 'save') {
+      if (!validPlane(rows)) return
+      result = await colorSort.savePlane(plane, rows)
+    } else {
+      result = await colorSort.loadPlane(plane)
+    }
+    if (!validPlane(result.points) || !Number.isFinite(result.error_mm)) throw new Error('草稿格式无效。')
+    if (action === 'load') {
+      draft.value[plane] = result.points
+      marker.value = 0
+    }
+    const status = action === 'load' ? '已载入' : '已保存'
+    planeResult.value = status + stages[step.value] + '草稿，第五点误差 ' + result.error_mm.toFixed(2) +
+      ' mm。正式标定未改变。' + (result.note || '')
+  } catch (error) {
+    message.value = error instanceof Error ? error.message : '无法读写平面草稿。'
+  } finally {
+    draftPending.value = false
+  }
+}
 
 function go(index: number) {
   step.value = index
@@ -279,6 +311,14 @@ function save() {
           <h3>双摄标定 · {{ step + 1 }} / 4</h3>
           <p>固定全局摄像头和灯箱。两区可在各自标定范围内随机摆放。更换相机、机位或工作面后请重新标定。</p>
           <p class="meta">取景只读取一帧，不控制机械臂。调整标记前先稳妥支撑并隔离动力，勿带电伸手。</p>
+          <template v-if="step < 2">
+            <p>{{ step === 0 ? '玉石区第五点误差限 6 mm。下降前需由夹爪摄像头连续两帧确认对准。' : '盘子区第五点误差限 3 mm。松爪前会再次检查落点。' }}</p>
+            <div class="bar">
+              <button class="btn-industrial" :disabled="blocked" @click="planeDraft('load')">载入{{ step === 0 ? '玉石' : '盘子' }}草稿</button>
+              <button class="btn-industrial" :disabled="blocked || !validPlane(points)" @click="planeDraft('save')">校验并暂存</button>
+            </div>
+            <p v-if="planeResult" role="status">{{ planeResult }}</p>
+          </template>
           <div class="bar">
             <button class="btn-industrial" :disabled="blocked || !step" @click="go(step-1)"><ChevronLeft />上一步</button>
             <button v-if="step < 3" class="btn-industrial primary" :disabled="blocked" @click="go(step+1)">下一步<ChevronRight /></button>
@@ -290,7 +330,7 @@ function save() {
             <button class="btn-industrial" :disabled="blocked" @click="file?.click()"><Upload />导入草稿</button>
             <button class="btn-industrial" :disabled="blocked || !!issue" @click="download"><Download />导出 JSON</button>
           </div>
-          <button class="btn-industrial" :disabled="capturing || pending" @click="emit('close')">放弃草稿并返回</button>
+          <button class="btn-industrial" :disabled="capturing || pending || draftPending" @click="emit('close')">退出标定</button>
         </section>
       </div>
     </Teleport>
@@ -309,8 +349,8 @@ function save() {
 .wizard h3 { font-weight: 600; font-size: 14px; }
 .wizard p, .guide { color: #b5c1cf; line-height: 1.55; font-size: 13px; }
 .frame { position: relative; aspect-ratio: 4 / 3; width: 100%; max-width: min(640px, 60vh); background: #0b0e12; }
-.frame :is(img,svg,.empty) { position: absolute; width: 100%; height: 100%; inset: 0; }
-.frame svg { cursor: crosshair; }
+.frame > :is(img,svg,.empty) { position: absolute; width: 100%; height: 100%; inset: 0; }
+.frame > svg { cursor: crosshair; }
 .frame :is(polygon,rect) { fill: #00d79714; stroke: #42f6bd; stroke-width: 2; }
 .frame circle { fill: #f6de65; stroke: #142630; stroke-width: 2; }
 .frame text { fill: white; paint-order: stroke; stroke: #1e2839; stroke-width: 4px; font-size: 17px; }
