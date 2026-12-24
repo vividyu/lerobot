@@ -213,6 +213,13 @@ function schedule(ms: number) {
   clearTimeout(timer)
   if (!disposed && !pending.value && (activeTask.value || props.active)) timer = window.setTimeout(refresh, ms)
 }
+watch(cameras, () => {
+  if (activeTask.value || pending.value) return
+  // Discard the old camera's image, including any status response still in flight.
+  revision++
+  state.value = undefined
+  schedule(0)
+})
 async function refresh() {
   if (pending.value) return
   const id = ++revision

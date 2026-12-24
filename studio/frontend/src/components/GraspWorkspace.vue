@@ -4,6 +4,7 @@ import {
   ArrowRight, Camera, CameraOff, Circle, Database, PanelRightOpen, Power, Save, Trash2, Video,
 } from 'lucide-vue-next'
 import { studioApi } from '../services/studioApi'
+import CameraStream from './CameraStream.vue'
 import {
   CAMERA_LABELS, JOINT_META, isFactoryControl,
   type CameraName, type HardwareYamlConfig, type JobStatus, type LocalDataset,
@@ -31,9 +32,15 @@ const emit = defineEmits<{
 }>()
 
 const frequencies = [5, 10, 15, 20, 25, 30]
+const defaultTask = '从灯箱里夹起白色玉石，移到灯箱外的固定垫上方，松开夹爪。'
+// LeRobot requires an exact task match when appending to an existing dataset.
+function taskLabel(value: string) {
+  return value === 'Pick up the white jade stone from the lightbox and release it onto the fixed pad outside.'
+    ? defaultTask : value
+}
 const draft = reactive<PickConfig>({
   repo_id: 'local/jade_pick_place_v1',
-  task: 'Pick up the white jade stone from the lightbox and release it onto the fixed pad outside.',
+  task: defaultTask,
   fps: 10,
 })
 const labels: Record<PickStatus['phase'], string> = {
@@ -59,8 +66,9 @@ const editingDetails = ref(false)
 watch(() => draft.repo_id, () => { editingDetails.value = false }, { flush: 'sync' })
 const known = computed(() => props.datasets.find(d => d.pick_fps && d.repo_id === draft.repo_id.trim()))
 const preset = computed(() => editingDetails.value ? undefined : known.value)
-const task = computed({
-  get: () => preset.value?.pick_task ?? draft.task,
+const task = computed(() => preset.value?.pick_task ?? draft.task)
+const taskDescription = computed({
+  get: () => preset.value?.pick_task ? taskLabel(preset.value.pick_task) : draft.task,
   set: (value: string) => { editingDetails.value = true; draft.task = value },
 })
 const frequency = computed({
@@ -84,7 +92,7 @@ function accept(next: PickStatus) {
       (next.recording_id !== previous?.recording_id && canStop.value))) {
     draft.repo_id = next.repo_id
     editingDetails.value = false
-    if (!known.value?.pick_task) draft.task = next.task
+    if (!known.value?.pick_task) draft.task = taskLabel(next.task)
     if (!known.value?.pick_fps) draft.fps = next.fps
   }
   if (previous && previous.phase !== next.phase) {
@@ -192,6 +200,12 @@ const preview = ref(false)
 const cameraBusy = computed(() => props.job.running && props.job.uses_camera)
 const sizes = reactive({ front: '', wrist: '' })
 const faults = reactive({ front: false, wrist: false })
+for (const camera of cameras) {
+  watch(() => props.yaml[`${camera}_cam`], () => {
+    sizes[camera] = ''
+    faults[camera] = false
+  })
+}
 function togglePreview() {
   preview.value = !preview.value
   for (const id of cameras) {
@@ -236,8 +250,8 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
           <small class="ml-auto" v-if="preview && !faults[camera]">{{ sizes[camera] || '连接中…' }}</small>
         </h3>
         <div class="pick-feed">
-          <img v-if="preview && !faults[camera]" :alt="CAMERA_LABELS[camera]"
-            :src="'/api/cameras/' + camera + '/stream'"
+          <CameraStream v-if="preview && !faults[camera]" :alt="CAMERA_LABELS[camera]"
+            :camera="camera" :yaml="yaml"
             @error="faults[camera] = true" @load="dimensions(camera, $event)" />
           <div v-else class="pick-empty" :class="{ warn: faults[camera] }">
             <CameraOff />
@@ -306,7 +320,7 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
             <option v-for="d in datasets.filter(d => d.pick_fps)" :key="d.root" :value="d.repo_id">{{ d.pick_fps }} Hz</option>
           </datalist>
           <label>任务描述
-            <textarea v-model="task" rows="4" :disabled="busy" :readonly="!!preset?.pick_task" maxlength="300" data-testid="pick-task" />
+            <textarea v-model="taskDescription" rows="4" :disabled="busy" :readonly="!!preset?.pick_task" maxlength="300" data-testid="pick-task" />
           </label>
           <label>采集频率
             <select v-model.number="frequency" :disabled="busy || !!preset" data-testid="pick-fps">

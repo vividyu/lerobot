@@ -21,6 +21,7 @@ import {
   Video,
 } from 'lucide-vue-next'
 import VisionWorkspace from './components/VisionWorkspace.vue'
+import CameraStream from './components/CameraStream.vue'
 import GraspWorkspace from './components/GraspWorkspace.vue'
 import MechanicalWorkspace from './components/MechanicalWorkspace.vue'
 import ColorSortWorkspace from './components/ColorSortWorkspace.vue'
@@ -257,7 +258,31 @@ async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
   }
 }
 
+let hardwareSaved = false
+async function saveHardware(p: Parameters<typeof studioApi.saveHardwareConfig>[0]) {
+  await runAction(async () => {
+    const saved = await studioApi.saveHardwareConfig(p)
+    // A window refreshed before the gateway restarts may still be on the old API.
+    const yaml = saved.yaml ?? (await studioApi.health()).yaml
+    if (connection.value && (yamlConfig.value.follower_port !== yaml.follower_port ||
+        yamlConfig.value.leader_port !== yaml.leader_port)) {
+      selectedPorts.value = { follower_port: yaml.follower_port, leader_port: yaml.leader_port }
+      probeResult.value = undefined
+      probeNotice.value = ''
+    }
+    hardwareSaved = true
+    yamlConfig.value = yaml
+    id2MaxLimit.value = saved.joint_limits[1][1]
+    openGripperVal.value = saved.open_gripper
+    if (yaml.front_cam !== String(Number(p.front_cam)) || yaml.wrist_cam !== String(Number(p.wrist_cam))) {
+      throw new Error('摄像头 ID 回读与设置不一致，请检查硬件配置')
+    }
+    notify(`已保存硬件配置与软限位 · 全局 ${yaml.front_cam} · 夹爪 ${yaml.wrist_cam}`, 'ok')
+  })
+}
+
 async function refreshInitialState() {
+  const initialYaml = yamlConfig.value
   try {
     const h = await studioApi.health()
     openTable.value = h.sort_table ?? null
@@ -267,7 +292,18 @@ async function refreshInitialState() {
     }
     bins.value = Object.values(h.sorting_config?.bins ?? {})
     backendUrl.value = h.sorting_config?.backend_url ?? ''
-    yamlConfig.value = h.yaml
+    if (!hardwareSaved) {
+      // USB probing can update the ports before the initial health request completes.
+      yamlConfig.value = yamlConfig.value === initialYaml ? h.yaml : {
+        ...h.yaml, follower_port: yamlConfig.value.follower_port, leader_port: yamlConfig.value.leader_port,
+      }
+      if (h.sorting_config?.joint_limits?.[1]?.[1]) {
+        id2MaxLimit.value = h.sorting_config.joint_limits[1][1]
+      }
+      if (typeof h.sorting_config?.open_gripper === 'number') {
+        openGripperVal.value = h.sorting_config.open_gripper
+      }
+    }
     calibration.value = h.calibration
     if (h.lightbox) {
       lightboxConfig.value = {
@@ -278,12 +314,6 @@ async function refreshInitialState() {
       }
     }
     datasets.value = h.datasets
-    if (h.sorting_config?.joint_limits?.[1]?.[1]) {
-      id2MaxLimit.value = h.sorting_config.joint_limits[1][1]
-    }
-    if (typeof h.sorting_config?.open_gripper === 'number') {
-      openGripperVal.value = h.sorting_config.open_gripper
-    }
     captureRealPose(h.telemetry)
     if (!ghostDirty.value) {
       if (h.telemetry.follower_connected && h.telemetry.follower_ticks?.length === 6) {
@@ -1105,6 +1135,7 @@ onBeforeUnmount(() => {
         />
         <VisionWorkspace
           ref="visionRef"
+          :yaml="yamlConfig"
           :confirm-control="confirmControl"
           :stop-pending="stopPending"
           v-slot="{ photo, plan, reviewed, reference: sample, armVisible }"
@@ -1166,7 +1197,7 @@ onBeforeUnmount(() => {
               <option value="front">{{ CAMERA_LABELS.front }}</option>
               <option value="wrist">{{ CAMERA_LABELS.wrist }}</option>
             </select>
-            <img v-if="pip" :key="pip" :src="'/api/cameras/' + pip + '/stream'" alt="未获取到相机画面" />
+            <CameraStream v-if="pip" :key="pip" :camera="pip" :yaml="yamlConfig" alt="未获取到相机画面" />
           </div>
         </template>
       </div>
@@ -1295,21 +1326,7 @@ onBeforeUnmount(() => {
             @connect="handleConnect"
             @disconnect="handleDisconnect"
             @probe-ports="handleProbePorts"
-            @save-hardware="
-              (p) =>
-                runAction(async () => {
-                  await studioApi.saveHardwareConfig(p)
-                  if (connection && (yamlConfig.follower_port !== p.follower_port || yamlConfig.leader_port !== p.leader_port)) {
-                    selectedPorts = {
-                      follower_port: p.follower_port,
-                      leader_port: p.leader_port,
-                    }
-                    probeResult = undefined
-                    probeNotice = ''
-                  }
-                  await refreshInitialState()
-                }, '已保存硬件配置与软限位')
-            "
+            @save-hardware="saveHardware"
             @save-lightbox="handleSaveLightbox"
             @start-job="(p) => runAction(() => studioApi.startJob(p), `已启动${jobNames[p.kind]}`)"
           />

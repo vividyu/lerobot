@@ -14,11 +14,13 @@ import {
   MoveRight,
 } from 'lucide-vue-next'
 import { requestJson } from '../services/studioApi'
+import CameraStream from './CameraStream.vue'
 import {
   axisValue,
   CAMERA_LABELS,
   canDriveFollower,
   type CameraName,
+  type HardwareYamlConfig,
   type Workspace,
   type PhotoPlan,
   type JobStatus,
@@ -57,6 +59,7 @@ const props = defineProps<{
   hasLastRealPose: boolean
   poseDisabledReason: string
   telemetry: TelemetrySnapshot
+  yaml: HardwareYamlConfig
   job: JobStatus
   calibration: UrdfCalibration
   lamp: LightboxConfig
@@ -77,6 +80,14 @@ const idle = computed(
     canDriveFollower(props.telemetry),
 )
 const result = ref<Result>()
+const deviceId = (id: CameraName) => props.yaml[`${id}_cam`]
+for (const id of Object.keys(CAMERA_LABELS) as CameraName[]) {
+  watch(() => deviceId(id), () => {
+    sizes[id] = ''
+    faults[id] = false
+    if (result.value?.camera === id) result.value = undefined
+  })
+}
 const health = ref<{ available: boolean; loaded: boolean; device: string }>()
 const info = ref<PhotoInfo>()
 const plan = ref<PhotoPlan>()
@@ -156,7 +167,11 @@ function check() {
 function classify() {
   result.value = undefined
   action('capture', async () => {
-    result.value = await post<Result>('/api/vision/classify', { camera: source.value, backend_url: backendUrl.value })
+    const camera = source.value
+    const id = deviceId(camera)
+    const response = await post<Result>('/api/vision/classify', { camera, backend_url: backendUrl.value })
+    if (id !== deviceId(camera)) return
+    result.value = response
     if (zoom.value) zoom.value = 4
   })
 }
@@ -307,6 +322,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
         <div class="tile-head">
           <em>0{{ i + 2 }}</em
           >{{ label }}
+          <small>设备 {{ deviceId(id) }}</small>
           <small v-if="source === id" class="tag">拍照源</small>
           <button
             class="push"
@@ -325,8 +341,9 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
         </div>
         <div class="feed">
           <template v-if="streams[id]"
-            ><img
-              :src="'/api/cameras/' + id + '/stream'"
+            ><CameraStream
+              :camera="id"
+              :yaml="yaml"
               :alt="label"
               @error="failed(id)"
               @load="dimensionsOf(id, $event)"

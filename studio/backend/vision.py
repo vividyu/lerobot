@@ -186,6 +186,14 @@ class CameraPool:
         self.devices: dict[int, Capture] = {}
         self.lock = threading.Lock()
         self.reserved = reserved
+        # Existing MJPEG requests outlive the settings page. Only re-read YAML
+        # when the role changes, never on the frame acquisition path.
+        self.preview_revision: dict[Camera, int] = {"front": 0, "wrist": 0}
+
+    def rebind_preview(self, camera: Camera) -> None:
+        """Tell subscribers to leave their old reader without stopping other users."""
+        with self.lock:
+            self.preview_revision[camera] += 1
 
     @contextmanager
     def acquire(self, index: int) -> Iterator[Capture]:
@@ -243,25 +251,37 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
 
     @router.get("/api/cameras/{cam_name}/stream")
     def stream(cam_name: Camera) -> StreamingResponse:
+        revision = pool.preview_revision[cam_name]
         index = device(cam_name)
         if pool.reserved():
             raise HTTPException(409, "相机正被独占")
 
-        def images() -> Iterator[bytes]:
-            try:
-                with pool.acquire(index) as cap:
-                    stamp = time.perf_counter()
-                    while not cap.stopped.is_set():
-                        stamp, frame = cap.next_frame(stamp)
-                        yield (
-                            b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
-                            + jade.encode_jpeg_bgr(frame, 78)
-                            + b"\r\n"
-                        )
-            except HTTPException as exc:
-                logs.emit(str(exc.detail), "warn")
+        def images(current: int, version: int) -> Iterator[bytes]:
+            while True:
+                try:
+                    if version != pool.preview_revision[cam_name]:
+                        version = pool.preview_revision[cam_name]
+                        current = device(cam_name)
+                    with pool.acquire(current) as cap:
+                        stamp = time.perf_counter()
+                        while version == pool.preview_revision[cam_name]:
+                            if cap.stopped.is_set():
+                                return
+                            stamp, frame = cap.next_frame(stamp)
+                            jpeg = jade.encode_jpeg_bgr(frame, 78)
+                            if version == pool.preview_revision[cam_name]:
+                                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                except HTTPException as exc:
+                    # The old USB camera may have gone away while waiting for it.
+                    if version == pool.preview_revision[cam_name]:
+                        logs.emit(str(exc.detail), "warn")
+                        return
 
-        return StreamingResponse(images(), media_type="multipart/x-mixed-replace; boundary=frame")
+        return StreamingResponse(
+            images(index, revision),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
 
     def endpoint(value: str, cfg: dict) -> str:
         url = (value or cfg["backend_url"]).strip().rstrip("/")

@@ -329,6 +329,29 @@ class ColorSort:
         with self.lock:
             self.state.update(values)
 
+    def clear_observation(self, message: str, **updates: Any) -> None:
+        """Forget camera-dependent images and approvals, keeping the saved survey."""
+        self.publish(
+            phase="idle",
+            message=message,
+            raw_image="",
+            board=None,
+            quality=None,
+            alignment=None,
+            verification=None,
+            wrist_quality=None,
+            drop_corrections=[],
+            mask_image="",
+            image="",
+            wrist_image="",
+            scene=None,
+            scan_id="",
+            plan_id="",
+            corrections=[],
+            step="",
+            **updates,
+        )
+
     def indices(self) -> dict:
         """Require different enabled devices for the two views."""
         hw = self.hardware()
@@ -405,26 +428,10 @@ class ColorSort:
                 store(self.path.with_name(f"color_sort_{_layout_key(previous['config'])}.json"), previous)
             store(self.path, saved)
             self.reach.invalidate()
-            self.publish(
-                phase="idle",
-                message="标定已保存，请选择颜色并识别。",
+            self.clear_observation(
+                "标定已保存，请选择颜色并识别。",
                 config=config,
                 steps=OPEN_STEPS if config.get("table") else STEPS,
-                raw_image="",
-                board=None,
-                quality=None,
-                alignment=None,
-                verification=None,
-                wrist_quality=None,
-                drop_corrections=[],
-                mask_image="",
-                image="",
-                wrist_image="",
-                scene=None,
-                scan_id="",
-                plan_id="",
-                corrections=[],
-                step="",
             )
             return self.status()
 
@@ -453,28 +460,7 @@ class ColorSort:
     def scan(self, req: Scan) -> dict:
         """Revoke previous approvals and identify a unique matching pair."""
         with checked():
-            self.publish(
-                phase="idle",
-                scan_id="",
-                plan_id="",
-                scene=None,
-                image="",
-                wrist_image="",
-                step="",
-                message="请重新识别。",
-                color=req.color,
-                corrections=[],
-            )
-            self.publish(
-                raw_image="",
-                board=None,
-                quality=None,
-                alignment=None,
-                verification=None,
-                wrist_quality=None,
-                drop_corrections=[],
-                mask_image="",
-            )
+            self.clear_observation("请重新识别。", color=req.color)
             cfg = self.state["config"]
             self.require_saved(cfg)
             self.stamp = self.signature()

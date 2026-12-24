@@ -1,6 +1,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import type {
   FirmwareAction,
+  HardwareYamlConfig,
   HealthPayload,
   JobStatus,
   LightboxConfig,
@@ -115,7 +116,7 @@ export const studioApi = {
     id2_max_limit: number
     open_gripper: number
   }) =>
-    requestJson<{ updated_yamls: string[]; joint_limits: [number, number][]; open_gripper: number }>(
+    requestJson<{ yaml?: HardwareYamlConfig; updated_yamls: string[]; joint_limits: [number, number][]; open_gripper: number }>(
       '/api/config/hardware',
       { method: 'POST', body: JSON.stringify(payload) },
     ),
