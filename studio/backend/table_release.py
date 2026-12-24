@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision
+from .table_vision import preview_xy
 
 
 def _stone(mask: np.ndarray, cfg: dict) -> np.ndarray:
@@ -122,8 +123,7 @@ def measure_release(wrist, cfg, scene, yaw, mode, *, raw=None, board=None) -> di
             raise ValueError("盘标记与同色盘中心不一致，禁止松爪。")
         tool = tool + rotation @ offset
         delta = destination - tool
-        uv = np.array([240, 240]) + tool * [0.8, -0.8]
-        rim = np.array([240, 240]) + destination * [0.8, -0.8]
+        uv, rim = preview_xy(tab, np.vstack([tool, destination]))
     else:
         rim = _ring(mask, uv, matrix, tab["tray_radius_mm"], tab["inner_radius_mm"])
         delta = rotation @ matrix @ (rim - uv)

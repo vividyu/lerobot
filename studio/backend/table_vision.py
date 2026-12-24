@@ -1,7 +1,7 @@
 """Open-table metrology. Survey marks 7, 8 and 9 never participate in the pose fit.
 
-All dimensions are mm in Studio's TCP frame. Detection coordinates stay in a
-fixed 640 x 480 image, including when checking an old stone or tray footprint.
+XY is in Studio's TCP frame, while visual heights are relative to the tag plane.
+Detection coordinates stay in a fixed 640 x 480 image across all observations.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision
+from .table_geometry import on_board
 
 _CENTRES = [
     [-190, 245],
@@ -31,7 +32,7 @@ _LABELS = {
     "wrist_place": "夹爪放置",
 }
 _RANGE = {"exposure": (-20, 10000), "white_balance": (1500, 15000), "gain": (0, 1000), "focus": (0, 10000)}
-# Top-down preview. All physical-to-image conversions use this same origin.
+# Legacy rectangular-board projection. Corner boards use their own top-left datum.
 _VIEW = np.array([[0.8, 0, 240], [0, -0.8, 240], [0, 0, 1.0]])
 _SIZE = (640, 480)
 
@@ -179,12 +180,33 @@ def _zones(table: dict) -> list[tuple[str, np.ndarray, float]]:
     return zones
 
 
-def _preview(points: np.ndarray) -> np.ndarray:
-    return points * [0.8, -0.8] + [240, 240]
+def _paper(marks: np.ndarray) -> np.ndarray:
+    """Include one white cell per side of each six-cell ArUco black square."""
+    xy = marks[:, :, :2]
+    return xy + (xy - xy.mean(axis=1, keepdims=True)) / 3
 
 
-def _survey(points: np.ndarray) -> list[list[float]]:
-    return np.column_stack((_preview(points), points)).tolist()
+def _view(table: dict) -> np.ndarray:
+    """Keep the preview independent of camera motion and unused board extensions."""
+    if table.get("corner") is None:
+        return _VIEW
+    left, _, _, top = table["board_bounds"]
+    # Keep 0.8 px/mm on the 800 x 600 layout. Only zoom out if an actual
+    # marker or search region would be cropped on a custom layout.
+    points = np.vstack([*_paper(_marks(table)), *(area for _, area, _ in _zones(table))])
+    width, height = np.max((points - [left, top]) * [1, -1], axis=0)
+    scale = min(0.8, 639 / max(1, width), 479 / max(1, height))
+    return np.array([[scale, 0, -left * scale], [0, -scale, top * scale], [0, 0, 1.0]])
+
+
+def preview_xy(table: dict, points: np.ndarray) -> np.ndarray:
+    """Use the same rectified pixels for the external witness and the live feed."""
+    view = _view(table)
+    return points @ view[:2, :2].T + view[:2, 2]
+
+
+def _survey(points: np.ndarray, view: np.ndarray) -> list[list[float]]:
+    return np.column_stack((_project(points, view), points)).tolist()
 
 
 def validate_vision(table: dict) -> None:
@@ -193,20 +215,25 @@ def validate_vision(table: dict) -> None:
     _number(table.get("board_tol_mm"), 0.1, 3, "独立复核误差 (mm)")
     _number(table.get("drift_tol_mm"), 0.1, 3, "允许移位 (mm)")
     marks = _marks(table)
-    x0, y0, x1, y1 = _array(table.get("board_bounds"), (4,), "底板边界")
+    _array(table.get("board_bounds"), (4,), "底板边界")
     zones = _zones(table)
-    vision._planes({key: _survey(points) for key, points, _ in zones})
-    if not all(vision._in_frame(np.rint(_preview(points))) for _, points, _ in zones):
+    tags = _paper(marks) if table.get("corner") is not None else marks[:, :, :2]
+    for i, tag in enumerate(tags, 1):
+        if not on_board(table, tag):
+            raise ValueError(f"标记 {i:02} 超出底板或进入左上角缺口，请检查白边")
+    for key, points, _ in zones:
+        if not on_board(table, points):
+            raise ValueError(f"{_LABELS['front_' + key]}完整搜索区域超出底板或进入左上角缺口")
+    view = _view(table)
+    vision._planes({key: _survey(points, view) for key, points, _ in zones})
+    if not all(vision._in_frame(np.rint(_project(points, view))) for _, points, _ in zones):
         raise ValueError("完整取放区域超出俯视图")
-    for points in [*marks[:, :, :2], *(zone[1] for zone in zones)]:
-        if np.any(points < [x0, y0]) or np.any(points > [x1, y1]):
-            raise ValueError("定位码或完整搜索区域超出底板")
-    for i, tag in enumerate(marks):
+    for i, tag in enumerate(tags):
         if any(
-            cv2.intersectConvexConvex(tag[:, :2].astype("f"), poly.astype("f"))[0] > 0
-            for poly in [*marks[:i, :, :2], *(zone[1][:4] for zone in zones)]
+            cv2.intersectConvexConvex(tag.astype("f"), poly.astype("f"))[0] > 0
+            for poly in [*tags[:i], *(zone[1][:4] for zone in zones)]
         ):
-            raise ValueError("定位码彼此重叠或遮挡取放区域")
+            raise ValueError(f"定位码 {i + 1:02} 与其他码重叠或遮挡取放区域")
     for context in _LABELS:
         _profile(table, context)
     for camera in ("front", "wrist"):
@@ -302,6 +329,9 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
         "tvec": t.ravel().tolist(),
         "camera_mm": camera.ravel().tolist(),
     }
+    if table.get("corner") is not None:
+        view = _view(table)
+        board["preview"] = {"scale": float(view[0, 0]), "origin": view[:2, 2].tolist()}
     reproj = cv2.projectPoints(world, r, t, k, dist)[0].reshape(-1, 2)
     board["rms_px"] = round(float(np.sqrt(np.mean(np.sum((reproj - pixels) ** 2, axis=1)))), 3)
     if board["rms_px"] > 1.5:
@@ -427,11 +457,11 @@ def _lighting(
 
 
 def _zone_view(
-    undistorted: np.ndarray, board: dict, k: np.ndarray, points: np.ndarray, z: float
+    undistorted: np.ndarray, board: dict, k: np.ndarray, points: np.ndarray, z: float, view: np.ndarray
 ) -> tuple[tuple[slice, slice], np.ndarray]:
-    pixels = np.rint(_preview(points[:4])).astype(np.int32)
+    pixels = np.rint(_project(points[:4], view)).astype(np.int32)
     x, y, width, height = cv2.boundingRect(pixels)
-    transform = _VIEW @ np.linalg.inv(_homography(board, k, z))
+    transform = view @ np.linalg.inv(_homography(board, k, z))
     transform[:2] -= np.outer([x, y], transform[2])
     area = slice(y, y + height), slice(x, x + width)
     return area, cv2.warpPerspective(undistorted, transform, (width, height))
@@ -450,7 +480,7 @@ def lighting_check(frame: np.ndarray, table: dict, context: str) -> dict:
         if board:
             k, dist = _camera(table)
             _, points, z = _zones(table)[0 if context == "front_pick" else 1]
-            _, region = _zone_view(cv2.undistort(frame, k, dist), board, k, points, z)
+            _, region = _zone_view(cv2.undistort(frame, k, dist), board, k, points, z, _view(table))
     return _lighting(frame, table, context, card=True, region=region)[1]
 
 
@@ -478,19 +508,19 @@ def prepare_front(
     k, dist = _camera(table)
     undistorted = cv2.undistort(frame, k, dist)
     h0 = _homography(board, k, 0)
-    view = cv2.warpPerspective(undistorted, _VIEW @ np.linalg.inv(h0), _SIZE)
+    projection = _view(table)
+    view = cv2.warpPerspective(undistorted, projection @ np.linalg.inv(h0), _SIZE)
     # Do not turn the white border of a neighbouring tag into a candidate at a raised plane.
     # Use the projected survey, not a contour search on the current colours.
-    for black in _marks(table)[:, :, :2]:
-        corners = black + (black - black.mean(axis=0)) / 3
+    for corners in _paper(_marks(table)):
         fixed = np.rint(_project(corners, h0)).astype(np.int32)
         cv2.fillConvexPoly(undistorted, fixed, (100, 100, 100))
     runtime = cfg.copy()
     quality = {}
     for key, points, z in _zones(table):
         context = "front_" + key
-        runtime[key] = _survey(points)
-        area, region = _zone_view(undistorted, board, k, points, z)
+        runtime[key] = _survey(points, projection)
+        area, region = _zone_view(undistorted, board, k, points, z, projection)
         corrected, report = _lighting(frame, table, context, region=region)
         if not report["ok"]:
             raise ValueError(report["reason"])

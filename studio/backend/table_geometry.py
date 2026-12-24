@@ -13,6 +13,9 @@ from .bus_manager import _GRIPPER_TIP_OFFSET, BASE_RIGHT_MID_X_MM
 from .photo_pose import MOTION_LIMITS
 
 _MARGIN = MOTION_LIMITS["margin_mm"]
+# ArUco and OpenCV use float32 coordinates. This epsilon is only used for
+# coplanar registration edges, never for collision clearance or path bounds.
+_EDGE_EPS = 1e-4
 
 
 def _vector(values: Any, size: int, label: str) -> tuple[float, ...]:
@@ -31,6 +34,52 @@ def _edge(xy: list[float], bounds: list[float]) -> float:
     return min(x - x0, y - y0, x1 - x, y1 - y)
 
 
+def _notch_tip(table: dict) -> tuple[float, float]:
+    """Bottom right of the missing rectangle, in Studio XY."""
+    left, _, _, top = table["board_bounds"]
+    cut = table["corner"]
+    return left + cut["width_mm"], top - cut["depth_mm"]
+
+
+def on_board(table: dict, points: np.ndarray) -> bool:
+    """Require the entire bounding rectangle, including its upper left corner, on material."""
+    x0, y0, x1, y1 = table["board_bounds"]
+    low_x, low_y = np.min(points, axis=0)
+    high_x, high_y = np.max(points, axis=0)
+    if not (x0 - _EDGE_EPS <= low_x <= high_x <= x1 + _EDGE_EPS
+            and y0 - _EDGE_EPS <= low_y <= high_y <= y1 + _EDGE_EPS):
+        return False
+    if table.get("corner") is None:
+        return True
+    right, bottom = _notch_tip(table)
+    return bool(low_x >= right - _EDGE_EPS or high_y <= bottom + _EDGE_EPS)
+
+
+def _validate_mount(table: dict, cfg: dict) -> None:
+    bounds = table["board_bounds"]
+    cut = table.get("corner")
+    if cut is None:
+        if _edge([-BASE_RIGHT_MID_X_MM, 0], bounds) <= 55 + _MARGIN:
+            raise ValueError("底板没有完整容纳机械臂底座。")
+        return
+    if not isinstance(cut, dict):
+        raise ValueError("左上角缺口配置无效。")
+    width, depth, z = _vector(
+        [cut.get(k) for k in ("width_mm", "depth_mm", "surface_z_mm")], 3, "左上角缺口"
+    )
+    x0, y0, x1, y1 = bounds
+    if not (0 < width < x1 - x0 and 0 < depth < y1 - y0):
+        raise ValueError("左上角缺口宽、深必须大于零且小于底板宽、深。")
+    if not 0 <= z <= 100 or cfg["pick_z"] <= z:
+        raise ValueError("板面高差应为 0～100 mm，抓取 Z 必须高于板面。")
+    # The fixed base can touch both datum edges. Its complete footprint must fit
+    # in the missing rectangle, even when the mounting plate is offset or oversized.
+    half = BASE_RIGHT_MID_X_MM
+    right, bottom = _notch_tip(table)
+    if min(-2 * half - x0, y1 - half, right, -half - bottom) < -1e-6:
+        raise ValueError("左上角缺口未完整容纳底座，请核对缺口宽深和底座中心距左、上边的距离。")
+
+
 def _radius(value: Any) -> float:
     if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 500:
         raise ValueError("物体尺寸无效。")
@@ -45,16 +94,13 @@ def validate_table_geometry(table: dict, cfg: dict) -> None:
         x0, y0, x1, y1 = _vector(table.get(key), 4, key)
         if x0 >= x1 or y0 >= y1:
             raise ValueError(f"{key} 的最小值应小于最大值。")
-        if (
-            key != "board_bounds"
-            and min(_edge([x0, y0], table["board_bounds"]), _edge([x1, y1], table["board_bounds"])) < 0
-        ):
-            raise ValueError("取放区必须位于底板内。")
+        if key == "board_bounds":
+            _validate_mount(table, cfg)
+        elif not on_board(table, np.array([[x0, y0], [x1, y1]])):
+            raise ValueError("取放区必须位于底板内，避开左上角缺口。")
     p, d = table["pick_bounds"], table["place_bounds"]
     if min(p[2], d[2]) >= max(p[0], d[0]) and min(p[3], d[3]) >= max(p[1], d[1]):
         raise ValueError("取料和放盘中心范围不得重叠。")
-    if _edge([-BASE_RIGHT_MID_X_MM, 0], table["board_bounds"]) <= 55 + _MARGIN:
-        raise ValueError("底板没有完整容纳机械臂底座。")
     for key in (
         "stone_radius_mm",
         "stone_height_mm",
@@ -91,10 +137,16 @@ def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> 
     budget = radius + _MARGIN + table["uncertainty_mm"]
     if _edge(xy, table["board_bounds"]) <= budget:
         raise ValueError(f"{label}轮廓过于靠近底板边界。")
+    surface = 0.0
+    if table.get("corner") is not None:
+        right, bottom = _notch_tip(table)
+        if math.hypot(max(0, x - right), max(0, bottom - y)) <= budget:
+            raise ValueError(f"{label}轮廓过于靠近左上角缺口。")
+        surface = table["corner"]["surface_z_mm"]
     if math.hypot(max(0, abs(x + BASE_RIGHT_MID_X_MM) - 55), max(0, abs(y) - 55)) <= budget:
         raise ValueError(f"{label}过于靠近机械臂底座。")
     for x0, y0, z0, x1, y1, z1 in table["obstacles"]:
-        if z1 <= 0 or z0 > max(table["stone_height_mm"], table["rim_height_mm"]) + _MARGIN:
+        if z1 <= surface or z0 > surface + max(table["stone_height_mm"], table["rim_height_mm"]) + _MARGIN:
             continue
         if math.hypot(max(0, x - x1, x0 - x), max(0, y - y1, y0 - y)) <= budget:
             raise ValueError(f"{label}过于靠近固定障碍物。")
@@ -119,6 +171,8 @@ def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0
     tray, stone = scene["tray"], scene["stone"]
     inner = min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
     radius = max(_radius(stone["radius_mm"]), table["stone_radius_mm"])
+    if table.get("corner") is not None:
+        check_footprint(xy, radius + reserve, table, "带载释放点")
     dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
     if max(dx, reserve) + radius + _MARGIN + table["uncertainty_mm"] >= inner:
         raise ValueError("带载预计落点与盘沿之间的余量不足。")
@@ -193,6 +247,16 @@ class TableWorld(physics.CollisionWorld):
             )
 
         x0, y0, x1, y1 = table["board_bounds"]
+        cut = table.get("corner")
+        surface = cut["surface_z_mm"] if cut else 0.0
+        # Two non-overlapping solids make up the L. Keep the original support
+        # plane under the entire assembly, including the fixed mount in the cutout.
+        panels = ("底板右侧", "底板左下侧")
+        if cut:
+            right, bottom = _notch_tip(table)
+            box(panels[0], [right, y0, -1, x1, y1, surface])
+            box(panels[1], [x0, y0, -1, right, bottom, surface])
+            box("卡口禁入区", [x0, bottom, 0, right, y1, 1000])
         # Virtual fences prevent a sweep over the edge, not just out-of-bounds endpoints.
         box("底板左边界", [x0 - 20, y0, 0, x0, y1, 1000])
         box("底板右边界", [x1, y0, 0, x1 + 20, y1, 1000])
@@ -207,7 +271,7 @@ class TableWorld(physics.CollisionWorld):
                 name=f"邻近物体 {i + 1}",
                 type="cylinder",
                 size=physics.vec([(radius + uncertainty) / 1000, height / 2000]),
-                pos=physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, height / 2000]),
+                pos=physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, (surface + height / 2) / 1000]),
             )
         # The full plate is the forbidden volume up to the surveyed rim height.
         # Use a mocap body to share compiled geometry across goal positions without model mutation.
@@ -219,14 +283,14 @@ class TableWorld(physics.CollisionWorld):
             name="放置盘",
             type="cylinder",
             size=physics.vec([(tray_radius + uncertainty) / 1000, half]),
-            pos=physics.vec([0, 0, half]),
+            pos=physics.vec([0, 0, half + surface / 1000]),
         )
 
         # At pick_z the bottom of the object rests on the table. Its centre need not
         # coincide with the TCP. The cylinder extends along the downward link5 X axis.
         carrier = world.find(".//body[@name='link5']")
         height = table["stone_height_mm"]
-        offset = np.array(_GRIPPER_TIP_OFFSET) + [(cfg["pick_z"] - height / 2) / 1000, 0, 0]
+        offset = np.array(_GRIPPER_TIP_OFFSET) + [(cfg["pick_z"] - surface - height / 2) / 1000, 0, 0]
         ET.SubElement(
             carrier,
             "geom",
@@ -251,10 +315,28 @@ class TableWorld(physics.CollisionWorld):
             for i, body in enumerate(model.geom_bodyid)
         ]
         self.names[payload] = "夹持物"
-        a = np.r_[ids[self.a], np.repeat(added, len(arm))]
-        b = np.r_[ids[self.b], np.tile(arm, len(added))]
+        fixed_contacts = {"底板左边界", "底板上边界", *panels}
+
+        def check_pair(obstacle: int, body: int) -> bool:
+            if not cut:
+                return True
+            obstacle_name, link = self.names[obstacle], self.names[body]
+            if obstacle_name == "卡口禁入区":
+                # The pedestal and upper arm originate here. The exclusion column
+                # protects the wrist, camera, jaws and payload, even above the base.
+                return link not in {"base_link", "link1", "link2", "link3"}
+            # Only the stationary base is seated against the registration edges.
+            # Every moving link still checks all four fences and both plate solids.
+            return not (link == "base_link" and obstacle_name in fixed_contacts)
+
+        pairs = np.array([(i, j) for i in added for j in arm if check_pair(i, j)])
+        a = np.r_[ids[self.a], pairs[:, 0]]
+        b = np.r_[ids[self.b], pairs[:, 1]]
+        supports = [model.geom("table").id]
+        if cut:
+            supports.extend(model.geom(name).id for name in panels)
         avoid = [
-            *added,
+            *(i for i in added if i not in supports),
             *(
                 i
                 for i in arm
@@ -262,7 +344,7 @@ class TableWorld(physics.CollisionWorld):
             ),
         ]
         self._pairs = [(a, b)]
-        for extra in ([], [model.geom("table").id]):
+        for extra in ([], supports):
             against = np.array(avoid + extra, dtype=int)
             self._pairs.append((np.r_[a, against], np.r_[b, np.full_like(against, payload)]))
         self._mode = -1

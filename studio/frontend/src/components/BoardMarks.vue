@@ -3,13 +3,15 @@ import { computed } from 'vue'
 import type { BoardCheck, TableConfig } from '../services/colorSort'
 
 const props=defineProps<{table:TableConfig;board:BoardCheck}>()
-const half=computed(()=>props.table.marker_size_mm*.4+2)
+const scale=computed(()=>props.board.preview?.scale??.8)
+const half=computed(()=>props.table.marker_size_mm*scale.value/2+2)
 // Only draw this overlay on the rectified 640 × 480 view from prepare_front.
 const points=computed(()=>props.table.marker_xy.map(([x,y],i)=>{
   const corners=props.table.marker_corners?.[i]
   if(corners) [x,y]=[0,1].map(k=>corners.reduce((sum,p)=>sum+p[k],0)/4)
   const id=i+1
-  return {id, x:240+.8*x,y:240-.8*y,
+  const [u,v]=props.board.preview?.origin??[240,240]
+  return {id, x:u+scale.value*x,y:v-scale.value*y,
     color:!props.board.ids.includes(id)?'#ff8e81':id>6?'#61efb2':props.board.fit_ids.includes(id)?'#a1c9ff':'#ffca66'}
 }))
 </script>

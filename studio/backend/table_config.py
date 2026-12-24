@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 import numpy as np
 from pydantic import Field
 
 from . import table_vision
+from .bus_manager import BASE_RIGHT_MID_X_MM
 from .color_planner import validate_table_geometry
 from .photo_pose import StrictModel
 
@@ -48,11 +49,20 @@ class Release(StrictModel):
     external: FixedWitness | None = None
 
 
+class CornerCutout(StrictModel):
+    """Rectangular material removed at the upper left. Z is relative to the arm mounting plane."""
+
+    width_mm: float = Field(gt=0)
+    depth_mm: float = Field(gt=0)
+    surface_z_mm: float = Field(ge=0, le=100)
+
+
 class OpenTable(StrictModel):
     """Describe one board relative to the fixed arm datum."""
 
     surveyed: bool
     board_bounds: Rect
+    corner: CornerCutout | None = None
     pick_bounds: Rect
     place_bounds: Rect
     obstacles: Annotated[list[Box], Field(max_length=48)]
@@ -75,9 +85,9 @@ class OpenTable(StrictModel):
     camera_controls: dict
 
 
-def template() -> dict:
+def template(layout: Literal["rect", "corner"] = "rect") -> dict:
     """Return a fresh unsurveyed example for offline tests."""
-    return {
+    cfg = {
         "pick": [],
         "place": [],
         "wrist": {
@@ -119,6 +129,37 @@ def template() -> dict:
             **table_vision.default_vision(),
         },
     }
+    if layout == "corner":
+        _corner_layout(cfg["table"])
+    return cfg
+
+
+def _corner_layout(table: dict) -> None:
+    """Convert paper measurements (right/down from the uncut corner) into Studio XY."""
+    half = BASE_RIGHT_MID_X_MM
+
+    def xy(right: float, down: float) -> list[float]:
+        return [round(right - 2 * half, 3), round(half - down, 3)]
+
+    def bounds(left: float, top: float, right: float, bottom: float) -> list[float]:
+        return xy(left, bottom) + xy(right, top)
+
+    table.update(
+        board_bounds=bounds(0, 0, 800, 600),
+        corner={"width_mm": 2 * half, "depth_mm": 2 * half, "surface_z_mm": 0.0},
+        pick_bounds=bounds(260, 140, 330, 230),
+        place_bounds=bounds(70, 185, 180, 285),
+        marker_xy=[
+            xy(165, 46), xy(310, 46), xy(460, 48),
+            xy(460, 460), xy(260, 460), xy(50, 460),
+            xy(355, 365), xy(125, 385), xy(436, 208),
+        ],
+        # The legacy example's open jaws are only 3.8 mm from this board's far edge.
+        # Start the simulation ~20 degrees inward. Real plans always use measured ticks.
+        start_ticks=[1252, 1730, 2089, 2803, 2048, 1550],
+    )
+    for key in ("front_pick", "front_place"):
+        table["profiles"][key]["gray_roi"] = [503, 286, 14, 14]
 
 
 def validate_open(cfg: dict) -> None:

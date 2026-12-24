@@ -37,17 +37,31 @@ def _canvas():
     return np.full((480, 640, 3), 100, np.uint8)
 
 
-def _tags(img, table, shift, missing):
+def _camera_pose(table: dict) -> tuple[np.ndarray, float]:
+    """Simulate the sight line independently of the operator's intrinsic calibration."""
+    if table.get("corner") is None:
+        return np.array([100, 0]), 650.0
+    left, _, _, top = table["board_bounds"]
+    centre = np.array([left + 280, top - 250])
+    # A larger blank border needs no zoom. Allow for the shifted-camera test
+    # and the different object heights if the targets or tags are moved.
+    height = 600.0
+    tags = table_vision._paper(table_vision._marks(table)).reshape(-1, 2)
+    for _, points, z in [("tags", tags, 0), *table_vision._zones(table)]:
+        distance = np.max(np.abs(points - centre) * 465 / [288, 224])
+        height = max(height, float(distance) + z)
+    return centre, height
+
+
+def _tags(img, table, project, missing):
     if not hasattr(cv2, "aruco"):
         raise ValueError("OpenCV 缺少 ArUco 模块。")
     ar = cv2.aruco
     dictionary = ar.getPredefinedDictionary(ar.DICT_4X4_50)
-    size = table["marker_size_mm"] * 465 / 650 * 4 / 3
-    for i, xy in enumerate(table["marker_xy"], 1):
+    for i, corners in enumerate(table_vision._paper(table_vision._marks(table)), 1):
         if missing and i == 9:
             continue
-        p = np.array([320 + shift, 240]) + (np.asarray(xy) - [100, 0]) * [465 / 650, -465 / 650]
-        quad = np.float32(p + np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * size / 2)
+        quad = np.float32(project(corners))
         tile = ar.generateImageMarker(dictionary, i, 120)
         tile = cv2.copyMakeBorder(tile, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
         transform = cv2.getPerspectiveTransform(np.float32([[0, 0], [159, 0], [159, 159], [0, 159]]), quad)
@@ -132,12 +146,29 @@ class TableSimulation:
     def render_front(self):
         """Project board marks, stone and tray at their separate physical heights."""
         frame = _canvas()
-        _tags(frame, self.table, self.shift, self.scenario == "occluded")
+        centre, height = _camera_pose(self.table)
+
+        def project(xy, z=0):
+            scale = 465 / (height - z)
+            return [320 + self.shift, 240] + (xy - centre) * [scale, -scale]
+
+        corner = self.table.get("corner")
+        if corner is not None:
+            left, bottom, right, top = self.table["board_bounds"]
+            tip_x, tip_y = left + corner["width_mm"], top - corner["depth_mm"]
+            shape = [
+                [tip_x, top], [right, top], [right, bottom],
+                [left, bottom], [left, tip_y], [tip_x, tip_y],
+            ]
+            frame.fill(70)
+            cv2.fillPoly(frame, [np.rint(project(np.array(shape))).astype(np.int32)], (115, 115, 115))
+            gray = project(np.array([left + 525, top - 318]))
+            half = 36 * 465 / height
+            cv2.rectangle(frame, _point(gray - half), _point(gray + half), (100, 100, 100), -1)
+        _tags(frame, self.table, project, self.scenario == "occluded")
 
         def draw(xy, z, rad, color):
-            scale = 465 / (650 - z)
-            pos = [320 + self.shift, 240] + (xy - [100, 0]) * [scale, -scale]
-            cv2.circle(frame, _point(pos), round(rad * scale), color, -1)
+            cv2.circle(frame, _point(project(xy, z)), round(rad * 465 / (height - z)), color, -1)
 
         h = self.table["rim_height_mm"]
         draw(self.tray, h, self.table["tray_radius_mm"], self.paint)

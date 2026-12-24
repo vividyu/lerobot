@@ -89,7 +89,7 @@ onBeforeUnmount(()=>{disposed=true;clearJob()})
 <template>
   <div class="reach" data-testid="table-map">
     <section class="chart">
-      <h3>取放组合预检 <small>板面坐标 · mm</small></h3>
+      <h3>取放组合预检 <small>机械臂坐标 · mm</small></h3>
       <TableBoard :table="config.table" :picks="picks" :selected="activePick" :placements="placements" :current="activePlace"
                   @pick="selectPick" @place="target=$event"/>
       <div class="legend"><i/> 取料点 <i/> 可达 <i/> 拒绝 <span>未出点的区域尚未验证</span></div>
@@ -101,7 +101,7 @@ onBeforeUnmount(()=>{disposed=true;clearJob()})
       </div>
       <p v-if="error" class="warn" role="alert">{{ error }}</p>
       <p v-if="result" role="status">{{ result.message }}</p>
-      <p v-if="!pairs.length" class="meta">选择取料点后，图中下半区会显示与它对应的可用放盘点。单点可达不代表搬运途中无干涉。</p>
+      <p v-if="!pairs.length" class="meta">选择取料点后，落盘区会显示对应的可用盘位。单点可达不代表搬运途中无干涉。</p>
       <template v-if="activePick">
         <label>取料 X / Y
           <select :value="activePick.join(',')" @change="selectPick(picks[($event.target as HTMLSelectElement).selectedIndex])">
