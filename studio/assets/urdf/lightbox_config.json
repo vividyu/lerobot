@@ -5,7 +5,7 @@
     0.45,
     0.55
   ],
-  "g_over_l_ratio": 0.523,
+  "g_over_l_ratio": 0.426,
   "g_over_l_ratio_ci": [
     0.59,
     0.68
@@ -16,7 +16,7 @@
   "depth_mm": 430.0,
   "height_mm": 360.0,
   "floor_z_mm": 4.0,
-  "g_mm": 225.0,
+  "g_mm": 183.0,
   "ap_mm": 240.0,
   "yaw_deg": 0.0,
   "wall_thickness_mm": 12.0,
