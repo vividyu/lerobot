@@ -1,36 +1,69 @@
-"""Causal dual-camera sampling for Studio's single-owner wired teaching loop."""
+"""Decoupled causal dual-camera recording for Studio's wired teaching loop.
+
+Control continuity is the top priority: `NexArmBusManager.follow_pick` only
+enqueues small control records to a bounded queue and never waits on cameras,
+resizing, JPEG encoding, disk I/O or LeRobot export. Recording/storage faults
+degrade recording state locally and NEVER stop following. Real hardware,
+communication, lease and E-stop faults still halt following immediately.
+"""
 
 from __future__ import annotations
 
-import importlib.util
 import math
+import queue
 import shutil
-import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, overload
+from typing import Any, Literal
 from uuid import uuid4
 
-import cv2
 import numpy as np
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from .bus_manager import NexArmBusManager
 from .follower_v1 import PAGE_ID_PATTERN
-from .pick_dataset import PickFrame, inspect_dataset, save_episode
+from .pick_dataset import (
+    ALLOWED_SHAPES,
+    RECORD_SHAPE,
+    dataset_shape,
+    inspect_dataset,
+    suggest_repo_id,
+)
+from .pick_recording import (
+    DEFAULT_MIN_FREE_BYTES,
+    SOURCE_SHAPE,
+    ExportQueue,
+    SegmentWriter,
+    recover_recordings,
+    recordings_root,
+)
 from .vision import CameraPool, Capture
 
-SHAPE = (480, 640, 3)
-IMAGE_BYTES = math.prod(SHAPE)
-MAX_SECONDS = 60
+SHAPE = SOURCE_SHAPE
 FPS_CHOICES = (5, 10, 15, 20, 25, 30)
-BUSY = {"preparing", "recording", "stopping", "saving"}
+# Only active following/control holds the motion slot; passive background saving/export never does.
+FOLLOW_BUSY = {"preparing", "recording", "stopping"}
+BUSY = FOLLOW_BUSY
+SAMPLE_QUEUE_MAX = 256
+MAX_SEGMENT_HISTORY = 30
+_DIAG_KEYS = (
+    "no_new_frame",
+    "duplicate_frame",
+    "stale_frame",
+    "future_or_order",
+    "camera_stopped",
+    "bad_shape",
+    "queue_overflow",
+    "disk_error",
+    "sampler_error",
+)
 
 
 class PickStart(BaseModel):
@@ -42,280 +75,1440 @@ class PickStart(BaseModel):
     session: int = Field(strict=True, ge=0)
     page_id: str = Field(pattern=PAGE_ID_PATTERN)
     pulse_token: str = Field(min_length=1, max_length=64)
+    follow_only: bool = Field(default=False, strict=True)
+    record_shape: tuple[int, int, int] | None = None
+
+
+class PickSegment(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    recording_id: str = Field(pattern=PAGE_ID_PATTERN)
+    segment_id: str = Field(pattern=PAGE_ID_PATTERN)
+    request_id: str = Field(min_length=1, max_length=64)
+    session: int = Field(strict=True, ge=0)
+    page_id: str = Field(pattern=PAGE_ID_PATTERN)
 
 
 class PickStop(BaseModel):
     model_config = ConfigDict(extra="forbid")
     recording_id: str = Field(pattern=PAGE_ID_PATTERN)
     save: bool = Field(strict=True)
+    segment_id: str | None = Field(default=None, pattern=PAGE_ID_PATTERN)
 
 
-class EpisodeBuffer(Sequence[PickFrame]):
-    """Spool raw pairs off the control thread, with a bounded backlog and no persistent drafts."""
-
-    def __init__(self, file: BinaryIO, writer: ThreadPoolExecutor) -> None:
-        self.file = file
-        self.writer = writer
-        self.pending: deque[Future[None]] = deque()
-        self.rows: list[tuple[list[int], list[int], float, float, float, float]] = []
-
-    def _write(self, front: np.ndarray, wrist: np.ndarray) -> None:
-        for bgr in (front, wrist):
-            if self.file.write(memoryview(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))) != IMAGE_BYTES:
-                raise OSError("示教临时文件写入不完整")
-
-    def append(self, pair: PickFrame) -> None:
-        while self.pending and self.pending[0].done():
-            self.pending.popleft().result()
-        if len(self.pending) >= 16:
-            raise RuntimeError("临时磁盘写入过慢，请检查剩余空间和磁盘负载")
-        self.pending.append(self.writer.submit(self._write, pair.front, pair.wrist))
-        self.rows.append((pair.state, pair.action, pair.front_time, pair.wrist_time,
-                          pair.state_time, pair.action_time))
-
-    def finish(self) -> None:
-        for future in self.pending:
-            future.result()
-        self.file.flush()
-
-    def __len__(self) -> int:
-        return len(self.rows)
-
-    @overload
-    def __getitem__(self, index: int) -> PickFrame: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> list[PickFrame]: ...
-
-    def __getitem__(self, index: int | slice) -> PickFrame | list[PickFrame]:
-        if isinstance(index, slice):
-            return [self[i] for i in range(*index.indices(len(self)))]
-        row = self.rows[index]
-        self.file.seek((index % len(self)) * 2 * IMAGE_BYTES)
-        rgb = np.frombuffer(self.file.read(2 * IMAGE_BYTES), dtype=np.uint8).reshape(2, *SHAPE)
-        return PickFrame(rgb[0], rgb[1], *row)
+class PickExport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    segment_id: str | None = Field(default=None, pattern=PAGE_ID_PATTERN)
 
 
-class Sampler:
-    """Select one real control cycle per fixed time bin, never a repeated image or a future frame."""
+@dataclass(frozen=True)
+class ControlRecord:
+    """Tiny control-thread sample payload (~200 B). Contains zero image references."""
 
-    def __init__(self, front: Capture, wrist: Capture, fps: int, buffer: EpisodeBuffer) -> None:
+    session: int
+    gen: int
+    seq: int
+    state: list[int]
+    action: list[int]
+    state_time: float
+    action_time: float
+
+
+@dataclass(frozen=True)
+class BoundaryCommand:
+    """Lossless segment/session lifecycle command sent off the droppable sample queue."""
+
+    kind: Literal["cut", "stop_save", "stop_discard", "abort"]
+    cutoff_seq: int
+    cutoff_time: float
+    old_segment_id: str
+    new_segment_id: str = ""
+    new_segment_index: int = 0
+    request_id: str = ""
+    reason: str = ""
+
+
+class CausalSampler:
+    """Jitter-tolerant, gap-aware causal dual-camera sampler running strictly off the control thread.
+
+    Invariants for every emitted trainable pair:
+      - max(front_time, wrist_time) <= state_time <= action_time
+      - front_time > last_front_time and wrist_time > last_wrist_time
+      - action_time - min(front_time, wrist_time) <= 1 / fps
+      - Never fabricates or repeats an image; never uses a future frame.
+      - Never raises an exception that could terminate following.
+    """
+
+    def __init__(
+        self,
+        front: Capture | None,
+        wrist: Capture | None,
+        fps: int,
+        writer: SegmentWriter | None,
+        *,
+        ready_at: float = 0.0,
+    ) -> None:
         self.cameras = (front, wrist)
-        self.buffer = buffer
-        self.period = 1 / fps
+        self.fps = int(fps)
+        self.period = 1.0 / self.fps
+        # Allow a short grace slack past a nominal bin edge (35 ms @ 10 Hz) so a boundary
+        # frame arriving 1–20 ms after a readback can still pair causally with the next readback.
+        self.grace = min(0.35 * self.period, 0.04)
+        self.max_image_age = self.period
+        self.writer = writer
+        self.ready_at = float(ready_at)
+
+        # Monotonic across segments in the same follow session to prevent cross-segment duplicates.
+        self.last_img_times = [0.0, 0.0]
+        self.last_emitted_state_time = 0.0
+        self.last_emitted_action_time = 0.0
+
+        # Per-segment state.
         self.started = 0.0
-        self.ready_at = 0.0
-        self.candidate: PickFrame | None = None
-        self.best = math.inf
+        self.last_state_time = 0.0
+        self.slot_index = 0
+        self.frames = 0
         self.skew = 0.0
-        self.last = (0.0, 0.0)
+        self.candidate: tuple[float, ControlRecord, tuple[float, np.ndarray], tuple[float, np.ndarray]] | None = None
+        self.slot_degraded: tuple[ControlRecord, str, str, tuple[float, np.ndarray] | None, tuple[float, np.ndarray] | None] | None = None
+        self.diag: dict[str, int] = {k: 0 for k in _DIAG_KEYS}
+        self.camera_health: dict[str, dict[str, Any]] = {
+            "front": {"ok": front is not None, "age_ms": None, "reason": "" if front is not None else "follow_only"},
+            "wrist": {"ok": wrist is not None, "age_ms": None, "reason": "" if wrist is not None else "follow_only"},
+        }
+        self._active_gap: dict[str, Any] | None = None
 
-    def flush(self) -> None:
-        pair = self.candidate
-        if pair is None:
-            raise RuntimeError("本采样周期缺少同步画面或六轴反馈，请检查摄像头、串口或降低帧率")
-        self.buffer.append(pair)
-        self.last = (pair.front_time, pair.wrist_time)
-        self.skew = max(self.skew, abs(pair.front_time - pair.wrist_time))
+    def reset_for_next_segment(self, writer: SegmentWriter | None) -> None:
+        """Start a fresh segment cleanly while keeping cross-segment timestamp monotonicity."""
+        self.writer = writer
+        self.started = 0.0
+        self.last_state_time = 0.0
+        self.slot_index = 0
+        self.frames = 0
+        self.skew = 0.0
         self.candidate = None
-        self.best = math.inf
+        self.slot_degraded = None
+        self._active_gap = None
 
-    def observe(self, actual: list[int], target: list[int], measured: float, sent: float) -> float:
-        front, wrist = (cam.latest_before(measured) for cam in self.cameras)
-        if not self.started:
-            # The last frames of automatic alignment must not label the human demonstration.
-            if front is None or wrist is None or min(front[0], wrist[0]) < self.ready_at:
-                if measured - self.ready_at > 2 * self.period:
-                    raise RuntimeError("对齐后未收到新的双路画面，已停止示教")
-                return 0.0
-            self.started = measured
-        elapsed = measured - self.started
-        while elapsed >= (len(self.buffer) + 1) * self.period:
-            self.flush()
-        if front is None or wrist is None:
-            return elapsed
-        ft, fg = front
-        wt, wg = wrist
-        if any(img.shape != SHAPE or img.dtype != np.uint8 for img in (fg, wg)):
-            raise RuntimeError("摄像头画面必须为 640×480 三通道彩色图像")
-        if ft <= self.last[0] or wt <= self.last[1] or sent - min(ft, wt) > self.period:
-            return elapsed
-        # Prefer the middle of each bin, but trade some jitter for fresher, closer images.
-        offset = abs(elapsed - (len(self.buffer) + 0.5) * self.period)
-        score = offset + sent - min(ft, wt) + abs(ft - wt) * 0.5
-        if score < self.best:
-            self.candidate = PickFrame(fg, wg, actual, target, ft, wt, measured, sent)
-            self.best = score
+    def _pick_camera(
+        self, index: int, rec: ControlRecord
+    ) -> tuple[tuple[float, np.ndarray] | None, str]:
+        role = "front" if index == 0 else "wrist"
+        cam = self.cameras[index]
+        if cam is None:
+            self.camera_health[role] = {"ok": False, "age_ms": None, "reason": "follow_only"}
+            return None, "camera_stopped"
+        try:
+            recent, stopped, err, latest_ts = cam.snapshot_recent()
+        except Exception as exc:
+            self.camera_health[role] = {"ok": False, "age_ms": None, "reason": str(exc)}
+            return None, "camera_stopped"
+        if stopped and not recent:
+            self.camera_health[role] = {"ok": False, "age_ms": None, "reason": err or "camera_stopped"}
+            return None, "camera_stopped"
+
+        # Find newest frame with ts <= rec.state_time (strict causal boundary).
+        chosen: tuple[float, np.ndarray] | None = None
+        saw_future = False
+        for ts, img in reversed(recent):
+            if ts > rec.state_time:
+                saw_future = True
+                continue
+            chosen = (ts, img)
+            break
+
+        if chosen is None:
+            reason = "future_or_order" if saw_future else ("camera_stopped" if stopped else "no_new_frame")
+            age_ms = round((rec.state_time - latest_ts) * 1000.0, 1) if latest_ts > 0 else None
+            self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": err or reason}
+            return None, reason
+
+        ts, img = chosen
+        age_ms = round((rec.action_time - ts) * 1000.0, 1)
+        if not isinstance(img, np.ndarray) or img.shape != SOURCE_SHAPE or img.dtype != np.uint8:
+            self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": "bad_shape"}
+            return None, "bad_shape"
+        if ts < self.ready_at:
+            self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": "no_new_frame"}
+            return None, "no_new_frame"
+        if ts <= self.last_img_times[index]:
+            reason = "camera_stopped" if stopped else "duplicate_frame"
+            self.camera_health[role] = {"ok": not stopped, "age_ms": age_ms, "reason": err or reason}
+            return None, reason
+        if rec.action_time - ts > self.max_image_age:
+            reason = "camera_stopped" if stopped else "stale_frame"
+            self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": err or reason}
+            return None, reason
+
+        self.camera_health[role] = {"ok": True, "age_ms": age_ms, "reason": ""}
+        return (ts, img), ""
+
+    def _close_gap(self, recovered_at: float | None = None, recovered_seq: int | None = None) -> None:
+        if self._active_gap is None:
+            return
+        gap = dict(self._active_gap)
+        if recovered_at is not None:
+            gap["recovered_at"] = round(recovered_at, 4)
+            gap["recovered_seq"] = recovered_seq
+        if self.writer is not None:
+            self.writer.record_gap(gap)
+        self._active_gap = None
+
+    def _emit_candidate(self) -> None:
+        assert self.candidate is not None
+        _, rec, (ft, fg), (wt, wg) = self.candidate
+        self.candidate = None
+        self.slot_degraded = None
+        self._close_gap(rec.state_time, rec.seq)
+        if self.writer is not None:
+            self.writer.append_pair(
+                seq=rec.seq,
+                front_bgr=fg,
+                wrist_bgr=wg,
+                state=rec.state,
+                action=rec.action,
+                front_time=ft,
+                wrist_time=wt,
+                state_time=rec.state_time,
+                action_time=rec.action_time,
+            )
+            if self.writer.degraded_storage:
+                self.diag["disk_error"] += 1
+        self.last_img_times = [ft, wt]
+        self.last_emitted_state_time = rec.state_time
+        self.last_emitted_action_time = rec.action_time
+        self.frames += 1
+        self.skew = max(self.skew, abs(ft - wt))
+        self.slot_index += 1
+
+    def _emit_gap(self, missing_slots: int, end_time: float) -> None:
+        if missing_slots <= 0:
+            return
+        rec = None
+        reason = "no_new_frame"
+        camera = "both"
+        front_opt = wrist_opt = None
+        if self.slot_degraded is not None:
+            rec, reason, camera, front_opt, wrist_opt = self.slot_degraded
+            self.slot_degraded = None
+        self.diag[reason] = self.diag.get(reason, 0) + missing_slots
+        if rec is not None and self.writer is not None:
+            self.writer.append_degraded(
+                seq=rec.seq,
+                state=rec.state,
+                action=rec.action,
+                state_time=rec.state_time,
+                action_time=rec.action_time,
+                reason=f"{camera}:{reason}",
+                front_bgr=front_opt[1] if front_opt is not None else None,
+                front_time=front_opt[0] if front_opt is not None else None,
+                wrist_bgr=wrist_opt[1] if wrist_opt is not None else None,
+                wrist_time=wrist_opt[0] if wrist_opt is not None else None,
+            )
+            if self.writer.degraded_storage:
+                self.diag["disk_error"] += 1
+        if self._active_gap is None:
+            self._active_gap = {
+                "event": "gap",
+                "start_seq": rec.seq if rec is not None else None,
+                "end_seq": rec.seq if rec is not None else None,
+                "start_time": round(self.started + self.slot_index * self.period, 4),
+                "end_time": round(end_time, 4),
+                "camera": camera,
+                "reason": reason,
+                "missing_slots": int(missing_slots),
+                "front_age_ms": self.camera_health["front"]["age_ms"],
+                "wrist_age_ms": self.camera_health["wrist"]["age_ms"],
+            }
+        else:
+            self._active_gap["end_seq"] = rec.seq if rec is not None else self._active_gap["end_seq"]
+            self._active_gap["end_time"] = round(end_time, 4)
+            self._active_gap["missing_slots"] += int(missing_slots)
+            if self._active_gap["camera"] != camera:
+                self._active_gap["camera"] = "both"
+        self.slot_index += int(missing_slots)
+
+    def note_queue_overflow(self, dropped: int, seq: int, now: float) -> None:
+        self.diag["queue_overflow"] += dropped
+        if self.writer is not None:
+            self.writer.record_gap(
+                {
+                    "event": "queue_overflow",
+                    "start_seq": seq,
+                    "end_seq": seq,
+                    "start_time": round(now, 4),
+                    "end_time": round(now, 4),
+                    "camera": "control",
+                    "reason": "queue_overflow",
+                    "missing_slots": 0,
+                    "dropped_samples": int(dropped),
+                }
+            )
+
+    def observe(self, rec: ControlRecord) -> float:
+        """Process one control record in the background capture thread; never raises."""
+        if self.started == 0.0:
+            self.started = rec.state_time
+            self.slot_index = 0
+        self.last_state_time = max(self.last_state_time, rec.state_time)
+        elapsed = max(0.0, rec.state_time - self.started)
+
+        # 1. Flush an already-captured candidate as soon as its nominal bin ends.
+        if self.candidate is not None and elapsed >= (self.slot_index + 1) * self.period:
+            self._emit_candidate()
+
+        # 2. Close truly expired empty bins only after the grace window (O(1) even across hours).
+        if self.candidate is None:
+            expired_threshold = (self.slot_index + 1) * self.period + self.grace
+            if elapsed >= expired_threshold:
+                # Advance directly to the bin whose grace window has NOT yet expired.
+                target_slot = int(math.floor((elapsed - self.grace) / self.period))
+                skipped = max(1, target_slot - self.slot_index)
+                self._emit_gap(skipped, rec.state_time)
+
+        # 3. Inspect both cameras causally for this real control record.
+        front_pair, f_err = self._pick_camera(0, rec)
+        wrist_pair, w_err = self._pick_camera(1, rec)
+
+        if (
+            front_pair is not None
+            and wrist_pair is not None
+            and rec.state_time > self.last_emitted_state_time
+            and rec.action_time > self.last_emitted_action_time
+        ):
+            ft, fg = front_pair
+            wt, wg = wrist_pair
+            offset = abs(elapsed - (self.slot_index + 0.5) * self.period)
+            score = offset + (rec.action_time - min(ft, wt)) + abs(ft - wt) * 0.5
+            if self.candidate is None or score < self.candidate[0]:
+                self.candidate = (score, rec, (ft, fg), (wt, wg))
+            # If this slot was held open inside its grace window, commit immediately now that
+            # a valid causal pair arrived!
+            if elapsed >= (self.slot_index + 1) * self.period:
+                self._emit_candidate()
+        else:
+            if f_err and w_err:
+                cam_role = "both"
+                reason = f_err if f_err == w_err else f_err
+            elif f_err:
+                cam_role = "front"
+                reason = f_err
+            elif w_err:
+                cam_role = "wrist"
+                reason = w_err
+            else:
+                cam_role = "both"
+                reason = "future_or_order"
+            if self.candidate is None:
+                self.slot_degraded = (rec, reason, cam_role, front_pair, wrist_pair)
+
         return elapsed
+
+    def finalize_segment(self, cutoff_time: float | None = None) -> float:
+        """Commit the trailing partial bin (no 60 s cap) and close any open gap."""
+        end_t = cutoff_time if cutoff_time is not None else self.last_state_time
+        elapsed = max(0.0, end_t - self.started) if self.started > 0 else 0.0
+        if self.candidate is not None:
+            self._emit_candidate()
+        self._close_gap()
+        return elapsed
+
+
+def _empty_diag() -> dict[str, int]:
+    return {k: 0 for k in _DIAG_KEYS}
 
 
 def _idle() -> dict[str, Any]:
     return {
-        "phase": "idle", "recording_id": "", "repo_id": "", "task": "", "fps": 10,
-        "frames": 0, "actual_fps": 0.0, "elapsed_s": 0.0, "max_skew_ms": 0.0,
-        "episodes": 0, "total_frames": 0, "root": "", "message": "", "error": "",
+        "phase": "idle",
+        "follow_state": "idle",
+        "record_state": "idle",
+        "follow_only": False,
+        "can_follow_only": False,
+        "recording_id": "",
+        "segment_id": "",
+        "segment_index": 0,
+        "repo_id": "",
+        "suggested_repo_id": "",
+        "task": "",
+        "fps": 10,
+        "source_shape": list(SOURCE_SHAPE),
+        "record_shape": list(RECORD_SHAPE),
+        "frames": 0,
+        "actual_fps": 0.0,
+        "elapsed_s": 0.0,
+        "max_skew_ms": 0.0,
+        "gaps": 0,
+        "missing_frames": 0,
+        "dropped_samples": 0,
+        "queue_depth": 0,
+        "queue_capacity": SAMPLE_QUEUE_MAX,
+        "storage_ok": True,
+        "storage_error": "",
+        "camera_health": {
+            "front": {"ok": True, "age_ms": None, "reason": ""},
+            "wrist": {"ok": True, "age_ms": None, "reason": ""},
+        },
+        "diagnostics": _empty_diag(),
+        "sealed_count": 0,
+        "saving_segments": 0,
+        "exporting": False,
+        "segments": [],
+        "episodes": 0,
+        "total_frames": 0,
+        "root": "",
+        "message": "",
+        "error": "",
     }
 
 
 class PickRecorder:
-    """One episode at a time, including finalization of the training dataset."""
+    """Continuous wired teaching with decoupled rolling-chunk recording and deferred LeRobot export."""
 
     def __init__(
-        self, bus: NexArmBusManager, pool: CameraPool, hardware: Callable[[], Any], base_dir: Path
+        self,
+        bus: NexArmBusManager,
+        pool: CameraPool,
+        hardware: Callable[[], Any],
+        base_dir: Path,
+        *,
+        min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
     ) -> None:
         self.bus = bus
         self.pool = pool
         self.hardware = hardware
-        self.base_dir = base_dir
+        self.base_dir = Path(base_dir)
+        self.recordings_dir = recordings_root(self.base_dir)
+        self.min_free_bytes = int(min_free_bytes)
         self.lock = threading.RLock()
         self.status = _idle()
+
+        # Active follow session state (separated from background sealing & export!).
         self.cancel = threading.Event()
-        self.save = False
-        self.saver: threading.Thread | None = None
+        self._active_session_id = ""
+        self._active_segment_id = ""
+        self._active_segment_index = 0
+        self._active_page_id = ""
+        self._active_fw_session = -1
+        self._active_save_on_stop = False
+        self._last_seq = 0
+        self._last_seq_time = 0.0
+        self._dropped_samples = 0
+        self._request_ids: dict[str, dict[str, Any]] = {}
+        self._sample_queue: queue.Queue[ControlRecord] | None = None
+        self._cmd_queue: queue.Queue[BoundaryCommand] | None = None
+        self._capture_thread: threading.Thread | None = None
+
+        # Background segment sealing and serialized LeRobot export.
+        self._sealer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pick-seal")
+        self._seal_futures: deque[Any] = deque()
+        self._segments_by_id: dict[str, dict[str, Any]] = {}
+        self._segment_order: deque[str] = deque(maxlen=MAX_SEGMENT_HISTORY)
+        self._exporter = ExportQueue(self.base_dir, on_update=self._on_export_update)
+        self.saver: threading.Thread | None = None  # Kept for legacy attribute inspection only.
+
+        # Recover any persisted/interrupted local recordings on startup without moving the arm.
+        self._load_recovered()
+
+    def _load_recovered(self) -> None:
+        try:
+            recovered = recover_recordings(self.recordings_dir)
+        except Exception:
+            return
+        if not recovered:
+            return
+        with self.lock:
+            for item in recovered[-MAX_SEGMENT_HISTORY:]:
+                sid = item.get("segment_id")
+                if not sid:
+                    continue
+                self._segments_by_id[sid] = self._segment_summary(item)
+                if sid not in self._segment_order:
+                    self._segment_order.append(sid)
+            self._refresh_segments_unlocked()
+
+    def _segment_summary(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "session_id": manifest.get("session_id", ""),
+            "segment_id": manifest.get("segment_id", ""),
+            "segment_index": int(manifest.get("segment_index", 0)),
+            "request_id": manifest.get("request_id", ""),
+            "repo_id": manifest.get("repo_id", ""),
+            "task": manifest.get("task", ""),
+            "fps": int(manifest.get("fps", 10)),
+            "record_shape": manifest.get("record_shape", list(RECORD_SHAPE)),
+            "status": manifest.get("status", "saving"),
+            "trainable": bool(manifest.get("trainable", False)),
+            "export_state": manifest.get("export_state", "pending"),
+            "frames": int(manifest.get("frames", 0)),
+            "missing_frames": int(manifest.get("missing_frames", 0)),
+            "gap_count": int(manifest.get("gap_count", 0)),
+            "elapsed_s": float(manifest.get("elapsed_s", 0.0)),
+            "max_skew_ms": float(manifest.get("max_skew_ms", 0.0)),
+            "review_reason": manifest.get("review_reason", ""),
+            "error": manifest.get("error", ""),
+            "export_error": manifest.get("export_error", manifest.get("error", "") if manifest.get("export_state") == "failed" else ""),
+            "bytes_written": int(manifest.get("bytes_written", 0)),
+            "root": manifest.get("root", ""),
+            "export_result": manifest.get("export_result"),
+        }
+
+    def _refresh_segments_unlocked(self) -> None:
+        items = [self._segments_by_id[sid] for sid in self._segment_order if sid in self._segments_by_id]
+        saving = sum(1 for row in items if row["status"] == "saving")
+        sealed = sum(
+            1
+            for row in items
+            if row["session_id"] == self._active_session_id and row["status"] in ("committed", "partial")
+        )
+        self.status["segments"] = list(reversed(items))
+        self.status["saving_segments"] = saving
+        self.status["sealed_count"] = sealed
+        self.status["exporting"] = self._exporter.is_busy()
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
-            return self.status.copy()
+            self._refresh_segments_unlocked()
+            out = self.status.copy()
+            out["segments"] = [dict(row) for row in self.status["segments"]]
+            out["diagnostics"] = dict(self.status["diagnostics"])
+            out["camera_health"] = {k: dict(v) for k, v in self.status["camera_health"].items()}
+            return out
 
     def update(self, **changes: Any) -> None:
         with self.lock:
             self.status.update(changes)
+            self._refresh_segments_unlocked()
+
+    def is_following_busy(self) -> bool:
+        with self.lock:
+            return self.status["phase"] in FOLLOW_BUSY
+
+    def list_recordings(self) -> list[dict[str, Any]]:
+        return recover_recordings(self.recordings_dir)
+
+    def _resolve_shape_and_repo(self, req: PickStart) -> tuple[tuple[int, int, int], str, dict[str, Any]]:
+        """Keep existing 640x480 datasets appendable while defaulting new datasets to 320x240."""
+        existing_shape = dataset_shape(req.repo_id, base_dir=self.base_dir)
+        requested_shape = tuple(req.record_shape) if req.record_shape is not None else None
+        if requested_shape is not None and requested_shape not in ALLOWED_SHAPES:
+            raise ValueError("录制分辨率仅支持 320×240 或 640×480")
+
+        if existing_shape is not None:
+            if requested_shape is not None and requested_shape != existing_shape:
+                suggested = suggest_repo_id(req.repo_id, requested_shape, base_dir=self.base_dir)
+                raise ValueError(
+                    f"已有数据集 {req.repo_id} 为 {existing_shape[1]}×{existing_shape[0]}，"
+                    f"请更换为建议 ID（如 {suggested}）或按原分辨率追加"
+                )
+            # Default: keep existing 640x480 datasets readable/appendable at their native shape,
+            # while suggesting a distinct 320x240 ID if user wants low-res competition mode.
+            target_shape = existing_shape
+            suggested = (
+                suggest_repo_id(req.repo_id, RECORD_SHAPE, base_dir=self.base_dir)
+                if existing_shape != RECORD_SHAPE
+                else ""
+            )
+            info = inspect_dataset(req.repo_id, req.task, req.fps, base_dir=self.base_dir, shape=target_shape)
+            return target_shape, suggested, info
+
+        target_shape = requested_shape or RECORD_SHAPE
+        info = inspect_dataset(req.repo_id, req.task, req.fps, base_dir=self.base_dir, shape=target_shape)
+        return target_shape, "", info
 
     def start(self, req: PickStart) -> dict[str, Any]:
         if not req.confirmed or req.fps not in FPS_CHOICES:
             raise ValueError("请确认示教动作并选择支持的采集频率")
         with self.lock:
-            if self.status["phase"] in BUSY:
-                raise RuntimeError("请先结束当前示教并等待保存完成")
-            hw = self.hardware()
-            if not all(str(v).isdigit() for v in (hw.front_cam, hw.wrist_cam)):
-                raise ValueError("请先设置全局和夹爪摄像头")
-            indices = int(hw.front_cam), int(hw.wrist_cam)
-            if indices[0] == indices[1]:
-                raise ValueError("全局摄像头和夹爪摄像头不能使用同一设备")
-            self.cancel = threading.Event()
-            self.save = False
-            self.bus.launch_pick(req.session, req.page_id, req.pulse_token, self.cancel,
-                                 lambda: self._record(req, indices))
-            self.status = {**_idle(), "phase": "preparing", "message": "检查数据目录与双路画面",
-                           "recording_id": uuid4().hex, "repo_id": req.repo_id, "task": req.task, "fps": req.fps}
+            if self.status["phase"] in FOLLOW_BUSY:
+                raise RuntimeError("当前示教正在运行，请先结束本次跟随")
+            target_shape, suggested, ds_info = self._resolve_shape_and_repo(req)
+            indices: tuple[int, int] | None = None
+            if not req.follow_only:
+                hw = self.hardware()
+                if not all(str(v).isdigit() for v in (hw.front_cam, hw.wrist_cam)):
+                    raise ValueError("请先设置全局和夹爪摄像头，或选择「仅跟随」模式")
+                indices = int(hw.front_cam), int(hw.wrist_cam)
+                if indices[0] == indices[1]:
+                    raise ValueError("全局摄像头和夹爪摄像头不能使用同一设备")
+
+            session_id = uuid4().hex
+            seg_id = uuid4().hex
+            cancel = threading.Event()
+            self.cancel = cancel
+            self._active_session_id = session_id
+            self._active_segment_id = seg_id
+            self._active_segment_index = 1
+            self._active_page_id = req.page_id
+            self._active_fw_session = req.session
+            self._active_save_on_stop = False
+            self._last_seq = 0
+            self._last_seq_time = 0.0
+            self._dropped_samples = 0
+            self._request_ids.clear()
+
+            self.bus.launch_pick(
+                req.session,
+                req.page_id,
+                req.pulse_token,
+                cancel,
+                lambda: self._record(req, session_id, seg_id, indices, target_shape, ds_info),
+            )
+            self.status = {
+                **_idle(),
+                "phase": "preparing",
+                "follow_state": "preparing",
+                "record_state": "follow_only" if req.follow_only else "idle",
+                "follow_only": req.follow_only,
+                "recording_id": session_id,
+                "segment_id": seg_id,
+                "segment_index": 1,
+                "repo_id": req.repo_id,
+                "suggested_repo_id": suggested,
+                "task": req.task,
+                "fps": req.fps,
+                "record_shape": list(target_shape),
+                "message": "正在核对主臂并准备仅跟随" if req.follow_only else "检查存储目录与双路画面",
+                **ds_info,
+            }
+            self._refresh_segments_unlocked()
+            return self.snapshot()
+
+    def segment(self, req: PickSegment) -> dict[str, Any]:
+        """Cut and seal the current segment without stopping following or re-aligning."""
+        with self.lock:
+            if req.recording_id != self._active_session_id:
+                raise RuntimeError("本次示教已结束，不能切分其他会话")
+            if req.request_id in self._request_ids:
+                # Idempotent replay on double-click or network retry: never cut twice.
+                return self.snapshot()
+            if self.status["follow_state"] != "following" or self.status["phase"] != "recording":
+                raise RuntimeError("当前尚未处于录制跟随状态，无法保存本段")
+            if req.page_id != self._active_page_id or req.session != self._active_fw_session:
+                raise RuntimeError("控制会话或操作页面已变化，请重新确认")
+            if req.segment_id != self._active_segment_id:
+                raise RuntimeError("该段已提交保存，不能重复切分下一段")
+            if self.status["follow_only"] or self._cmd_queue is None:
+                raise RuntimeError("当前为仅跟随模式，未写入本地记录")
+
+            old_id = self._active_segment_id
+            old_index = self._active_segment_index
+            new_id = uuid4().hex
+            new_index = old_index + 1
+            cutoff_seq = self._last_seq
+            cutoff_time = self._last_seq_time or time.perf_counter()
+
+            # Register the sealing segment immediately so UI displays saving progress right away.
+            placeholder = {
+                "session_id": self._active_session_id,
+                "segment_id": old_id,
+                "segment_index": old_index,
+                "request_id": req.request_id,
+                "repo_id": self.status["repo_id"],
+                "task": self.status["task"],
+                "fps": self.status["fps"],
+                "record_shape": list(self.status["record_shape"]),
+                "status": "saving",
+                "trainable": False,
+                "export_state": "pending",
+                "frames": self.status["frames"],
+                "missing_frames": self.status["missing_frames"],
+                "gap_count": self.status["gaps"],
+                "elapsed_s": self.status["elapsed_s"],
+                "max_skew_ms": self.status["max_skew_ms"],
+                "review_reason": "",
+                "error": "",
+                "root": str(self.recordings_dir / self._active_session_id / old_id),
+                "export_result": None,
+            }
+            self._segments_by_id[old_id] = placeholder
+            self._segment_order.append(old_id)
+            self._request_ids[req.request_id] = placeholder
+
+            self._active_segment_id = new_id
+            self._active_segment_index = new_index
+            self.status.update(
+                segment_id=new_id,
+                segment_index=new_index,
+                frames=0,
+                elapsed_s=0.0,
+                actual_fps=0.0,
+                max_skew_ms=0.0,
+                gaps=0,
+                missing_frames=0,
+                message=f"第 {old_index} 段正在保存 · 已自动开始第 {new_index} 段",
+            )
+            self._cmd_queue.put(
+                BoundaryCommand(
+                    kind="cut",
+                    cutoff_seq=cutoff_seq,
+                    cutoff_time=cutoff_time,
+                    old_segment_id=old_id,
+                    new_segment_id=new_id,
+                    new_segment_index=new_index,
+                    request_id=req.request_id,
+                )
+            )
+            self._refresh_segments_unlocked()
             return self.snapshot()
 
     def stop(self, req: PickStop) -> dict[str, Any]:
+        """Explicitly stop following without waiting on background saving or moving the arm."""
         with self.lock:
-            if req.recording_id != self.status["recording_id"]:
+            if req.recording_id != self._active_session_id:
                 raise RuntimeError("本次示教已结束，不能停止其他回合")
             if self.status["phase"] not in ("preparing", "recording"):
                 raise RuntimeError("当前没有可以结束的示教")
             if req.save and self.status["phase"] != "recording":
                 raise RuntimeError("尚未开始录制，只能取消准备")
-            self.save = req.save
+            self._active_save_on_stop = req.save
             self.cancel.set()
-            self.update(phase="stopping", message="正在结束示教")
+            self.update(
+                phase="stopping",
+                follow_state="stopping",
+                message="正在结束跟随并保存当前段" if req.save else "正在结束跟随并舍弃当前段",
+            )
             return self.snapshot()
 
-    def _failure(self, exc: Exception) -> None:
+    def export_segments(self, req: PickExport | None = None) -> dict[str, Any]:
+        """Trigger or retry deferred LeRobot v3 export for sealed trainable segments."""
+        with self.lock:
+            if self.status["phase"] in FOLLOW_BUSY:
+                raise RuntimeError("跟随中暂不执行训练集导出，请在结束跟随后再导出")
+            target_id = req.segment_id if req else None
+            targets: list[Path] = []
+            for sid in list(self._segment_order):
+                row = self._segments_by_id.get(sid)
+                if not row:
+                    continue
+                if target_id and sid != target_id:
+                    continue
+                if row["status"] == "committed" and row["trainable"] and row["export_state"] in ("pending", "failed"):
+                    seg_path = Path(row["root"])
+                    if (seg_path / "manifest.json").is_file():
+                        targets.append(seg_path)
+            if target_id and not targets:
+                raise RuntimeError("该示教段不存在、尚在保存、不可训练或已完成导出")
+        for seg_path in targets:
+            self._exporter.submit(seg_path)
+        return self.snapshot()
+
+    def stop_for_shutdown(self) -> None:
+        with self.lock:
+            self.cancel.set()
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Stop following first, then flush pending segment seals & exports within timeout."""
+        self.stop_for_shutdown()
+        deadline = time.monotonic() + max(0.2, timeout)
+        cap_thread = self._capture_thread
+        if cap_thread is not None and cap_thread.is_alive():
+            cap_thread.join(timeout=max(0.1, deadline - time.monotonic()))
+        with self.lock:
+            futures = list(self._seal_futures)
+        for fut in futures:
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                fut.result(timeout=rem)
+            except Exception:
+                pass
+        self._exporter.close(timeout=max(0.2, deadline - time.monotonic()))
+        self._sealer.shutdown(wait=False)
+
+    def _failure(self, exc: Exception, *, can_follow_only: bool = False) -> None:
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc) or type(exc).__name__
-        self.bus._emit_log(f"抓取示教未保存 · {detail}", "err")
-        self.update(phase="error", error=detail, message=detail)
+        self.bus._emit_log(f"抓取示教未完成 · {detail}", "err")
+        self.update(
+            phase="error",
+            follow_state="error",
+            record_state="stopped",
+            can_follow_only=can_follow_only,
+            error=detail,
+            message=detail,
+        )
 
-    def _warmup(self, cap: Capture, label: str, fps: int) -> None:
-        start = stamp = time.perf_counter()
-        for i in range(5):
-            if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
+    def _precheck_camera(self, cap: Capture, label: str, cancel: threading.Event) -> None:
+        """Verify camera opens and delivers at least one valid 640x480 frame before moving the arm."""
+        stamp = time.perf_counter()
+        if cancel.is_set() or not self.bus.pick_valid(cancel):
+            return
+        _, img = cap.next_frame(stamp)
+        if img.shape != SOURCE_SHAPE or img.dtype != np.uint8:
+            raise RuntimeError(f"{label}需要 640×480 彩色图像")
+
+    def _new_writer(
+        self, req: PickStart, session_id: str, seg_id: str, seg_index: int, target_shape: tuple[int, int, int]
+    ) -> SegmentWriter:
+        return SegmentWriter(
+            self.recordings_dir / session_id / seg_id,
+            session_id=session_id,
+            segment_id=seg_id,
+            segment_index=seg_index,
+            repo_id=req.repo_id,
+            task=req.task,
+            fps=req.fps,
+            record_shape=target_shape,
+            source_shape=SOURCE_SHAPE,
+            min_free_bytes=self.min_free_bytes,
+        )
+
+    def _submit_seal(
+        self,
+        writer: SegmentWriter,
+        *,
+        status: str,
+        request_id: str,
+        elapsed_s: float,
+        extra_error: str,
+        trigger_export: bool,
+        session_id: str,
+        is_final_stop: bool,
+        release_gate: threading.Event | None = None,
+    ) -> None:
+        def _do_seal() -> dict[str, Any]:
+            manifest = writer.seal(
+                status=status,
+                request_id=request_id,
+                elapsed_s=elapsed_s,
+                extra_error=extra_error,
+            )
+            if release_gate is not None:
+                release_gate.wait(timeout=1.5)
+            self._on_segment_sealed(
+                manifest,
+                session_id=session_id,
+                trigger_export=trigger_export,
+                is_final_stop=is_final_stop,
+            )
+            return manifest
+
+        fut = self._sealer.submit(_do_seal)
+        with self.lock:
+            self._seal_futures.append(fut)
+            while len(self._seal_futures) > 64:
+                self._seal_futures.popleft()
+
+    def _on_segment_sealed(
+        self,
+        manifest: dict[str, Any],
+        *,
+        session_id: str,
+        trigger_export: bool,
+        is_final_stop: bool,
+    ) -> None:
+        sid = manifest["segment_id"]
+        idx = manifest["segment_index"]
+        summary = self._segment_summary(manifest)
+        seg_status = manifest["status"]
+        should_export = bool(trigger_export and manifest.get("trainable") and seg_status == "committed")
+
+        with self.lock:
+            self._segments_by_id[sid] = summary
+            if sid not in self._segment_order:
+                self._segment_order.append(sid)
+            if manifest.get("request_id"):
+                self._request_ids[manifest["request_id"]] = summary
+            # A late callback from an older session or older segment must NEVER overwrite
+            # an active newer follow session or active segment's phase.
+            same_session = self._active_session_id == session_id
+            still_following = self.status["follow_state"] == "following"
+            if same_session and not still_following and is_final_stop:
+                if seg_status == "failed":
+                    self.status.update(
+                        phase="error",
+                        record_state="storage_error",
+                        storage_ok=False,
+                        storage_error=manifest.get("error", "保存失败"),
+                        error=manifest.get("error", "保存失败"),
+                        message=f"保存失败 · {manifest.get('error', '')}",
+                    )
+                elif should_export:
+                    self.status.update(
+                        phase="saving",
+                        record_state="stopped",
+                        frames=manifest["frames"],
+                        max_skew_ms=manifest["max_skew_ms"],
+                        message=f"第 {idx} 段已本地封存（{manifest['frames']} 帧），正在后台导出至 LeRobot",
+                    )
+                elif seg_status == "partial":
+                    msg = f"部分已保存 · 缺失 {manifest['missing_frames']} 组（本地已保留，未加入训练集）"
+                    self.status.update(
+                        phase="saved",
+                        record_state="stopped",
+                        frames=manifest["frames"],
+                        max_skew_ms=manifest["max_skew_ms"],
+                        message=msg,
+                        error="",
+                    )
+                elif seg_status == "interrupted":
+                    self.status.update(
+                        phase="error",
+                        record_state="stopped",
+                        frames=manifest["frames"],
+                        message=manifest.get("review_reason") or "已存为中断草稿",
+                    )
+                elif not manifest.get("trainable"):
+                    # Short (<1s) final single-shot episode: keep competition recording locally,
+                    # do not enter LeRobot dataset.
+                    sealed_before = sum(
+                        1
+                        for row in self._segments_by_id.values()
+                        if row["session_id"] == session_id
+                        and row["segment_id"] != sid
+                        and row["status"] in ("committed", "partial")
+                    )
+                    if sealed_before > 0:
+                        self.status.update(
+                            phase="saved",
+                            record_state="stopped",
+                            frames=manifest["frames"],
+                            message=f"已结束示教（本段 {manifest['frames']} 帧不足 1 秒已本地保留；前 {sealed_before} 段已保存）",
+                        )
+                    else:
+                        msg = manifest.get("review_reason") or "本次示教不足一秒，已保留本地记录，未加入训练集"
+                        self.status.update(
+                            phase="error",
+                            record_state="stopped",
+                            frames=manifest["frames"],
+                            error=msg,
+                            message=msg,
+                        )
+                else:
+                    self.status.update(
+                        phase="saved",
+                        record_state="stopped",
+                        frames=manifest["frames"],
+                        max_skew_ms=manifest["max_skew_ms"],
+                        message=f"第 {idx} 段已保存，共 {manifest['frames']} 帧",
+                    )
+            elif same_session and still_following:
+                if seg_status == "committed":
+                    note = (
+                        f"第 {idx} 段已保存（{manifest['frames']} 帧）"
+                        if manifest.get("trainable")
+                        else f"第 {idx} 段已保存（{manifest['frames']} 帧，需复核）"
+                    )
+                elif seg_status == "partial":
+                    note = f"第 {idx} 段部分已保存 · 缺失 {manifest['missing_frames']} 组"
+                else:
+                    note = f"第 {idx} 段保存失败 · {manifest.get('error', '')}"
+                self.status["message"] = note
+            self._refresh_segments_unlocked()
+
+        level = "ok" if seg_status == "committed" else ("warn" if seg_status == "partial" else "err")
+        self.bus._emit_log(
+            f"抓取示教 · 第 {idx} 段 [{seg_status}] {manifest['frames']} 帧 · {manifest.get('root', '')}",
+            level,
+        )
+        if should_export:
+            self._exporter.submit(Path(manifest["root"]))
+
+    def _on_export_update(self, manifest: dict[str, Any]) -> None:
+        sid = manifest.get("segment_id", "")
+        summary = self._segment_summary(manifest)
+        exp_state = manifest.get("export_state")
+        exp_result = manifest.get("export_result")
+        with self.lock:
+            if sid:
+                self._segments_by_id[sid] = summary
+                if sid not in self._segment_order:
+                    self._segment_order.append(sid)
+            same_session = self._active_session_id == manifest.get("session_id")
+            still_following = self.status["follow_state"] == "following"
+            if exp_state == "exported" and isinstance(exp_result, dict):
+                if same_session and not still_following:
+                    msg = f"第 {exp_result['episodes']} 条示教已保存并导出，共 {manifest['frames']} 帧"
+                    self.status.update(
+                        phase="saved",
+                        message=msg,
+                        error="",
+                        episodes=exp_result["episodes"],
+                        total_frames=exp_result["total_frames"],
+                        root=exp_result["root"],
+                    )
+            elif exp_state == "failed":
+                if same_session and not still_following and self.status["phase"] == "saving":
+                    msg = f"本地比赛记录已保存，但训练导出失败：{manifest.get('error', '')}"
+                    self.status.update(phase="saved", message=msg, error=manifest.get("error", ""))
+            self._refresh_segments_unlocked()
+        if exp_state == "exported" and isinstance(exp_result, dict):
+            self.bus._emit_log(
+                f"第 {exp_result['episodes']} 条示教已导出至 {exp_result['root']}（共 {manifest['frames']} 帧）",
+                "ok",
+            )
+        elif exp_state == "failed":
+            self.bus._emit_log(f"LeRobot 导出失败（本地记录已保留）：{manifest.get('error', '')}", "warn")
+
+    def _capture_loop(
+        self,
+        req: PickStart,
+        session_id: str,
+        initial_seg_id: str,
+        target_shape: tuple[int, int, int],
+        sampler: CausalSampler,
+        sample_q: queue.Queue[ControlRecord],
+        cmd_q: queue.Queue[BoundaryCommand],
+        stop_flag: threading.Event,
+        cameras_released: threading.Event,
+    ) -> None:
+        """Background consumer: pairs frames, streams chunks, processes lossless segment boundaries."""
+        cur_seg_id = initial_seg_id
+        cur_seg_index = 1
+        writer: SegmentWriter | None = (
+            None if req.follow_only else self._new_writer(req, session_id, cur_seg_id, cur_seg_index, target_shape)
+        )
+        sampler.reset_for_next_segment(writer)
+        pending_overflow = 0
+        last_ui_push = 0.0
+        buffered: deque[ControlRecord] = deque()
+
+        def next_record(timeout: float) -> ControlRecord | None:
+            if buffered:
+                return buffered.popleft()
+            try:
+                return sample_q.get(timeout=timeout)
+            except queue.Empty:
+                return None
+
+        last_sampler_err_log = 0.0
+
+        def observe_safe(rec: ControlRecord) -> float:
+            nonlocal last_sampler_err_log
+            if writer is not None and writer.degraded_storage:
+                writer.try_recover_storage(rec.seq)
+            try:
+                return sampler.observe(rec)
+            except Exception as exc:
+                sampler.diag["sampler_error"] = sampler.diag.get("sampler_error", 0) + 1
+                if writer is not None:
+                    writer.record_gap(
+                        {
+                            "event": "sampler_error",
+                            "start_seq": rec.seq,
+                            "end_seq": rec.seq,
+                            "start_time": round(rec.state_time, 4),
+                            "end_time": round(rec.action_time, 4),
+                            "camera": "sampler",
+                            "reason": str(exc) or type(exc).__name__,
+                            "missing_slots": 1,
+                        }
+                    )
+                now_log = time.perf_counter()
+                if now_log - last_sampler_err_log >= 2.0:
+                    last_sampler_err_log = now_log
+                    self.bus._emit_log(f"后台采样异常（跟随继续，已标记缺口）：{exc}", "warn")
+                if sampler.started == 0.0:
+                    sampler.started = rec.state_time
+                sampler.last_state_time = max(sampler.last_state_time, rec.state_time)
+                return max(0.0, rec.state_time - sampler.started)
+
+        def drain_up_to(cutoff_seq: int) -> None:
+            # Drain all currently queued samples up to cutoff_seq into the outgoing segment.
+            while True:
+                if buffered:
+                    rec = buffered[0]
+                    if rec.seq <= cutoff_seq:
+                        buffered.popleft()
+                        observe_safe(rec)
+                        continue
+                    break
+                try:
+                    rec = sample_q.get_nowait()
+                except queue.Empty:
+                    break
+                if rec.seq <= cutoff_seq:
+                    observe_safe(rec)
+                else:
+                    buffered.append(rec)
+                    break
+
+        def publish_live(elapsed: float, force: bool = False) -> None:
+            nonlocal last_ui_push
+            now = time.perf_counter()
+            if not force and now - last_ui_push < 0.08:
                 return
-            stamp, img = cap.next_frame(stamp)
-            if img.shape != SHAPE or img.dtype != np.uint8:
-                raise RuntimeError(f"{label}需要 640×480 彩色图像")
-            if i == 0:
-                start = stamp
-        rate = 4 / max(0.001, stamp - start)
-        if rate < fps * 0.9:
-            raise RuntimeError(f"{label}当前约 {rate:.1f} 帧/秒，低于所选 {fps} Hz，请降低采集频率或调整曝光")
-
-    def _record(self, req: PickStart, indices: tuple[int, int]) -> None:
-        file = None
-        try:
-            # start() holds this lock until the browser session and motion slot are both reserved.
+            last_ui_push = now
+            rate = sampler.frames / max(elapsed, sampler.period) if sampler.frames else 0.0
+            storage_ok = not (writer is not None and writer.degraded_storage)
+            storage_err = writer.storage_error if writer is not None else ""
+            if req.follow_only:
+                rec_state = "follow_only"
+            elif not storage_ok:
+                rec_state = "storage_error"
+            elif (
+                (writer is not None and (writer.gap_count > 0 or writer.missing_frames > 0))
+                or not sampler.camera_health["front"]["ok"]
+                or not sampler.camera_health["wrist"]["ok"]
+            ):
+                rec_state = "degraded"
+            else:
+                rec_state = "recording"
             with self.lock:
-                cancel = self.cancel
-            self.update(**inspect_dataset(req.repo_id, req.task, req.fps, base_dir=self.base_dir))
-            for module in ("av", "datasets", "pyarrow", "torch"):
-                if importlib.util.find_spec(module) is None:
-                    raise RuntimeError(f"采集环境缺少 {module}，请安装 LeRobot 数据集依赖")
-            import av
+                if self._active_session_id != session_id or self._active_segment_id != cur_seg_id:
+                    return
+                self.status.update(
+                    record_state=rec_state,
+                    frames=sampler.frames,
+                    actual_fps=round(rate, 1),
+                    elapsed_s=round(elapsed, 2),
+                    max_skew_ms=round(sampler.skew * 1000.0, 1),
+                    gaps=writer.gap_count if writer is not None else 0,
+                    missing_frames=writer.missing_frames if writer is not None else 0,
+                    dropped_samples=self._dropped_samples,
+                    queue_depth=sample_q.qsize() + len(buffered),
+                    storage_ok=storage_ok,
+                    storage_error=storage_err,
+                    camera_health={k: dict(v) for k, v in sampler.camera_health.items()},
+                    diagnostics=dict(sampler.diag),
+                )
 
-            if "libx264" not in av.codecs_available:
-                raise RuntimeError("当前 PyAV 缺少 libx264 编码器，无法保存 H.264 视频")
-            space = 2 * IMAGE_BYTES * MAX_SECONDS * req.fps
-            if shutil.disk_usage(tempfile.gettempdir()).free < space + (256 << 20):
-                raise RuntimeError(f"临时目录空间不足，建议预留 {space / 2**30 + 0.25:.1f} GiB")
-            file = tempfile.TemporaryFile()
+        while True:
+            # 1. Always process lossless boundary commands promptly.
+            try:
+                cmd = cmd_q.get_nowait()
+            except queue.Empty:
+                cmd = None
+
+            if cmd is not None:
+                if cmd.kind == "cut":
+                    drain_up_to(cmd.cutoff_seq)
+                    elapsed = sampler.finalize_segment(cmd.cutoff_time)
+                    outgoing = writer
+                    cur_seg_id = cmd.new_segment_id
+                    cur_seg_index = cmd.new_segment_index
+                    writer = self._new_writer(req, session_id, cur_seg_id, cur_seg_index, target_shape)
+                    sampler.reset_for_next_segment(writer)
+                    if outgoing is not None:
+                        self._submit_seal(
+                            outgoing,
+                            status="committed",
+                            request_id=cmd.request_id,
+                            elapsed_s=elapsed,
+                            extra_error="",
+                            trigger_export=False,  # Deferred until after following ends!
+                            session_id=session_id,
+                            is_final_stop=False,
+                        )
+                    publish_live(0.0, force=True)
+                    continue
+
+                if cmd.kind == "stop_save":
+                    drain_up_to(cmd.cutoff_seq)
+                    elapsed = sampler.finalize_segment(cmd.cutoff_time)
+                    if writer is not None:
+                        self._submit_seal(
+                            writer,
+                            status="committed",
+                            request_id="",
+                            elapsed_s=elapsed,
+                            extra_error="",
+                            # Single-shot run exports automatically after follow ends; multi-segment
+                            # competition runs seal fast locally and keep chronological order for export.
+                            trigger_export=(cur_seg_index == 1),
+                            session_id=session_id,
+                            is_final_stop=True,
+                            release_gate=cameras_released,
+                        )
+                        writer = None
+                    else:
+                        cameras_released.wait(timeout=1.5)
+                        self.update(
+                            phase="discarded",
+                            follow_state="stopped",
+                            record_state="stopped",
+                            message="已结束仅跟随模式",
+                        )
+                    return
+
+                if cmd.kind == "stop_discard":
+                    if writer is not None:
+                        writer.discard()
+                        writer = None
+                    return
+
+                if cmd.kind == "abort":
+                    drain_up_to(cmd.cutoff_seq)
+                    elapsed = sampler.finalize_segment(cmd.cutoff_time)
+                    if writer is not None:
+                        if writer.pair_count > 0 or writer.degraded_count > 0 or writer.chunks_committed:
+                            self._submit_seal(
+                                writer,
+                                status="interrupted",
+                                request_id="",
+                                elapsed_s=elapsed,
+                                extra_error=cmd.reason,
+                                trigger_export=False,
+                                session_id=session_id,
+                                is_final_stop=True,
+                                release_gate=cameras_released,
+                            )
+                        else:
+                            writer.discard()
+                        writer = None
+                    return
+
+            # 2. Consume next control record (non-blocking w/ short timeout so commands stay responsive).
+            rec = next_record(0.02)
+            if rec is None:
+                if stop_flag.is_set() and cmd_q.empty():
+                    if writer is not None:
+                        writer.discard()
+                    return
+                continue
+
+            # Record any overflow that happened since last check.
+            with self.lock:
+                dropped_now = self._dropped_samples
+            if dropped_now > pending_overflow:
+                delta = dropped_now - pending_overflow
+                pending_overflow = dropped_now
+                sampler.note_queue_overflow(delta, rec.seq, rec.state_time)
+
+            elapsed = observe_safe(rec)
+            publish_live(elapsed)
+
+    def _record(
+        self,
+        req: PickStart,
+        session_id: str,
+        initial_seg_id: str,
+        indices: tuple[int, int] | None,
+        target_shape: tuple[int, int, int],
+        ds_info: dict[str, Any],
+    ) -> None:
+        with self.lock:
+            cancel = self.cancel
+        sample_q: queue.Queue[ControlRecord] = queue.Queue(maxsize=SAMPLE_QUEUE_MAX)
+        cmd_q: queue.Queue[BoundaryCommand] = queue.Queue()
+        stop_flag = threading.Event()
+        cameras_released = threading.Event()
+        with self.lock:
+            self._sample_queue = sample_q
+            self._cmd_queue = cmd_q
+
+        capture_thread: threading.Thread | None = None
+        control_error: Exception | None = None
+        entered_follow = False
+        try:
             with ExitStack() as stack:
-                front, wrist = (stack.enter_context(self.pool.acquire(i)) for i in indices)
-                with ThreadPoolExecutor(max_workers=2) as probe:
-                    checks = [probe.submit(self._warmup, cap, label, req.fps) for cap, label in
-                              ((front, "全局摄像头"), (wrist, "夹爪摄像头"))]
-                    for check in checks:
-                        check.result()
-                writer = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="pick-spool"))
-                frames = EpisodeBuffer(file, writer)
-                sampler = Sampler(front, wrist, req.fps, frames)
+                front: Capture | None = None
+                wrist: Capture | None = None
+                if not req.follow_only:
+                    # Verify local storage directory writable & disk space before moving the arm.
+                    try:
+                        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+                        probe_free = shutil.disk_usage(self.recordings_dir).free
+                        if self.min_free_bytes > 0 and probe_free < self.min_free_bytes:
+                            raise RuntimeError(
+                                f"本地磁盘剩余空间不足（{probe_free / (1024**2):.0f} MiB），"
+                                "无法保证录制写入；可清理空间或显式选择「仅跟随」模式"
+                            )
+                    except Exception as exc:
+                        self._failure(exc, can_follow_only=True)
+                        return
+
+                    # Acquire and verify cameras open BEFORE releasing leader torque or aligning.
+                    assert indices is not None
+                    try:
+                        front, wrist = (stack.enter_context(self.pool.acquire(i)) for i in indices)
+                        with ThreadPoolExecutor(max_workers=2) as probe:
+                            checks = [
+                                probe.submit(self._precheck_camera, cap, label, cancel)
+                                for cap, label in ((front, "全局摄像头"), (wrist, "夹爪摄像头"))
+                            ]
+                            for check in checks:
+                                check.result()
+                    except Exception as exc:
+                        if cancel.is_set() and not self._active_save_on_stop and self.bus.pick_valid(cancel):
+                            self.update(
+                                phase="discarded",
+                                follow_state="stopped",
+                                record_state="stopped",
+                                message="已取消抓取示教",
+                            )
+                            return
+                        self._failure(
+                            RuntimeError(f"{exc}；可检查摄像头后重试，或显式选择「仅跟随」模式"),
+                            can_follow_only=True,
+                        )
+                        return
+
+                if cancel.is_set() or not self.bus.pick_valid(cancel):
+                    if cancel.is_set() and self.bus.pick_valid(cancel):
+                        self.update(
+                            phase="discarded",
+                            follow_state="stopped",
+                            record_state="stopped",
+                            message="已取消抓取示教",
+                        )
+                    else:
+                        self._failure(RuntimeError("控制状态已变化，已取消抓取示教"))
+                    return
+
+                sampler = CausalSampler(front, wrist, req.fps, None)
 
                 def ready() -> None:
+                    nonlocal capture_thread, entered_follow
+                    if cancel.is_set():
+                        return
+                    entered_follow = True
+                    sampler.ready_at = time.perf_counter()
+                    capture_thread = threading.Thread(
+                        target=self._capture_loop,
+                        args=(
+                            req, session_id, initial_seg_id, target_shape,
+                            sampler, sample_q, cmd_q, stop_flag, cameras_released,
+                        ),
+                        name="pick-capture",
+                        daemon=True,
+                    )
                     with self.lock:
-                        if cancel.is_set():
-                            return
-                        sampler.ready_at = time.perf_counter()
-                        self.update(phase="recording", message="正在录制，请示范一次完整取放")
-                    self.bus._emit_log(f"抓取示教开始 · {req.repo_id} · {req.fps} Hz", "ok")
+                        self._capture_thread = capture_thread
+                        self.status.update(
+                            phase="recording",
+                            follow_state="following",
+                            record_state="follow_only" if req.follow_only else "recording",
+                            message=(
+                                "仅跟随中（未写入记录）"
+                                if req.follow_only
+                                else "正在跟随与录制（不限时，可随时点击「保存本段并继续」）"
+                            ),
+                        )
+                        self._refresh_segments_unlocked()
+                    capture_thread.start()
+                    self.bus._emit_log(
+                        f"抓取示教开始 · {req.repo_id} · {req.fps} Hz · "
+                        f"{'仅跟随' if req.follow_only else f'{target_shape[1]}×{target_shape[0]}'}",
+                        "ok",
+                    )
 
-                def sample(actual: list[int], target: list[int], measured: float, sent: float) -> tuple[int, float]:
-                    elapsed = sampler.observe(actual, target, measured, sent)
-                    rate = len(frames) / max(elapsed, sampler.period)
+                def emit_sample(
+                    actual: list[int],
+                    target: list[int],
+                    measured: float,
+                    sent: float,
+                    seq: int = 0,
+                    fw_session: int = 0,
+                    gen: int = 0,
+                ) -> tuple[int, float]:
+                    # Strictly O(1) non-blocking enqueue on control thread. Never acquires camera/disk locks.
+                    rec = ControlRecord(
+                        session=fw_session,
+                        gen=gen,
+                        seq=seq,
+                        state=actual,
+                        action=target,
+                        state_time=measured,
+                        action_time=sent,
+                    )
+                    self._last_seq = seq
+                    self._last_seq_time = sent
+                    try:
+                        sample_q.put_nowait(rec)
+                    except queue.Full:
+                        # Prefer keeping newest samples when queue is full.
+                        try:
+                            sample_q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            sample_q.put_nowait(rec)
+                        except queue.Full:
+                            pass
+                        self._dropped_samples += 1
+                    return self.status["frames"], self.status["actual_fps"]
+
+                self.update(message="双路画面就绪，正在核对主臂并对齐" if not req.follow_only else "正在核对主臂并对齐")
+                try:
+                    self.bus.follow_pick(cancel, ready, emit_sample)
+                except Exception as exc:
+                    control_error = exc
+
+                # Follow has exited! Hand boundary command to background capture worker cleanly.
+                valid_stop = control_error is None and self.bus.pick_valid(cancel) and cancel.is_set()
+                cutoff_seq = self._last_seq
+                cutoff_time = self._last_seq_time or time.perf_counter()
+                if entered_follow and capture_thread is not None:
                     with self.lock:
-                        self.update(frames=len(frames), actual_fps=round(rate, 1), elapsed_s=round(elapsed, 2),
-                                    max_skew_ms=round(sampler.skew * 1000, 1))
-                        if elapsed >= MAX_SECONDS and not cancel.is_set():
-                            raise RuntimeError(f"达到 {MAX_SECONDS} 秒上限，已停止跟随。未确认完成的示教已舍弃")
-                    return len(frames), rate
+                        cur_seg = self._active_segment_id
+                        save_now = self._active_save_on_stop
+                    if valid_stop:
+                        cmd_q.put(
+                            BoundaryCommand(
+                                kind="stop_save" if save_now else "stop_discard",
+                                cutoff_seq=cutoff_seq,
+                                cutoff_time=cutoff_time,
+                                old_segment_id=cur_seg,
+                            )
+                        )
+                        stop_flag.set()
+                        # Wait briefly for normal user-requested save to drain in-memory queue
+                        # before releasing cameras; never wait on E-stop/control abort.
+                        capture_thread.join(timeout=0.5 if save_now else 0.15)
+                    else:
+                        reason = (
+                            str(control_error)
+                            if control_error is not None
+                            else "急停、失联或控制中断，已将未封存段标记为中断草稿"
+                        )
+                        cmd_q.put(
+                            BoundaryCommand(
+                                kind="abort",
+                                cutoff_seq=cutoff_seq,
+                                cutoff_time=cutoff_time,
+                                old_segment_id=cur_seg,
+                                reason=reason,
+                            )
+                        )
+                        stop_flag.set()
 
-                if not cancel.is_set() and self.bus.pick_valid(cancel):
-                    self.update(message="双路画面就绪，正在核对主臂并对齐")
-                    self.bus.follow_pick(cancel, ready, sample)
-                if self.save and self.bus.pick_valid(cancel):
-                    # Keep a final partial bin only when it represents at least half a time step.
-                    if (sampler.candidate and len(frames) < MAX_SECONDS * req.fps
-                            and sampler.candidate.state_time - sampler.started >= (len(frames) + 0.5) / req.fps):
-                        sampler.flush()
-                    frames.finish()
-            if not self.bus.pick_valid(cancel) or not cancel.is_set():
-                raise RuntimeError("急停、失联或控制中断，未将本次示教加入训练集")
-            if not self.save:
-                self.update(phase="discarded", message="已舍弃本次示教，原数据不变")
-                return
-            if len(frames) < req.fps:
-                raise RuntimeError("本次示教不足一秒，请完整示范取放动作")
-            self.update(phase="saving", frames=len(frames), max_skew_ms=round(sampler.skew * 1000, 1),
-                        message="已结束跟随，正在编码两路视频并写入数据集")
-            self.saver = threading.Thread(target=self._save, args=(req, frames), name="pick-save", daemon=False)
-            self.saver.start()
-            file = None  # The save worker now owns the file.
+            # Outside ExitStack: cameras are released and motion slot is about to free!
+            cameras_released.set()
+            if control_error is not None:
+                self._failure(control_error)
+            elif not self.bus.pick_valid(cancel) or not cancel.is_set():
+                self._failure(RuntimeError("急停、失联或控制中断，未将本次未封存示教加入训练集"))
+            elif not entered_follow:
+                self.update(
+                    phase="discarded",
+                    follow_state="stopped",
+                    record_state="stopped",
+                    message="已取消抓取示教",
+                )
+            else:
+                with self.lock:
+                    if self._active_session_id == session_id:
+                        self.status["follow_state"] = "stopped"
+                        if self.status["phase"] == "stopping":
+                            if self._active_save_on_stop:
+                                self.status["phase"] = "saving"
+                                self.status["message"] = "已结束跟随，正在完成当前段落盘校验"
+                            else:
+                                sealed = self.status["sealed_count"]
+                                self.status["phase"] = "discarded"
+                                self.status["record_state"] = "stopped"
+                                self.status["message"] = (
+                                    f"已舍弃当前段（此前已保存 {sealed} 段未受影响）"
+                                    if sealed > 0
+                                    else "已舍弃本次示教，原数据不变"
+                                )
+                        self._refresh_segments_unlocked()
         except Exception as exc:
-            if self.cancel.is_set() and not self.save and self.bus.pick_valid(self.cancel):
-                self.update(phase="discarded", message="已取消抓取示教")
+            if cancel.is_set() and not self._active_save_on_stop and self.bus.pick_valid(cancel):
+                self.update(
+                    phase="discarded",
+                    follow_state="stopped",
+                    record_state="stopped",
+                    message="已取消抓取示教",
+                )
             else:
                 self._failure(exc)
         finally:
-            if file is not None:
-                file.close()
-
-    def _save(self, req: PickStart, frames: EpisodeBuffer) -> None:
-        try:
-            with frames.file:
-                result = save_episode(req.repo_id, req.task, req.fps, frames, base_dir=self.base_dir)
-            message = f"第 {result['episodes']} 条示教已保存，共 {len(frames)} 帧"
-            self.bus._emit_log(f"{message} · {result['root']}", "ok")
-            self.update(phase="saved", message=message, **result)
-        except Exception as exc:
-            self._failure(exc)
+            stop_flag.set()
+            cameras_released.set()
+            with self.lock:
+                if self._active_session_id == session_id:
+                    self._sample_queue = None
+                    self._cmd_queue = None
+                    if self.status["follow_state"] in ("preparing", "following", "stopping"):
+                        self.status["follow_state"] = "stopped"
+                    self._refresh_segments_unlocked()

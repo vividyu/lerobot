@@ -40,7 +40,7 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
     // Emergency stop must remain available even before a valid V1 handshake.
     const standalone = ['/api/motion/estop', '/api/motion/reset-estop', '/api/follower/pairing', '/api/follower/cancel-handover']
     if (!standalone.includes(url) && followerSession === undefined &&
-        (url === '/api/pick/start' || /^\/api\/(motion|follower|trajectories|photo-pose)\//.test(url))) {
+        (url === '/api/pick/start' || url === '/api/pick/segment' || /^\/api\/(motion|follower|trajectories|photo-pose)\//.test(url))) {
       throw new Error('还没有连上从臂，请重新连接')
     }
     if (followerSession !== undefined) {
@@ -170,9 +170,23 @@ export const studioApi = {
       body: JSON.stringify({ ...config, session, pulse_token: pulseToken, page_id: pageId, confirmed: true }),
       signal: AbortSignal.timeout(10000),
     }),
-  stopPick: (recording_id: string, save: boolean) =>
+  segmentPick: (recording_id: string, segment_id: string, request_id: string, session: number) =>
+    requestJson<PickStatus>('/api/pick/segment', {
+      method: 'POST',
+      body: JSON.stringify({ recording_id, segment_id, request_id, session, page_id: pageId }),
+      signal: AbortSignal.timeout(10000),
+    }),
+  stopPick: (recording_id: string, save: boolean, segment_id?: string) =>
     requestJson<PickStatus>('/api/pick/stop', {
-      method: 'POST', body: JSON.stringify({ recording_id, save }), signal: AbortSignal.timeout(10000),
+      method: 'POST',
+      body: JSON.stringify(segment_id ? { recording_id, save, segment_id } : { recording_id, save }),
+      signal: AbortSignal.timeout(10000),
+    }),
+  exportPick: (segment_id?: string) =>
+    requestJson<PickStatus>('/api/pick/export', {
+      method: 'POST',
+      body: JSON.stringify(segment_id ? { segment_id } : {}),
+      signal: AbortSignal.timeout(10000),
     }),
 
   getCalibration: () => requestJson<UrdfCalibration>('/api/urdf/calibration'),

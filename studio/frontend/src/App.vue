@@ -792,7 +792,7 @@ const controlState = computed(() => {
   if (jobStatus.value.running) return describe('有任务正在运行', '请等任务结束或先停止任务，再切换控制方式。')
   if (returnWorking.value || returnPending.value) return describe('正在规划或执行动作', '请等待完成或先取消当前操作。')
   if (snap.state === 'TELEOP_RECORD') return describe('抓取示教中', '回到「抓取示教」停止采集。')
-  if (pickBusy.value) return describe('正在处理抓取示教', '请等待示教保存完成。')
+  if (pickBusy.value) return describe('正在抓取示教', '请回到「抓取示教」结束当前跟随。')
   if (sortBusy.value) return describe('正在按颜色分拣', '请回到「分拣」查看进度或停止任务。')
   if (snap.state === 'TRAJ_PLAYBACK') return describe('正在回放轨迹', '请先结束回放，再切换控制方式。')
   if (snap.state !== 'IDLE_MONITOR') return describe('正在执行动作', '请等待动作完成后再切换控制方式。')

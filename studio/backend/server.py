@@ -51,7 +51,14 @@ from backend.mechanical import PREFIX as MECHANICAL_PREFIX, mechanical_router  #
 from backend.color_sort import PREFIX as SORT_PREFIX, ColorSort, SceneType  # noqa: E402
 from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
-from backend.pick_capture import BUSY as PICK_BUSY, PickRecorder, PickStart, PickStop  # noqa: E402
+from backend.pick_capture import (  # noqa: E402
+    BUSY as PICK_BUSY,
+    PickExport,
+    PickRecorder,
+    PickSegment,
+    PickStart,
+    PickStop,
+)
 from backend.pick_dataset import inspect_dataset  # noqa: E402
 import nexarm as launcher_core  # noqa: E402
 from backend.bus_manager import (  # noqa: E402
@@ -545,6 +552,7 @@ def create_app(
                 if t is not None:
                     t.cancel()
                     close_timer["t"] = None
+            pick.stop_for_shutdown()
             photos.close()
             sorting.stop()
             sorting.reach.stop()
@@ -552,8 +560,7 @@ def create_app(
             jobs.stop()
             bus.shutdown()
             pool.release()
-            if pick.saver is not None:
-                await asyncio.to_thread(pick.saver.join)
+            await asyncio.to_thread(pick.shutdown, 5.0)
 
     app = FastAPI(title=TITLE, version="1.0.0", lifespan=lifespan)
     # A previous window may still be retrying its WebSockets on this same port.
@@ -577,7 +584,8 @@ def create_app(
         sample_path,
         SORT_PREFIX + "/plan", SORT_PREFIX + "/start", SORT_PREFIX + "/auto",
         "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
-        "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute", "/api/pick/start",
+        "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute",
+        "/api/pick/start", "/api/pick/segment",
     }
 
     @app.middleware("http")
@@ -603,10 +611,12 @@ def create_app(
             return JSONResponse({"detail": "正在分拣，请先停止当前任务。"}, status_code=409)
         if sort_request and photos.plan.get("state") in ("planning", "executing"):
             return JSONResponse({"detail": "请先结束当前轨迹规划或运动。"}, status_code=409)
-        if pick.snapshot()["phase"] in PICK_BUSY and (
-            sort_request or path in session_paths or path in {"/api/jobs/start", "/api/config/hardware", "/api/trajectories/record/stop"}
+        if pick.is_following_busy() and (
+            sort_request
+            or (path in session_paths and path != "/api/pick/segment")
+            or path in {"/api/jobs/start", "/api/config/hardware", "/api/trajectories/record/stop", "/api/pick/export"}
         ):
-            return JSONResponse({"detail": "请先结束当前抓取示教并等待保存完成"}, status_code=409)
+            return JSONResponse({"detail": "请先结束当前抓取示教"}, status_code=409)
         reset = path == "/api/motion/reset-estop"
         snapshot = bus.get_snapshot()
         board = snapshot.get("firmware")
@@ -689,8 +699,12 @@ def create_app(
             if (item.root / "meta/nexarm_pick.json").is_file():
                 try:
                     task = json.loads((item.root / "meta/nexarm_pick.json").read_text(encoding="utf-8"))["task"]
-                    fps = json.loads((item.root / "meta/info.json").read_text(encoding="utf-8"))["fps"]
+                    info = json.loads((item.root / "meta/info.json").read_text(encoding="utf-8"))
+                    fps = info["fps"]
+                    shape = info.get("features", {}).get("observation.images.front", {}).get("shape")
                     entry.update(pick_task=task, pick_fps=fps)
+                    if isinstance(shape, list) and len(shape) == 3:
+                        entry["pick_shape"] = shape
                 except (OSError, ValueError, TypeError, KeyError):
                     pass
             datasets.append(entry)
@@ -1074,13 +1088,46 @@ def create_app(
     def api_pick_status() -> dict[str, Any]:
         return pick.snapshot()
 
+    @app.get("/api/pick/recordings")
+    def api_pick_recordings() -> dict[str, Any]:
+        return {"recordings": pick.list_recordings()}
+
     @app.post("/api/pick/start")
     def api_pick_start(req: PickStart) -> dict[str, Any]:
         try:
             if photos.plan.get("state") in ("planning", "executing"):
                 raise RuntimeError("请先结束当前规划或运动")
             result = pick.start(req)
-            _record_audit("/api/pick/start", "accepted", {"repo_id": req.repo_id, "fps": req.fps}, "已受理抓取示教")
+            _record_audit(
+                "/api/pick/start",
+                "accepted",
+                {
+                    "repo_id": req.repo_id,
+                    "fps": req.fps,
+                    "follow_only": req.follow_only,
+                    "record_shape": result.get("record_shape"),
+                },
+                "已受理抓取示教",
+            )
+            return result
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/pick/segment")
+    def api_pick_segment(req: PickSegment) -> dict[str, Any]:
+        try:
+            result = pick.segment(req)
+            _record_audit(
+                "/api/pick/segment",
+                "accepted",
+                {
+                    "recording_id": req.recording_id,
+                    "segment_id": req.segment_id,
+                    "request_id": req.request_id,
+                    "next_segment_id": result.get("segment_id"),
+                },
+                "已受理保存本段并继续",
+            )
             return result
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1090,6 +1137,13 @@ def create_app(
         try:
             return pick.stop(req)
         except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/pick/export")
+    def api_pick_export(req: PickExport | None = None) -> dict[str, Any]:
+        try:
+            return pick.export_segments(req)
+        except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/trajectories/record/start")

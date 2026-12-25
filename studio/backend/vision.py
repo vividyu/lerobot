@@ -87,9 +87,9 @@ class Capture:
         self._requested: tuple[dict[str, float], Future[dict[str, float]]] | None = None
         self.frame: np.ndarray | None = None
         self.timestamp = 0.0
-        # Keep a small history to pair images captured *before* the arm observation,
-        # even when another frame arrives during the serial round trip.
-        self.recent: deque[tuple[float, np.ndarray]] = deque(maxlen=8)
+        # Keep a bounded short history (<=24 frames, ~0.8s @ 30Hz) so the
+        # background teaching sampler can resolve jitter without unbounded RAM.
+        self.recent: deque[tuple[float, np.ndarray]] = deque(maxlen=24)
         self.thread = threading.Thread(target=self._read, name=f"camera-{index}", daemon=True)
         self.thread.start()
 
@@ -170,12 +170,19 @@ class Capture:
                 raise HTTPException(503, self.error or "相机已释放或获取新画面超时")
             return self.timestamp, self.frame
 
-    def latest_before(self, timestamp: float) -> tuple[float, np.ndarray] | None:
+    def latest_before(self, timestamp: float, *, raise_on_stop: bool = True) -> tuple[float, np.ndarray] | None:
         """Nonblocking read for teaching. A preview must never delay a motor command."""
         with self.cv:
             if self.stopped.is_set():
-                raise RuntimeError(self.error or f"摄像头 {self.index} 已停止")
+                if raise_on_stop:
+                    raise RuntimeError(self.error or f"摄像头 {self.index} 已停止")
+                return None
             return next((pair for pair in reversed(self.recent) if pair[0] <= timestamp), None)
+
+    def snapshot_recent(self) -> tuple[list[tuple[float, np.ndarray]], bool, str, float]:
+        """Return a bounded shallow view of recent frames plus camera health (background worker only)."""
+        with self.cv:
+            return list(self.recent), self.stopped.is_set(), self.error, self.timestamp
 
 
 class CameraPool:

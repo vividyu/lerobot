@@ -12,7 +12,9 @@ const initial = new Promise(resolve => { releaseInitial = resolve })
 const defaultTask = '从灯箱里夹起白色玉石，移到灯箱外的固定垫上方，松开夹爪。'
 const savedTask = 'Pick up the white jade stone from the lightbox and release it onto the fixed pad outside.'
 const newTask = '把玉石放到固定的深色垫子上。'
-const starts = [], stops = [], jobs = [], cameras = []
+const starts = [], stops = [], segmentsReq = [], exportsReq = [], jobs = [], cameras = []
+let failNextSegmentOnce = false
+
 const telemetry = {
   ts: 1, state: 'IDLE_MONITOR', sync_mode: 'pc', estop: false,
   follower_connected: true, leader_connected: false, torque_requested: true,
@@ -21,7 +23,7 @@ const telemetry = {
   pulse_owner: true, pulse_token: 'sim', limit_status: Array(6).fill('ok'),
   follower_ticks: [900, 1800, 1601, 2066, 2100, 2400],
   commanded_ticks: [900, 1800, 1612, 2066, 2100, 2391],
-  joint_limits: Array(6).fill([0,4095]), urdf_joints: { joint1: 0 },
+  joint_limits: Array(6).fill([0, 4095]), urdf_joints: { joint1: 0 },
   tcp: { x_mm: 0, y_mm: 0, z_mm: 0, roll_deg: 0, pitch_deg: 0, yaw_deg: 0 },
   job: { running: false, kind: '', pid: null },
   error: '', motion_label: '', motion_progress: 0, record_frames: 0, record_fps: 0,
@@ -30,22 +32,38 @@ const health = {
   job: telemetry.job, telemetry,
   yaml: { follower_port: 'SIM_F', leader_port: 'SIM_L', front_cam: '1', wrist_cam: '2', fps: 30 },
   sorting_config: {}, policies: [],
-  datasets: [{ repo_id: 'local/tray', root: 'sim-cache/local/tray', pick_fps: 15, pick_task: savedTask }],
+  datasets: [
+    {
+      repo_id: 'local/tray',
+      root: 'sim-cache/local/tray',
+      pick_fps: 15,
+      pick_task: savedTask,
+      pick_shape: [480, 640, 3],
+    },
+  ],
   calibration: {
     zero_ticks: Array(6).fill(2048), sign: Array(6).fill(1), offset_deg: Array(6).fill(0),
     gripper_open_ticks: 1195, gripper_closed_ticks: 2833, jaw_max_travel_m: 25,
   },
 }
+
 let status = {
-  phase: 'discarded', recording_id: 'previous', repo_id: 'local/previous', task: 'Previous task', fps: 5, frames: 0, actual_fps: 0,
+  phase: 'discarded', follow_state: 'idle', record_state: 'discarded',
+  recording_id: 'previous', segment_id: '', segment_index: 0,
+  repo_id: 'local/previous', task: 'Previous task', fps: 5, frames: 0, actual_fps: 0,
   episodes: 0, total_frames: 0, root: '', error: '', max_skew_ms: 0, elapsed_s: 0, message: '',
+  follow_only: false, can_follow_only: false,
+  record_shape: [240, 320, 3], source_shape: [480, 640, 3], suggested_repo_id: '',
+  gaps: 0, missing_frames: 0, queue_depth: 0, queue_max: 256, dropped_samples: 0,
+  storage_ok: true, storage_error: '', saving_segments: 0, sealed_count: 0, exporting: false,
+  segments: [],
 }
 
 async function mock(route) {
   const request = route.request()
   const { hostname, pathname: url } = new URL(request.url())
   if (hostname !== 'studio.invalid') return route.abort()
-  const json = data => route.fulfill({ json: data })
+  const json = (data, statusCode = 200) => route.fulfill({ status: statusCode, json: data })
   if (url === '/' || url.startsWith('/assets/')) {
     return route.fulfill({ path: path.join(dist, url === '/' ? 'index.html' : url) })
   }
@@ -70,22 +88,141 @@ async function mock(route) {
     if (stream.searchParams.get('device') !== health.yaml[role + '_cam']) {
       errors.push('Preview does not match saved device: ' + stream.href)
     }
-    return route.fulfill({ contentType: 'image/svg+xml',
-      body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#264159"/><text x="58" y="226" font-size="22" fill="white">' + url + '</text></svg>' })
+    return route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#264159"/><text x="58" y="226" font-size="22" fill="white">' + url + '</text></svg>',
+    })
   }
   if (url === '/api/pick/start') {
     const body = request.postDataJSON()
     starts.push({ body, headers: request.headers() })
     telemetry.state = 'TELEOP_RECORD'
-    status = { ...status, repo_id: body.repo_id, task: body.task, fps: body.fps, phase: 'preparing',
-      recording_id: 'test-' + starts.length }
+    const recId = 'test-' + starts.length
+    status = {
+      ...status,
+      repo_id: body.repo_id, task: body.task, fps: body.fps,
+      phase: 'preparing', follow_state: 'preparing',
+      record_state: body.follow_only ? 'follow_only' : 'recording',
+      follow_only: !!body.follow_only, can_follow_only: false,
+      recording_id: recId, segment_id: recId + '-seg1', segment_index: 1,
+      frames: 0, elapsed_s: 0, gaps: 0, missing_frames: 0,
+      storage_ok: true, storage_error: '', error: '', message: '准备中',
+      saving_segments: 0, sealed_count: 0, segments: [], episodes: 0, total_frames: 0, root: '',
+    }
+    return json(status)
+  }
+  if (url === '/api/pick/segment') {
+    const body = request.postDataJSON()
+    segmentsReq.push({ body, headers: request.headers() })
+    if (failNextSegmentOnce) {
+      failNextSegmentOnce = false
+      return json({ detail: '临时网络波动，请重试切段' }, 503)
+    }
+    const prevIdx = status.segment_index || 1
+    const nextIdx = prevIdx + 1
+    const sealed = {
+      segment_id: body.segment_id,
+      segment_index: prevIdx,
+      repo_id: status.repo_id,
+      task: status.task,
+      fps: status.fps,
+      record_shape: status.record_shape,
+      status: 'committed',
+      frames: status.frames || 120,
+      elapsed_s: status.elapsed_s || 12.0,
+      gap_count: 0,
+      missing_frames: 0,
+      trainable: true,
+      export_state: 'pending',
+      export_error: '',
+      export_result: null,
+      error: '',
+      root: 'sim-recordings/' + body.segment_id,
+      bytes_written: 123456,
+    }
+    status = {
+      ...status,
+      segment_index: nextIdx,
+      segment_id: status.recording_id + '-seg' + nextIdx,
+      frames: 0, elapsed_s: 0,
+      sealed_count: (status.sealed_count || 0) + 1,
+      segments: [sealed, ...(status.segments || [])],
+      message: `第 ${prevIdx} 段已切出封存，正在录制第 ${nextIdx} 段`,
+    }
     return json(status)
   }
   if (url === '/api/pick/stop') {
     const body = request.postDataJSON()
     stops.push(body)
     telemetry.state = 'IDLE_MONITOR'
-    status.phase = body.save ? 'saving' : 'discarded'
+    if (body.save) {
+      const idx = status.segment_index || 1
+      const finalSeg = {
+        segment_id: body.segment_id || status.segment_id,
+        segment_index: idx,
+        repo_id: status.repo_id,
+        task: status.task,
+        fps: status.fps,
+        record_shape: status.record_shape,
+        status: status.storage_ok === false ? 'failed' : 'committed',
+        frames: status.frames || 37,
+        elapsed_s: status.elapsed_s || 3.7,
+        gap_count: status.gaps || 0,
+        missing_frames: status.missing_frames || 0,
+        trainable: status.storage_ok !== false && (status.gaps || 0) === 0,
+        export_state: status.storage_ok === false ? 'needs_review' : 'pending',
+        export_error: '',
+        export_result: null,
+        error: status.storage_ok === false ? status.storage_error : '',
+        root: 'sim-recordings/' + (body.segment_id || status.segment_id),
+        bytes_written: status.storage_ok === false ? 0 : 98765,
+      }
+      status = {
+        ...status,
+        phase: status.storage_ok === false ? 'error' : 'saved',
+        follow_state: 'idle',
+        record_state: status.storage_ok === false ? 'storage_error' : 'saved',
+        sealed_count: status.storage_ok === false ? status.sealed_count : (status.sealed_count || 0) + 1,
+        segments: [finalSeg, ...(status.segments || [])],
+        message: status.storage_ok === false ? '磁盘已满，本段未保存' : '已封存本地记录，可稍后导出训练集',
+      }
+    } else {
+      status = {
+        ...status,
+        phase: 'discarded', follow_state: 'idle', record_state: 'discarded',
+        message: '已结束跟随并舍弃当前段，此前已封存段保持不变',
+      }
+    }
+    return json(status)
+  }
+  if (url === '/api/pick/export') {
+    const body = request.postDataJSON()
+    exportsReq.push(body)
+    let ep = status.episodes || 0
+    let total = status.total_frames || 0
+    const nextSegs = (status.segments || []).map(seg => {
+      if (seg.status === 'committed' && seg.trainable && seg.export_state !== 'exported' &&
+          (!body.segment_id || body.segment_id === seg.segment_id)) {
+        ep += 1
+        total += seg.frames
+        return {
+          ...seg,
+          export_state: 'exported',
+          export_result: { root: 'sim-cache/' + seg.repo_id, episodes: ep, total_frames: total },
+        }
+      }
+      return seg
+    })
+    status = {
+      ...status,
+      phase: 'saved',
+      episodes: ep,
+      total_frames: total,
+      root: 'sim-cache/' + status.repo_id,
+      segments: nextSegs,
+      exporting: false,
+      message: `已导出至 ${status.repo_id}（共 ${ep} 条）`,
+    }
     return json(status)
   }
   if (url === '/api/jobs/start') {
@@ -123,25 +260,36 @@ async function run() {
     assert.equal(await id('nav-trajectory').count(), 0)
     await click('nav-pick')
     assert.equal(await id('pick-task').inputValue(), defaultTask)
+    await id('pick-resolution').filter({ hasText: '源 640 × 480 · 录制 320 × 240' }).waitFor()
+
+    // Legacy 640x480 dataset match & suggested 320x240 new ID
     await id('pick-repo').fill('local/tray')
     await id('pick-task').fill(newTask)
     releaseInitial()
     await page.getByText('设备 2').waitFor()
     await page.getByText(/已找到同名数据集/).waitFor()
+    await id('pick-suggest-repo').filter({ hasText: 'local/tray_320x240_v1' }).waitFor()
     assert.equal(await id('pick-repo').inputValue(), 'local/tray')
     assert.equal(await id('pick-task').inputValue(), newTask)
     await expectDisabled('pick-start', true)
-    await id('pick-repo').fill('local/tray2')
+    await id('pick-suggest-repo').getByRole('button').click()
+    assert.equal(await id('pick-repo').inputValue(), 'local/tray_320x240_v1')
     await expectDisabled('pick-start', false)
+
     await id('pick-repo').fill('local/tray')
     await expectDisabled('pick-fps', true)
     assert.equal(await id('pick-task').isEditable(), false)
     assert.equal(await id('pick-task').inputValue(), defaultTask)
     assert.equal(await id('pick-fps').inputValue(), '15')
+    await id('pick-resolution').filter({ hasText: '录制 640 × 480' }).waitFor()
+
     await id('pick-repo').fill('local/tray2')
     await expectDisabled('pick-fps', false)
     assert.equal(await id('pick-task').inputValue(), newTask)
     assert.equal(await id('pick-fps').inputValue(), '10')
+    await id('pick-resolution').filter({ hasText: '录制 320 × 240' }).waitFor()
+
+    // Preview keeps 640x480 source resolution
     assert.deepEqual(cameras, [])
     await click('pick-preview')
     await page.getByText('640 × 480').nth(1).waitFor()
@@ -149,6 +297,8 @@ async function run() {
     await page.locator('.pick-joints').getByText('1612').waitFor()
     await page.locator('.pick-joints').getByText('1601').waitFor()
     await shot('setup')
+
+    // Validation guards
     await id('pick-repo').fill('local/../bad')
     await expectDisabled('pick-start', true)
     await id('pick-repo').fill('local/test_set')
@@ -163,10 +313,17 @@ async function run() {
     await expectDisabled('pick-start', true)
     telemetry.firmware.mode = 'pc'
     await expectDisabled('pick-start', false)
+
+    // Confirmation dialog has NO 60s limit/discard copy
     await click('pick-start')
-    await page.getByRole('dialog').getByText(/60 秒.*舍弃/).waitFor()
+    const dialogText = await page.getByRole('dialog').innerText()
+    assert.match(dialogText, /不限时长/)
+    assert.match(dialogText, /保存本段并继续/)
+    assert.doesNotMatch(dialogText, /60\s*秒.*舍弃/)
     await click('cancel-action')
     assert.equal(starts.length, 0)
+
+    // Start -> cancel during preparing
     await click('pick-start')
     await click('confirm-action')
     await id('pick-discard').waitFor()
@@ -184,24 +341,65 @@ async function run() {
     assert.ok(body.page_id)
     await click('pick-discard')
     await expectDisabled('pick-start', false)
-    assert.deepEqual(stops, [{ recording_id: 'test-1', save: false }])
+    assert.equal(stops[0].recording_id, 'test-1')
+    assert.equal(stops[0].save, false)
+
+    // Multi-segment unlimited recording past 65s + network retry idempotency + floating banner cut & stop
     await click('pick-start')
     await click('confirm-action')
     await id('pick-discard').waitFor()
-    Object.assign(status, { phase: 'recording', frames: 37, actual_fps: 9.98, max_skew_ms: 17, elapsed_s: 3.7 })
+    Object.assign(status, {
+      phase: 'recording', follow_state: 'following', record_state: 'recording',
+      frames: 654, actual_fps: 10.0, max_skew_ms: 17, elapsed_s: 65.4,
+    })
+    await id('pick-segment').waitFor()
     await id('pick-save').waitFor()
-    await shot('recording')
+    await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
+    await id('pick-record-badge').filter({ hasText: '录制中 · 第 1 段' }).waitFor()
+    await page.locator('.pick-metrics').getByText('65.4 s').waitFor()
+    // Ensure NO 60s countdown or discard warning exists anywhere
+    assert.equal(await page.locator('.pick-panel').getByText(/60\s*秒内保存|达到\s*60\s*秒/).count(), 0)
+    await shot('recording-over-60s')
+
     const clipping = await page.locator('.pick-stage, .pick-joints, .pick-panel, nav').evaluateAll(
       els => els.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className))
     assert.deepEqual(clipping, [])
+
+    // Transient network failure on segment cut -> retry sends IDENTICAL request_id and succeeds
+    failNextSegmentOnce = true
+    await click('pick-segment')
+    await page.getByRole('alert').filter({ hasText: /临时网络波动/ }).waitFor()
+    // Stop and segment buttons stay enabled after error
+    await expectDisabled('pick-save', false)
+    await expectDisabled('pick-discard', false)
+    await click('pick-segment')
+    await id('pick-record-badge').filter({ hasText: '录制中 · 第 2 段' }).waitFor()
+    assert.equal(segmentsReq.length, 2)
+    assert.equal(segmentsReq[0].body.segment_id, 'test-2-seg1')
+    assert.equal(segmentsReq[1].body.segment_id, 'test-2-seg1')
+    assert.equal(segmentsReq[0].body.request_id, segmentsReq[1].body.request_id)
+    assert.equal(segmentsReq[1].headers['x-nexarm-session'], '42')
+
+    // Switch page (nav-control) & verify floating banner has consistent Save-and-Continue + End-and-Save
+    Object.assign(status, { frames: 85, elapsed_s: 8.5 })
     await click('nav-control')
-    await page.locator('.pick-task').getByText('停止并保存').click()
+    await page.locator('.pick-task').getByText('保存本段并继续').click()
+    assert.equal(segmentsReq.length, 3)
+    assert.equal(segmentsReq[2].body.segment_id, 'test-2-seg2')
+    Object.assign(status, { frames: 42, elapsed_s: 4.2 })
+    await page.locator('.pick-task').getByText('结束并保存').click()
     await click('nav-pick')
-    await page.getByRole('status').filter({ hasText: '正在保存' }).waitFor()
-    assert.deepEqual(stops[1], { recording_id: 'test-2', save: true })
-    Object.assign(status, { phase: 'saved', episodes: 1, total_frames: 37, root: 'sim-cache/local/test_set' })
+    assert.equal(stops[1].recording_id, 'test-2')
+    assert.equal(stops[1].save, true)
+    await id('pick-segments').getByText('本段已保存').first().waitFor()
+    // Before deferred export, pick-train MUST NOT appear (unexported records cannot enter ACT)
+    assert.equal(await id('pick-train').count(), 0)
+    await click('pick-export-all')
+    assert.equal(exportsReq.length, 1)
     await id('pick-train').waitFor()
     await shot('saved')
+
+    // Transfer exported dataset into ACT training page
     await click('pick-train')
     assert.deepEqual(jobs, [])
     await id('pick-train-options').waitFor()
@@ -221,32 +419,57 @@ async function run() {
     assert.equal(jobs.length, 2)
     assert.equal('pick_fps' in jobs[1].params, false)
 
+    // Degraded recording ("跟随中 · 录制不完整") + Disk full ("仅跟随 · 未写入") + Stop stays clickable, no fake success
     await click('nav-pick')
-    await expectDisabled('pick-fps', true)
-    assert.equal(await id('pick-task').isEditable(), false)
-    assert.equal(await id('pick-task').inputValue(), newTask)
     await click('pick-start')
     await click('confirm-action')
     await id('pick-discard').waitFor()
-    Object.assign(status, { phase: 'recording', elapsed_s: 55 })
-    await id('pick-save').waitFor()
-    await page.locator('.pick-panel .warn').filter({ hasText: /60 秒内保存/ }).waitFor()
-    Object.assign(status, { phase: 'error', elapsed_s: 60, error: '达到 60 秒上限，本次示教已舍弃' })
-    telemetry.state = 'IDLE_MONITOR'
-    await page.getByRole('alert').filter({ hasText: /本次示教已舍弃/ }).waitFor()
+    Object.assign(status, {
+      phase: 'recording', follow_state: 'following', record_state: 'degraded',
+      gaps: 2, missing_frames: 5, elapsed_s: 71.2, frames: 707,
+    })
+    await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
+    await id('pick-record-badge').filter({ hasText: '跟随中 · 录制不完整' }).waitFor()
+    Object.assign(status, {
+      record_state: 'storage_error', storage_ok: false,
+      storage_error: '磁盘剩余空间不足，已降级为仅跟随，已写分片保留',
+    })
+    await id('pick-record-badge').filter({ hasText: '仅跟随 · 未写入' }).waitFor()
+    await page.getByRole('alert').filter({ hasText: /磁盘剩余空间不足/ }).waitFor()
+    await expectDisabled('pick-save', false)
+    await expectDisabled('pick-discard', false)
+    await click('pick-save')
+    // Must report failure, NEVER fake "本段已保存" or show pick-train
+    await id('pick-segments').getByText('保存失败').waitFor()
     assert.equal(await id('pick-train').count(), 0)
-    assert.equal(stops.length, 2)
 
+    // Explicit "仅跟随开始" offered when backend reports can_follow_only
+    Object.assign(status, {
+      phase: 'error', follow_state: 'idle', record_state: 'error',
+      can_follow_only: true, error: '夹爪摄像头当前离线，可改用「仅跟随开始」',
+    })
+    await id('pick-follow-only').waitFor()
+    await click('pick-follow-only')
+    await page.getByRole('dialog').getByRole('heading', { name: '以仅跟随模式开始？' }).waitFor()
+    await click('confirm-action')
+    assert.equal(starts.at(-1).body.follow_only, true)
+    Object.assign(status, { phase: 'recording', follow_state: 'following', record_state: 'follow_only', follow_only: true })
+    await id('pick-record-badge').filter({ hasText: '仅跟随 · 未写入' }).waitFor()
+    assert.equal(await id('pick-segment').count(), 0)
+    await click('pick-discard')
+
+    // Offline follower still allows stopping/discarding
     await click('pick-start')
     await click('confirm-action')
     await id('pick-discard').waitFor()
-    status.phase = 'recording'
+    Object.assign(status, { phase: 'recording', follow_state: 'following', record_state: 'recording' })
     await id('pick-save').waitFor()
     telemetry.follower_connected = false
     await page.locator('.links span').filter({ hasText: /从臂\s*SIM_F\s*离线/ }).waitFor()
     await click('pick-discard')
     await id('pick-start').waitFor()
-    assert.deepEqual(stops[2], { recording_id: 'test-4', save: false })
+    assert.equal(stops.at(-1).recording_id, 'test-5')
+    assert.equal(stops.at(-1).save, false)
     await expectDisabled('pick-start', true)
 
     // Reopening the same preview must not reuse a previous MJPEG request.
@@ -292,8 +515,10 @@ async function run() {
     const beforePick = cameras.length
     await click('pick-preview')
     await page.locator('.pick-cameras').getByText('640 × 480').nth(1).waitFor()
-    assert.deepEqual(cameras.slice(beforePick).map(s => [s.pathname, s.searchParams.get('device')]).sort(),
-      [['/api/cameras/front/stream', '2'], ['/api/cameras/wrist/stream', '1']])
+    assert.deepEqual(
+      cameras.slice(beforePick).map(s => [s.pathname, s.searchParams.get('device')]).sort(),
+      [['/api/cameras/front/stream', '2'], ['/api/cameras/wrist/stream', '1']],
+    )
     // The translated label must not change the task identity of an existing dataset.
     telemetry.follower_connected = true
     await id('pick-repo').fill('local/tray')
@@ -305,7 +530,7 @@ async function run() {
     assert.equal(starts.at(-1).body.task, savedTask)
     await click('pick-discard')
     assert.deepEqual(errors, [])
-    console.log('PASS grasp UI, offline HTTP + WS, 1366x768, start/cancel/save/discard/training, camera reload')
+    console.log('PASS grasp UI (O8): unlimited >60s, save-and-continue + retry idempotency, floating banner, degraded/disk-full/follow-only, deferred export, 640x480 legacy suggest, camera reload')
   } catch (e) {
     if (out && page) await page.screenshot({ path: path.join(out, 'failed.png') })
     console.error(errors)

@@ -2618,12 +2618,17 @@ class NexArmBusManager:
         self,
         cancel: threading.Event,
         ready: Callable[[], None],
-        sample: Callable[[list[int], list[int], float, float], tuple[int, float]],
+        sample: Callable[..., tuple[int, float] | None],
     ) -> None:
-        """Run wired teaching at control frequency. Record only completed host writes, never alignment."""
+        """Run wired teaching at control frequency. Record only completed host writes, never alignment.
+
+        Recording/sampling exceptions are strictly isolated at the enqueue boundary and can NEVER
+        interrupt following. Real serial/leader/feedback/lease/E-stop faults still halt immediately.
+        """
         with self._lock:
             self._check_worker_write()
             gen = self._motion_gen
+            session_id = self._v1.session if self._v1 is not None else 0
             follower = self._follower_bus
             leader = self._leader_bus
             port = self._snapshot.leader_port
@@ -2651,8 +2656,15 @@ class NexArmBusManager:
             if cancel.is_set():
                 return
             self._check_worker_write()
-            ready()
+            try:
+                ready()
+            except Exception as exc:
+                self._emit_log(f"抓取示教 · 录制初始化异常，已降级为仅跟随：{exc}", "warn")
             deadline = time.perf_counter()
+            seq = 0
+            last_frames = 0
+            last_fps = 0.0
+            last_sample_warn = 0.0
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="pick-leader") as io:
                 while not cancel.is_set():
                     # Independent USB ports, but follower reads must serialize with the heartbeat.
@@ -2682,13 +2694,22 @@ class NexArmBusManager:
                             return
                         sent_at = time.perf_counter()
                     ticks = [int(v) for v in actual]
-                    frames, fps = sample(ticks, list(command), measured_at, sent_at)
+                    seq += 1
+                    try:
+                        stats = sample(ticks, list(command), measured_at, sent_at, seq, session_id, gen)
+                        if isinstance(stats, tuple) and len(stats) == 2:
+                            last_frames, last_fps = int(stats[0]), float(stats[1])
+                    except Exception as exc:
+                        now_warn = time.perf_counter()
+                        if now_warn - last_sample_warn >= 5.0:
+                            last_sample_warn = now_warn
+                            self._emit_log(f"抓取示教 · 录制投递异常（跟随继续）：{exc}", "warn")
                     with self._lock:
                         if not self._can_write_motion(gen, cancel):
                             return
                         snap = self._snapshot
                         snap.ts = time.time()
-                        snap.record_frames, snap.record_fps = frames, fps
+                        snap.record_frames, snap.record_fps = last_frames, last_fps
                         snap.leader_ticks, snap.leader_mapped = [int(v) for v in raw], mapped
                         self._refresh_commanded_unlocked(command)
                         self._refresh_kinematics_unlocked(ticks)

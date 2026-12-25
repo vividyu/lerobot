@@ -196,3 +196,120 @@ def test_reject_concurrent_writers(tmp_path: Path) -> None:
     with FileLock(root.parent / f".{root.name}.lock"), pytest.raises(RuntimeError, match="正在保存"):
         save_episode(REPO, TASK, 10, _frames(), base_dir=tmp_path)
     assert not root.exists()
+
+
+def _patterned_bgr(role: str, idx: int, shape: tuple[int, int, int] = (480, 640, 3)) -> np.ndarray:
+    """Create a 4-corner colour-coded, orientation-verifiable, role-distinct BGR frame."""
+    h, w, _ = shape
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    # Distinct background tint per camera so front/wrist swaps are immediately caught.
+    img[:, :] = (30, 40, 210) if role == "front" else (210, 40, 30)
+    # Four distinct corner blocks (BGR) to detect cropping, rotation, or mirroring.
+    bh, bw = h // 6, w // 6
+    img[:bh, :bw] = (0, 0, 255)  # top-left: pure red (in BGR)
+    img[:bh, -bw:] = (0, 255, 0)  # top-right: pure green
+    img[-bh:, :bw] = (255, 0, 0)  # bottom-left: pure blue
+    img[-bh:, -bw:] = (0, 255, 255)  # bottom-right: yellow
+    # Moving bright white block encoding frame index.
+    mx = int((w * 0.25) + ((idx * 37) % int(w * 0.45)))
+    my = int((h * 0.35) + ((idx * 19) % int(h * 0.25)))
+    img[my : my + 32, mx : mx + 32] = (240, 240, 240)
+    return img
+
+
+def test_o4_lowres_320x240_legacy_640x480_conflict_and_no_source_mutation(tmp_path: Path) -> None:
+    """O4: 320x240 new dataset, legacy 640x480 preservation & hash immutability, non-mutating resize."""
+    import hashlib
+    from lerobot.datasets import LeRobotDataset
+    from studio.backend.pick_dataset import RECORD_SHAPE, dataset_shape, suggest_repo_id
+    from studio.backend.pick_recording import resize_bgr_for_record
+
+    # 1. Verify resize_bgr_for_record preserves aspect ratio, corners, and NEVER mutates shared source.
+    src_front = _patterned_bgr("front", 3, (480, 640, 3))
+    src_wrist = _patterned_bgr("wrist", 3, (480, 640, 3))
+    src_front_hash = hashlib.sha256(src_front.tobytes()).hexdigest()
+    src_wrist_hash = hashlib.sha256(src_wrist.tobytes()).hexdigest()
+
+    low_front_bgr = resize_bgr_for_record(src_front, RECORD_SHAPE)
+    low_wrist_bgr = resize_bgr_for_record(src_wrist, RECORD_SHAPE)
+    assert low_front_bgr.shape == (240, 320, 3)
+    assert low_wrist_bgr.shape == (240, 320, 3)
+    assert hashlib.sha256(src_front.tobytes()).hexdigest() == src_front_hash
+    assert hashlib.sha256(src_wrist.tobytes()).hexdigest() == src_wrist_hash
+    # Mutating resized output must not touch source buffer.
+    low_front_copy = low_front_bgr.copy()
+    low_front_copy[:] = 0
+    assert hashlib.sha256(src_front.tobytes()).hexdigest() == src_front_hash
+
+    # 2. Build and append a 320x240 dataset; read back first/mid/last frames via LeRobot PyAV.
+    repo_320 = "local/jade_pick_table_320x240_v1"
+    eps = []
+    for ep_i in range(2):
+        ep_frames = []
+        for i in range(4):
+            t = 100.0 + ep_i * 5.0 + i * 0.1
+            fbgr = resize_bgr_for_record(_patterned_bgr("front", ep_i * 10 + i), RECORD_SHAPE)
+            wbgr = resize_bgr_for_record(_patterned_bgr("wrist", ep_i * 10 + i), RECORD_SHAPE)
+            state = [960 + ep_i * 10 + i, 1800, 1250 + i * 2, 2100, 2048, 2400 - i * 5]
+            action = [v + 2 for v in state]
+            ep_frames.append(
+                PickFrame(
+                    front=fbgr[:, :, ::-1].copy(),
+                    wrist=wbgr[:, :, ::-1].copy(),
+                    state=state,
+                    action=action,
+                    front_time=t,
+                    wrist_time=t + 0.008,
+                    state_time=t + 0.015,
+                    action_time=t + 0.017,
+                )
+            )
+        eps.append(ep_frames)
+        status = save_episode(repo_320, TASK, 10, ep_frames, base_dir=tmp_path, shape=RECORD_SHAPE)
+        assert status["episodes"] == ep_i + 1
+
+    root_320 = tmp_path / repo_320
+    assert dataset_shape(repo_320, base_dir=tmp_path) == (240, 320, 3)
+    ds = LeRobotDataset(repo_320, root=root_320, video_backend="pyav")
+    assert (ds.num_episodes, ds.num_frames, ds.fps) == (2, 8, 10)
+    for idx in (0, len(ds) // 2, len(ds) - 1):
+        sample = ds[idx]
+        front = sample["observation.images.front"]
+        wrist = sample["observation.images.wrist"]
+        assert tuple(front.shape) == (3, 240, 320)
+        assert tuple(wrist.shape) == (3, 240, 320)
+        # Front has reddish background (R > B), wrist has bluish background (B > R) -> not swapped!
+        f_mid = front[:, 120, 160].numpy() * 255
+        w_mid = wrist[:, 120, 160].numpy() * 255
+        assert f_mid[0] > f_mid[2] + 80
+        assert w_mid[2] > w_mid[0] + 80
+        # Verify 4 corners survive H.264 compression without cropping or flipping:
+        # top-left = red, top-right = green, bottom-left = blue, bottom-right = yellow (R+G).
+        tl = front[:, 10, 10].numpy() * 255
+        tr = front[:, 10, 310].numpy() * 255
+        bl = front[:, 230, 10].numpy() * 255
+        br = front[:, 230, 310].numpy() * 255
+        assert tl[0] > 180 and tl[1] < 60 and tl[2] < 60
+        assert tr[1] > 180 and tr[0] < 60 and tr[2] < 60
+        assert bl[2] > 180 and bl[0] < 60 and bl[1] < 60
+        assert br[0] > 180 and br[1] > 180 and br[2] < 60
+        assert sample["task"] == TASK
+
+    # 3. Legacy 640x480 dataset keeps exact byte hash on incompatible 320x240 write attempt,
+    #    can still append 640x480 cleanly, and suggests a distinct new repo_id.
+    legacy_repo = "local/jade_pick_legacy_v1"
+    save_episode(legacy_repo, TASK, 10, _frames(3), base_dir=tmp_path, shape=(480, 640, 3))
+    legacy_root = tmp_path / legacy_repo
+    assert dataset_shape(legacy_repo, base_dir=tmp_path) == (480, 640, 3)
+    legacy_before = _snapshot(legacy_root)
+
+    suggested = suggest_repo_id(legacy_repo, RECORD_SHAPE, base_dir=tmp_path)
+    assert suggested == "local/jade_pick_legacy_320x240_v1"
+    with pytest.raises(ValueError, match="分辨率"):
+        save_episode(legacy_repo, TASK, 10, eps[0], base_dir=tmp_path, shape=RECORD_SHAPE)
+    # Byte-for-byte hash immutability of legacy dataset!
+    assert _snapshot(legacy_root) == legacy_before
+    # Appending matching 640x480 episode still works cleanly.
+    appended = save_episode(legacy_repo, TASK, 10, _frames(2, 40), base_dir=tmp_path, shape=(480, 640, 3))
+    assert appended["episodes"] == 2 and appended["total_frames"] == 5
+

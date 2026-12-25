@@ -285,11 +285,45 @@ export interface PickConfig {
   repo_id: string
   task: string
   fps: number
+  follow_only?: boolean
+  record_shape?: [number, number, number]
+}
+
+export interface PickSegmentSummary {
+  segment_id: string
+  segment_index: number
+  repo_id: string
+  task: string
+  fps: number
+  record_shape: [number, number, number]
+  status: 'saving' | 'committed' | 'partial' | 'interrupted' | 'discarded' | 'failed'
+  frames: number
+  elapsed_s: number
+  gap_count: number
+  missing_frames: number
+  trainable: boolean
+  export_state: 'pending' | 'exporting' | 'exported' | 'failed' | 'needs_review'
+  export_error: string
+  export_result?: { root: string; episodes: number; total_frames: number } | null
+  error: string
+  root: string
+  bytes_written: number
+}
+
+export interface PickCameraHealth {
+  ok: boolean
+  fps: number
+  age_ms: number | null
+  error: string
 }
 
 export interface PickStatus extends PickConfig {
   phase: 'idle' | 'preparing' | 'recording' | 'stopping' | 'saving' | 'saved' | 'discarded' | 'error'
+  follow_state?: 'idle' | 'preparing' | 'following' | 'stopping' | 'error'
+  record_state?: 'idle' | 'recording' | 'degraded' | 'follow_only' | 'storage_error' | 'saving' | 'saved' | 'discarded' | 'error'
   recording_id: string
+  segment_id?: string
+  segment_index?: number
   frames: number
   actual_fps: number
   episodes: number
@@ -299,6 +333,23 @@ export interface PickStatus extends PickConfig {
   max_skew_ms: number
   elapsed_s: number
   message: string
+  follow_only?: boolean
+  can_follow_only?: boolean
+  record_shape?: [number, number, number]
+  source_shape?: [number, number, number]
+  suggested_repo_id?: string
+  gaps?: number
+  missing_frames?: number
+  queue_depth?: number
+  queue_max?: number
+  dropped_samples?: number
+  storage_ok?: boolean
+  storage_error?: string
+  saving_segments?: number
+  sealed_count?: number
+  exporting?: boolean
+  cameras?: Record<CameraName, PickCameraHealth>
+  segments?: PickSegmentSummary[]
 }
 
 export interface LocalDataset {
@@ -306,6 +357,7 @@ export interface LocalDataset {
   root: string
   pick_fps?: number
   pick_task?: string
+  pick_shape?: [number, number, number]
 }
 
 export type ReturnDestination = 'home' | 'high_home'

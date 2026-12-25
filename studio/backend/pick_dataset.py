@@ -23,6 +23,8 @@ from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME
 
 _CAMERAS = ("observation.images.front", "observation.images.wrist")
 _SHAPE = (480, 640, 3)
+RECORD_SHAPE = (240, 320, 3)
+ALLOWED_SHAPES = (_SHAPE, RECORD_SHAPE)
 _ROBOT = "nexarm_follower"
 _MARKER = "meta/nexarm_pick.json"
 _TIMES = ("front_time", "wrist_time", "state_time", "action_time")
@@ -43,10 +45,19 @@ class PickFrame:
     action_time: float
 
 
-def _features() -> dict[str, dict]:
+def _normalize_shape(shape: Sequence[int] | None) -> tuple[int, int, int]:
+    if shape is None:
+        return _SHAPE
+    tup = tuple(int(v) for v in shape)
+    if tup not in ALLOWED_SHAPES:
+        raise ValueError(f"不支持的视频分辨率 {tup}，仅支持 640×480 或 320×240")
+    return tup
+
+
+def _features(shape: tuple[int, int, int] = _SHAPE) -> dict[str, dict]:
     return {
         **{
-            k: {"dtype": "video", "shape": _SHAPE, "names": ["height", "width", "channels"]}
+            k: {"dtype": "video", "shape": shape, "names": ["height", "width", "channels"]}
             for k in _CAMERAS
         },
         **{
@@ -87,9 +98,63 @@ def _root(repo_id: str, base_dir: Path | None) -> Path:
     return root
 
 
-def inspect_dataset(repo_id: str, task: str, fps: int, *, base_dir: Path | None = None) -> dict[str, Any]:
+def dataset_shape(repo_id: str, *, base_dir: Path | None = None) -> tuple[int, int, int] | None:
+    """Read actual HWC video shape from meta/info.json without modifying anything."""
+    root = _root(repo_id, base_dir)
+    info_path = root / "meta/info.json"
+    if not info_path.is_file():
+        return None
+    try:
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        front = tuple(int(v) for v in info["features"][_CAMERAS[0]]["shape"])
+        wrist = tuple(int(v) for v in info["features"][_CAMERAS[1]]["shape"])
+        if front == wrist and front in ALLOWED_SHAPES:
+            return front
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def suggest_repo_id(
+    repo_id: str, shape: Sequence[int] = RECORD_SHAPE, *, base_dir: Path | None = None
+) -> str:
+    """Suggest a non-colliding local dataset ID when a new resolution meets an existing dataset."""
+    h, w, _ = _normalize_shape(shape)
+    tag = f"{w}x{h}"
+    name = repo_id.split("/", 1)[1] if "/" in repo_id else repo_id
+    match = re.match(r"^(.*?)(?:_v(\d+))$", name)
+    if match:
+        stem = match.group(1)
+        start_ver = int(match.group(2))
+    else:
+        stem = name
+        start_ver = 1
+    if not stem.endswith(f"_{tag}"):
+        stem = f"{stem}_{tag}"
+    for ver in range(start_ver, start_ver + 100):
+        suffix = f"_v{ver}"
+        trimmed = stem[: max(1, 64 - len(suffix))].rstrip("_-") or "pick"
+        candidate = f"local/{trimmed}{suffix}"
+        try:
+            root = _root(candidate, base_dir)
+        except ValueError:
+            continue
+        if not root.exists():
+            return candidate
+    return f"local/pick_{tag}_v1"
+
+
+def inspect_dataset(
+    repo_id: str,
+    task: str,
+    fps: int,
+    *,
+    base_dir: Path | None = None,
+    shape: Sequence[int] | None = None,
+) -> dict[str, Any]:
     """Quick local preflight. No torch import, dataset download or directory creation."""
     root = _root(repo_id, base_dir)
+    expected_shape = _normalize_shape(shape) if shape is not None else None
     if not 1 <= len(task.strip()) <= 300:
         raise ValueError("请填写 1 到 300 字的任务描述")
     if type(fps) is not int or fps not in (5, 10, 15, 20, 25, 30):
@@ -102,7 +167,7 @@ def inspect_dataset(repo_id: str, task: str, fps: int, *, base_dir: Path | None 
         marker = json.loads((root / _MARKER).read_text(encoding="utf-8"))
         if marker != _marker(repo_id, task):
             raise ValueError("已有数据集的任务或采集格式不同，请恢复原任务或更换数据集 ID")
-        episodes, count = _check_metadata(root, fps)
+        episodes, count, _ = _check_metadata(root, fps, expected_shape)
     except (KeyError, TypeError, json.JSONDecodeError, FileNotFoundError) as exc:
         raise ValueError("已有数据集的元数据不完整，请先核查目录") from exc
     if not all((root / path).is_file() for path in [Path("meta/tasks.parquet"), *_shards(episodes - 1)]):
@@ -112,14 +177,28 @@ def inspect_dataset(repo_id: str, task: str, fps: int, *, base_dir: Path | None 
     return {"root": str(root), "episodes": episodes, "total_frames": count}
 
 
-def _check_metadata(root: Path, fps: int) -> tuple[int, int]:
+def _check_metadata(
+    root: Path, fps: int, shape: tuple[int, int, int] | None = None
+) -> tuple[int, int, tuple[int, int, int]]:
     info = json.loads((root / "meta/info.json").read_text(encoding="utf-8"))
     stats = json.loads((root / "meta/stats.json").read_text(encoding="utf-8"))
     if info["fps"] != fps:
         raise ValueError(f"已有数据集是 {info['fps']} 帧/秒，请保持相同帧率或更换数据集 ID")
     if info["codebase_version"] != "v3.0" or info["robot_type"] != _ROBOT or info["total_tasks"] != 1:
         raise ValueError("已有数据集的机械臂、任务数或版本不兼容")
-    features = _features()
+    cam_shapes = []
+    for key in _CAMERAS:
+        if key not in info["features"]:
+            raise ValueError(f"已有数据集缺少相机字段 · {key}")
+        cam_shapes.append(tuple(int(v) for v in info["features"][key]["shape"]))
+    if cam_shapes[0] != cam_shapes[1] or cam_shapes[0] not in ALLOWED_SHAPES:
+        raise ValueError(f"已有数据集的字段不兼容 · {_CAMERAS[0]}")
+    actual_shape = cam_shapes[0]
+    if shape is not None and actual_shape != shape:
+        raise ValueError(
+            f"已有数据集分辨率为 {actual_shape[1]}×{actual_shape[0]}，与当前 {shape[1]}×{shape[0]} 不一致，请更换数据集 ID"
+        )
+    features = _features(actual_shape)
     expected = features.keys() | DEFAULT_FEATURES.keys()
     if set(info["features"]) != expected or not set(features).issubset(stats):
         raise ValueError("已有数据集的训练字段或统计量不完整")
@@ -136,16 +215,17 @@ def _check_metadata(root: Path, fps: int) -> tuple[int, int]:
         raise ValueError("已有数据集缺少完整回合")
     if any(stats[key]["count"] != [count] for key in ("observation.state", "action")):
         raise ValueError("数据集统计量与总帧数不一致")
-    return episodes, count
+    return episodes, count, actual_shape
 
 
-def _validated(frames: Sequence[PickFrame]) -> Iterator[PickFrame]:
-    # EpisodeBuffer is disk-backed. Validate inline to avoid a second pass over the raw RGB data.
+def _validated(frames: Sequence[PickFrame], shape: tuple[int, int, int] = _SHAPE) -> Iterator[PickFrame]:
+    # EpisodeBuffer / SegmentReader is disk-backed. Validate inline to avoid a second pass.
     previous = None
+    h, w, _ = shape
     for i, frame in enumerate(frames):
         for img in (frame.front, frame.wrist):
-            if not isinstance(img, np.ndarray) or img.shape != _SHAPE or img.dtype != np.uint8:
-                raise ValueError(f"第 {i} 帧图像应为 640 × 480 RGB uint8")
+            if not isinstance(img, np.ndarray) or img.shape != shape or img.dtype != np.uint8:
+                raise ValueError(f"第 {i} 帧图像应为 {w} × {h} RGB uint8")
         for axis in (frame.state, frame.action):
             values = np.asarray(axis)
             if (
@@ -179,7 +259,14 @@ def _stage_metadata(root: Path, stage: Path, index: int) -> None:
 
 
 def _write(
-    stage: Path, root: Path, repo_id: str, task: str, fps: int, index: int, frames: Sequence[PickFrame]
+    stage: Path,
+    root: Path,
+    repo_id: str,
+    task: str,
+    fps: int,
+    index: int,
+    frames: Sequence[PickFrame],
+    shape: tuple[int, int, int] = _SHAPE,
 ) -> None:
     # Heavy ML imports belong on the background save worker, never on control startup.
     import av
@@ -200,7 +287,7 @@ def _write(
         _stage_metadata(root, stage, index)
         dataset = LeRobotDataset.resume(**settings)
     else:
-        dataset = LeRobotDataset.create(**settings, fps=fps, robot_type=_ROBOT, features=_features())
+        dataset = LeRobotDataset.create(**settings, fps=fps, robot_type=_ROBOT, features=_features(shape))
     try:
         if not index:
             marker = json.dumps(_marker(repo_id, task), ensure_ascii=False)
@@ -218,7 +305,7 @@ def _write(
         timing = stage / _timing(index)
         timing.parent.mkdir()
         with timing.open("x", encoding="utf-8") as out:
-            for i, frame in enumerate(_validated(frames)):
+            for i, frame in enumerate(_validated(frames, shape)):
                 stamps = {key: float(getattr(frame, key)) for key in _TIMES}
                 out.write(json.dumps({"frame_index": i, **stamps}) + "\n")
                 dataset.add_frame(
@@ -242,6 +329,8 @@ def _write(
                 video = container.streams.video[0]
                 if video.frames != len(frames) or video.average_rate != fps:
                     raise ValueError(f"视频帧数或帧率与示教不一致 · {shard}")
+                if (video.height, video.width, 3) != shape:
+                    raise ValueError(f"视频分辨率与示教不一致 · {shard}")
 
 
 def _publish(stage: Path, root: Path, index: int) -> None:
@@ -274,22 +363,41 @@ def _publish(stage: Path, root: Path, index: int) -> None:
 
 
 def save_episode(
-    repo_id: str, task: str, fps: int, frames: Sequence[PickFrame], *, base_dir: Path | None = None
+    repo_id: str,
+    task: str,
+    fps: int,
+    frames: Sequence[PickFrame],
+    *,
+    base_dir: Path | None = None,
+    shape: Sequence[int] | None = None,
+    lock_timeout: float = 0.0,
 ) -> dict[str, Any]:
     """Commit one complete episode. Reject concurrent writers and mismatched tasks."""
     if len(frames) < 2:
         raise ValueError("每条示教至少需要两帧")
+    if shape is not None:
+        target_shape = _normalize_shape(shape)
+    else:
+        first = frames[0]
+        if (
+            isinstance(first.front, np.ndarray)
+            and first.front.ndim == 3
+            and tuple(first.front.shape) in ALLOWED_SHAPES
+        ):
+            target_shape = tuple(int(v) for v in first.front.shape)
+        else:
+            target_shape = _SHAPE
     root = _root(repo_id, base_dir)
     root.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with FileLock(root.parent / f".{root.name}.lock", timeout=0):
-            before = inspect_dataset(repo_id, task, fps, base_dir=base_dir)
+        with FileLock(root.parent / f".{root.name}.lock", timeout=lock_timeout):
+            before = inspect_dataset(repo_id, task, fps, base_dir=base_dir, shape=target_shape)
             index = before["episodes"]
             with TemporaryDirectory(dir=root.parent, prefix=".pick-") as tmp:
                 stage = Path(tmp) / "next"
-                _write(stage, root, repo_id, task.strip(), fps, index, frames)
+                _write(stage, root, repo_id, task.strip(), fps, index, frames, shape=target_shape)
                 total = before["total_frames"] + len(frames)
-                if _check_metadata(stage, fps) != (index + 1, total):
+                if _check_metadata(stage, fps, target_shape)[:2] != (index + 1, total):
                     raise ValueError("保存后的回合数或帧数未通过验证")
                 _publish(stage, root, index)
     except Timeout as exc:
