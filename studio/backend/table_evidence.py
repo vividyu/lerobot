@@ -22,7 +22,7 @@ def project_tool(tcp: list, board: dict, table: dict, plane: float) -> tuple[np.
 
 def check_pick_view(
     scene: dict, original: dict, tcp: list, board: dict, table: dict, *, lifted: bool
-) -> None:
+) -> bool:
     """Defer only a local obstruction at the tool. Wrist evidence is mandatory in both phases."""
     projected, scale = project_tool(tcp, board, table, table["stone_height_mm"])
     same = [
@@ -45,8 +45,12 @@ def check_pick_view(
                 or obj["outer_radius_mm"] > scale * radius + 2 * table["board_tol_mm"]
             ):
                 raise ValueError("提起后取料区出现与夹持位置不符的同色原石，已停止。")
-    elif not same and math.dist(original["xy"], projected) > scale * 35:
-        raise ValueError("预抓时玉石消失，位置不在夹爪投影附近，请重新识别。")
+        return False
+    if not same:
+        if math.dist(original["xy"], projected) > scale * 35:
+            raise ValueError("预抓时玉石消失，位置不在夹爪投影附近，请重新识别。")
+        return True
+    return False
 
 
 def require_empty_jaws(frame: np.ndarray, cfg: dict, color: str) -> None:

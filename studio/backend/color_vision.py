@@ -130,8 +130,10 @@ def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
     return cv2.morphologyEx(result, cv2.MORPH_CLOSE, _KERNEL)
 
 
-def _sharp(frame: np.ndarray, contour: np.ndarray, *, band: int = 1, fixed_pick: bool = False) -> bool:
-    """Require a visible color step on the object's own boundary, even against a textured backdrop."""
+def _sharp_metrics(
+    frame: np.ndarray, contour: np.ndarray, *, band: int = 1, fixed_pick: bool = False,
+) -> dict[str, Any]:
+    """Measure boundary colour-step strength without short-circuiting diagnostics."""
     x, y, w, h = cv2.boundingRect(contour)
     pad = band + 1
     x, y = max(x - pad, 0), max(y - pad, 0)
@@ -143,12 +145,22 @@ def _sharp(frame: np.ndarray, contour: np.ndarray, *, band: int = 1, fixed_pick:
     kernel = _KERNEL if band == 1 else cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * band + 1,) * 2)
     slope = cv2.dilate(np.hypot(dx, dy).max(axis=2), kernel)[i, j]
     median = float(np.median(slope))
-    if median >= 18:
-        return True
+    strong_ratio = float(np.count_nonzero(slope >= 24) / max(1, slope.size))
     # Warping a small stone into the A plane softened its median edge to 16.5–17.3
     # in the overhead replay. Require clear edges on at least a quarter of the
     # perimeter so a uniformly blurred target or a single highlight cannot qualify.
-    return fixed_pick and median >= 16 and np.count_nonzero(slope >= 24) * 4 >= slope.size
+    ok = median >= 18 or (fixed_pick and median >= 16 and np.count_nonzero(slope >= 24) * 4 >= slope.size)
+    return {
+        "edge_median": round(median, 3),
+        "strong_ratio": round(strong_ratio, 4),
+        "edge_band": int(band),
+        "sharp_ok": bool(ok),
+    }
+
+
+def _sharp(frame: np.ndarray, contour: np.ndarray, *, band: int = 1, fixed_pick: bool = False) -> bool:
+    """Require a visible color step on the object's own boundary, even against a textured backdrop."""
+    return bool(_sharp_metrics(frame, contour, band=band, fixed_pick=fixed_pick)["sharp_ok"])
 
 
 def _green_body(
@@ -257,15 +269,44 @@ def target_pixels(frame: np.ndarray, color: str, cfg: dict | None = None) -> np.
     return _stone_masks(frame, _image(frame, color), color, cfg, overhead=True)[0] != 0
 
 
+def _compact_metrics(contour: np.ndarray) -> dict[str, Any]:
+    """Compute independent compactness metrics without relaxing any geometric threshold."""
+    area = float(cv2.contourArea(contour))
+    hull = cv2.convexHull(contour)
+    hull_area = float(cv2.contourArea(hull))
+    short, long = sorted(float(v) for v in cv2.minAreaRect(contour)[1])
+    solidity = area / hull_area if hull_area > 0 else 0.0
+    rect_fill = area / (short * long) if short > 0 and long > 0 else 0.0
+    aspect = long / short if short > 0 else math.inf
+    max_defect = 0.0
+    if len(contour) >= 4:
+        try:
+            hull_idx = cv2.convexHull(contour, returnPoints=False)
+            if hull_idx is not None and len(hull_idx) >= 3:
+                defects = cv2.convexityDefects(contour, hull_idx)
+                if defects is not None and len(defects):
+                    max_defect = float(defects[:, 0, 3].max()) / 256.0
+        except cv2.error:
+            pass
+    solidity_ok = hull_area > 0 and area >= 0.82 * hull_area
+    aspect_ok = short > 0 and long < 2.4 * short
+    fill_ok = short > 0 and area >= 0.5 * short * long
+    return {
+        "area": round(area, 2),
+        "hull_area": round(hull_area, 2),
+        "solidity": round(solidity, 4),
+        "rect_fill": round(rect_fill, 4),
+        "aspect": round(aspect, 4) if math.isfinite(aspect) else None,
+        "max_defect_px": round(max_defect, 2),
+        "solidity_ok": bool(solidity_ok),
+        "aspect_ok": bool(aspect_ok),
+        "fill_ok": bool(fill_ok),
+        "compact_ok": bool(solidity_ok and aspect_ok and fill_ok),
+    }
+
+
 def _compact(contour: np.ndarray) -> bool:
-    area = cv2.contourArea(contour)
-    short, long = sorted(cv2.minAreaRect(contour)[1])
-    return (
-        short > 0
-        and long < 2.4 * short
-        and area >= 0.82 * cv2.contourArea(cv2.convexHull(contour))
-        and area >= 0.5 * short * long
-    )
+    return bool(_compact_metrics(contour)["compact_ok"])
 
 
 def _centroid(contour: np.ndarray) -> tuple[float, float]:
@@ -526,79 +567,233 @@ def scan(
     return result
 
 
-def wrist_mask(frame: np.ndarray, color: str, cfg: dict | None) -> tuple[np.ndarray, np.ndarray | None]:
-    """Rejoin dark green veins at wrist scale only. Keep independent candidates and central holes."""
+class WristVisionError(ValueError):
+    """Carry per-candidate wrist diagnostics alongside the operator-facing rejection message."""
+
+    def __init__(self, message: str, report: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.report = report
+
+
+def _wrist_layers(
+    frame: np.ndarray, color: str, cfg: dict | None, *, pick_align: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Build wrist mask layers. Vein recovery is scoped strictly to fixed-drop green pickup alignment."""
     hsv = _image(frame, color)
-    mask = _stone_mask(frame, hsv, color, cfg)
+    base = _stone_mask(frame, hsv, color, cfg)
     if color != "green" or not cfg or not (cfg.get("table") or {}).get("fixed_drop"):
-        return mask, None
+        return base, base, None, None
     # The fingers and cast shadows can be nearly black. Require both a majority
     # of green pixels and a separate high-contrast green core on the raw image.
     b, g, r = cv2.split(frame.astype(np.int16))
     green = cv2.inRange(hsv, (45, 46, 4), (84, 255, 135))
     green[(g - r < 3) | (g < b)] = 0
     core = (g - r >= 8) & (g - b >= 2) & (g >= 12)
+    if pick_align:
+        # Recover pale green mineral veins inside a dark-green jade silhouette
+        # without touching neutral white board, cast shadows or black fingers.
+        # Keep the closing kernel tight (7x7) so nearby stones stay separate and
+        # internal holes remain hollow.
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        vein = (
+            (lab[:, :, 1] <= 126)
+            & (lab[:, :, 0] >= 12)
+            & (lab[:, :, 0] < 175)
+            & (g - r >= 3)
+            & (g >= b - 4)
+        ).astype(np.uint8) * 255
+        shade = cv2.morphologyEx(
+            cv2.medianBlur(green | vein, 5),
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+        )
+        shade = cv2.morphologyEx(shade, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        dark = np.zeros_like(base)
+        for contour in cv2.findContours(shade, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+            if cv2.contourArea(contour) < 4000:
+                continue
+            region = cv2.drawContours(np.zeros_like(base), [contour], -1, 255, -1)
+            inside = (region != 0) & (shade != 0)
+            if (
+                np.mean(g[inside] < 35) >= 0.15
+                and np.mean((green[inside] != 0) | (vein[inside] != 0)) >= 0.70
+                and np.mean(green[inside] != 0) >= 0.45
+                and np.mean(core[inside]) >= 0.18
+            ):
+                dark[inside] = 255
+        return base | dark, base, dark, vein
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
     shade = cv2.morphologyEx(cv2.medianBlur(green, 5), cv2.MORPH_CLOSE, kernel)
     shade = cv2.morphologyEx(shade, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
-    dark = np.zeros_like(mask)
+    dark = np.zeros_like(base)
     for contour in cv2.findContours(shade, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         if cv2.contourArea(contour) < 4000:
             continue
-        inside = cv2.drawContours(np.zeros_like(mask), [contour], -1, 255, -1) != 0
-        if (np.mean(g[inside] < 30) >= 0.20 and np.mean(green[inside] != 0) >= 0.60
-                and np.mean(core[inside]) >= 0.20):
+        inside = cv2.drawContours(np.zeros_like(base), [contour], -1, 255, -1) != 0
+        if (
+            np.mean(g[inside] < 30) >= 0.20
+            and np.mean(green[inside] != 0) >= 0.60
+            and np.mean(core[inside]) >= 0.20
+        ):
             dark[inside] = shade[inside]
-    return mask | dark, dark
+    return base | dark, base, dark, None
 
 
-def wrist_object(
-    frame: np.ndarray, color: str, box: np.ndarray | None = None, cfg: dict | None = None,
-    *, delivery: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return the measured centre and its own contour. Never focus away a missed drop."""
-    mask, dark = wrist_mask(frame, color, cfg)
+def wrist_mask(frame: np.ndarray, color: str, cfg: dict | None) -> tuple[np.ndarray, np.ndarray | None]:
+    """Rejoin dark green veins at wrist scale only. Keep independent candidates and central holes."""
+    merged, _, dark, _ = _wrist_layers(frame, color, cfg, pick_align=False)
+    return merged, dark
+
+
+def inspect_wrist(
+    frame: np.ndarray,
+    color: str,
+    box: np.ndarray | None = None,
+    cfg: dict | None = None,
+    *,
+    delivery: bool = False,
+    pick_align: bool = False,
+) -> dict[str, Any]:
+    """Inspect every wrist contour independently without short-circuiting shape vs sharpness."""
+    use_pick = bool(pick_align and not delivery and box is None)
+    mask, base, dark, vein = _wrist_layers(frame, color, cfg, pick_align=use_pick)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    matches = []
     focus = None
+    matrix = None
     if not delivery and box is None and cfg and (cfg.get("table") or {}).get("destinations"):
         focus, matrix, _, _ = _wrist(cfg)
-    for contour in contours:
-        if cv2.contourArea(contour) < 80:
+    candidates: list[dict[str, Any]] = []
+    valid: list[tuple[np.ndarray, np.ndarray, dict[str, Any]]] = []
+    rejected: list[dict[str, Any]] = []
+    for index, contour in enumerate(contours):
+        area = float(cv2.contourArea(contour))
+        if area < 80:
             continue
-        x, y, w, h = cv2.boundingRect(contour)
-        if focus is not None:
+        x, y, w, h = map(int, cv2.boundingRect(contour))
+        center = _centroid(contour)
+        shadow = dark is not None and bool(dark[round(center[1]), round(center[0])])
+        compact = _compact_metrics(contour)
+        sharp = _sharp_metrics(frame, contour, band=6 if shadow else 1)
+        center_filled = bool(mask[round(center[1]), round(center[0])])
+        entry: dict[str, Any] = {
+            "index": index,
+            "bbox": [x, y, w, h],
+            "center_uv": [round(float(center[0]), 2), round(float(center[1]), 2)],
+            "from_dark": shadow,
+            "center_filled": center_filled,
+            **compact,
+            **sharp,
+            "status": "valid",
+            "reject_code": "",
+            "reject_reason": "",
+            "failed_checks": [],
+        }
+        if focus is not None and matrix is not None:
             # Only one stone may be near the calibrated aim point. An equally
             # coloured neighbour at the frame edge must not steer the wrist.
-            if np.linalg.norm(matrix @ (_centroid(contour) - focus)) > 18:
+            dist_mm = float(np.linalg.norm(matrix @ (np.asarray(center) - focus)))
+            entry["focus_dist_mm"] = round(dist_mm, 2)
+            if dist_mm > 18:
+                entry.update(
+                    status="ignored",
+                    reject_code="out_of_focus",
+                    reject_reason=f"超出瞄准范围（{dist_mm:.1f} mm > 18 mm）",
+                )
+                candidates.append(entry)
                 continue
         if box is not None:
             u, v, width, height = box
             if x + w <= u or x >= u + width or y + h <= v or y >= v + height:
+                entry.update(status="ignored", reject_code="outside_box", reject_reason="位于夹持检测框外")
+                candidates.append(entry)
                 continue
             if x < u or y < v or x + w > u + width or y + h > v + height:
-                raise ValueError("同色轮廓越过夹持检测框")
-            if cv2.contourArea(contour) < width * height * 0.025:
+                entry["failed_checks"].append(("box_overflow", "同色轮廓越过夹持检测框"))
+            elif area < width * height * 0.025:
+                entry.update(status="ignored", reject_code="small_in_box", reject_reason="夹持框内面积不足")
+                candidates.append(entry)
                 continue
         if min(x, y, 640 - x - w, 480 - y - h) < 3 or w * h > 640 * 480 / 4:
-            raise ValueError("夹爪画面中目标贴边、过大或背景同色")
-        # At close range veins fragment the thresholded edge. Require the same
-        # raw edge strength within six pixels only for the reconstructed patch.
-        center = _centroid(contour)
-        shadow = dark is not None and dark[round(center[1]), round(center[0])]
-        if not _compact(contour) or not _sharp(frame, contour, band=6 if shadow else 1):
-            raise ValueError("夹爪画面中目标轮廓模糊或遮挡")
-        if mask[round(center[1]), round(center[0])] == 0:
-            raise ValueError("夹爪画面中目标中心为空")
-        matches.append((np.asarray(center), contour))
-    if len(matches) != 1:
-        raise ValueError(f"夹爪画面需唯一同色目标，检测到 {len(matches)} 个")
-    return matches[0]
+            entry["failed_checks"].append(("clipped_or_large", "夹爪画面中目标贴边、过大或背景同色"))
+        if not compact["compact_ok"]:
+            if not compact["solidity_ok"]:
+                entry["failed_checks"].append(
+                    ("shape_solidity", f"夹爪画面中目标轮廓完整度 {compact['solidity'] * 100:.1f}%，要求至少 82%")
+                )
+            elif not compact["aspect_ok"]:
+                ratio = "∞" if compact["aspect"] is None else f"{compact['aspect']:.2f}"
+                entry["failed_checks"].append(
+                    ("shape_aspect", f"夹爪画面中目标轮廓长宽比 {ratio}，要求小于 2.4")
+                )
+            else:
+                entry["failed_checks"].append(
+                    ("shape_fill", f"夹爪画面中目标轮廓充实度 {compact['rect_fill'] * 100:.1f}%，要求至少 50%")
+                )
+        if not sharp["sharp_ok"]:
+            entry["failed_checks"].append(
+                ("blur", f"夹爪画面中目标轮廓模糊（边缘梯度 {sharp['edge_median']:.1f}，要求至少 18）")
+            )
+        if not center_filled:
+            entry["failed_checks"].append(("center_empty", "夹爪画面中目标中心为空"))
+        if entry["failed_checks"]:
+            code, reason = entry["failed_checks"][0]
+            entry.update(status="rejected", reject_code=code, reject_reason=reason)
+            rejected.append(entry)
+        else:
+            valid.append((np.asarray(center), contour, entry))
+        candidates.append(entry)
+
+    outcome = "ok"
+    reject_code = ""
+    error = ""
+    selected = None
+    if rejected:
+        outcome = "rejected"
+        reject_code = rejected[0]["reject_code"]
+        error = rejected[0]["reject_reason"]
+    elif len(valid) != 1:
+        outcome = "missing" if not valid else "duplicate"
+        reject_code = outcome
+        error = f"夹爪画面需唯一同色目标，检测到 {len(valid)} 个"
+    else:
+        selected = valid[0]
+
+    return {
+        "ok": outcome == "ok",
+        "outcome": outcome,
+        "reject_code": reject_code,
+        "error": error,
+        "pick_align": use_pick,
+        "delivery": bool(delivery),
+        "color": color,
+        "candidates": candidates,
+        "selected": selected,
+        "masks": {"base": base, "dark": dark, "vein": vein, "merged": mask},
+    }
 
 
-def wrist_center(frame: np.ndarray, cfg: dict, color: str) -> np.ndarray:
+def wrist_object(
+    frame: np.ndarray,
+    color: str,
+    box: np.ndarray | None = None,
+    cfg: dict | None = None,
+    *,
+    delivery: bool = False,
+    pick_align: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the measured centre and its own contour. Never focus away a missed drop."""
+    report = inspect_wrist(frame, color, box, cfg, delivery=delivery, pick_align=pick_align)
+    if not report["ok"]:
+        raise WristVisionError(report["error"], report)
+    center, contour, _ = report["selected"]
+    return center, contour
+
+
+def wrist_center(
+    frame: np.ndarray, cfg: dict, color: str, *, pick_align: bool = False,
+) -> np.ndarray:
     """Locate a unique visible target without applying a different height's hand-eye transform."""
-    return wrist_object(frame, color, cfg=cfg)[0]
+    return wrist_object(frame, color, cfg=cfg, pick_align=pick_align)[0]
 
 
 def wrist_plane(cfg: dict, yaw_deg: float) -> tuple[np.ndarray, np.ndarray]:
@@ -613,12 +808,24 @@ def wrist_plane(cfg: dict, yaw_deg: float) -> tuple[np.ndarray, np.ndarray]:
     return center, np.array([[c, -s], [s, c]]) @ matrix
 
 
-def correction(frame: np.ndarray, cfg: dict, color: str, yaw_deg: float) -> dict:
-    """Map image residual into base XY at the calibrated height and a fixed wrist roll."""
+def correction_report(
+    frame: np.ndarray, cfg: dict, color: str, yaw_deg: float, *, pick_align: bool = False,
+) -> tuple[dict, dict[str, Any]]:
+    """Return both the base-frame residual and full wrist inspection diagnostics."""
     center, matrix = wrist_plane(cfg, yaw_deg)
-    uv = wrist_center(frame, cfg, color)
+    report = inspect_wrist(frame, color, cfg=cfg, pick_align=pick_align)
+    if not report["ok"]:
+        raise WristVisionError(report["error"], report)
+    uv, _, _ = report["selected"]
     delta = matrix @ (uv - center)
-    return {"uv": uv.tolist(), "delta": delta.tolist()}
+    return {"uv": uv.tolist(), "delta": delta.tolist()}, report
+
+
+def correction(
+    frame: np.ndarray, cfg: dict, color: str, yaw_deg: float, *, pick_align: bool = False,
+) -> dict:
+    """Map image residual into base XY at the calibrated height and a fixed wrist roll."""
+    return correction_report(frame, cfg, color, yaw_deg, pick_align=pick_align)[0]
 
 
 def holding(frame: np.ndarray, cfg: dict, color: str) -> bool:

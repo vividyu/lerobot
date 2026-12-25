@@ -287,6 +287,10 @@ class ColorCycle:
         front: Any,
         wrist: Any,
         board: dict | None = None,
+        *,
+        samples: Any = None,
+        calibration_id: str = "",
+        round_info: dict | None = None,
     ):
         """Keep the reviewed scene separate from later observed poses."""
         self.bus, self.planner, self.cfg = bus, planner, cfg
@@ -303,6 +307,54 @@ class ColorCycle:
         self.runtime_cfg = cfg
         self.recovered = False
         self.motion_history: list[dict] = []
+        self.samples = samples
+        self.calibration_id = calibration_id
+        self.round_info = round_info
+        self.latest_wrist_raw: np.ndarray | None = None
+        self.latest_wrist_quality: dict | None = None
+
+    def _record_wrist(
+        self,
+        *,
+        step: str,
+        frame_role: str,
+        raw_frame: np.ndarray | None,
+        norm_frame: np.ndarray | None,
+        report: dict | None = None,
+        outcome: str = "ok",
+        reject_code: str = "",
+        reject_reason: str = "",
+        confirm_captured: bool | None = None,
+        delta_mm: list[float] | None = None,
+        iteration: int = 0,
+        wrist_quality: dict | None = None,
+        extra: dict | None = None,
+    ) -> None:
+        """Archive one wrist alignment or descent event without blocking or affecting control."""
+        if self.samples is None:
+            return
+        try:
+            self.samples.record_wrist(
+                step=step,
+                frame_role=frame_role,
+                color=self.color,
+                raw_frame=raw_frame,
+                norm_frame=norm_frame,
+                report=report,
+                outcome=outcome,
+                reject_code=reject_code,
+                reject_reason=reject_reason,
+                confirm_captured=confirm_captured,
+                delta_mm=delta_mm,
+                iteration=iteration,
+                round_info=self.round_info,
+                calibration_id=self.calibration_id,
+                cfg=self.cfg,
+                wrist_quality=wrist_quality,
+                extra=extra,
+            )
+        except Exception:
+            pass
 
     def record_motion(self, report: dict) -> None:
         """Retain per-leg measurements through restarts of the empty-grip approach."""
@@ -372,19 +424,27 @@ class ColorCycle:
     def wrist_frame(self, context="wrist_pick", *, released=False):
         """Sample the wrist using the profile for the current phase."""
         if not self.table:
-            return fresh(self.wrist)
+            raw = fresh(self.wrist)
+            self.latest_wrist_raw = raw
+            self.latest_wrist_quality = None
+            return raw
         # Keep the last measured release alignment available for review.
         reset = {} if released else {"alignment": None}
 
         def observe():
-            image = fresh(self.wrist)
+            raw = fresh(self.wrist)
+            self.latest_wrist_raw = raw
             try:
-                return table_vision.prepare_wrist(image, self.cfg, context)
+                norm, quality = table_vision.prepare_wrist(raw, self.cfg, context)
+                return raw, norm, quality
             except ValueError:
-                self.publish(wrist_quality=None, wrist_image=encode(image), **reset)
+                self.latest_wrist_quality = None
+                self.publish(wrist_quality=None, wrist_image=encode(raw), **reset)
                 raise
 
-        image, quality = observe_at_rest(observe, self.cancel, self.guard) if self.fixed else observe()
+        raw, image, quality = observe_at_rest(observe, self.cancel, self.guard) if self.fixed else observe()
+        self.latest_wrist_raw = raw
+        self.latest_wrist_quality = quality
         self.publish(wrist_quality=quality, wrist_image=encode(image), **reset)
         return image
 
@@ -574,20 +634,151 @@ class ColorCycle:
         pick = self.scene["stone"]["xy"]
         origin = pick.copy()
         last = math.inf
+        pick_align = bool(self.fixed)
         while True:
             self.report(name)
+            iteration = len(self.corrections) + 1
             yaw = math.degrees(ticks_to_urdf_joints(actual, self.bus.get_calibration())["joint1"])
-            image = self.wrist_frame()
+            try:
+                image = self.wrist_frame()
+            except ValueError as exc:
+                self._record_wrist(
+                    step=name,
+                    frame_role="first",
+                    raw_frame=self.latest_wrist_raw,
+                    norm_frame=None,
+                    outcome="error",
+                    reject_code="wrist_quality",
+                    reject_reason=str(exc),
+                    confirm_captured=False,
+                    iteration=iteration,
+                )
+                raise
+            first_raw, first_quality = self.latest_wrist_raw, self.latest_wrist_quality
             self.report(name, wrist_image=encode(image))
-            delta = vision.correction(image, self.cfg, self.color, yaw)["delta"]
+            try:
+                obs, report = vision.correction_report(
+                    image, self.cfg, self.color, yaw, pick_align=pick_align,
+                )
+            except vision.WristVisionError as exc:
+                self._record_wrist(
+                    step=name,
+                    frame_role="first",
+                    raw_frame=first_raw,
+                    norm_frame=image,
+                    report=exc.report,
+                    outcome="error",
+                    reject_code=exc.report.get("reject_code", ""),
+                    reject_reason=str(exc),
+                    confirm_captured=False,
+                    iteration=iteration,
+                    wrist_quality=first_quality,
+                )
+                raise
+            delta = obs["delta"]
             error = math.hypot(*delta)
             if not math.isfinite(error):
+                self._record_wrist(
+                    step=name,
+                    frame_role="first",
+                    raw_frame=first_raw,
+                    norm_frame=image,
+                    report=report,
+                    outcome="error",
+                    reject_code="invalid_delta",
+                    reject_reason="夹爪视觉纠偏结果无效，已停止下降。",
+                    confirm_captured=False,
+                    delta_mm=delta,
+                    iteration=iteration,
+                    wrist_quality=first_quality,
+                )
                 raise RuntimeError("夹爪视觉纠偏结果无效，已停止下降。")
-            if self.table or error <= 2.0:
-                confirm = self.wrist_frame()
-                residual = vision.correction(confirm, self.cfg, self.color, yaw)["delta"]
+            need_confirm = bool(self.table or error <= 2.0)
+            self._record_wrist(
+                step=name,
+                frame_role="first",
+                raw_frame=first_raw,
+                norm_frame=image,
+                report=report,
+                outcome="ok",
+                confirm_captured=need_confirm,
+                delta_mm=delta,
+                iteration=iteration,
+                wrist_quality=first_quality,
+            )
+            if need_confirm:
+                try:
+                    confirm = self.wrist_frame()
+                except ValueError as exc:
+                    self._record_wrist(
+                        step=name,
+                        frame_role="confirm",
+                        raw_frame=self.latest_wrist_raw,
+                        norm_frame=None,
+                        outcome="error",
+                        reject_code="wrist_quality",
+                        reject_reason=str(exc),
+                        confirm_captured=True,
+                        iteration=iteration,
+                        extra={"first_delta_mm": delta},
+                    )
+                    raise
+                confirm_raw, confirm_quality = self.latest_wrist_raw, self.latest_wrist_quality
+                try:
+                    obs2, report2 = vision.correction_report(
+                        confirm, self.cfg, self.color, yaw, pick_align=pick_align,
+                    )
+                except vision.WristVisionError as exc:
+                    self._record_wrist(
+                        step=name,
+                        frame_role="confirm",
+                        raw_frame=confirm_raw,
+                        norm_frame=confirm,
+                        report=exc.report,
+                        outcome="error",
+                        reject_code=exc.report.get("reject_code", ""),
+                        reject_reason=str(exc),
+                        confirm_captured=True,
+                        iteration=iteration,
+                        wrist_quality=confirm_quality,
+                        extra={"first_delta_mm": delta},
+                    )
+                    raise
+                residual = obs2["delta"]
                 if self.table and (not math.isfinite(math.hypot(*residual)) or math.dist(residual, delta) > 2):
+                    self._record_wrist(
+                        step=name,
+                        frame_role="confirm",
+                        raw_frame=confirm_raw,
+                        norm_frame=confirm,
+                        report=report2,
+                        outcome="error",
+                        reject_code="frame_mismatch",
+                        reject_reason="夹爪连续两帧纠偏方向或距离不一致，已停止。",
+                        confirm_captured=True,
+                        delta_mm=residual,
+                        iteration=iteration,
+                        wrist_quality=confirm_quality,
+                        extra={
+                            "first_delta_mm": delta,
+                            "frame_diff_mm": round(math.dist(residual, delta), 3)
+                            if math.isfinite(math.hypot(*residual)) else None,
+                        },
+                    )
                     raise RuntimeError("夹爪连续两帧纠偏方向或距离不一致，已停止。")
+                self._record_wrist(
+                    step=name,
+                    frame_role="confirm",
+                    raw_frame=confirm_raw,
+                    norm_frame=confirm,
+                    report=report2,
+                    outcome="ok",
+                    confirm_captured=True,
+                    delta_mm=residual,
+                    iteration=iteration,
+                    wrist_quality=confirm_quality,
+                    extra={"first_delta_mm": delta},
+                )
             if error <= 2.0 and (not self.table or math.hypot(*residual) <= 2.0):
                 if math.hypot(*residual) > 2.0:
                     raise RuntimeError("连续两帧未对准玉石，已停止下降。")
@@ -647,10 +838,12 @@ class ColorCycle:
             raise RuntimeError("B 点与预检不一致。")
         original = self.reviewed["stone"]
         if over_pick is not None:
-            table_evidence.check_pick_view(
+            occluded = table_evidence.check_pick_view(
                 scene, original, self.planner.tcp(over_pick), self.latest_board, self.table, lifted=update
             )
-            if not update and scene["stone"] is not None:
+            if occluded:
+                self.publish(scene={**scene, "reason": "", "occlusion_note": "全局视角受夹爪遮挡，已转夹爪复核"})
+            elif not update and scene["stone"] is not None:
                 check_scene(scene, self.reviewed)
         elif not scene.get("stone_missing") or not vision.source_empty(
             frame, self.runtime_cfg, self.color, original
@@ -677,11 +870,13 @@ class ColorCycle:
         if self.table:
             others = [obj for obj in scene["items"] if obj["color"] == self.color and obj["kind"] == "stone"]
             if over_pick is not None:
-                table_evidence.check_pick_view(
+                occluded = table_evidence.check_pick_view(
                     scene, self.reviewed["stone"], self.planner.tcp(over_pick),
                     self.latest_board, self.table, lifted=update,
                 )
-                if not update and scene["stone"] is not None:
+                if occluded:
+                    self.publish(scene={**scene, "reason": "", "occlusion_note": "全局视角受夹爪遮挡，已转夹爪复核"})
+                elif not update and scene["stone"] is not None:
                     check_scene(scene, self.reviewed)
             elif update or self.release_xy is not None:
                 if others or not scene.get("stone_missing"):
@@ -876,13 +1071,57 @@ class ColorCycle:
             self.report("复核落点", verification=proof.copy())
         self.validate()
 
-    def observe_descent(self) -> None:
+    def observe_descent(self, step: str = "近距复核") -> None:
         """Verify the stone at rest. Only the surveyed hover plane may drive lateral corrections."""
         centers = []
-        for _ in range(2):
+        pick_align = bool(self.fixed)
+        for idx, role in enumerate(("descent_first", "descent_confirm")):
             self.guard()
-            centers.append(vision.wrist_center(self.wrist_frame(), self.cfg, self.color))
+            try:
+                frame = self.wrist_frame()
+            except ValueError as exc:
+                self._record_wrist(
+                    step=step,
+                    frame_role=role,
+                    raw_frame=self.latest_wrist_raw,
+                    norm_frame=None,
+                    outcome="error",
+                    reject_code="wrist_quality",
+                    reject_reason=str(exc),
+                    confirm_captured=(idx > 0),
+                )
+                raise
+            raw, quality = self.latest_wrist_raw, self.latest_wrist_quality
+            try:
+                center = vision.wrist_center(frame, self.cfg, self.color, pick_align=pick_align)
+            except vision.WristVisionError as exc:
+                self._record_wrist(
+                    step=step,
+                    frame_role=role,
+                    raw_frame=raw,
+                    norm_frame=frame,
+                    report=exc.report,
+                    outcome="error",
+                    reject_code=exc.report.get("reject_code", ""),
+                    reject_reason=str(exc),
+                    confirm_captured=(idx > 0),
+                    wrist_quality=quality,
+                )
+                raise
+            centers.append(center)
         if math.dist(*centers) > 6:
+            self._record_wrist(
+                step=step,
+                frame_role="descent_confirm",
+                raw_frame=self.latest_wrist_raw,
+                norm_frame=frame,
+                outcome="error",
+                reject_code="descent_drift",
+                reject_reason="下降时两帧玉石中心不稳定，已停止靠近。",
+                confirm_captured=True,
+                wrist_quality=self.latest_wrist_quality,
+                extra={"pixel_shift": round(float(math.dist(*centers)), 2)},
+            )
             raise RuntimeError("下降时两帧玉石中心不稳定，已停止靠近。")
 
     def descend(self, original: dict) -> None:
@@ -900,7 +1139,7 @@ class ColorCycle:
             ):
                 raise RuntimeError("下降时夹爪横向偏移，请核对实际抓取高度和夹爪方向。")
             if self.fixed:
-                self.observe_descent()
+                self.observe_descent(step)
 
     def recover_empty(self) -> None:
         """Only a settled, unobstructed probe may reach here. Never resume after a safety fault."""

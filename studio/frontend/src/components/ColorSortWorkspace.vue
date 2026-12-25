@@ -144,6 +144,11 @@ const reason = computed(() => {
   if (scanReason.value) return scanReason.value
   if (!selectedHere.value) return '已更换颜色，请重新识别。'
   if (phase.value === 'completed') return '请核对落点。下一次抓取前请重新识别。'
+  if (phase.value === 'error' || phase.value === 'stopped') {
+    const step = state.value?.step
+    const msg = state.value?.message
+    if (msg) return step && !msg.startsWith(step) ? `${step} · ${msg}` : msg
+  }
   if (stale.value) return '方案已过期或控制会话已变化，请重新识别。'
   if (scene.value?.reason) return scene.value.reason
   if (!hasScan.value) return fixed.value?'请识别 A 点玉石，并确认指定落点空置。':'请重新识别一块目标玉石和一个同色盘。'

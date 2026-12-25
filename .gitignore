@@ -181,3 +181,4 @@ outputs/
 /examples/nexarm/photo_pose.json
 /examples/nexarm/photo_limits.json
 /examples/nexarm/.midpoint-session.json*
+/studio/data/vision_samples/

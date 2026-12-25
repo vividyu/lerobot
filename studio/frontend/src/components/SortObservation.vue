@@ -122,6 +122,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             <div v-if="verification&&wristCheck">
               <span>夹爪摄像头</span><b>落点 {{ verification.tray_frames }}/2 帧 · 脱爪 {{ verification.empty_frames }}/2 帧</b>
             </div>
+            <p v-if="scene?.occlusion_note" class="meta" data-testid="global-occlusion">{{ scene.occlusion_note }}</p>
             <p v-if="state?.review_reason" class="warn">请打开「设置向导」复核并保存工位。</p>
             <p v-else-if="state?.batch&&!activeTask" class="meta">各颜色的结果见右侧清单。</p>
             <p v-else-if="!activeTask" class="meta">核对勾选项后，点击「开始抓放」自动识别并规划。</p>
@@ -162,6 +163,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <span>{{ fixed?(i?'B':'A'):(i ? '放' : '取') }} · {{ p ? name(p) : i ? (fixed?'指定位置':'盘子') : '玉石' }}</span>
               <b>{{ p ? xy(p.xy) : '—' }}</b>
             </div>
+            <p v-if="scene?.occlusion_note" class="meta" data-testid="global-occlusion">{{ scene.occlusion_note }}</p>
             <h3>抓取纠偏 <small>ΔX / ΔY · mm</small></h3>
             <div v-for="(d,i) in state?.corrections" :key="i">
               <span>第 {{ i+1 }} 次</span><b>{{ xy(d) }}</b>
@@ -173,7 +175,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
       </div>
       <section class="progress">
         <strong role="status" :class="{ warn: interrupted, ok: phase === 'completed' }">
-          <template v-if="interrupted && state?.step">{{ state.step }} · </template>
+          <template v-if="interrupted && state?.step && !(state.message || '').startsWith(state.step)">{{ state.step }} · </template>
           {{ compact&&phase==='idle'?'已加载比赛工位 · 落点随玉石颜色自动匹配。':stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
         <p v-if="state?.recovery_message || state?.recovery_count" role="status" data-testid="sort-recovery">

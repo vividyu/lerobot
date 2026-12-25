@@ -1080,6 +1080,23 @@ async function run() {
     await id('sort-stop').click()
     await id('start-batch').waitFor()
     assert.deepEqual(writes.slice(previous).map(w=>w.action),['auto','stop','auto','stop'])
+    // Verify wrist alignment abort reason is shown verbatim and never masked by overhead scene.reason.
+    await id('sort-advanced').click()
+    Object.assign(state, {
+      phase: 'error',
+      step: '夹爪视觉纠偏',
+      message: '夹爪画面中目标轮廓完整度 77.8%，要求至少 82%',
+      scene: {
+        ...fixedScene(measured.table),
+        stone: null,
+        items: [],
+        reason: '玉石区 · 未找到指定颜色',
+        occlusion_note: '全局视角受夹爪遮挡，已转夹爪复核',
+      },
+    })
+    await page.getByText('夹爪视觉纠偏 · 夹爪画面中目标轮廓完整度 77.8%，要求至少 82%').first().waitFor()
+    await id('global-occlusion').filter({hasText:'全局视角受夹爪遮挡，已转夹爪复核'}).waitFor()
+    assert.equal(await page.getByText('玉石区 · 未找到指定颜色').count(), 0)
     assert.deepEqual(errors,[])
     console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {

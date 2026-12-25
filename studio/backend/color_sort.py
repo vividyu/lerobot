@@ -33,6 +33,7 @@ from .table_config import OpenTable, SortColor, legacy_fixed_vision, restore_fix
 from .table_jobs import ReachJob
 from .table_sim import TableSimulation
 from .vision import CameraPool, Capture
+from .vision_samples import VisionSampleStore
 
 PREFIX = "/api/color-sort"
 REVIEW_VISION = "已从旧示例恢复实测九码和全局摄像头内参。请复核双摄、固定障碍物和抓放高度后保存标定。"
@@ -227,12 +228,14 @@ class ColorSort:
         self, bus: NexArmBusManager, cameras: CameraPool, hardware: Callable, logs: Any,
         *, default_scene: SceneType | None = None,
         record_feedback: Callable[[dict], None] | None = None,
+        samples: VisionSampleStore | None = None,
     ) -> None:
         """Load the local survey and mount the sorting routes."""
         self.bus, self.cameras, self.hardware, self.logs = bus, cameras, hardware, logs
         folder = STUDIO_ROOT / "data" if bus.cal_path == URDF_CALIBRATION_PATH else bus.cal_path.parent
         self.path = folder / "color_sort.json"
         self.record_feedback = record_feedback
+        self.samples = samples if samples is not None else VisionSampleStore(folder / "vision_samples")
         self.load_marker = folder / "color_sort_pending_load.flag"
         self.lock = threading.RLock()
         self.cancel = threading.Event()
@@ -866,9 +869,17 @@ class ColorSort:
             self._prepare_auto(front, cfg)
         self._guard_auto()
         self.publish(phase="running")
+        round_info = (
+            {"id": self.round.id, "number": item["number"], "rechecks": item["rechecks"]}
+            if self.round and item
+            else None
+        )
         cycle = ColorCycle(
             self.bus, self.planner, cfg, deepcopy(self.state["scene"]), color, self.cancel,
             self.publish, self.validate, front, wrist, self.state.get("board"),
+            samples=self.samples,
+            calibration_id=self.state.get("calibration_id", ""),
+            round_info=round_info,
         )
         cycle.run(self.start_ticks)
         self.publish(possible_load=False)

@@ -186,7 +186,7 @@ export interface SortState extends TableCheck {
   color: Color | ''
   scan_id: string
   plan_id: string
-  scene: { stone: SortItem | null; tray: SortItem | null; destination?: FixedDestination | null; items: SortItem[]; reason: string } | null
+  scene: { stone: SortItem | null; tray: SortItem | null; destination?: FixedDestination | null; items: SortItem[]; reason: string; occlusion_note?: string } | null
   wrist_image: string
   wrist_quality?: Quality
   verification?: { source?:'wrist'; empty_frames:number; tray_frames:number; cleared:boolean; landed_xy?:number[] }
