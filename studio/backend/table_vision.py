@@ -130,7 +130,7 @@ def _profile(table: dict, context: str) -> dict:
         raise ValueError("各通道增益应在 0.5 至 2 之间")
     samples = profile.get("color_samples", {})
     if not isinstance(samples, dict) or not set(samples) <= set(vision.COLORS):
-        raise ValueError("色卡仅支持红、黄、绿、蓝、白的采样框")
+        raise ValueError("色卡仅支持红、黄、绿、蓝、白、棕的采样框")
     for roi in samples.values():
         _sample(roi)
     return profile
@@ -193,14 +193,20 @@ def _zones(table: dict) -> list[tuple[str, np.ndarray, float]]:
             x0, y0 = x1, y1 = table["fixed_drop"]["xy"]
             pad = vision.DROP_RADIUS_MM + 8
             z = _number(table.get("stone_height_mm"), 0, 250, "玉石高度")
-        pts = [
-            [x0 - pad, y1 + pad],
-            [x1 + pad, y1 + pad],
-            [x1 + pad, y0 - pad],
-            [x0 - pad, y0 - pad],
-            [(x0 + x1) / 2, (y0 + y1) / 2],
-        ]
-        zones.append((key, np.array(pts), z))
+        slots = table.get("destinations") if key == "place" else None
+        # Separate tiles keep gaps between numbered areas out of the landing
+        # evidence. All of them use the same rectified view and physical plane.
+        for slot in slots or [None]:
+            if slot is not None:
+                x0, y0 = x1, y1 = _array(slot.get("xy"), (2,), "编号落点")
+            pts = [
+                [x0 - pad, y1 + pad],
+                [x1 + pad, y1 + pad],
+                [x1 + pad, y0 - pad],
+                [x0 - pad, y0 - pad],
+                [(x0 + x1) / 2, (y0 + y1) / 2],
+            ]
+            zones.append((key, np.array(pts), z))
     return zones
 
 
@@ -253,7 +259,8 @@ def validate_vision(table: dict) -> None:
         if not on_board(table, points):
             raise ValueError(f"{_LABELS['front_' + key]}完整搜索区域超出底板或进入左上角缺口")
     view = _view(table)
-    vision._planes({key: _survey(points, view) for key, points, _ in zones})
+    for _, place, _ in zones[1:]:
+        vision._planes({"pick": _survey(zones[0][1], view), "place": _survey(place, view)})
     if not all(vision._in_frame(np.rint(_project(points, view))) for _, points, _ in zones):
         raise ValueError("完整取放区域超出俯视图")
     for i, tag in enumerate(tags):
@@ -589,6 +596,7 @@ def _lighting(
     quality = {
         "context": context,
         "ok": not warnings,
+        "local_clip_only": warnings == ["过曝"] and clipped <= profile["max_clip_pct"],
         "exposure_only": bool(warnings) and set(warnings) <= {"光照不足", "灰块过亮", "过曝"},
         "reason": _LABELS[context] + " · " + "、".join(warnings) if warnings else "",
         "gray_bgr": gray.tolist(),
@@ -668,12 +676,30 @@ def prepare_front(
         cv2.fillConvexPoly(undistorted, fixed, (100, 100, 100))
     runtime = cfg.copy()
     quality = {}
-    for key, points, z in _zones(table):
+    slots = table.get("destinations")
+    if slots:
+        runtime["drop_zones"] = {}
+        runtime["unverified_slots"] = {}
+    for index, (key, points, z) in enumerate(_zones(table)):
         context = "front_" + key
-        runtime[key] = _survey(points, projection)
+        survey = _survey(points, projection)
+        slot = slots[index - 1] if slots and key == "place" else None
+        active = not slot or slot["xy"] == table["fixed_drop"]["xy"]
+        if slot:
+            runtime["drop_zones"][slot["id"]] = survey
+        if active:
+            runtime[key] = survey
         area, region = _zone_view(undistorted, board, k, points, z, projection)
         corrected, report = _lighting(frame, table, context, region=region, board=board)
-        _require_quality(report)
-        quality[context] = report
+        if slot and report["local_clip_only"]:
+            # A clipped patch belongs to that destination only. Never use its
+            # normalised pixels as proof that the space is empty or a drop succeeded.
+            runtime["unverified_slots"][slot["id"]] = "落点局部过曝，无法确认落点。"
+        else:
+            _require_quality(report)
+        if active:
+            quality[context] = report
         view[area] = corrected
+    if slots and runtime.get("place") not in runtime["drop_zones"].values():
+        raise ValueError("当前落点不在已保存的编号区内")
     return view, runtime, board, quality

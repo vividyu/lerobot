@@ -4,9 +4,14 @@ import { Camera, Crosshair } from 'lucide-vue-next'
 import { colors, type FixedDestination, type SortItem, type SortState } from '../services/colorSort'
 import TableReadings from './TableReadings.vue'
 import BoardMarks from './BoardMarks.vue'
+import CameraStream from './CameraStream.vue'
+import TableBoard from './TableBoard.vue'
+import type { HardwareYamlConfig } from '../types/studio'
 import GrayProjection from './GrayProjection.vue'
-const props = defineProps<{ state?:SortState; stale?:boolean; activeTask?:boolean; locked?:boolean; openTable?:boolean }>()
+const props = defineProps<{ state?:SortState; stale?:boolean; activeTask?:boolean; locked?:boolean; openTable?:boolean; compact?:boolean; firstRun?:boolean; yaml?:HardwareYamlConfig }>()
 const emit = defineEmits<{ setup:[] }>()
+const livePreview=ref(false)
+watch(()=>props.activeTask,busy=>{if(busy)livePreview.value=false})
 const phase=computed(()=>props.state?.phase)
 const sources=computed(()=>({
   取料前:props.state?.initial?.image,
@@ -44,18 +49,20 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 </script>
 
 <template>
-      <div class="feeds">
+      <div class="feeds" :class="{compact}">
         <section class="feed">
           <h3>{{ state?.simulated ? '全景模拟' : '全局摄像头' }}
-            <small>{{ stale ? '上次快照' : state?.image ? '识别快照' : '未取景' }}</small>
-            <template v-if="state?.image">
+            <button v-if="compact&&!activeTask" :aria-pressed="livePreview" @click="livePreview=!livePreview">{{livePreview?'退出双摄预览':'查看双摄'}}</button>
+            <small v-if="!livePreview">{{ stale ? '上次快照' : state?.image ? '识别快照' : '未取景' }}</small>
+            <template v-if="state?.image&&!compact">
               <button v-for="(src, key) in sources" v-show="src" :key="key" :class="{active: layer===key}" @click="layer=key">{{ key }}</button>
             </template>
           </h3>
           <div class="canvas">
-            <svg v-if="state?.image" viewBox="0 0 640 480" role="img" aria-label="全局识别框">
+            <CameraStream v-if="livePreview&&yaml&&!activeTask" camera="front" :yaml="yaml" alt="无法读取全局摄像头"/>
+            <svg v-else-if="state?.image" viewBox="0 0 640 480" role="img" aria-label="全局识别框">
               <image :href="sources[layer] || state.image" width="640" height="480" />
-              <BoardMarks v-if="(layer==='识别'||layer==='取料前')&&state.board&&state.config?.table" :board="state.board" :table="state.config.table"/>
+              <BoardMarks v-if="(layer==='识别'||layer==='取料前')&&state.board&&state.config?.table" :board="state.board" :slots="state.all_slots" :table="state.config.table"/>
               <GrayProjection v-if="layer==='原图'" :quality="state.quality"/>
               <g v-for="(item, i) in layer === '原图' ? [] : scene?.items" :key="i" :class="{ chosen: matched(item) }"
                 :style="{ '--target': colors[item.color].swatch }">
@@ -65,7 +72,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 </text>
                 <path v-if="matched(item)" :transform="'translate('+item.uv.join(' ')+')'" d="M-8 0H8M0-8V8" />
               </g>
-              <g v-if="dest&&layer!=='原图'" data-testid="observed-b" class="reticle" :transform="'translate('+dest.uv.join(' ')+')'">
+              <g v-if="dest&&layer!=='原图'&&!compact" data-testid="observed-b" class="reticle" :transform="'translate('+dest.uv.join(' ')+')'">
                 <circle r="14" stroke="#68efff" stroke-width="2"/>
                 <path d="M-9 0H9M0-9V9"/>
                 <text x="18" y="6">B · 落点</text>
@@ -75,21 +82,26 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 <circle :cx="alignment.tray_uv[0]" :cy="alignment.tray_uv[1]" r="18" stroke="#72f2ff"/>
               </g>
             </svg>
+            <div v-else-if="compact&&state?.config?.table" class="empty">
+              <TableBoard :table="state.config.table"/>
+              <p>工位示意 · 选择「查看双摄」核对现场</p>
+            </div>
             <div v-else class="empty">
               <Crosshair />
               <strong>{{ state?.simulated ? '演练无可用快照' : activeTask ? state?.message : state?.config ? '请选择颜色并识别目标' : openTable ? '开放桌面分拣' : '灯箱分拣' }}</strong>
-              <p>{{ fixed?'全局画面需同时看清玉石、空白 B 点和定位码。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
+              <p>{{ firstRun?'首次使用只需三步，保存后自动加载。':fixed?'全局画面需同时看清玉石、空白 B 点和定位码。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
               <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">
-                {{ openTable ? '标定开放桌面' : '标定灯箱' }}
+                {{ openTable ? '设置比赛工位' : '标定灯箱' }}
               </button>
             </div>
           </div>
         </section>
         <div class="side">
           <section class="feed">
-            <h3>{{ state?.simulated ? '腕部模拟' : '夹爪摄像头' }} <small>{{ state?.wrist_image ? '最近一次复核' : '等待复核' }}</small></h3>
+            <h3>{{ state?.simulated ? '腕部模拟' : '夹爪摄像头' }} <small>{{ livePreview?'实时预览':state?.wrist_image ? '最近一次复核' : '等待复核' }}</small></h3>
             <div class="canvas">
-              <svg v-if="state?.wrist_image" viewBox="0 0 640 480" role="img" aria-label="夹爪复核快照">
+              <CameraStream v-if="livePreview&&yaml&&!activeTask" camera="wrist" :yaml="yaml" alt="无法读取夹爪摄像头"/>
+              <svg v-else-if="state?.wrist_image" viewBox="0 0 640 480" role="img" aria-label="夹爪复核快照">
                 <image :href="state.wrist_image" width="640" height="480" />
                 <g v-if="!verification && alignment?.stone_uv && alignment?.tray_uv && !external" class="reticle">
                   <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="13" stroke="#ffb857" />
@@ -100,7 +112,17 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <div v-else class="empty"><Camera />接近玉石后更新画面</div>
             </div>
           </section>
-          <section class="readings">
+          <section v-if="compact" class="readings">
+            <h3>{{activeTask?'当前任务':state?.review_reason?'请复核工位':state?.batch?'本轮结果':'比赛工位'}}</h3>
+            <div v-if="state?.batch">
+              <span>已放好</span><b>{{state.batch.items.filter(row=>row.state==='completed').length}} / {{state.batch.items.length}}</b>
+            </div>
+            <div v-if="activeTask&&state?.color"><span>{{colors[state.color].name}}</span><span>{{state.step||'规划中'}}</span></div>
+            <p v-if="state?.review_reason" class="warn">请打开「设置向导」复核并保存工位。</p>
+            <p v-else-if="state?.batch&&!activeTask" class="meta">各颜色的结果见右侧清单。</p>
+            <p v-else-if="!activeTask" class="meta">核对勾选项后，点击「开始抓放」自动识别并规划。</p>
+          </section>
+          <section v-else class="readings">
             <template v-if="verification">
               <h3 data-testid="release-check">松爪后复核
                 <small>{{ verification.cleared?'已移出':'尚未移出' }}{{ fixed?'落点':'盘面' }}</small>
@@ -148,7 +170,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
       <section class="progress">
         <strong role="status" :class="{ warn: interrupted, ok: phase === 'completed' }">
           <template v-if="interrupted && state?.step">{{ state.step }} · </template>
-          {{ stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
+          {{ compact&&phase==='idle'?'已加载比赛工位 · 落点随玉石颜色自动匹配。':stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
         <p v-if="state?.recovery_message || state?.recovery_count" role="status" data-testid="sort-recovery">
           <template v-if="interrupted && !state.recovery_count">空抓恢复已中断，未重抓。</template>
@@ -157,12 +179,12 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
           </template>
         </p>
         <p v-if="verifyManually" role="alert" class="warn" data-testid="release-manual">
-          {{ fixed?'未能确认落在 B 点，请核对夹爪和落点。':state?.simulated?'模拟已发出松爪指令，未能确认落盘。':'未能确认落盘，请人工核对夹爪和盘内玉石。' }}
+          {{ compact?'未能确认落在编号区，请核对夹爪和落点。':fixed?'未能确认落在 B 点，请核对夹爪和落点。':state?.simulated?'模拟已发出松爪指令，未能确认落盘。':'未能确认落盘，请人工核对夹爪和盘内玉石。' }}
         </p>
         <p v-else-if="interrupted && fixed && state?.step && !state.simulated" role="alert" class="warn" data-testid="sort-interrupted">
           已中断，不会自动续跑。请确认夹爪、玉石和落点状态，再开始新任务。
         </p>
-        <div v-if="state?.steps?.length" aria-label="分拣步骤">
+        <div v-if="!compact&&state?.steps?.length" aria-label="分拣步骤">
           <span v-for="(step, i) in state.steps" :key="i"
             :class="{ current: step === state.step && activeTask, failed: step === state.step && (phase==='error'||phase==='stopped'),
                       done: phase === 'completed' || state.steps.indexOf(state.step) > i }">
@@ -204,4 +226,8 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 @media(max-width: 1024px) {
   .feeds { grid-template-columns: 1fr; min-height: 740px; }
 }
+.compact .side {grid-template-rows:minmax(160px,1fr) minmax(122px,auto)}
+.compact .readings {padding:12px;font-size:13px;line-height:1.6}
+.compact .canvas .empty > svg:not(.lucide) {height:calc(100% - 30px)}
+.compact .canvas .empty p {margin-top:auto}
 </style>

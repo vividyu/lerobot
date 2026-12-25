@@ -155,17 +155,28 @@ def test_auto_scans_plans_and_transfers_once(rig, fixed, scenario: str) -> None:
     assert rig.sim.step("STEP 20")["pos"] == fixed.q
 
 
-def test_auto_rejects_obstructed_transfer_before_first_write(rig, fixed) -> None:  # noqa: F811
+@pytest.mark.parametrize("blocked", [False, True])
+def test_auto_detours_around_low_stand_but_never_writes_through_full_barrier(rig, fixed, blocked) -> None:  # noqa: F811
     cfg = deepcopy(fixed.cfg)
     x, y = (fixed.pick + fixed.destination) / 2
     # The stone reaches below the fingertips by the nominal pickup height.
     height = cfg["transit_z"] - cfg["pick_z"]
     cfg["table"]["obstacles"] = [[x - 6, y - 6, 0, x + 6, y + 6, height]]
+    if blocked:
+        cfg["table"]["obstacles"] = [[x - 6, -500, 0, x + 6, 200, 550]]
     assert rig.post("calibrate", config=cfg, confirmed=True).status_code == 200
     assert rig.post("auto", **_approval(rig)).status_code == 200
     state = rig.wait()
-    assert state["phase"] == "error" and "固定障碍物" in state["message"], state["message"]
-    assert CMD_WRITE_POS not in rig.sim.history and not fixed.release_count
+    assert "固定障碍物 1" in (state["risk"]["first"], state["risk"]["second"])
+    if blocked:
+        assert state["phase"] == "error" and not state["risk"].get("resolved")
+        assert CMD_WRITE_POS not in rig.sim.history and not fixed.release_count
+    else:
+        assert state["phase"] == "completed" and state["risk"]["resolved"], state["message"]
+        assert fixed.release_count == 1
+        poses = [struct.unpack("<6h", data) for cmd, data in rig.sim.payloads if cmd == CMD_WRITE_POS]
+        path = [rig.task.planner.tcp(list(q)) for q in poses]
+        assert any(abs(p[0] - x) < 6 and p[2] > height + 15 for p in path)
 
 
 FOLDED = [972, 3044, 1071, 2078, 2052, 1198]
@@ -190,9 +201,9 @@ def test_auto_folded_oem_departure(rig, fixed, scenario: str) -> None:  # noqa: 
     assert rig.post("auto", **_approval(rig)).status_code == 200
     result = rig.wait()
     goals = [struct.unpack("<6h", data) for cmd, data in rig.sim.payloads if cmd == CMD_WRITE_POS]
-    if scenario != "clear":
+    if scenario == "support":
         assert result["phase"] == "error" and not goals and not fixed.release_count
-        assert ("固定障碍物" if scenario == "support" else "净空") in result["message"]
+        assert "固定障碍物" in result["message"]
         return
     assert result["phase"] == "completed", (result["step"], result["message"])
     assert fixed.release_count == 1 and result["verification"]["cleared"]

@@ -111,13 +111,13 @@ def test_corner_cycle_and_leader_exclusion(rig, corner, monkeypatch, raised):  #
     assert rig.sim.history.count(CMD_WRITE_POS) == writes
 
 
-def test_corner_preflight_checks_measured_start_against_upper_edge(rig, corner, monkeypatch):  # noqa: F811
+def test_corner_preflight_allows_sweep_beyond_upper_edge(rig, corner, monkeypatch):  # noqa: F811
     _, state = _plan(rig, monkeypatch, corner, pose=[1015, *INITIAL[1:]])
-    assert state["phase"] == "error" and not state["plan_id"]
-    assert "底板上边界" in state["message"], state["message"]
+    assert state["phase"] == "ready" and state["plan_id"], state["message"]
+    assert CMD_WRITE_POS not in rig.sim.history
 
 
-def test_corner_obstacle_blocks_transfer_before_first_position_write(rig, corner, monkeypatch):  # noqa: F811
+def test_corner_obstacle_replans_before_first_position_write(rig, corner, monkeypatch):  # noqa: F811
     # An obstruction halfway between the two nominal TCP positions intersects the carried stone.
     table = corner["table"]
     px, py, x1, y1 = table["pick_bounds"]
@@ -125,8 +125,11 @@ def test_corner_obstacle_blocks_transfer_before_first_position_write(rig, corner
     x, y = (px + x1 + tx + x2) / 4, (py + y1 + ty + y2) / 4
     table["obstacles"] = [[x - 6, y - 6, 0, x + 6, y + 6, 63]]
     _, state = _plan(rig, monkeypatch, corner)
-    assert state["phase"] == "error" and not state["plan_id"]
-    assert "固定障碍物" in state["message"], state["message"]
+    assert state["phase"] == "ready" and state["plan_id"], state["message"]
+    risk = state["risk"]
+    assert risk["resolved"] and "固定障碍物 1" in (risk["first"], risk["second"])
+    assert risk["step"] == "搬运至同色盘"
+    assert CMD_WRITE_POS not in rig.sim.history
 
 
 def test_corner_resize_revokes_execution_ticket(rig, corner, monkeypatch):  # noqa: F811

@@ -108,7 +108,13 @@ def test_correction_out_of_budget_or_no_convergence():
         else:
             sim.sag = lambda sim=sim: sim.tray - np.array(sim.planner.tcp(sim.q)[:2]) + np.array([4.0, 3.0])
         data = sim.run()
-        assert data["phase"] == "error" and data["step"] == "带载视觉纠偏"
+        assert data["phase"] == "error"
+        if sag[0] > 10:
+            assert data["step"] == "带载视觉纠偏"
+        else:
+            # Small residual error no longer blocks a usable drop. This fixture
+            # then loses the actual rim at the lower observation plane.
+            assert data["step"] == "松爪前复核" and "盘沿" in data["message"]
         assert sim.grasped and not sim.release_count
 
 

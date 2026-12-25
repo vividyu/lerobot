@@ -8,7 +8,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from studio.backend.bus_manager import default_urdf_calibration, v1_joint_limits
+from studio.backend.bus_manager import BASE_RIGHT_MID_X_MM, TICKS_TO_RAD, default_urdf_calibration, v1_joint_limits
 from studio.backend.color_planner import ColorPlanner
 from studio.backend.color_task import preflight
 from studio.backend.photo_planner import mj
@@ -76,12 +76,20 @@ def test_reanchoring_cannot_move_a_pick_out_of_the_zone():
         planner.measured_pick(q, scene)
 
 
-@pytest.mark.parametrize("axis,delta,reason", [(0, 25, "横向"), (1, -38, "高度"), (5, 70, "开度")])
+@pytest.mark.parametrize("axis,delta,reason", [(0, 25, "横向"), (1, -45, "净距不足"), (1, 55, "高度"), (5, 70, "开度")])
 def test_large_preclose_readback_errors_rejected(axis, delta, reason):
     planner, scene, q = _setup()
     q[axis] += delta
     with pytest.raises(ValueError, match=reason):
         planner.measured_pick(q, scene)
+
+
+def test_measured_pick_accepts_lower_clear_pose_without_chasing_nominal_z():
+    planner, scene, q = _setup()
+    q[1] -= 38
+    actual = planner.tcp(q)
+    assert abs(actual[2] - planner.cfg["pick_z"]) > 9
+    assert planner.measured_pick(q, scene)["stone"]["grasp_z_mm"] == actual[2]
 
 
 def test_support_contact_during_lift_does_not_cover_sideways_feedback():
@@ -109,6 +117,7 @@ def test_descent_error_end_to_end(axis, delta):
         issued.append(step)
         command(frames, guard, feedback)
         if step == "下降抓取":
+            descent["before"] = sim.planner.tcp(sim.q)[:2]
             sim.q[axis] += delta
             xyz = sim.planner.tcp(sim.q)
             descent.update(xy=xyz[:2], delta=math.dist(xyz[:2], sim.planner._pick))
@@ -121,6 +130,11 @@ def test_descent_error_end_to_end(axis, delta):
         assert result["phase"] == "error" and "盘沿" in result["message"]
         assert "合爪" not in issued and sim.pick_error is None and sim.release_count == 0
     else:
-        assert descent["delta"] == pytest.approx(2.24 if delta == 6 else 1.93, abs=0.08)
+        # Check the injected J1 rotation independently of the wrist correction.
+        # An earlier simulated centroid is not the arm's measured starting point.
+        radius = math.dist(descent["before"], [-BASE_RIGHT_MID_X_MM, 0])
+        chord = 2 * radius * math.sin(delta * TICKS_TO_RAD / 2)
+        assert math.dist(descent["before"], descent["xy"]) == pytest.approx(chord, abs=0.08)
+        assert (descent["delta"] < 2) == (delta == 5)
         assert result["phase"] == "completed", result["message"]
         assert sim.pick_error < 2.5 and sim.release_count == 1

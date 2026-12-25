@@ -447,7 +447,9 @@ def create_app(
     log_hub = LogHub()
     audit_lock = threading.Lock()
 
-    def _record_audit(endpoint: str, status: str, payload: dict[str, Any], detail: str = "") -> None:
+    def _record_audit(
+        endpoint: str, status: str, payload: dict[str, Any], detail: str = "", *, visible: bool = True,
+    ) -> None:
         """Persist every button request & rejection for cross-restart forensics."""
         entry = {
             "ts": datetime.now().isoformat(timespec="milliseconds"),
@@ -456,10 +458,11 @@ def create_app(
             "payload": payload,
             "detail": detail,
         }
-        if status == "rejected":
-            log_hub.emit(f"操作未完成 · {detail}", "warn")
-        else:
-            log_hub.emit(detail or "操作已受理", "cmd")
+        if visible:
+            if status == "rejected":
+                log_hub.emit(f"操作未完成 · {detail}", "warn")
+            else:
+                log_hub.emit(detail or "操作已受理", "cmd")
         if audit_log_path is not None:
             try:
                 with audit_lock:
@@ -478,6 +481,7 @@ def create_app(
     sorting = ColorSort(
         bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub,
         default_scene=read_default_scene(log_hub),
+        record_feedback=lambda data: _record_audit(SORT_PREFIX, "motion_feedback", data, visible=False),
     )
     pick = PickRecorder(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
                         launcher_core.HF_LEROBOT_CACHE)

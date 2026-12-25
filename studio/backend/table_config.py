@@ -10,6 +10,7 @@ from pydantic import Field
 from . import table_vision
 from .bus_manager import BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM, qt
 from .color_planner import validate_table_geometry
+from .color_vision import DROP_RADIUS_MM
 from .photo_pose import StrictModel
 
 Pair = Annotated[list[float], Field(min_length=2, max_length=2)]
@@ -57,6 +58,17 @@ class CornerCutout(StrictModel):
     surface_z_mm: float = Field(ge=-MOUNT_THICKNESS_MM, le=100)
 
 
+SortColor = Literal["green", "red", "blue", "yellow", "white", "brown"]
+
+
+class NumberedDrop(StrictModel):
+    """Fixed, board-referenced destination for a single colour."""
+
+    id: int = Field(gt=0)
+    xy: Pair
+    color: SortColor
+
+
 class FixedDrop(StrictModel):
     """A surveyed board destination in Studio XY, never an inferred tray."""
 
@@ -75,6 +87,7 @@ class OpenTable(StrictModel):
 
     surveyed: bool
     fixed_drop: FixedDrop | None = None
+    destinations: list[NumberedDrop] | None = Field(default=None, min_length=1, max_length=6)
     unfold: UnfoldSpace | None = None
     trial_markers: Annotated[bool, Field(strict=True)] | None = None
     board_bounds: Rect
@@ -247,8 +260,26 @@ def validate_open(cfg: dict) -> None:
     table = cfg["table"]
     if table.get("unfold") and not (table.get("corner") and table.get("fixed_drop")):
         raise ValueError("折叠起姿展开仅适用于左上角开口底板的定点抓放。")
-    validate_table_geometry(table, cfg)
-    table_vision.validate_vision(table)
+    slots = table.get("destinations") or []
+    if slots:
+        if not table.get("fixed_drop") or table["fixed_drop"]["xy"] != slots[0]["xy"]:
+            raise ValueError("编号落点需要定点模式，默认 B 点应为首个落点。")
+        for key in ("id", "color"):
+            if len({slot[key] for slot in slots}) != len(slots):
+                raise ValueError("落点编号和颜色不能重复。")
+        for i, slot in enumerate(slots):
+            if any(np.linalg.norm(np.subtract(slot["xy"], prev["xy"])) < 2 * DROP_RADIUS_MM
+                   for prev in slots[:i]):
+                raise ValueError(f"{slot['id']} 号与其他落点重叠，请拉开落点。")
+            local = {**table, "fixed_drop": {"xy": slot["xy"]}}
+            try:
+                validate_table_geometry(local, cfg)
+                table_vision.validate_vision(local)
+            except ValueError as exc:
+                raise ValueError(f"{slot['id']} 号落点 · {exc}") from exc
+    else:
+        validate_table_geometry(table, cfg)
+        table_vision.validate_vision(table)
     if table.get("fixed_drop"):
         if (cfg["open_tick"], cfg["close_tick"]) != (qt.GRIPPER_MIN, qt.GRIPPER_MAX):
             raise ValueError("定点抓放需使用全开和全合行程。")

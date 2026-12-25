@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 # OpenCV hue occupies [0, 179]. Leave uncertain orange, cyan and violet out of the bands.
-_HUE = {"red": (0, 9), "yellow": (20, 34), "green": (36, 85), "blue": (96, 133)}
+_HUE = {"red": (0, 9), "yellow": (20, 34), "green": (36, 85), "blue": (96, 133), "brown": (10, 19)}
 COLORS = (*_HUE, "white")
 _SHAPE = (480, 640, 3)
 _KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
@@ -117,6 +117,10 @@ def _image(frame: np.ndarray, color: str) -> np.ndarray:
 def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
     if color == "white":
         result = cv2.inRange(hsv, (0, 0, 168), (179, 42, 255))
+    elif color == "brown":
+        # Warm, dark material under neutral-normalised light. Do not classify
+        # bright orange, weakly coloured shadows or the red/yellow bands as brown.
+        result = cv2.inRange(hsv, (10, 72, 36), (19, 255, 159))
     else:
         start, end = _HUE[color]
         result = cv2.inRange(hsv, (start, 62, 55), (end, 255, 255))
@@ -271,8 +275,68 @@ def _destination(cfg: dict, plane: tuple[np.ndarray, np.ndarray]) -> dict:
     }
 
 
+def select_candidate(scene: dict, candidate: dict) -> None:
+    """Bind one stone by location, keeping every other stone as a stationary obstacle."""
+    stones = [obj for obj in scene["items"] if obj["kind"] == "stone"]
+    selected = next(obj for obj in stones if obj["uv"] == candidate["uv"] and obj["color"] == candidate["color"])
+    for obj in stones:
+        obj.pop("selected", None)
+        obj.pop("neighbors", None)
+    selected["selected"] = True
+    selected["neighbors"] = [
+        obj["xy"][:] for obj in stones if obj is not selected and obj["color"] == selected["color"]
+    ]
+    scene["stone"] = selected
+
+
+def _unverified_stone(contour, transform, color, table, *, clipped):
+    """Keep an ungraspable same-colour silhouette in the physical obstacle list."""
+    shape = cv2.perspectiveTransform(contour.astype(np.float32), transform)
+    center, radius = cv2.minEnclosingCircle(shape)
+    uv = cv2.perspectiveTransform(np.float32([[center]]), np.linalg.inv(transform))[0, 0]
+    # A partial silhouette can extend by up to one stone diameter beyond
+    # the observed part. Its unseen centre is never an eligible grasp target.
+    envelope = radius + 2 * table["stone_radius_mm"] if clipped else max(radius, table["stone_radius_mm"])
+    return {
+        "kind": "stone", "color": color, "xy": list(center), "uv": uv.tolist(),
+        "radius_mm": envelope, "outer_radius_mm": envelope, "box": list(cv2.boundingRect(contour)),
+        "unverified": True,
+    }
+
+
+def _candidates(items, candidates, table, reference, held_projection):
+    """Rank by available lateral room, or recover only the previously selected object."""
+    if reference is not None:
+        def matches(item):
+            point = item["xy"]
+            if any(math.dist(point, neighbor) < 18 for neighbor in reference.get("neighbors", [])):
+                return False
+            if held_projection is not None:
+                projected, scale = held_projection
+                if math.dist(point, projected) <= scale * (table["stone_radius_mm"] + table["uncertainty_mm"]):
+                    return True
+            return math.dist(point, reference["xy"]) <= 18
+
+        return [item for item in candidates if matches(item)]
+
+    def rank(item):
+        xy = item["xy"]
+        gap = min(
+            (math.dist(other["xy"], xy) - other["outer_radius_mm"] for other in items if other is not item),
+            default=math.inf,
+        )
+        return (-gap, *xy)
+
+    x0, y0, x1, y1 = table["pick_bounds"]
+    return sorted(
+        (item for item in candidates if x0 <= item["xy"][0] <= x1 and y0 <= item["xy"][1] <= y1),
+        key=rank,
+    )
+
+
 def scan(
     frame: np.ndarray, cfg: dict, color: str, *, held_projection: tuple[np.ndarray, float] | None = None,
+    reference: dict | None = None,
 ) -> dict:
     """Locate the target and either a measured tray or an explicitly configured B point."""
     hsv = _image(frame, color)
@@ -280,7 +344,9 @@ def scan(
     items: list[dict[str, Any]] = []
     result: dict[str, Any] = {"items": items}
     errors = []
-    fixed = (cfg.get("table") or {}).get("fixed_drop") is not None
+    table = cfg.get("table") or {}
+    fixed = table.get("fixed_drop") is not None
+    contest = fixed and bool(table.get("destinations"))
     for kind, (pixels, transform) in zip(_NAMES, _planes(cfg), strict=True):
         if kind == "tray" and fixed:
             result.update(tray=None, destination=_destination(cfg, (pixels, transform)))
@@ -291,6 +357,7 @@ def scan(
         problem = ""
         name = _NAMES[kind]
         objects = []
+        unverified = []
         for hue, mask in masks.items():
             # Preserve nesting: a matching stone inside a colored rim is not
             # another plate. A two-level hierarchy would promote it to a root.
@@ -301,6 +368,8 @@ def scan(
                 if np.any(edge[contour[:, 0, 1], contour[:, 0, 0]]):
                     if hue == color:
                         problem = "目标贴边、超出标定区或背景同色"
+                        if contest:
+                            unverified.append(_unverified_stone(contour, transform, hue, table, clipped=True))
                     continue
                 # Account for a colored rim surrounding an uncolored plate interior.
                 child = tree[0, idx, 2]
@@ -321,6 +390,8 @@ def scan(
                 except ValueError as exc:
                     if hue == color:
                         problem = str(exc)
+                        if contest:
+                            unverified.append(_unverified_stone(contour, transform, hue, table, clipped=False))
         # A contrasting plate interior (e.g. white inside a green rim) is not a
         # second plate. Suppress enclosed colors independently of hue order.
         for obj, _ in objects:
@@ -333,13 +404,39 @@ def scan(
                 continue
             items.append(obj)
         candidates = [obj for obj in items if obj["color"] == color and obj["kind"] == kind]
-        if len(candidates) > 1:
+        if contest and kind == "stone":
+            items.extend(unverified)
+            eligible = _candidates(items, candidates, table, reference, held_projection)
+            if unverified:
+                def clear(xy, radius):
+                    return all(
+                        math.dist(xy, obstacle["xy"]) > radius + obstacle["radius_mm"] + table["uncertainty_mm"]
+                        for obstacle in unverified
+                    )
+
+                eligible = [item for item in eligible if clear(item["xy"], item["radius_mm"])]
+                # Scope a contour error to its own vicinity. During a lift,
+                # the actual tool projection also has to be free of ambiguity.
+                if reference is not None:
+                    radius = max(table["stone_radius_mm"], reference.get("radius_mm", 0))
+                    if clear(reference["xy"], radius) and (
+                        held_projection is None or clear(held_projection[0], radius * held_projection[1])
+                    ):
+                        problem = ""
+                elif eligible:
+                    problem = ""
+            if reference is None and not eligible and candidates:
+                problem = problem or "玉石中心在取料区外"
+            result["candidates"] = candidates = eligible
+        if len(candidates) > 1 and (not contest or reference is not None):
             problem = "存在多个同色目标"
         if not candidates or problem:
             if kind == "stone" and not candidates and not problem:
                 result["stone_missing"] = True
             errors.append(f"{name}区 · {problem or '未找到指定颜色'}")
             result[kind] = None
+        elif contest:
+            select_candidate(result, candidates[0])
         else:
             result[kind] = candidates[0]
     result["reason"] = "。".join(errors)
@@ -378,10 +475,18 @@ def _near(
     mask, dark = wrist_mask(frame, color, cfg)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     matches = []
+    focus = None
+    if box is None and cfg and (cfg.get("table") or {}).get("destinations"):
+        focus, matrix, _, _ = _wrist(cfg)
     for contour in contours:
         if cv2.contourArea(contour) < 80:
             continue
         x, y, w, h = cv2.boundingRect(contour)
+        if focus is not None:
+            # Only one stone may be near the calibrated aim point. An equally
+            # coloured neighbour at the frame edge must not steer the wrist.
+            if np.linalg.norm(matrix @ (_centroid(contour) - focus)) > 18:
+                continue
         if box is not None:
             u, v, width, height = box
             if x + w <= u or x >= u + width or y + h <= v or y >= v + height:

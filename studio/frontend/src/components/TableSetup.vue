@@ -17,22 +17,6 @@ const pages=['底板与区域','标记与相机','照明校色','抓取参数','
 const step=ref(0)
 const table=computed(()=>config.value.table)
 const drop=computed(()=>table.value.fixed_drop)
-const allowUnfold=computed({
-  get:()=>!!table.value.unfold,
-  set:(enabled:boolean)=>{
-    if(enabled && table.value.corner && drop.value){
-      // Placeholders must never be persisted as surveyed clearances.
-      table.value.unfold={left_mm:Number.NaN,height_mm:Number.NaN}
-    }else delete table.value.unfold
-  },
-})
-const unfoldFields=[
-  ['left_mm','板左侧净空宽',50,500,'如 300'],
-  ['height_mm','固定座顶面以上净空高',200,800,'如 500'],
-] as const
-function setClearance(key:'left_mm'|'height_mm',event:Event){
-  if(table.value.unfold)table.value.unfold[key]=(event.target as HTMLInputElement).valueAsNumber
-}
 const dropPosition=computed(()=>drop.value?onBoard(table.value,drop.value.xy):[])
 const placeName=computed(()=>drop.value?'落点':'盘心')
 const fixedSizes=['stone_radius_mm','stone_height_mm','uncertainty_mm','reserve_mm'] as const
@@ -179,8 +163,9 @@ function checkShape(next:OpenConfig) {
     if(!numeric([t.corner.width_mm,t.corner.depth_mm,t.corner.surface_z_mm],3))
       throw new Error('请核对左上角缺口宽度、深度及板面高差。')
   }
-  if(t.unfold!==undefined && (!t.unfold || !numeric([t.unfold.left_mm,t.unfold.height_mm],2)))
-    throw new Error('请核对折叠展开的实测净空。')
+  if(t.destinations && (!Array.isArray(t.destinations) || !t.fixed_drop ||
+    !t.destinations.every(item=>item&&Number.isInteger(item.id)&&Object.hasOwn(colors,item.color)&&numeric(item.xy,2))))
+    throw new Error('请核对编号、对应颜色及落点坐标。')
   const invalid=layoutProblem(t,next.pick_z)
   if(invalid)throw new Error(invalid)
 }
@@ -239,9 +224,10 @@ function save(){
             </g>
           </svg>
           <TableBoard v-else :table="table" :gray-context="step===2?context:undefined"
-                      :edit-drop="step===0&&!locked" @drop="p=>{ if(drop&&!locked)drop.xy=p }" />
+                      :edit-drop="step===0&&!locked&&!table.destinations?.length" @drop="p=>{ if(drop&&!locked)drop.xy=p }" />
         </div>
-        <p v-if="!report&&drop" class="meta">A 由全局摄像头识别。{{ step===0?'点击落点框设置 B，':'' }}青色十字为 B 点，周围虚线圈内留空。01–06 用于定位，07–09 独立复核。</p>
+        <p v-if="!report&&table.destinations?.length" class="meta">圆圈内保留白色，编号印在圈外。</p>
+        <p v-else-if="!report&&drop" class="meta">A 由全局摄像头识别。{{ step===0?'点击落点框设置 B，':'' }}青色十字为 B 点，周围虚线圈内留空。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report&&table.corner" class="meta">红框为玉石中心，紫框为盘心，虚线为完整搜索区。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report" class="meta">01–06 参与定位，07–09 独立复核。红色框为障碍物投影，坐标原点在底座右缘中点。</p>
         <TableReadings v-if="report" :report="report" :fixed="!!drop" />
@@ -252,7 +238,11 @@ function save(){
             <button data-testid="mode-fixed" :aria-pressed="!!drop" :class="{active:!!drop}" @click="emit('task',true)">定点抓放 A → B</button>
             <button data-testid="mode-tray" :aria-pressed="!drop" :class="{active:!drop}" @click="emit('task',false)">同色盘分拣</button>
           </div>
-          <div v-if="drop" class="destination">
+          <div v-if="table.destinations?.length" class="destination">
+            <h3>比赛落点</h3>
+            <p>已配置 {{ table.destinations.length }} 个编号。请用「设置向导」调整编号与颜色。</p>
+          </div>
+          <div v-else-if="drop" class="destination">
             <h3>B 点 · 从板左上角量 mm</h3>
             <div class="fields two">
               <label v-for="(v,i) in dropPosition" :key="i">{{ i?'向下':'向右' }}
@@ -312,23 +302,6 @@ function save(){
           <div v-for="(obs,i) in table.obstacles" :key="i" class="row obstacle">
             <input v-for="(_,j) in obs" :key="j" type="number" step="any" :aria-label="'障碍物'+(i+1)+'坐标'+(j+1)" v-model.number="obs[j]">
             <button @click="table.obstacles.splice(i,1)" aria-label="删除障碍物"><Trash2/></button>
-          </div>
-          <div v-if="drop&&table.corner" class="unfold">
-            <label class="check">
-              <input type="checkbox" v-model="allowUnfold" data-testid="allow-unfold">
-              允许从折叠位展开
-            </label>
-            <p>仅在核实板外净空、已将托盒和支架等计入固定障碍物后启用。托盒仍在承重时请勿启用。</p>
-            <template v-if="table.unfold">
-              <div class="fields two">
-                <label v-for="[key,label,min,max,hint] in unfoldFields" :key="key">{{ label }} · mm
-                  <input type="number" step="any" :data-testid="'unfold-'+key" :min="min" :max="max"
-                         :value="Number.isFinite(table.unfold[key])?table.unfold[key]:''" :placeholder="hint"
-                         @input="setClearance(key,$event)">
-                </label>
-              </div>
-              <p class="warn">请填写实测值，不可使用估算值。展开时保持当前夹爪开度，不自动卸力。</p>
-            </template>
           </div>
           <h3>地图起姿 · J1 至 J6（ticks）</h3>
           <div class="fields"><input v-for="(_,j) in table.start_ticks" :key="j" type="number" :aria-label="'起姿 J'+(j+1)" v-model.number="table.start_ticks[j]"></div>
@@ -544,8 +517,6 @@ textarea { height:calc(100% - 80px); min-height:160px; resize:vertical; tab-size
 .check { display:flex; align-items:flex-start; gap:6px; cursor:pointer; }
 .gray-mode,.copy-gray { margin-top:10px; color:#a9ceff; }
 .check input { margin-top:3px; }
-.unfold { margin-top:16px; border-top:1px solid var(--line); padding-top:12px; }
-.unfold label.check { color:var(--text); font-weight:600; }
 .setup-tools section { font-size:13px; gap:9px; }
 @media(max-width:1199px) {
   .cols { display:flex; flex-direction:column; }

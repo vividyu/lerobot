@@ -1089,6 +1089,8 @@ onBeforeUnmount(() => {
       <div class="stage" :class="{ measuring, sorting }">
         <ColorSortWorkspace
           :active="sorting"
+          :calibration="calibration"
+          @control="navigate('control')"
           :open-table="!!openTable"
           :panel="panel"
           :telemetry="telemetry"

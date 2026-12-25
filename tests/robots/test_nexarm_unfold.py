@@ -14,26 +14,20 @@ FOLDED = [972, 3044, 1071, 2078, 2052, 1198]
 
 
 @pytest.mark.parametrize(
-    "width,height,boxes,expected",
+    "boxes,expected",
     [
-        (None, None, [], "净空"),
-        (50, 500, [], "展开左界"),
-        (300, 260, [], "展开高度上限"),
-        (300, 500, [[-425, -151, -4, -155, 77, 112]], "固定障碍物"),
-        (300, 500, [[100, -20, 270, 120, 15, 380]], "转入板内"),
+        ([[-425, -151, -4, -155, 77, 112]], "固定障碍物"),
+        ([[100, -20, 270, 120, 15, 380]], "转入板内"),
     ],
 )
-def test_unfold_preflights_every_leg_before_writes(width, height, boxes, expected):
+def test_unfold_preflights_every_leg_before_writes(boxes, expected):
     cfg = fixed_template()
     cfg["table"].update(start_ticks=FOLDED.copy(), obstacles=boxes)
-    if width is not None:
-        cfg["table"]["unfold"] = {"left_mm": width, "height_mm": height}
     sim = TableSimulation(cfg)
     result = sim.run()
     assert result["phase"] == "error" and expected in result["message"], result["message"]
     assert sim.q == FOLDED and not sim.writes and not sim.release_count
-    with pytest.raises(ValueError, match="净距"):
-        sim.planner.check(FOLDED)
+    assert sim.planner.world.shape[-1] == ()
 
 
 def test_unfold_cannot_be_used_to_escape_an_unrecognised_pose():
@@ -52,12 +46,12 @@ def test_unfold_rejects_possible_remaining_load_after_restart():
     assert not sim.writes and sim.q[5] == 1781
 
 
-def test_surveyed_ceiling_still_applies_inside_board():
+def test_physical_overhead_obstacle_still_applies_inside_board():
     cfg = fixed_template()
-    cfg["table"]["unfold"] = {"left_mm": 300, "height_mm": 200}
+    cfg["table"]["obstacles"] = [[-1500, -1500, 200, 1500, 1500, 300]]
     sim = TableSimulation(cfg)
     result = sim.run()
-    assert result["phase"] == "error" and "展开高度上限" in result["message"], result["message"]
+    assert result["phase"] == "error" and "固定障碍物" in result["message"], result["message"]
     assert not sim.writes
 
 
@@ -87,10 +81,14 @@ def test_reach_probes_corrections_from_inside_after_folded_start(monkeypatch):
     assert not sim.writes and sim.q == FOLDED
 
 
-def test_unfold_from_surveyed_fold_restores_fences_and_holds_jaw(monkeypatch):
+@pytest.mark.parametrize("legacy_space", [None, {"left_mm": 50, "height_mm": 200}])
+def test_unfold_uses_measured_pose_and_holds_jaw(monkeypatch, legacy_space):
     cfg = fixed_template()
+    cfg["table"]["start_ticks"] = FOLDED.copy()
+    if legacy_space:
+        cfg["table"]["unfold"] = legacy_space
     original = deepcopy(cfg)
-    sim = TableSimulation(cfg, scenario="unfold")
+    sim = TableSimulation(cfg)
     steps = []
     send = sim.sort_segment
 
@@ -105,8 +103,7 @@ def test_unfold_from_surveyed_fold_restores_fences_and_holds_jaw(monkeypatch):
                 assert all(q[:2] + q[3:] == FOLDED[:2] + FOLDED[3:] for q in frames)
                 assert frames[-1][2] > FOLDED[2] + 150
         if step == "张开夹爪":
-            with pytest.raises(ValueError, match="净距"):
-                sim.planner.check(FOLDED)
+            assert sim.planner.world.shape[-1] == ()
         send(frames, guard, feedback)
 
     monkeypatch.setattr(sim, "sort_segment", observe)
@@ -114,13 +111,12 @@ def test_unfold_from_surveyed_fold_restores_fences_and_holds_jaw(monkeypatch):
     assert result["phase"] == "completed", result["message"]
     assert tuple(steps) == STEPS and result["simulation"]["release_error_mm"] < 7
     assert sim.release_count == 1 and cfg == original
-    with pytest.raises(ValueError, match="净距"):
-        sim.planner.check(FOLDED)
+    assert sim.planner.world.shape[-1] == ()
 
 
 @pytest.mark.parametrize(
     "fault,reason",
-    [("jaw", "开度"), ("stuck", "未跟上"), ("cancel", "停止"), ("camera", "双摄")],
+    [("jaw", "开度"), ("stuck", "卡住"), ("cancel", "停止"), ("camera", "双摄")],
 )
 def test_unfold_faults_stop_before_shoulder_without_recovery(monkeypatch, fault, reason):
     sim = TableSimulation(fixed_template(), scenario="unfold")
@@ -145,5 +141,4 @@ def test_unfold_faults_stop_before_shoulder_without_recovery(monkeypatch, fault,
     assert result["phase"] == "error" and reason in result["message"], result["message"]
     assert sim.writes and not sim.grasp_attempts and not sim.release_count
     assert result["step"] == STEPS[0]
-    with pytest.raises(ValueError, match="净距"):
-        sim.planner.check(FOLDED)
+    assert sim.planner.world.shape[-1] == ()

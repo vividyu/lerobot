@@ -83,8 +83,14 @@ def test_measured_height_and_fixed_release_rechecked():
         validate_open(raised)
     x, y = scene["destination"]["xy"]
     planner.check_release_target([x, y], scene)
+    # A 7 mm misalignment still leaves room on this board.
+    planner.check_release_target([x + 7, y], scene)
     with pytest.raises(ValueError, match="B 点"):
-        planner.check_release_target([x + 7, y], scene)
+        planner.check_release_target([x + 21, y], scene)
+    tight = deepcopy(scene)
+    tight["stone"]["radius_mm"] = 32
+    with pytest.raises(ValueError, match="B 点"):
+        planner.check_release_target([x + 7, y], tight)
     moved = deepcopy(scene)
     moved["destination"]["xy"][0] += 1
     with pytest.raises(ValueError, match="B 点"):

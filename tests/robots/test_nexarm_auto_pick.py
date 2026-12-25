@@ -95,9 +95,11 @@ def test_trial_lift_protection_and_measured_vertical_continuation(fault):
     sim.sort_segment = inject
     result = sim.run()
     assert result["contact"] and result["recovery_count"] == 0, result["message"]
-    if fault == "small_shift":
+    if fault in {"small_shift", "large_shift"}:
         assert result["phase"] == "completed", result["message"]
         assert sim.release_count == 1
+        trial = next(record for record in result["motion_feedback"] if record["step"] == "试提核验")
+        assert trial["error_ticks"][0] == (12 if fault == "small_shift" else 24)
     else:
         assert result["phase"] == "error" and stages[-1] == "试提核验"
         assert sim.grasped and not sim.release_count

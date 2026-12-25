@@ -21,6 +21,7 @@ from .bus_manager import (
     ticks_to_urdf_joints,
 )
 from .photo_pose import MOTION_LIMITS
+from .sort_paths import TRANSFERS, ClearanceError, alternatives, risk_geometry
 from .table_geometry import (
     DROP_RADIUS_MM,
     TIP_ABOVE_TCP_MM,
@@ -116,6 +117,11 @@ class ColorPlanner:
         self.cfg = cfg
         self.guard = guard
         self.min_mm = math.inf
+        self.on_risk: Callable[[dict], None] | None = None
+        self.risk: dict | None = None
+        self.step = ""
+        self._routes: dict[str, list[list[float]]] = {}
+        self._searching = False
         self.reserve = reserve_mm
         self.lamp = None if self.table else lamp
         self.limits = np.asarray(limits)
@@ -151,25 +157,29 @@ class ColorPlanner:
                 self.world.place_tray(destination(scene)["xy"])
             self._pick = list(scene["stone"]["xy"])
 
-    def measured_pick(self, start: list[int], scene: dict) -> dict:
+    def measured_pick(self, start: list[int], scene: dict, *, require_open: bool = True) -> dict:
         """Re-anchor the remaining route at the measured, still-open grasp pose."""
         if not self.table or self.world is None:
             raise ValueError("合爪前需要已核对的开放桌面场景。")
-        self._check_limits(start)
+        self.check(start)
         x, y, z = self.tcp(start)
         stone = scene["stone"]
         error = math.dist([x, y], stone["xy"])
-        allowed = min(6, stone["radius_mm"] * 0.65)
+        # Retain enough pad overlap to grasp the selected contour. Normal
+        # static error alone is not a reason to discard a still usable pose.
+        allowed = stone["radius_mm"] - self.table["uncertainty_mm"]
         if not math.isfinite(error) or error > allowed:
             raise ValueError(f"合爪前横向偏差 {error:.2f} mm，超过 {allowed:.2f} mm，请重新定位。")
         surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
-        if not math.isfinite(z) or z <= surface or abs(z - self.cfg["pick_z"]) > 9:
+        if not math.isfinite(z) or z <= surface or z + TIP_ABOVE_TCP_MM <= surface + _MARGIN:
             raise ValueError(f"合爪前实测高度 {z:.1f} mm 异常，请复核板面和抓取高度。")
+        if not self.fixed and z >= self.table["stone_height_mm"] + self.cfg["pick_z"]:
+            raise ValueError("实测高度不足以接触目标。")
         if self.fixed and (
             z - surface + TIP_ABOVE_TCP_MM + self.table["uncertainty_mm"] >= self.table["stone_height_mm"]
         ):
             raise ValueError("实测指尖过高，可能空夹，已停止合爪。")
-        if abs(start[5] - self.cfg["open_tick"]) > 65:
+        if require_open and abs(start[5] - self.cfg["open_tick"]) > 65:
             raise ValueError("合爪前夹爪开度发生变化，请重新定位。")
         # A higher grip leaves a longer object hanging below the TCP. Never
         # shrink the nominal clearance envelope when the grip is lower.
@@ -198,10 +208,13 @@ class ColorPlanner:
         stone = scene["stone"]
         if z - stone["grasp_z_mm"] < 8:
             raise RuntimeError("试提实际上升不足 8 mm，已停止搬运。")
-        if math.dist([x, y], stone["xy"]) > min(6, stone["radius_mm"] * 0.65):
-            raise RuntimeError("试提横向偏移过大，已停止搬运。")
+        # check(actual) above includes the lifted payload and all neighbours.
+        # Continue from this measured position, not from the pre-lift centre.
         measured = deepcopy(scene)
         measured["stone"]["xy"] = [x, y]
+        # The pickup bounds constrain acquisition, not the lifted payload.
+        # Keep the source point for further scene/occupancy checks.
+        measured["stone"].setdefault("source_xy", list(stone["xy"]))
         scene_geometry(self.table, measured)
         return measured
 
@@ -261,6 +274,19 @@ class ColorPlanner:
                 return
         self._distance(ticks)
 
+    def _report_risk(self, ticks, first, second, distance, message):
+        if self._searching:
+            return
+        details = risk_geometry(self.world, ticks, first, second, distance)
+        self.risk = dict(
+            step=self.step, first=first, second=second,
+            ticks=np.rint(ticks).astype(int).tolist(),
+            distance_mm=distance * 1000 if distance is not None else None,
+            message=message, **details,
+        )
+        if self.on_risk:
+            self.on_risk(self.risk)
+
     def _distance(self, ticks: list[int] | np.ndarray) -> float:
         if self.guard is not None:
             self.guard()
@@ -268,8 +294,13 @@ class ColorPlanner:
             raise ValueError("开放工位需要先核对取放场景。")
         distance, first, second = self.world.clearance(ticks)
         self.min_mm = min(self.min_mm, distance * 1000)
-        if not math.isfinite(distance) or distance * 1000 <= _MARGIN:
-            raise ValueError(f"分拣路径净距不足，{first} 与 {second} 相距 {distance * 1000:.2f} mm。")
+        if not math.isfinite(distance):
+            raise RuntimeError("模型净距无法计算。")
+        if distance * 1000 <= _MARGIN:
+            kind = "净距不足（模型重叠）" if distance < 0 else "净距不足"
+            message = f"模型预检 · {first} 与 {second} {kind}，估计净距 {distance * 1000:.2f} mm。"
+            self._report_risk(ticks, first, second, distance, message)
+            raise ClearanceError(message)
         return distance
 
     def _sweep(self, a: np.ndarray, b: np.ndarray, jaw_radius: float = 0.0) -> None:
@@ -285,7 +316,9 @@ class ColorPlanner:
             return
         if max(travel, opening) < 0.00005:
             _, first, second = self.world.clearance(mid)
-            raise ValueError(f"分拣路径插值净距不足，{first} 与 {second} 余量无法确认。")
+            message = f"模型预检 · {first} 与 {second} 之间的路径余量无法确认。"
+            self._report_risk(mid, first, second, None, message)
+            raise ClearanceError(message)
         if opening > travel:
             offset = np.array([0, 0, 0, 0, 0, jaw_radius / 2])
             self._sweep(a - offset, b - offset, jaw_radius / 2)
@@ -335,6 +368,58 @@ class ColorPlanner:
         return ticks
 
     def segment(
+        self, start: list[int], xyz: list[float] | None, grip: int, *,
+        vertical: bool = False, step: str = "",
+    ) -> list[list[int]]:
+        """Recheck saved waypoints from real feedback before committing any frame."""
+        self.step = step
+        if not self.table or xyz is None or step not in TRANSFERS:
+            return self._direct(start, xyz, grip, vertical=vertical)
+
+        def through(points):
+            frames = [start]
+            for point in points:
+                leg = self._direct(frames[-1], point, grip, vertical=vertical)
+                frames.extend(leg[1:])
+            return frames
+
+        target = list(xyz)
+        # Cache only the particular route preflight selected for this target.
+        previous = self._routes.get(step)
+        source = self.tcp(start)
+        if previous and previous[0] == target:
+            try:
+                return through(previous[1:])
+            except ValueError:
+                self._routes.pop(step)
+        baseline = self.min_mm
+        try:
+            return self._direct(start, xyz, grip, vertical=vertical)
+        except ClearanceError as collision:
+            if xyz[2] < self.cfg["transit_z"] or source[2] < max(self.cfg["place_z"], self.cfg["pick_z"] + self.cfg["hover_mm"]):
+                raise
+            warning = self.risk
+            self._searching = True
+            try:
+                for path in alternatives(source, target, step):
+                    if self.guard:
+                        self.guard()
+                    self.min_mm = baseline
+                    try:
+                        frames = through(path)
+                    except ValueError:
+                        continue
+                    self._routes[step] = [target, *path]
+                    if warning:
+                        self.risk = {**warning, "resolved": True, "message": "已通过其他路径的模型预检。"}
+                        if self.on_risk:
+                            self.on_risk(self.risk)
+                    return frames
+                raise collision
+            finally:
+                self._searching = False
+
+    def _direct(
         self,
         start: list[int],
         xyz: list[float] | None,
@@ -392,8 +477,8 @@ class ColorPlanner:
                 # vertical. A folded or unreachable starting posture must fail.
                 via = [*source[:2], max(source[2], target[2])]
                 if math.dist(via, target) > 1:
-                    turn = self.segment(start, via, grip)
-                    approach = self.segment(turn[-1], xyz, grip, vertical=True)
+                    turn = self._direct(start, via, grip)
+                    approach = self._direct(turn[-1], xyz, grip, vertical=True)
                     return turn + approach[1:]
             elif not linear:
                 # Turn downward outside the aperture. A direct interpolation from

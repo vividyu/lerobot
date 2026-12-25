@@ -24,14 +24,13 @@ def retreat(planner, cfg, scene, board, start, guard) -> tuple[list, list]:
     """Dry-run opening, straight withdrawal and unobstructed observation before issuing any command."""
     table = cfg["table"]
     opened, high = cfg["open_tick"], cfg["transit_z"]
-    x, y, z = planner.tcp(start)
-    grasp = scene["stone"]
-    if math.dist([x, y, z], [*grasp["xy"], grasp["grasp_z_mm"]]) > 2 or planner.contact:
-        raise RuntimeError("空夹后夹爪姿态或接触状态改变，无法自动撤离。")
+    x, y, _ = planner.tcp(start)
+    if planner.contact:
+        raise RuntimeError("空夹后出现接触证据，无法自动撤离。")
     guard()
-    q = planner.segment(start, None, opened)[-1]
+    q = planner.segment(start, None, opened, step="空夹张开")[-1]
     lift = [x, y, high]
-    raised = planner.segment(q, lift, opened, vertical=True)[-1]
+    raised = planner.segment(q, lift, opened, vertical=True, step="空夹撤离")[-1]
     a, b = np.asarray([x, y]), np.asarray(destination(scene)["xy"])
     delta = b - a
     perpendicular = np.array([-delta[1], delta[0]]) / np.linalg.norm(delta)
@@ -43,7 +42,7 @@ def retreat(planner, cfg, scene, board, start, guard) -> tuple[list, list]:
         view = [*xy.tolist(), high]
         try:
             require_view(view, board, table, scene)
-            goal = planner.segment(raised, view, opened, vertical=True)[-1]
+            goal = planner.segment(raised, view, opened, vertical=True, step="重新观察 A 点")[-1]
             require_view(planner.tcp(goal), board, table, scene)
         except ValueError:
             continue

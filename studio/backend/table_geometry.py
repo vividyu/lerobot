@@ -235,8 +235,8 @@ def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0
     if fixed or table.get("corner") is not None:
         check_footprint(xy, radius + reserve, table, "带载释放点")
     dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
-    if fixed and (math.dist(fixed["xy"], tray["xy"]) > _EDGE_EPS or dx > 6):
-        raise ValueError("实测夹持中心偏离指定 B 点，已禁止松爪。")
+    if fixed and math.dist(fixed["xy"], tray["xy"]) > _EDGE_EPS:
+        raise ValueError("指定 B 点已改变，已禁止松爪。")
     if max(dx, reserve) + radius + _MARGIN + table["uncertainty_mm"] >= inner:
         raise ValueError("B 点释放余量不足。" if fixed else "带载预计落点与盘沿之间的余量不足。")
 
@@ -252,11 +252,20 @@ def scene_geometry(table: dict, scene: dict) -> tuple:
         if table.get("fixed_drop")
         else max(_radius(tray["outer_radius_mm"]), table["tray_radius_mm"])
     )
-    validate_targets(table, stone["xy"], tray["xy"], sr, tr)
+    validate_targets(table, stone.get("source_xy", stone["xy"]), tray["xy"], sr, tr)
     release_target(tray["xy"], table, scene)
     if len(scene["items"]) > 32:
         raise ValueError("画面物体过多，请整理桌面。")
     extras = []
+    # Observed stones already placed during the round may be outside the
+    # current camera crop. Keep them in the collision model on every replan.
+    for slot in scene.get("occupied_slots", []):
+        if slot["state"] == "empty" or math.dist(slot["xy"], tray["xy"]) <= _EDGE_EPS:
+            continue
+        xy = _vector(slot.get("observed_xy") or slot["xy"], 2, "已占用落点")
+        radius = max(_radius(slot.get("radius_mm") or DROP_RADIUS_MM), table["stone_radius_mm"])
+        extras.append((*xy, radius, table["stone_height_mm"]))
+    competition = bool(table.get("destinations"))
     identified = set()
     peers = [(stone["xy"], sr), (tray["xy"], tr)]
     for item in scene["items"]:
@@ -267,7 +276,7 @@ def scene_geometry(table: dict, scene: dict) -> tuple:
         target = tray if is_tray else stone
         if (
             item is target
-            or (item.get("color") is not None and item["color"] == target.get("color"))
+            or (not competition and item.get("color") is not None and item["color"] == target.get("color"))
             or (item.get("uv") is not None and item["uv"] == target.get("uv"))
         ):
             # A wrist correction can replace one selected record, never
@@ -280,7 +289,8 @@ def scene_geometry(table: dict, scene: dict) -> tuple:
         radius = max(radius, table["tray_radius_mm"] if is_tray else table["stone_radius_mm"])
         xy = item["xy"]
         check_footprint(xy, radius, table, "邻近物体")
-        for center, r in peers:
+        # Two neighbours may be touching each other without blocking this target.
+        for center, r in (peers[:2] if competition else peers):
             if math.dist(center, xy) <= radius + r + _MARGIN:
                 raise ValueError("桌面物体间距不足。")
         peers.append((xy, radius))
@@ -304,9 +314,6 @@ class TableWorld(physics.CollisionWorld):
         table = cfg["table"]
         uncertainty = table["uncertainty_mm"]
         cut = table.get("corner")
-        space = table.get("unfold") if unfolding else None
-        if unfolding and not (cut and table.get("fixed_drop") and space):
-            raise ValueError("未核实左侧展开空间。")
         root = physics.mounted_robot(cutout=cut is not None)
         world = root.find("worldbody")
 
@@ -328,16 +335,9 @@ class TableWorld(physics.CollisionWorld):
         # board stand on the same desk, including when the board is thinner.
         panels = ("底板右侧", "底板左下侧")
         desk = -MOUNT_THICKNESS_MM if cut else 0.0
-        left = x0
-        # A surveyed overhead obstruction remains a limit after re-entry.
-        if table.get("unfold"):
-            height = table["unfold"]["height_mm"]
-            box("展开高度上限", [-1500, -1500, height, 1500, 1500, 1500])
-        if space:
-            # Only the empty, elevated departure has a surveyed extension on
-            # the left. Retain the physical desk, mount, board and all obstacles.
-            left -= space["left_mm"]
-            box("展开左界", [left - 1000, -1500, desk, left, 1500, 1000])
+        # The board edge and cutout constrain where objects can be placed.
+        # Only actual solids participate in sweeps. Legacy unfold dimensions
+        # are compatible input, not evidence of a physical wall or ceiling.
         if cut:
             right, bottom = _notch_tip(table)
             # At the bare desktop height MuJoCo still needs a positive volume.
@@ -345,15 +345,6 @@ class TableWorld(physics.CollisionWorld):
             underside = min(desk, surface - 0.01)
             box(panels[0], [right, y0, underside, x1, y1, surface])
             box(panels[1], [x0, y0, underside, right, bottom, surface])
-            box("卡口禁入区", [x0, bottom, desk, right, y1, max(100, surface) if space else 1000])
-        # Virtual fences prevent a sweep over the edge, not just out-of-bounds endpoints.
-        if space:
-            box("底板左边界", [left, y0, desk, x0, y1, max(80, surface)])
-        else:
-            box("底板左边界", [x0 - 20, y0, desk, x0, y1, 1000])
-        box("底板右边界", [x1, y0, desk, x1 + 20, y1, 1000])
-        box("底板下边界", [left, y0 - 20, desk, x1, y0, 1000])
-        box("底板上边界", [left, y1, desk, x1, y1 + 20, 1000])
         for i, bounds in enumerate(table["obstacles"]):
             box(f"固定障碍物 {i + 1}", bounds)
         for i, (x, y, radius, height) in enumerate(extras):
@@ -412,21 +403,12 @@ class TableWorld(physics.CollisionWorld):
             for i, body in enumerate(model.geom_bodyid)
         ]
         self.names[payload] = "夹持物"
-        fixed_contacts = {"底板左边界", "底板上边界", *panels}
-
-        def check_pair(obstacle: int, body: int) -> bool:
-            if not cut:
-                return True
-            obstacle_name, link = self.names[obstacle], self.names[body]
-            if obstacle_name == "卡口禁入区":
-                # The pedestal and upper arm originate here. The exclusion column
-                # protects the wrist, camera, jaws and payload, even above the base.
-                return link not in {"base_link", "link1", "link2", "link3"}
-            # Only the stationary base is seated against the registration edges.
-            # Every moving link still checks all four fences and both plate solids.
-            return not (link == "base_link" and obstacle_name in fixed_contacts)
-
-        pairs = np.array([(i, j) for i in added for j in arm if check_pair(i, j)])
+        # The fixed base seats against the two panels. Every other pair
+        # remains active, including the arm, its camera and the held stone.
+        pairs = np.asarray([
+            (i, j) for i in added for j in arm
+            if not (cut and self.names[j] == "base_link" and self.names[i] in panels)
+        ], dtype=int).reshape(-1, 2)
         a = np.r_[ids[self.a], pairs[:, 0]]
         b = np.r_[ids[self.b], pairs[:, 1]]
         supports = [model.geom("table").id]

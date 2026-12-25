@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { BoardCheck, TableConfig } from '../services/colorSort'
+import { colors } from '../services/colorSort'
+import { FIXED_CLEARANCE_MM } from '../utils/tableLayout'
+import type { BoardCheck, TableConfig, TableCheck } from '../services/colorSort'
 
-const props=defineProps<{table:TableConfig;board:BoardCheck}>()
+const props=defineProps<{table:TableConfig;board:BoardCheck;slots?:TableCheck['all_slots']}>()
 const scale=computed(()=>props.board.preview?.scale??.8)
+const drops=computed(()=>props.table.destinations?.map(({id,color,xy:[x,y]})=>{
+  const [u,v]=props.board.preview?.origin??[240,240]
+  const uv=props.slots?.find(slot=>slot.id===id)?.uv
+  return {id,color:colors[color].swatch,x:uv?.[0]??u+scale.value*x,y:uv?.[1]??v-scale.value*y}
+}))
 const half=computed(()=>props.table.marker_size_mm*scale.value/2+2)
 // Only draw this overlay on the rectified 640 × 480 view from prepare_front.
 const points=computed(()=>props.table.marker_xy.map(([x,y],i)=>{
@@ -20,6 +27,11 @@ const points=computed(()=>props.table.marker_xy.map(([x,y],i)=>{
   <g v-for="mark in points" :key="mark.id" :transform="'translate('+mark.x+' '+mark.y+')'" :color="mark.color">
     <rect class="fiducial" :x="-half" :y="-half" :width="half*2" :height="half*2" rx="2"/>
     <text :x="half+5" y="5" class="tag">{{ String(mark.id).padStart(2,'0') }}</text>
+  </g>
+  <g v-for="d in drops" :key="'drop-'+d.id" :transform="'translate('+d.x+' '+d.y+')'" :color="d.color" pointer-events="none" data-testid="camera-drop">
+    <circle :r="FIXED_CLEARANCE_MM*scale" stroke="currentColor" stroke-width="2" stroke-dasharray="5 3" fill="none"/>
+    <path d="M-6 0H6 M0-6V6" stroke="currentColor" stroke-width="2"/>
+    <text x="6" y="-7" class="tag" style="fill:currentColor">{{d.id}}号</text>
   </g>
 </template>
 

@@ -136,13 +136,14 @@ def test_contact_exclusions_do_not_disable_moving_links_payload_or_fixture_check
 
     world.carry(True)
     checks = pairs()
-    for name in ["底板左边界", "底板上边界", "底板左下侧", "底板右侧"]:
+    assert not {"底板左边界", "底板上边界", "底板下边界", "底板右边界", "卡口禁入区"} & set(world.names)
+    for name in ["底板左下侧", "底板右侧"]:
         assert (name, "base_link") not in checks
         for body in ("link1", "link2", "link3", "link4", "camera_link", "left_jaw_link", "夹持物"):
             assert (name, body) in checks
     assert ("固定障碍物 1", "base_link") in checks
     for name in ("夹持物", "left_jaw_link", "right_jaw_link", "camera_link", "link4", "link5"):
-        assert ("卡口禁入区", name) in checks
+        assert ("固定障碍物 1", name) in checks
     assert world.clearance(table["start_ticks"])[0] <= 0
     for name, z in [("放置盘", 14), ("邻近物体 1", 17)]:
         index = world.model.geom(name).id
@@ -150,11 +151,11 @@ def test_contact_exclusions_do_not_disable_moving_links_payload_or_fixture_check
     world.carry(True, lifting=True)
     assert ("底板右侧", "夹持物") not in pairs()
     assert ("底板右侧", "left_jaw_link") in pairs()
-    assert ("卡口禁入区", "夹持物") in pairs()
+    assert ("固定障碍物 1", "夹持物") in pairs()
 
 
 @physics
-def test_nominal_corner_grid_and_blocked_upper_edge_pose():
+def test_nominal_corner_grid_allows_clear_air_above_upper_edge():
     cfg = template("corner")
     cal, limits = default_urdf_calibration(), v1_joint_limits({})
     rows = list(build_map(cfg, cal, limits, 0, Event()))
@@ -163,7 +164,7 @@ def test_nominal_corner_grid_and_blocked_upper_edge_pose():
     # The 120 mm mount gives the jaws an extra 4.3 mm at the top edge.
     cfg["table"]["start_ticks"][0] = 1015
     first = next(build_map(cfg, cal, limits, 0, Event()))
-    assert not first["ok"] and "底板上边界" in first["reason"]
+    assert first["ok"] and first["min_mm"] >= 5, first
 
 
 @physics

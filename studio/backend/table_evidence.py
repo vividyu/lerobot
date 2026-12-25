@@ -25,7 +25,11 @@ def check_pick_view(
 ) -> None:
     """Defer only a local obstruction at the tool. Wrist evidence is mandatory in both phases."""
     projected, scale = project_tool(tcp, board, table, table["stone_height_mm"])
-    same = [obj for obj in scene["items"] if obj["kind"] == "stone" and obj["color"] == original["color"]]
+    same = [
+        obj for obj in scene["items"]
+        if obj["kind"] == "stone" and obj["color"] == original["color"]
+        and (not table.get("destinations") or obj.get("selected"))
+    ]
     # An invalid, edge-clipped or ambiguous contour is not a missing observation.
     if scene["stone"] is None and (same or not scene.get("stone_missing")):
         raise ValueError(scene["reason"] or "取料区目标不唯一。")

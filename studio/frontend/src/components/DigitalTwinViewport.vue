@@ -40,10 +40,11 @@ import {
   type RobotLinkSample,
 } from '../utils/lightboxGeometry'
 import { buildMountPlate, buildTableScene } from '../utils/openTableGeometry'
-import type { TableConfig } from '../services/colorSort'
+import type { SortRisk, TableConfig } from '../services/colorSort'
 
 const props = withDefaults(
   defineProps<{
+    risk?: SortRisk
     armVisible: boolean
     photo: boolean
     plan?: PhotoPlan
@@ -210,7 +211,7 @@ watch(
           : ['link1', 'link2', 'link3', 'link4', 'link5'].indexOf(name)
       const status = fresh ? statuses[idx] : 'ok'
       const color =
-        status === 'limit' || props.plan?.collision?.includes(name)
+        props.risk?.first===name || props.risk?.second===name || status === 'limit' || props.plan?.collision?.includes(name)
           ? 0xef3333
           : status === 'warn'
             ? 0xf5a524
@@ -219,6 +220,7 @@ watch(
               : 0
       for (const m of materials) {
         m.emissive.setHex(color)
+        if (props.risk && color) m.color.setHex(0xb91528)
         m.emissiveIntensity = color ? 0.6 : 0
       }
     }
@@ -357,7 +359,13 @@ function fitRobot() {
   const box = new THREE.Box3().setFromObject(robot)
   if (ghostRobotRef.value?.visible) box.expandByObject(ghostRobotRef.value)
   if (lightboxBuiltRef.value?.root.visible) box.expandByObject(lightboxBuiltRef.value.cavityFrame)
-  if (board?.visible) box.expandByObject(board)
+  if (board?.visible && !props.risk) box.expandByObject(board)
+  // Keep the problem area large enough to see even with an oversized board.
+  if (props.risk && board?.visible) {
+    for (const p of [props.risk.first_xyz,props.risk.second_xyz]) {
+      if(p) box.expandByPoint(board.children[0].localToWorld(new THREE.Vector3(p[0],p[2],-p[1])))
+    }
+  }
   if (box.isEmpty()) return
   const direction =
     props.photo && view.value === 'iso'
@@ -439,7 +447,7 @@ function rebuildLightboxInScene(cfg: LightboxConfig) {
     }
     // The board mesh is in mm with a base offset. Keep the target in world metres.
     board = new THREE.Group()
-    board.add(buildTableScene(props.table))
+    board.add(buildTableScene(props.table,props.risk))
     addPhotoTarget(board)
     board.visible=showTable.value
     scene.add(board)
@@ -573,7 +581,7 @@ function initScene() {
   const benchY = -MOUNT_THICKNESS_MM / 1000
   const benchGeo = new THREE.CircleGeometry(6, 96)
   const benchMat = new THREE.MeshStandardMaterial({
-    color: 0x14191f,
+    color: props.risk?.first==='table'||props.risk?.second==='table'?0x712a37:0x14191f,
     roughness: 0.85,
     metalness: 0.1,
     envMapIntensity: 0.17,
@@ -773,7 +781,7 @@ function initScene() {
   // Load real robot first, then instantiate ghost robot from cached STL geometries
   loadRobotInstance(false)
     .then((realRobot) => {
-      realRobot.add(buildMountPlate())
+      realRobot.add(buildMountPlate(props.risk?.first==='固定座'||props.risk?.second==='固定座'))
       scene.add(realRobot)
       realRobotRef.value = realRobot
       return loadRobotInstance(true)
@@ -970,9 +978,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="viewport" :class="{ photo, 'pose-stale': !fresh }">
+  <div class="viewport" :class="{ photo, 'pose-stale': !fresh&&!risk }">
     <div ref="containerRef" class="scene-mount" />
-    <div class="view-info">
+    <div v-if="!risk" class="view-info">
       <span v-if="!photo" class="muted" data-testid="scene-label">
         {{ table ? (table.surveyed ? '开放桌面 · 已标定' : '开放桌面 · 示意，未标定') :
           (lightboxConfig.calibrated ? '灯箱 · 已标定' : '灯箱 · 示意，未标定') }}
@@ -1024,7 +1032,7 @@ onBeforeUnmount(() => {
       </div>
       <button title="适应视窗" @click="fitRobot"><Scan /></button>
       <button title="复位镜头" @click="setCameraPreset('iso')"><RotateCcw /></button>
-      <button title="切换全屏观察" @click="emit('toggle-present')">
+      <button v-if="!risk" title="切换全屏观察" @click="emit('toggle-present')">
         <component :is="presenting ? Minimize : Maximize" />
       </button>
     </div>
@@ -1047,8 +1055,8 @@ onBeforeUnmount(() => {
       <button v-if="!table" :disabled="!fresh" :class="{ active: inspection }" @click="inspection = !inspection">
         <Crosshair />净距
       </button>
-      <button :disabled="!fresh" :class="{ active: showTrail }" @click="showTrail = !showTrail"><Route />轨迹</button>
-      <button title="清除轨迹残影" :disabled="!fresh" @click="clearTrail"><Eraser /></button>
+      <button v-if="!risk" :disabled="!fresh" :class="{ active: showTrail }" @click="showTrail = !showTrail"><Route />轨迹</button>
+      <button v-if="!risk" title="清除轨迹残影" :disabled="!fresh" @click="clearTrail"><Eraser /></button>
     </div>
     <div v-if="inspection && !presenting" class="inspection">
       <button title="关闭检测面板" @click="inspection = false"><X /></button>

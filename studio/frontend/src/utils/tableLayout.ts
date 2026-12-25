@@ -93,6 +93,7 @@ export function resizeBoard(table:TableConfig,key:keyof ReturnType<typeof dimens
     shift(rect,2)
   }
   if(table.fixed_drop)shift(table.fixed_drop.xy)
+  for(const entry of table.destinations??[])shift(entry.xy)
   for(const point of table.marker_xy)shift(point)
   for(const corners of table.marker_corners??[])for(const point of corners)shift(point)
 }
@@ -121,13 +122,10 @@ export function layoutProblem(table:TableConfig,pickZ:number) {
   const fits=(x:number,y:number,X:number,Y:number)=>
     x>=0&&y>=0&&X<=width&&Y<=depth&&(!c||x>=c.width_mm||y>=c.depth_mm)
   const drop=table.fixed_drop
-  if(table.unfold!==undefined){
-    if(!drop||!c)return '折叠展开仅适用于左上角 L 形缺口的定点抓放。'
-    const {left_mm,height_mm}=table.unfold??{}
-    if(!Number.isFinite(left_mm)||left_mm<50||left_mm>500||!Number.isFinite(height_mm)||height_mm<200||height_mm>800)
-      return '请填写实测展开净空，左侧宽 50–500 mm，高 200–800 mm。无法核实时请关闭折叠展开。'
-  }
   if(drop){
+    for (const {id, xy} of table.destinations ?? []) {
+      if(!dropAllowed(table,xy)) return id+' 号超出放置范围，请在设置向导核对位置。'
+    }
     if(!dropAllowed(table,drop.xy))return 'B 点超出落点范围。请在俯视图的落点框内重新选择。'
     const [right,down]=onBoard(table,drop.xy)
     const pad=FIXED_CLEARANCE_MM+8

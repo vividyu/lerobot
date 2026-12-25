@@ -23,6 +23,7 @@ PAINT = {
     "blue": (205, 58, 19),
     "yellow": (13, 194, 235),
     "white": (233, 233, 233),
+    "brown": (48, 91, 149),
 }
 
 
@@ -142,6 +143,8 @@ class TableSimulation:
         self._last_step = ""
         self.writes = 0
         self.release_count = 0
+        self.stones = []
+        self.releases = []
         self.pick_error = None
         self.result = {
             "simulated": True,
@@ -165,6 +168,23 @@ class TableSimulation:
         self.front = _Feed(self.render_front)
         self.wrist = _Feed(self.render_wrist)
         self.cancel = _Clock()
+
+    def set_stones(self, stones: list[tuple[str, list[float]]]):
+        """Load one persistent physical arrangement, independent of the requested colour order."""
+        if not self.fixed or not stones or self.grasped or self.release_count:
+            raise ValueError("仅能在定点演练开始前布置玉石。")
+        self.stones = [
+            {"color": color, "xy": np.array(xy, dtype=float), "paint": PAINT[color]}
+            for color, xy in stones
+        ]
+        self._focus(self.stones[0])
+
+    def _focus(self, stone):
+        self.active = stone
+        self.color = stone["color"]
+        self.pick = stone["xy"]
+        self.paint = stone["paint"]
+        self.drop = None
 
     def render_front(self):
         """Project board marks, stone and tray at their separate physical heights."""
@@ -207,7 +227,7 @@ class TableSimulation:
         def draw(xy, z, rad, color):
             scale = focal / (height - z)
             center = _point(project(xy, z))
-            if self.fixed and color == self.paint:
+            if self.fixed and (color == self.paint or self.stones):
                 axes = _point(np.array([rad, self.width_mm / 2]) * scale)
                 cv2.ellipse(frame, center, axes, 0, 0, 360, color, -1)
             else:
@@ -220,6 +240,9 @@ class TableSimulation:
         elif self.scenario == "occupied":
             draw(self.destination, h, 15, (60, 60, 60))
         step = self.result["step"]
+        for stone in self.stones:
+            if stone is not self.active:
+                draw(stone["xy"], h, self.table["stone_radius_mm"], stone["paint"])
         if not self.grasped and self.drop is None:
             draw(self.pick, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
             if self.scenario == "loaded" and step == "移至预抓高度":
@@ -258,6 +281,13 @@ class TableSimulation:
             c, s = math.cos(yaw), math.sin(yaw)
             rot = np.array([[c, -s], [s, c]])
             if step == "夹爪视觉纠偏":
+                if self.stones and not self.grasped:
+                    # Select by physical proximity of the tool, never by task colour.
+                    self._focus(min(self.stones, key=lambda obj: math.dist(obj["xy"], tcp)))
+                    for stone in self.stones:
+                        if stone is not self.active:
+                            uv = pos + rot @ (stone["xy"] - (tcp + [-4, 2])) / [scale, -scale]
+                            cv2.circle(frame, _point(uv), round(self.table["stone_radius_mm"] / scale), stone["paint"], -1)
                 pos = pos + rot @ (self.pick - (tcp + [-4, 2])) / [scale, -scale]
             if self.tray is not None and step in ("带载视觉纠偏", "松爪前复核"):
                 scale = 0.25 if step == "带载视觉纠偏" else 0.2
@@ -310,6 +340,9 @@ class TableSimulation:
             self.drop += [self.table["tray_radius_mm"] + 2 * self.table["stone_radius_mm"], 0]
         elif self.scenario == "rim":
             self.drop += [self.table["inner_radius_mm"], 0]
+        if self.stones:
+            self.releases.append((self.color, self.pick.tolist(), self.drop.tolist()))
+            self.active["xy"] = self.drop.copy()
 
     def fixed_feedback(self, step: str, goal: list[int]) -> list[int]:
         """Apply a single A→B setpoint to the virtual jaws, including obstructed readback."""
@@ -321,10 +354,10 @@ class TableSimulation:
                 self.pick += [8.0, 0.0]
         self._last_step = step
         if self.grasped:
-            if not self.release_count and step != "松爪" and goal[5] < self.contact_tick:
+            if (self.stones or not self.release_count) and step != "松爪" and goal[5] < self.contact_tick:
                 raise RuntimeError("模拟夹爪意外张开。")
             self.q[5] = min(goal[5], self.contact_tick)
-            if step == "松爪" and goal[5] == self.cfg["open_tick"] and not self.release_count:
+            if step == "松爪" and goal[5] == self.cfg["open_tick"] and (self.stones or not self.release_count):
                 self.release()
         elif step == "合爪":
             if self.scenario == "blocked":

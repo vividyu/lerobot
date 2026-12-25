@@ -36,6 +36,8 @@ def grid(cfg: dict, step_mm: float) -> tuple[list[list[float]], list[list[float]
     fixed = table.get("fixed_drop")
     picks = points(table["pick_bounds"])
     places = [fixed["xy"]] if fixed else points(table["place_bounds"])
+    if table.get("destinations"):
+        places = [slot["xy"] for slot in table["destinations"]]
     if len(picks) * len(places) > _MAX_PAIRS:
         raise ValueError("超过 40000 个取放组合，请缩小范围或增大步长。")
     return picks, places
@@ -65,7 +67,7 @@ def _probe_corrections(
                 center = pick if step == "移至预抓高度" else place
                 current = planner.segment(current, [*center, xyz[2]], grip, vertical=vertical)[-1]
                 vertical = True
-            current = planner.segment(current, xyz, grip, vertical=vertical)[-1]
+            current = planner.segment(current, xyz, grip, vertical=vertical, step=step)[-1]
         except ValueError as exc:
             raise ValueError(f"纠偏余量不足 · {step} · {exc}") from exc
 
@@ -83,8 +85,17 @@ def build_map(cfg: dict, cal: dict, limits: list, step_mm: float, cancel: thread
     picks, places = grid(cfg, step_mm)
     table = cfg["table"]
     reserve = table["reserve_mm"]
+    for place in places:
+        local = cfg
+        if table.get("destinations"):
+            local = {**cfg, "table": {**table, "fixed_drop": {"xy": place}}}
+        yield from _pairs(local, cal, limits, reserve, guard, cancel, picks, place)
+
+
+def _pairs(cfg, cal, limits, reserve, guard, cancel, picks, place):
+    table = cfg["table"]
     planner = ColorPlanner(cal, limits, None, cfg, reserve_mm=reserve, guard=guard)
-    for pick, place in product(picks, places):
+    for pick in picks:
         if cancel.is_set():
             return
         scene = {

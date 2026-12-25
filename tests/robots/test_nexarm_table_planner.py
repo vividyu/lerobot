@@ -164,8 +164,10 @@ def test_midpath_obstacle_detected_and_map_is_not_used_for_real_motion(cfg, scen
     # Both high endpoints are clear, only the transfer crosses a stand.
     for center in (scene["stone"]["xy"], scene["tray"]["xy"]):
         planner.check(planner._ik(np.array([*center, 80]), math.pi / 2, 2048, 2500, 0))
-    with pytest.raises(ValueError, match="固定障碍物"):
-        preflight(planner, cfg, START.copy(), scene, lambda: None)
+    preflight(planner, cfg, START.copy(), scene, lambda: None)
+    assert planner.risk["resolved"] and "固定障碍物 1" in (planner.risk["first"], planner.risk["second"])
+    assert planner.risk["step"] in {"搬运至同色盘", "移出盘面"}
+    assert planner._routes["搬运至同色盘"]
 
 
 @require_mujoco

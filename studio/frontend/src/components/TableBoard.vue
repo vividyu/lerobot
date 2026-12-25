@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue'
+import { colors } from '../services/colorSort'
 import type { TableConfig, Combination, BoardCheck, Context } from '../services/colorSort'
 import { BASE_RIGHT_MID_X_MM as base, MOUNT_HALF_X_MM as halfX, MOUNT_HALF_Y_MM as halfY, MOUNT_THICKNESS_MM } from '../utils/lightboxGeometry'
 import { FIXED_CLEARANCE_MM, dimensions, dropAllowed, onBoard, onRobot, outline, paperCorners } from '../utils/tableLayout'
@@ -13,6 +14,7 @@ const props = defineProps<{
   placements?: Combination[]
   current?: Combination
   editDrop?: boolean
+  editNumber?: number
 }>()
 const emit = defineEmits<{ pick: [point:number[]]; place: [pair:Combination]; drop:[point:number[]] }>()
 const gridId=useId()
@@ -36,10 +38,10 @@ const corner=computed(()=>props.table.corner)
 const drop=computed(()=>props.table.fixed_drop?.xy)
 function selectDrop(event:MouseEvent){
   const matrix=(event.currentTarget as SVGRectElement).ownerSVGElement?.getScreenCTM()
-  if(!matrix||!props.editDrop||!drop.value)return
+  if(!matrix||(!props.editDrop&&!props.editNumber)||!drop.value)return
   const {x,y}=new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix.inverse())
   const p=onRobot(props.table,Math.round(x*10)/10,Math.round(y*10)/10)
-  if(dropAllowed(props.table,p))emit('drop',p)
+  if(props.editNumber||dropAllowed(props.table,p))emit('drop',p)
 }
 const grayPatches=computed(()=>{
   const keys=props.grayContext?[props.grayContext]:['front_pick','front_place'] as const
@@ -124,7 +126,17 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
           :width="Math.max(0,table.place_bounds[2]-table.place_bounds[0])"
           :height="Math.max(0,table.place_bounds[3]-table.place_bounds[1])"
           @click="selectDrop"><title>点击选择 B 点，也可在表单输入位置</title></rect>
-    <g v-if="drop" data-testid="drop-marker" :transform="loc(drop)" pointer-events="none">
+    <g v-if="table.destinations?.length" pointer-events="none">
+      <g v-for="entry in table.destinations" :key="entry.id" data-testid="numbered-drop" :transform="loc(entry.xy)" :color="colors[entry.color].swatch">
+        <circle :r="FIXED_CLEARANCE_MM" fill="currentColor" fill-opacity=".14" stroke="currentColor" :stroke-width="editNumber===entry.id?4:2" :stroke-dasharray="editNumber===entry.id?'':'6 4'"/>
+        <circle r="18" fill="currentColor"/>
+        <text y="7" text-anchor="middle" style="fill:#101925;font-size:21px">{{entry.id}}</text>
+      </g>
+    </g>
+    <rect v-if="editNumber" data-testid="number-area" width="100%" height="100%" class="target-area" @click="selectDrop">
+      <title>点击调整 {{ editNumber }} 号位置</title>
+    </rect>
+    <g v-if="drop&&!table.destinations?.length" data-testid="drop-marker" :transform="loc(drop)" pointer-events="none">
       <circle :r="FIXED_CLEARANCE_MM" fill="#5bc6ff16" stroke="#74e6ff" stroke-dasharray="5 4" stroke-width="2"/>
       <path d="M-15 0H15M0-15V15" stroke="#74e6ff" stroke-width="3"/>
       <text x="12" y="-10" style="fill:#9aeaff">B</text>

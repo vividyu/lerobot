@@ -4,6 +4,7 @@ import { requestJson } from './studioApi'
 export const colors = {
   green: { name: '绿色', swatch: '#51d6a0' },
   red: { name: '红色', swatch: '#ff7979' },
+  brown: { name: '棕色', swatch: '#cd925f' },
   blue: { name: '蓝色', swatch: '#669fff' },
   yellow: { name: '黄色', swatch: '#f5c24e' },
   white: { name: '白色', swatch: '#eef1f7' },
@@ -37,7 +38,32 @@ export interface LightingProfile {
   max_cast_pct: number
   color_samples?: Partial<Record<Color, number[]>>
 }
+export interface NumberedDrop {
+  id: number
+  color: Color
+  xy: number[]
+}
+export interface BatchItem {
+  color: Color
+  number: number
+  state: 'pending' | 'running' | 'deferred' | 'completed' | 'skipped' | 'interrupted'
+  rechecks: number
+  reason: string
+}
+export interface SortRisk {
+  objects?: {name:string;xyz:number[];radius_mm:number;height_mm:number}[]
+  resolved?: boolean
+  step: string
+  first: string
+  second: string
+  ticks: number[]
+  first_xyz?: number[] | null
+  second_xyz?: number[] | null
+  distance_mm: number | null
+  message: string
+}
 export interface TableConfig {
+  destinations?: NumberedDrop[]
   surveyed: boolean
   trial_markers?: boolean
   unfold?: { left_mm:number; height_mm:number }
@@ -91,6 +117,8 @@ export interface Quality {
   sample_colors?: Partial<Record<Color, {ok: boolean; hsv:number[]; coverage_pct:number}>>
 }
 export interface TableCheck {
+  all_slots?: {id: number; xy: number[]; uv: number[]; state: string}[]
+  simulated?: boolean
   board?: BoardCheck
   quality?: Quality | Partial<Record<Context, Quality>>
   controls?: { mode: string; values: Record<string, number> }
@@ -140,8 +168,12 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
 export interface SortState extends TableCheck {
   scene_type?: SceneType
   needs_review?: boolean
+  review_reason?: string
+  possible_load?: boolean
   phase: 'idle' | 'scanned' | 'planning' | 'ready' | 'running' | 'completed' | 'stopped' | 'error'
   auto_run?: boolean
+  batch?: {id: string; items: BatchItem[]; current: number | null} | null
+  risk?: SortRisk | null
   contact?: { target: number; actual: number; hold: number } | null
   recovery_count?: number
   recovery_message?: string
@@ -203,7 +235,8 @@ export const colorSort = {
   calibrate: (config: SortConfig) => post('/calibrate', { config, confirmed: true }),
   scan: (color: Color) => post('/scan', { color }),
   plan: (scan_id: string) => post('/plan', { scan_id }, 30000),
-  start: (plan_id: string) => post('/start', { plan_id, confirmed: true }),
-  auto: (color: Color, calibration_id: string) => post('/auto', { color, calibration_id, confirmed: true }),
+  start: (plan_id: string, confirmed_empty?: true) => post('/start', { plan_id, confirmed: true, confirmed_empty }),
+  auto: (color: Color, calibration_id: string, confirmed_empty?: true) => post('/auto', { color, calibration_id, confirmed: true, confirmed_empty }),
+  batch: (colors: Color[], calibration_id: string, confirmed_empty?: true) => post('/auto', { colors, calibration_id, confirmed: true, confirmed_empty }),
   stop: () => post('/stop', {}, 5000),
 }

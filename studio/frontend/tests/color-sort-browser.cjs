@@ -107,6 +107,11 @@ async function mock(route) {
   if (hostname !== 'studio.invalid') return route.abort()
   const json = data => route.fulfill({ json: data })
   if (url === '/' || url.startsWith('/assets/')) return route.fulfill({ path: path.join(dist, url === '/' ? 'index.html' : url) })
+  // Render the risk snapshot against bundled model assets. All I/O stays inside this fixture.
+  if (state.risk && (url === '/urdf/nexarm.urdf' || /^\/urdf\/meshes\/[a-z0-9_]+\.STL$/i.test(url))) {
+    return route.fulfill({ path:path.join(__dirname,'../../assets',url),
+      contentType:url.endsWith('.urdf')?'text/xml':'application/octet-stream' })
+  }
   if (url === '/urdf/nexarm.urdf') return route.fulfill({ contentType:'text/xml', body:'<robot name="sim"><link name="base_link"/></robot>' })
   if (url === '/api/health') return json(health)
   if (url === '/api/photo-pose') return json({available:false})
@@ -148,7 +153,15 @@ async function mock(route) {
   const body = request.postDataJSON()
   const action = url.slice(root.length + 1)
   writes.push({action, body, headers:request.headers()})
-  if (action === 'board/check') return json({image,raw_image:image,board,quality:{front_pick:qualityAt(body.config.table,'front_pick')},simulated:body.simulate})
+  if (action === 'board/check') {
+    const t=body.config.table
+    const [left,,,top]=t.board_bounds
+    const scale=.8, origin=t.corner?[-left*scale,top*scale]:[240,240]
+    return json({
+      all_slots:t.destinations?.map(d=>({id:d.id,xy:d.xy,uv:[origin[0]+scale*d.xy[0],origin[1]-scale*d.xy[1]],state:'empty'})),
+      image,raw_image:image,board:{...board,preview:{origin,scale}},
+      quality:{front_pick:qualityAt(t,'front_pick')},simulated:body.simulate})
+  }
   if (action === 'lighting/check') return json({image,raw_image:image,quality:qualityAt(body.config.table,body.context),simulated:body.simulate})
   if (action === 'reachability/build') return json(job)
   if (action === 'reachability/'+job.id+'/cancel') return json({...job,phase:'stopped',message:'已取消试算'})
@@ -183,7 +196,7 @@ async function mock(route) {
     if (body.config.table) surveys.set(surveyKey(body.config.table),body.config)
     Object.assign(health, {scene_type, sort_table:body.config.table ?? null, scene_preview:null})
     Object.assign(state, {scene_type, config:body.config, needs_review:false,phase:'idle',scene:null,scan_id:'',plan_id:'',image:'',wrist_image:'',corrections:[],
-      message:'已保存标定',calibration_id:'a'.repeat(32),step:'',steps:body.config.table?.fixed_drop?fixedSteps:state.steps})
+      message:'已保存标定',calibration_id:(body.config.table?.destinations?'d':'a').repeat(32),step:'',steps:body.config.table?.fixed_drop?fixedSteps:state.steps})
   } else if (action === 'scan') {
     const valid = body.color === 'green'
     Object.assign(state, {phase:'scanned', image, color:body.color, scan_id: valid ? 'a'.repeat(32) : '', plan_id:'', message:'请核对识别结果。', scene:state.config.table?.fixed_drop?fixedScene(state.config.table):{
@@ -191,8 +204,12 @@ async function mock(route) {
     }})
   } else if (action === 'plan') Object.assign(state, {phase:'planning',message:'正在预检'})
   else if (action === 'auto') {
+    if(state.possible_load&&body.confirmed_empty!==true) return route.fulfill({status:409,json:{detail:'上轮中断，核对夹爪后再试。'}})
+    state.possible_load=false
     if (body.calibration_id!==state.calibration_id) return route.fulfill({status:409,json:{detail:'请重新确认标定。'}})
-    Object.assign(state, {phase:'planning',message:'自动识别并预检路径',auto_run:true,color:body.color,
+    const batch=body.colors?{id:'roundA',current:1,items:state.config.table.destinations
+      .filter(d=>body.colors.includes(d.color)).map(d=>({number:d.id,color:d.color,state:'pending',reason:'',rechecks:0}))}:null
+    Object.assign(state, {phase:'planning',message:'自动识别并预检路径',auto_run:true,color:body.color??body.colors[0],batch,risk:null,
       plan_id:'',scan_id:'',image:'',wrist_image:'',step:'',scene:null,corrections:[],contact:null,recovery_count:0,
       recovery_message:'',verification:null})
   }
@@ -252,15 +269,21 @@ async function run() {
       await btn('全局摄像头开关').waitFor()
       await expectScene(true)
       await Promise.all([page.waitForResponse('**/api/color-sort/status'), id('nav-sorting').click()])
-      assert.ok(await id('sort-scan').isDisabled())
+      if(isTable){
+        await id('sort-guide-open').click()
+        await id('sort-guide').waitFor()
+        assert.equal(await id('guide-next').isDisabled(),true)
+        await btn('调整底板、标记与夹爪参数').click()
+      }else{
+        assert.ok(await id('sort-scan').isDisabled())
+        await click('标定灯箱')
+      }
       assert.equal(await id('sort-auto').count(),0)
-      await click(isTable ? '标定开放桌面' : '标定灯箱')
       if (isTable) {
         await id('table-calibration').waitFor()
         assert.equal(await id('layout-corner').getAttribute('aria-pressed'), 'true')
         assert.equal(await id('board-width').inputValue(), '800')
         assert.equal(await id('board-depth').inputValue(), '600')
-        await id('mode-fixed').click()
         await id('drop-marker').waitFor()
         await click('标记与相机')
         assert.equal(await page.getByLabel('标记黑框边长').inputValue(),'46')
@@ -860,22 +883,13 @@ async function run() {
     assert.equal(await id('saved-drop').count(),0)
     await id('fixed-setup').click()
     await id('draft-review').waitFor()
-    assert.ok(!await id('allow-unfold').isChecked())
-    await id('allow-unfold').check()
-    assert.equal(await id('unfold-left_mm').inputValue(),'')
-    assert.equal(await id('unfold-height_mm').inputValue(),'')
-    await id('table-geometry-error').waitFor()
-    await id('unfold-left_mm').fill('49')
-    await id('unfold-height_mm').fill('500')
-    assert.ok(await id('table-check').isDisabled())
-    await id('unfold-left_mm').fill('300')
-    await id('table-geometry-error').waitFor({state:'hidden'})
+    assert.equal(await id('allow-unfold').count(),0)
     await id('mode-tray').click()
     await id('gray-patch').waitFor()
     assert.equal(await id('allow-unfold').count(),0)
     await id('mode-fixed').click()
-    await id('allow-unfold').waitFor()
-    assert.ok(!await id('allow-unfold').isChecked())
+    await id('drop-marker').waitFor()
+    assert.equal(await id('allow-unfold').count(),0)
     await id('table-back').click()
     assert.equal(await id('restore-saved').count(),0)
     assert.equal(writes.length,beforeReview)
@@ -888,19 +902,17 @@ async function run() {
     assert.equal(writes.at(-1).body.scenario,'unfold')
     assert.equal(writes.at(-1).body.config.table.unfold,undefined)
     await id('table-setup').click()
-    await id('allow-unfold').check()
-    await id('unfold-left_mm').fill('310')
-    await id('unfold-height_mm').fill('470')
+    assert.equal(await id('allow-unfold').count(),0)
     await click('实拍核对')
     await id('table-check').click()
     await page.getByLabel(/已实测底板/).check()
     await id('table-save').click()
-    const unfoldWarning=/抬肘、抬肩，对正底座后转入板内并预定位。请确认夹爪空置、无托盒等承托接触，底板左侧 310 mm、固定座顶面以上 470 mm 均无障碍/
+    const unfoldWarning=/先抬肘、抬肩。请确认夹爪空置/
     await page.getByText(unfoldWarning).waitFor()
     await id('confirm-action').click()
     await id('saved-drop').waitFor()
     assert.equal(await id('survey-review').count(),0)
-    assert.deepEqual(writes.at(-1).body.config.table.unfold,{left_mm:310,height_mm:470})
+    assert.equal(writes.at(-1).body.config.table.unfold,undefined)
     await id('sort-auto').click()
     await page.getByText(unfoldWarning).waitFor()
     await id('cancel-action').click()
@@ -910,8 +922,163 @@ async function run() {
     await page.getByText(unfoldWarning).waitFor()
     await id('cancel-action').click()
     assert.deepEqual(writes.slice(beforeReview).map(w=>w.action),['simulate','board/check','calibrate','scan','plan'])
+    // Match the rectified open-table survey. Never reuse the tray scene as a numbered board.
+    image=await page.evaluate(marks=>{
+      const board=document.createElement('canvas')
+      board.width=640
+      board.height=480
+      const ctx=board.getContext('2d')
+      ctx.scale(.8,.8)
+      ctx.fillStyle='#2a3542'
+      ctx.fillRect(0,0,800,600)
+      ctx.fillStyle='#dee3e5'
+      ctx.fillRect(168,0,632,600)
+      ctx.fillRect(0,120,168,480)
+      for(const [u,v] of marks){
+        ctx.fillStyle='#fff'
+        ctx.fillRect(u-29,v-29,58,58)
+        ctx.fillStyle='#273442'
+        ctx.fillRect(u-23,v-23,46,46)
+      }
+      for(const [x,y,tint] of [[293,166,'#16734d'],[350,192,'#ad312f'],[318,230,'#945537']]){
+        ctx.beginPath()
+        ctx.ellipse(x,y,18,21,.4,0,Math.PI*2)
+        ctx.fillStyle=tint
+        ctx.fill()
+      }
+      ctx.font='22px sans-serif'
+      ctx.fillStyle='#5a6976'
+      ctx.fillText('离线模拟',657,553)
+      return board.toDataURL('image/png')
+    },paper)
+    const beforeGuide=writes.length
+    await id('sort-guide-open').click()
+    await id('guide-snapshots').click()
+    await id('guide-checked').check()
+    await shot('contest-workstation')
+    await id('guide-next').click()
+    const put=async (x,y)=>{
+      const p=await id('number-area').evaluate((e,[x,y])=>{
+        const p=new DOMPoint(x,y).matrixTransform(e.ownerSVGElement.getScreenCTM())
+        return {x:p.x,y:p.y}
+      },[x,y])
+      await page.mouse.click(p.x,p.y)
+    }
+    await id('slot-1').click()
+    await put(164,248)
+    await id('slot-2').click()
+    await put(164,244)
+    assert.ok(await id('guide-next').isDisabled())
+    await page.getByText(/至少相隔 90/).waitFor()
+    await put(68,244)
+    await id('slot-3').click()
+    await put(158,343)
+    await id('numbered-drop').nth(2).waitFor()
+    const mapping=page.getByLabel('1 号玉石颜色')
+    await mapping.selectOption('red')
+    assert.equal(await page.getByLabel('2 号玉石颜色').inputValue(),'green')
+    await mapping.selectOption('green')
+    assert.equal(await page.getByLabel('3 号玉石颜色').inputValue(),'brown')
+    await shot('contest-destinations')
+    await id('guide-next').click()
+    await id('camera-drop').nth(2).waitFor()
+    assert.ok(await id('camera-drop').evaluateAll(nodes=>nodes.every(node=>{
+      const circle=node.querySelector('circle').getBoundingClientRect()
+      const frame=node.ownerSVGElement.getBoundingClientRect()
+      return circle.left>=frame.left&&circle.top>=frame.top&&circle.right<=frame.right&&circle.bottom<=frame.bottom
+    })))
+    assert.equal(writes.at(-1).body.simulate,false)
+    await id('guide-confirm').check()
+    await shot('contest-review')
+    await id('guide-next').click()
+    await id('cancel-action').click()
+    assert.deepEqual(writes.slice(beforeGuide).map(w=>w.action),['snapshot','snapshot','board/check'])
+    assert.equal(state.config.table.destinations,undefined)
+    await id('guide-next').click()
+    await id('confirm-action').click()
+    await id('contest').waitFor()
+    assert.equal(writes.at(-1).action,'calibrate')
+    const tableCfg=writes.at(-1).body.config.table
+    assert.deepEqual(tableCfg.fixed_drop.xy,tableCfg.destinations[0].xy)
+    assert.deepEqual(tableCfg.marker_xy,measured.table.marker_xy)
+    assert.deepEqual(tableCfg.camera,measured.table.camera)
+    assert.deepEqual(writes.at(-1).body.config.wrist,measured.wrist)
+    await page.reload()
+    await id('nav-sorting').click()
+    await id('contest').waitFor()
+    await shot('contest-default')
+    state.review_reason='零位校准已变化，请重新保存标定。'
+    await id('batch-reason').filter({hasText:/零位校准已变化/}).waitFor()
+    assert.ok(await id('start-batch').isDisabled())
+    assert.ok(await id('only-scan').isDisabled())
+    assert.ok(await id('sort-guide-open').isEnabled())
+    delete state.review_reason
+    await id('batch-reason').filter({hasText:/零位校准已变化/}).waitFor({state:'hidden'})
+    for(const color of ['green','red','brown']) {
+      assert.ok(await id('check-'+color).isChecked())
+      await id('check-'+color).uncheck()
+    }
+    assert.ok(await id('start-batch').isDisabled())
+    assert.equal(await id('table-calibration').count(),0)
+    assert.equal(await id('sort-plan').count(),0)
+    assert.equal(await id('risk').count(),0)
+    await id('check-green').check()
+    await id('check-brown').check()
+    const previous=writes.length
+    await shot('contest-ready')
+    await id('start-batch').click()
+    await id('cancel-action').click()
+    assert.equal(writes.length,previous)
+    await id('start-batch').click()
+    await id('confirm-action').click()
+    await id('sort-stop').waitFor()
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,calibration_id:state.calibration_id})
+    state.batch.items[0].state='completed'
+    state.batch.items[1].state='deferred'
+    state.batch.items[1].reason='待复查 · 3 号被占用'
+    state.risk={first:'link3',second:'固定座',ticks,step:'转向落点',message:'正在尝试其他路径',distance_mm:null,
+      first_xyz:[5,-50,10],second_xyz:[6,-50,0],objects:[{name:'玉石',xyz:[150,-130,12],height_mm:20,radius_mm:18}]}
+    await id('risk').waitFor()
+    await id('contest').getByText(/3 号被占用/).waitFor()
+    await id('inspect-risk').click()
+    await id('risk-preview').waitFor()
+    await id('risk-preview').getByText(/正在加载 NexArm/).waitFor({state:'hidden'})
+    assert.equal(await id('risk-preview').getByText(/数字孪生初始化失败/).count(),0)
+    await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))))
+    await shot('contest-risk')
+    assert.equal(await id('estop').isEnabled(),true)
+    assert.equal(writes.length,previous+1)
+    await click('返回双摄')
+    state.risk.resolved=true
+    state.batch.items[1].state='running'
+    state.batch.items[1].rechecks=1
+    state.batch.items[1].reason=''
+    await id('risk').waitFor({state:'hidden'})
+    await id('contest').getByText(/复查 · 进行中/).waitFor()
+    await id('sort-stop').click()
+    await id('start-batch').waitFor()
+    assert.deepEqual(writes.slice(previous).map(w=>w.action),['auto','stop'])
+    state.possible_load=true
+    await id('possible-load').waitFor()
+    await id('start-batch').click()
+    await page.getByText('请先核对上轮中断').waitFor()
+    await id('cancel-action').click()
+    assert.equal(writes.length,previous+2)
+    await id('start-batch').click()
+    await btn('已处理，夹爪空置').click()
+    await page.getByText(/请确认夹爪空置、底板与底座未移动/).waitFor()
+    await id('cancel-action').click()
+    assert.equal(writes.length,previous+2)
+    await id('start-batch').click()
+    await btn('已处理，夹爪空置').click()
+    await btn('确认并开始').click()
+    await id('sort-stop').waitFor()
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,calibration_id:state.calibration_id})
+    await id('sort-stop').click()
+    await id('start-batch').waitFor()
+    assert.deepEqual(writes.slice(previous).map(w=>w.action),['auto','stop','auto','stop'])
     assert.deepEqual(errors,[])
-    console.log('PASS color sorting UI: lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
+    console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {
     if (out && page) await page.screenshot({path:path.join(out,'failed.png')})
     console.error(errors)
