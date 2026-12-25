@@ -290,43 +290,60 @@ export interface PickConfig {
 }
 
 export interface PickSegmentSummary {
+  session_id?: string
   segment_id: string
   segment_index: number
   repo_id: string
   task: string
   fps: number
   record_shape: [number, number, number]
-  status: 'saving' | 'committed' | 'partial' | 'interrupted' | 'discarded' | 'failed'
+  status: 'saving' | 'committed' | 'partial' | 'empty' | 'interrupted' | 'discarded' | 'corrupt' | 'failed'
   frames: number
   elapsed_s: number
   gap_count: number
   missing_frames: number
   trainable: boolean
   export_state: 'pending' | 'exporting' | 'exported' | 'failed' | 'needs_review'
-  export_error: string
+  export_error?: string
+  review_reason?: string
   export_result?: { root: string; episodes: number; total_frames: number } | null
   error: string
   root: string
-  bytes_written: number
+  bytes_written?: number
 }
 
 export interface PickCameraHealth {
   ok: boolean
-  fps: number
+  fps?: number
   age_ms: number | null
-  error: string
+  reason?: string
+  error?: string
+}
+
+export interface PickExportReceipt {
+  repo_id: string
+  task: string
+  fps: number
+  record_shape: [number, number, number]
+  segment_id: string
+  root: string
+  episodes: number
+  total_frames: number
 }
 
 export interface PickStatus extends PickConfig {
   phase: 'idle' | 'preparing' | 'recording' | 'stopping' | 'saving' | 'saved' | 'discarded' | 'error'
-  follow_state?: 'idle' | 'preparing' | 'following' | 'stopping' | 'error'
-  record_state?: 'idle' | 'recording' | 'degraded' | 'follow_only' | 'storage_error' | 'saving' | 'saved' | 'discarded' | 'error'
+  follow_state?: 'idle' | 'preparing' | 'following' | 'stopping' | 'stopped' | 'error'
+  record_state?: 'idle' | 'recording' | 'degraded' | 'follow_only' | 'storage_error' | 'saving' | 'saved' | 'discarded' | 'stopped' | 'error'
   recording_id: string
   segment_id?: string
   segment_index?: number
   frames: number
   actual_fps: number
   episodes: number
+  existing_episodes?: number
+  session_exported_episodes?: number
+  export_receipt?: PickExportReceipt | null
   total_frames: number
   root: string
   error: string
@@ -341,14 +358,16 @@ export interface PickStatus extends PickConfig {
   gaps?: number
   missing_frames?: number
   queue_depth?: number
-  queue_max?: number
+  queue_capacity?: number
   dropped_samples?: number
   storage_ok?: boolean
   storage_error?: string
   saving_segments?: number
   sealed_count?: number
+  pending_export_count?: number
+  total_segments_count?: number
   exporting?: boolean
-  cameras?: Record<CameraName, PickCameraHealth>
+  camera_health?: Record<CameraName, PickCameraHealth>
   segments?: PickSegmentSummary[]
 }
 

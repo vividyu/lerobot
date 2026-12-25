@@ -24,7 +24,7 @@ from typing import Any, BinaryIO, overload
 import cv2
 import numpy as np
 
-from .pick_dataset import ALLOWED_SHAPES, RECORD_SHAPE, PickFrame, save_episode
+from .pick_dataset import ALLOWED_SHAPES, RECORD_SHAPE, PickFrame, get_export_receipt, save_episode
 
 SOURCE_SHAPE = (480, 640, 3)
 CHUNK_SECONDS = 1.5
@@ -150,6 +150,15 @@ class SegmentWriter:
         self.pair_count = 0
         self.degraded_count = 0
         self.control_records = 0
+        self._committed_pairs = 0
+        self._committed_degraded = 0
+        self._committed_control = 0
+        self._committed_end_seq: int | None = None
+        self._committed_last_time: float | None = None
+        self._lost_on_fault_pairs = 0
+        self._lost_on_fault_attempts = 0
+        self._skipped_during_storage_fault = 0
+        self._aborted_counter = 0
         self.missing_frames = 0
         self.gap_count = 0
         self.max_skew_ms = 0.0
@@ -275,6 +284,15 @@ class SegmentWriter:
             )
             self.chunks_committed.append(idx)
             self.chunk_index += 1
+            self._committed_pairs = self.pair_count
+            self._committed_degraded = self.degraded_count
+            self._committed_control = self.control_records
+            self._committed_end_seq = self.end_seq
+            self._committed_last_time = self.last_time
+            self._chunk_pairs = 0
+            self._chunk_records = 0
+            self._chunk_first_seq = None
+            self._chunk_last_seq = None
             return True
         except BaseException:
             self._close_open_files()
@@ -306,7 +324,10 @@ class SegmentWriter:
         action_time: float,
     ) -> None:
         """Encode and stream one causal paired frame into the active chunk."""
-        if self._closed or self.degraded_storage:
+        if self._closed:
+            return
+        if self.degraded_storage:
+            self._skipped_during_storage_fault += 1
             return
         try:
             self._open_chunk()
@@ -416,14 +437,45 @@ class SegmentWriter:
             self._enter_storage_fault(exc)
 
     def _enter_storage_fault(self, exc: Exception) -> None:
+        lost_pairs = self._chunk_pairs
+        uncommitted_first_seq = self._chunk_first_seq
+        self._close_open_files()
+        # Isolate any half-written uncommitted chunk files instead of letting a later retry truncate them.
+        if self._initialized:
+            bin_p, jsonl_p, commit_p = _chunk_paths(self.segment_dir, self.chunk_index)
+            if not commit_p.exists() and (bin_p.exists() or jsonl_p.exists()):
+                self._aborted_counter += 1
+                tag = f"aborted-chunk-{self.chunk_index:06d}-{self._aborted_counter:03d}"
+                for src, ext in ((bin_p, ".bin"), (jsonl_p, ".jsonl")):
+                    if src.exists():
+                        try:
+                            src.rename(src.with_name(tag + ext))
+                        except OSError:
+                            pass
+        # Roll back in-memory counters to the last committed chunk boundary so manifest counts stay truthful.
+        self.pair_count = self._committed_pairs
+        self.degraded_count = self._committed_degraded
+        self.control_records = self._committed_control
+        self.end_seq = self._committed_end_seq
+        self.last_time = self._committed_last_time
+        self._chunk_pairs = 0
+        self._chunk_records = 0
+        self._chunk_first_seq = None
+        self._chunk_last_seq = None
+        self._lost_on_fault_pairs += lost_pairs
+        self._lost_on_fault_attempts += 1
+
         if not self.degraded_storage:
             self.storage_fault_at = time.perf_counter()
             self.storage_fault_wall = datetime.now().isoformat(timespec="milliseconds")
-            self.storage_fault_seq = self.end_seq
+            self.storage_fault_seq = (
+                uncommitted_first_seq
+                if uncommitted_first_seq is not None
+                else (self._committed_end_seq + 1 if self._committed_end_seq is not None else self.end_seq)
+            )
         self.degraded_storage = True
         self.storage_error = str(exc) or type(exc).__name__
         self._last_space_probe = time.perf_counter()
-        self._close_open_files()
 
     def try_recover_storage(self, seq: int | None = None) -> bool:
         """If storage previously failed (e.g. disk full), probe periodically to resume with a gap marker."""
@@ -443,6 +495,10 @@ class SegmentWriter:
             return False
         fault_start = self.storage_fault_at or now
         fault_err = self.storage_error
+        lost_total = self._lost_on_fault_pairs + self._lost_on_fault_attempts + self._skipped_during_storage_fault
+        self._lost_on_fault_pairs = 0
+        self._lost_on_fault_attempts = 0
+        self._skipped_during_storage_fault = 0
         self.degraded_storage = False
         self.storage_error = ""
         self.record_gap(
@@ -454,7 +510,7 @@ class SegmentWriter:
                 "end_time": round(now, 4),
                 "camera": "storage",
                 "reason": fault_err or "storage_error",
-                "missing_slots": 0,
+                "missing_slots": int(lost_total),
             }
         )
         return True
@@ -480,6 +536,7 @@ class SegmentWriter:
         request_id: str = "",
         elapsed_s: float = 0.0,
         extra_error: str = "",
+        cutoff_seq: int | None = None,
     ) -> dict[str, Any]:
         """Flush the last short chunk, verify readability and atomically publish manifest.json."""
         self._closed = True
@@ -492,6 +549,15 @@ class SegmentWriter:
             error = error or self.storage_error
         finally:
             self.close_handles()
+
+        # Account for any unrecovered storage-fault drops so missing_frames never under-reports.
+        pending_lost = self._lost_on_fault_pairs + self._lost_on_fault_attempts + self._skipped_during_storage_fault
+        if pending_lost > 0:
+            self.missing_frames += pending_lost
+            self.gap_count += 1
+            self._lost_on_fault_pairs = 0
+            self._lost_on_fault_attempts = 0
+            self._skipped_during_storage_fault = 0
 
         if self.degraded_storage and not self.chunks_committed:
             return {
@@ -519,6 +585,7 @@ class SegmentWriter:
                 "elapsed_s": round(elapsed_s, 2),
                 "start_seq": self.start_seq,
                 "end_seq": self.end_seq,
+                "cutoff_seq": cutoff_seq,
                 "created_at": self.created_at,
                 "sealed_at": datetime.now().isoformat(timespec="milliseconds"),
                 "bytes_written": self.bytes_written,
@@ -536,17 +603,29 @@ class SegmentWriter:
                 final_status = "partial"
 
         verified_pairs = 0
+        verified_records = 0
         review_reason = ""
         if self.chunks_committed:
             try:
                 verified = verify_chunks(self.segment_dir, self.chunks_committed, self.record_shape)
                 verified_pairs = verified["pair_count"]
+                verified_records = verified["record_count"]
             except Exception as exc:
                 final_status = "failed"
                 error = f"落盘校验失败：{exc}"
                 review_reason = error
         else:
             verified_pairs = 0
+            verified_records = 0
+
+        # Distinguish truly empty segments (0 records written) from valid committed recordings.
+        if final_status == "committed" and verified_pairs == 0:
+            if verified_records == 0 and self.degraded_count == 0:
+                final_status = "empty"
+                review_reason = "本段无有效采样数据（0 帧），未计入已保存示教"
+            else:
+                final_status = "partial"
+                review_reason = "本段仅含降级状态记录，无双摄配对帧，需复核"
 
         min_trainable_frames = max(2, self.fps)
         trainable = (
@@ -560,6 +639,8 @@ class SegmentWriter:
         if not trainable and not review_reason:
             if final_status == "interrupted":
                 review_reason = error or "示教因控制保护中断，已存为中断草稿"
+            elif final_status == "empty":
+                review_reason = "本段无有效采样数据（0 帧），未计入已保存示教"
             elif final_status == "partial" or self.gap_count > 0 or self.missing_frames > 0:
                 review_reason = error or f"存在 {self.gap_count} 处缺口（缺失约 {self.missing_frames} 组），需复核后再导出"
             elif verified_pairs < min_trainable_frames:
@@ -585,7 +666,7 @@ class SegmentWriter:
             "export_state": export_state,
             "frames": verified_pairs,
             "degraded_records": self.degraded_count,
-            "control_records": self.control_records,
+            "control_records": verified_records if self.chunks_committed else self.control_records,
             "missing_frames": self.missing_frames,
             "gap_count": self.gap_count,
             "chunks": list(self.chunks_committed),
@@ -593,6 +674,7 @@ class SegmentWriter:
             "elapsed_s": round(elapsed_s, 2),
             "start_seq": self.start_seq,
             "end_seq": self.end_seq,
+            "cutoff_seq": cutoff_seq,
             "created_at": self.created_at,
             "sealed_at": datetime.now().isoformat(timespec="milliseconds"),
             "bytes_written": self.bytes_written,
@@ -739,11 +821,12 @@ class SegmentReader(Sequence[PickFrame]):
         )
 
 
-def recover_recordings(root: Path) -> list[dict[str, Any]]:
-    """Inspect local competition recordings after startup/crash; recover verified prefixes only."""
+def recover_recordings(root: Path, *, base_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Inspect local competition recordings after startup/crash; recover verified prefixes & stale export states."""
     root = Path(root)
     if not root.exists():
         return []
+    datasets_base = Path(base_dir) if base_dir is not None else root.parent
     results: list[dict[str, Any]] = []
     for session_dir in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")):
         for seg_dir in sorted(p for p in session_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
@@ -754,7 +837,29 @@ def recover_recordings(root: Path) -> list[dict[str, Any]]:
                     shape = tuple(int(v) for v in manifest["record_shape"])
                     chunks = manifest.get("chunks", [])
                     if chunks:
-                        verify_chunks(seg_dir, chunks, shape)
+                        verified = verify_chunks(seg_dir, chunks, shape)
+                        if verified["pair_count"] != int(manifest.get("frames", -1)):
+                            raise ValueError(
+                                f"清单帧数与分片实数不一致: {manifest.get('frames')} != {verified['pair_count']}"
+                            )
+                    # Recover any stale in-flight export state left by a previous process crash.
+                    if manifest.get("export_state") == "exporting" and manifest.get("repo_id"):
+                        exp_key = f"{manifest.get('session_id', session_dir.name)}:{manifest.get('segment_id', seg_dir.name)}"
+                        receipt = get_export_receipt(manifest["repo_id"], exp_key, base_dir=datasets_base)
+                        if receipt is not None:
+                            manifest["export_state"] = "exported"
+                            manifest["export_result"] = {
+                                "root": receipt["root"],
+                                "episodes": receipt["episodes"],
+                                "total_frames": receipt["total_frames"],
+                            }
+                            manifest["error"] = ""
+                        else:
+                            manifest["export_state"] = "pending" if manifest.get("trainable") else "needs_review"
+                        try:
+                            _atomic_write_json(manifest_path, manifest)
+                        except OSError:
+                            pass
                     results.append(manifest)
                     continue
                 except Exception as exc:
@@ -827,6 +932,15 @@ def recover_recordings(root: Path) -> list[dict[str, Any]]:
             except OSError:
                 pass
             results.append(recovered)
+    # Sort chronologically by creation timestamp and segment index (not random UUID order).
+    results.sort(
+        key=lambda row: (
+            str(row.get("created_at", "")),
+            int(row.get("segment_index", 0)),
+            str(row.get("session_id", "")),
+            str(row.get("segment_id", "")),
+        )
+    )
     return results
 
 
@@ -904,6 +1018,22 @@ class ExportQueue:
                     self._active = True
                 try:
                     self._export_one(item)
+                except Exception as exc:
+                    # A single task failure (e.g. disk error writing manifest) must NEVER kill the worker thread.
+                    if self.on_update:
+                        try:
+                            self.on_update(
+                                {
+                                    "session_id": item.parent.name,
+                                    "segment_id": item.name,
+                                    "status": "committed",
+                                    "export_state": "failed",
+                                    "error": str(exc) or type(exc).__name__,
+                                    "root": str(item),
+                                }
+                            )
+                        except Exception:
+                            pass
                 finally:
                     with self._lock:
                         self._queued.discard(key)
@@ -920,14 +1050,48 @@ class ExportQueue:
             return
         if not manifest.get("trainable"):
             manifest["export_state"] = "needs_review"
-            _atomic_write_json(manifest_path, manifest)
+            try:
+                _atomic_write_json(manifest_path, manifest)
+            except OSError:
+                pass
             if self.on_update:
                 self.on_update(manifest)
             return
 
-        manifest["export_state"] = "exporting"
-        manifest["error"] = ""
-        _atomic_write_json(manifest_path, manifest)
+        # Re-verify chunks & manifest counts right before exporting so tampered/corrupt chunks never enter Parquet.
+        try:
+            shape = tuple(int(v) for v in manifest["record_shape"])
+            chunks = manifest.get("chunks", [])
+            if not chunks:
+                raise ValueError("缺少已提交分片")
+            verified = verify_chunks(segment_dir, chunks, shape)
+            if verified["pair_count"] != int(manifest.get("frames", -1)):
+                raise ValueError(
+                    f"清单帧数与分片实数不一致: {manifest.get('frames')} != {verified['pair_count']}"
+                )
+        except Exception as exc:
+            manifest["status"] = "corrupt"
+            manifest["trainable"] = False
+            manifest["export_state"] = "failed"
+            manifest["error"] = f"导出前分片校验失败，已隔离：{exc}"
+            try:
+                _atomic_write_json(manifest_path, manifest)
+            except OSError:
+                pass
+            if self.on_update:
+                self.on_update(manifest)
+            return
+
+        try:
+            manifest["export_state"] = "exporting"
+            manifest["error"] = ""
+            _atomic_write_json(manifest_path, manifest)
+        except Exception as exc:
+            manifest["export_state"] = "failed"
+            manifest["error"] = f"无法写入导出状态：{exc}"
+            if self.on_update:
+                self.on_update(manifest)
+            return
         if self.on_update:
             self.on_update(manifest)
 
@@ -935,11 +1099,15 @@ class ExportQueue:
         if dep_err:
             manifest["export_state"] = "failed"
             manifest["error"] = dep_err
-            _atomic_write_json(manifest_path, manifest)
+            try:
+                _atomic_write_json(manifest_path, manifest)
+            except OSError:
+                pass
             if self.on_update:
                 self.on_update(manifest)
             return
 
+        export_key = f"{manifest.get('session_id', segment_dir.parent.name)}:{manifest.get('segment_id', segment_dir.name)}"
         try:
             reader = SegmentReader(segment_dir)
             result = save_episode(
@@ -950,6 +1118,7 @@ class ExportQueue:
                 base_dir=self.base_dir,
                 shape=tuple(manifest["record_shape"]),
                 lock_timeout=self.lock_timeout,
+                export_key=export_key,
             )
             manifest["export_state"] = "exported"
             manifest["export_result"] = result
@@ -958,6 +1127,9 @@ class ExportQueue:
         except Exception as exc:
             manifest["export_state"] = "failed"
             manifest["error"] = str(exc) or type(exc).__name__
-            _atomic_write_json(manifest_path, manifest)
+            try:
+                _atomic_write_json(manifest_path, manifest)
+            except OSError:
+                pass
         if self.on_update:
             self.on_update(manifest)

@@ -184,6 +184,24 @@ class Capture:
         with self.cv:
             return list(self.recent), self.stopped.is_set(), self.error, self.timestamp
 
+    def latest_causal(
+        self, deadline: float
+    ) -> tuple[tuple[float, np.ndarray] | None, bool, bool, str, float]:
+        """Zero-allocation lookup of newest frame with ts <= deadline (background worker only)."""
+        with self.cv:
+            stopped = self.stopped.is_set()
+            err = self.error
+            latest_ts = self.timestamp
+            if stopped and not self.recent:
+                return None, False, True, err, latest_ts
+            saw_future = False
+            for pair in reversed(self.recent):
+                if pair[0] > deadline:
+                    saw_future = True
+                    continue
+                return pair, saw_future, stopped, err, latest_ts
+            return None, saw_future, stopped, err, latest_ts
+
 
 class CameraPool:
     """Coordinate preview and snapshot ownership by physical device index."""

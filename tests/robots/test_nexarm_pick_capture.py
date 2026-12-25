@@ -206,8 +206,15 @@ def pair(monkeypatch, tmp_path):
                 time.sleep(0.03)
             pytest.fail(f"waiting for {phases} (min={minimum}): {api.get(STATUS).json()}")
 
-        def stop(save=True, rid=None):
-            return api.post(STOP, json={"recording_id": rid or api.get(STATUS).json()["recording_id"], "save": save})
+        def stop(save=True, rid=None, seg_id="__auto__"):
+            st = api.get(STATUS).json()
+            body = {"recording_id": rid or st["recording_id"], "save": save}
+            if seg_id == "__auto__":
+                if st.get("segment_id"):
+                    body["segment_id"] = st["segment_id"]
+            elif seg_id is not None:
+                body["segment_id"] = seg_id
+            return api.post(STOP, json=body)
 
         def export(segment_id=None):
             return api.post(EXPORT, json={"segment_id": segment_id}, headers=headers())
@@ -519,10 +526,19 @@ def test_j3_multi_segment_20_cuts_single_alignment_and_reopen(pair):
     assert [s["segment_index"] for s in segs_sorted] == list(range(1, 22))
     assert len({s["segment_id"] for s in segs_sorted}) == 21
 
-    # Independently reopen EVERY segment and verify zero cross-segment timestamp overlap!
+    # Independently reopen EVERY segment and verify zero cross-segment timestamp overlap
+    # AND strict R2 control sequence boundaries: old end_seq <= cutoff_seq < new start_seq!
     prev_last_f = prev_last_w = prev_last_s = 0.0
+    prev_cutoff_seq: int | None = None
     for seg in segs_sorted:
         assert seg["status"] == "committed", seg
+        manifest = json.loads((Path(seg["root"]) / "manifest.json").read_text(encoding="utf-8"))
+        cutoff = manifest.get("cutoff_seq")
+        if cutoff is not None and manifest.get("end_seq") is not None:
+            assert manifest["end_seq"] <= cutoff, (seg["segment_index"], manifest["end_seq"], cutoff)
+        if prev_cutoff_seq is not None and manifest.get("start_seq") is not None:
+            assert manifest["start_seq"] > prev_cutoff_seq, (seg["segment_index"], manifest["start_seq"], prev_cutoff_seq)
+        prev_cutoff_seq = cutoff
         reader = SegmentReader(Path(seg["root"]))
         assert len(reader) == seg["frames"] >= 2
         first, last = reader[0], reader[-1]
@@ -541,15 +557,19 @@ def test_j4_high_load_save_slow_export_lock_low_disk_and_concurrency_guard(pair,
     assert p.start(repo_id="local/j4_load_v1").status_code == 200
     p.wait("recording", minimum=12)
     # Cut segment 1 (trainable, >= 12 frames)
-    assert p.segment().status_code == 200
-    seg1_id = p.api.get(STATUS).json()["segments"][0]["segment_id"]
-    # Simulate low disk during segment 2 only -> segment 2 degrades/fails without stopping follow!
+    cut_res = p.segment()
+    assert cut_res.status_code == 200
+    seg2_id = cut_res.json()["segment_id"]
+    seg1_id = cut_res.json()["segments"][0]["segment_id"]
+    # Simulate low disk scoped strictly to segment 2 only -> segment 2 degrades/fails without affecting seg 1 or stopping follow!
     orig_free = pick_recording._check_free_space
-    monkeypatch.setattr(
-        pick_recording,
-        "_check_free_space",
-        lambda *_a, **_k: (_ for _ in ()).throw(OSError("磁盘剩余空间不足（注入）")),
-    )
+
+    def fail_seg2_free(directory, min_free_bytes):
+        if seg2_id in str(directory):
+            raise OSError("磁盘剩余空间不足（注入）")
+        return orig_free(directory, min_free_bytes)
+
+    monkeypatch.setattr(pick_recording, "_check_free_space", fail_seg2_free)
     t0 = time.perf_counter()
     while time.perf_counter() - t0 < 0.5:
         p.pulse()
@@ -644,12 +664,21 @@ def test_j6_explicit_stop_save_discard_stale_stop_and_restart_reconfirm(pair):
     assert p.start(repo_id="local/j6_v1").status_code == 200
     p.wait("recording", minimum=12)
     rid1 = p.api.get(STATUS).json()["recording_id"]
-    # Cut segment 1, then discard segment 2 -> segment 1 must remain intact!
-    assert p.segment().status_code == 200
-    seg1_id = p.api.get(STATUS).json()["segments"][0]["segment_id"]
-    time.sleep(0.3)
+    # Cut segment 1, verify R1 (stale seg1_id & ambiguous segment_id=None stops rejected while seg2 keeps following!),
+    # then discard segment 2 -> segment 1 must remain intact!
+    cut_res = p.segment()
+    assert cut_res.status_code == 200
+    seg2_id = cut_res.json()["segment_id"]
+    seg1_id = cut_res.json()["segments"][0]["segment_id"]
+    time.sleep(0.35)
+    assert p.stop(False, rid=rid1, seg_id=seg1_id).status_code == 409
+    assert p.stop(True, rid=rid1, seg_id=seg1_id).status_code == 409
+    assert p.stop(False, rid=rid1, seg_id=None).status_code == 409
+    assert p.api.get(STATUS).json()["follow_state"] == "following"
+    assert p.api.get(STATUS).json()["segment_id"] == seg2_id
+
     torque_98_before = p.sim.history.count(98)
-    assert p.stop(False, rid=rid1).status_code == 200
+    assert p.stop(False, rid=rid1, seg_id=seg2_id).status_code == 200
     p.wait("discarded")
     st1 = p.wait_seals()
     assert p.sim.history.count(98) == torque_98_before  # No extra torque command on stop!

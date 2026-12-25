@@ -7,6 +7,7 @@ resume, so only metadata needs staging, never previous videos or frame tables.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections.abc import Iterator, Sequence
@@ -27,6 +28,9 @@ RECORD_SHAPE = (240, 320, 3)
 ALLOWED_SHAPES = (_SHAPE, RECORD_SHAPE)
 _ROBOT = "nexarm_follower"
 _MARKER = "meta/nexarm_pick.json"
+_EXPORTS_RECEIPT = "meta/nexarm_pick_exports.json"
+_PUBLISH_TX = "meta/.publish_tx.json"
+_STATS_BACKUP = "meta/.old-stats.json"
 _TIMES = ("front_time", "wrist_time", "state_time", "action_time")
 _CHUNK_SIZE = 1000
 
@@ -333,17 +337,111 @@ def _write(
                     raise ValueError(f"视频分辨率与示教不一致 · {shard}")
 
 
-def _publish(stage: Path, root: Path, index: int) -> None:
+def _read_export_receipts(root: Path) -> dict[str, Any]:
+    path = root / _EXPORTS_RECEIPT
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def get_export_receipt(repo_id: str, export_key: str, *, base_dir: Path | None = None) -> dict[str, Any] | None:
+    """Look up a previously committed segment export receipt inside a published dataset."""
+    try:
+        root = _root(repo_id, base_dir)
+    except ValueError:
+        return None
+    if not root.is_dir():
+        return None
+    receipt = _read_export_receipts(root).get(export_key)
+    return dict(receipt) if isinstance(receipt, dict) else None
+
+
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    with tmp.open("wb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp.replace(path)
+
+
+def _recover_publish_tx(root: Path) -> None:
+    """Recover or clean up a publish transaction interrupted mid-publish inside the dataset lock."""
+    tx_path = root / _PUBLISH_TX
+    if not tx_path.is_file():
+        return
+    try:
+        tx = json.loads(tx_path.read_text(encoding="utf-8"))
+        old_episodes = int(tx["old_episodes"])
+        new_index = int(tx["index"])
+        info = json.loads((root / "meta/info.json").read_text(encoding="utf-8"))
+        cur_episodes = int(info.get("total_episodes", -1))
+    except Exception:
+        return
+    backup = root / _STATS_BACKUP
+    if cur_episodes >= new_index + 1:
+        export_key = tx.get("export_key")
+        receipt = tx.get("receipt")
+        if export_key and isinstance(receipt, dict):
+            receipts = _read_export_receipts(root)
+            if export_key not in receipts:
+                receipts[export_key] = receipt
+                _atomic_json(root / _EXPORTS_RECEIPT, receipts)
+        backup.unlink(missing_ok=True)
+        tx_path.unlink(missing_ok=True)
+        return
+    if cur_episodes == old_episodes:
+        for rel in tx.get("shards", []):
+            target = root / rel
+            if target.exists() and not target.is_dir():
+                target.unlink(missing_ok=True)
+        if backup.is_file():
+            backup.replace(root / "meta/stats.json")
+        tx_path.unlink(missing_ok=True)
+
+
+def _publish(
+    stage: Path,
+    root: Path,
+    index: int,
+    *,
+    export_key: str | None = None,
+    total_frames: int = 0,
+) -> None:
+    receipt = (
+        {"root": str(root), "episodes": index + 1, "total_frames": total_frames, "episode_index": index}
+        if export_key
+        else None
+    )
     if not index:
+        if export_key and receipt is not None:
+            _atomic_json(stage / _EXPORTS_RECEIPT, {export_key: receipt})
         stage.rename(root)
         return
-    # The only mutable files are stats and info. Publish info (episode count) last.
-    backup = stage.parent / "old-stats.json"
+    # Record a crash-recoverable transaction journal BEFORE moving any shard into root.
     stats = root / "meta/stats.json"
+    backup = root / _STATS_BACKUP
+    tx_path = root / _PUBLISH_TX
     shutil.copyfile(stats, backup)
+    shards = _shards(index)
+    _atomic_json(
+        tx_path,
+        {
+            "old_episodes": index,
+            "index": index,
+            "shards": [str(s) for s in shards],
+            "export_key": export_key,
+            "receipt": receipt,
+        },
+    )
     installed = []
     try:
-        for shard in _shards(index):
+        for shard in shards:
             dst = root / shard
             if dst.resolve() != dst or dst.exists() or dst.is_symlink():
                 raise ValueError(f"拒绝覆盖已有路径 · {shard}")
@@ -356,9 +454,17 @@ def _publish(stage: Path, root: Path, index: int) -> None:
         except BaseException:
             backup.replace(stats)
             raise
+        if export_key and receipt is not None:
+            receipts = _read_export_receipts(root)
+            receipts[export_key] = receipt
+            _atomic_json(root / _EXPORTS_RECEIPT, receipts)
+        backup.unlink(missing_ok=True)
+        tx_path.unlink(missing_ok=True)
     except BaseException:
         for dst in reversed(installed):
-            dst.unlink()
+            dst.unlink(missing_ok=True)
+        backup.unlink(missing_ok=True)
+        tx_path.unlink(missing_ok=True)
         raise
 
 
@@ -371,6 +477,7 @@ def save_episode(
     base_dir: Path | None = None,
     shape: Sequence[int] | None = None,
     lock_timeout: float = 0.0,
+    export_key: str | None = None,
 ) -> dict[str, Any]:
     """Commit one complete episode. Reject concurrent writers and mismatched tasks."""
     if len(frames) < 2:
@@ -391,6 +498,13 @@ def save_episode(
     root.parent.mkdir(parents=True, exist_ok=True)
     try:
         with FileLock(root.parent / f".{root.name}.lock", timeout=lock_timeout):
+            if root.is_dir():
+                _recover_publish_tx(root)
+                if export_key:
+                    existing = _read_export_receipts(root).get(export_key)
+                    if isinstance(existing, dict):
+                        cur = inspect_dataset(repo_id, task, fps, base_dir=base_dir, shape=target_shape)
+                        return {"root": str(root), "episodes": cur["episodes"], "total_frames": cur["total_frames"]}
             before = inspect_dataset(repo_id, task, fps, base_dir=base_dir, shape=target_shape)
             index = before["episodes"]
             with TemporaryDirectory(dir=root.parent, prefix=".pick-") as tmp:
@@ -399,7 +513,7 @@ def save_episode(
                 total = before["total_frames"] + len(frames)
                 if _check_metadata(stage, fps, target_shape)[:2] != (index + 1, total):
                     raise ValueError("保存后的回合数或帧数未通过验证")
-                _publish(stage, root, index)
+                _publish(stage, root, index, export_key=export_key, total_frames=total)
     except Timeout as exc:
         raise RuntimeError("该数据集正在保存，请稍后再试") from exc
     return {"root": str(root), "episodes": index + 1, "total_frames": total}

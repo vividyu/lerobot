@@ -51,11 +51,14 @@ let status = {
   phase: 'discarded', follow_state: 'idle', record_state: 'discarded',
   recording_id: 'previous', segment_id: '', segment_index: 0,
   repo_id: 'local/previous', task: 'Previous task', fps: 5, frames: 0, actual_fps: 0,
-  episodes: 0, total_frames: 0, root: '', error: '', max_skew_ms: 0, elapsed_s: 0, message: '',
+  episodes: 0, existing_episodes: 0, session_exported_episodes: 0, export_receipt: null,
+  total_frames: 0, root: '', error: '', max_skew_ms: 0, elapsed_s: 0, message: '',
   follow_only: false, can_follow_only: false,
   record_shape: [240, 320, 3], source_shape: [480, 640, 3], suggested_repo_id: '',
-  gaps: 0, missing_frames: 0, queue_depth: 0, queue_max: 256, dropped_samples: 0,
-  storage_ok: true, storage_error: '', saving_segments: 0, sealed_count: 0, exporting: false,
+  gaps: 0, missing_frames: 0, queue_depth: 0, queue_capacity: 256, dropped_samples: 0,
+  storage_ok: true, storage_error: '', saving_segments: 0, sealed_count: 0,
+  pending_export_count: 0, total_segments_count: 0, exporting: false,
+  camera_health: { front: { ok: true, age_ms: 12, reason: '' }, wrist: { ok: true, age_ms: 14, reason: '' } },
   segments: [],
 }
 
@@ -107,7 +110,13 @@ async function mock(route) {
       recording_id: recId, segment_id: recId + '-seg1', segment_index: 1,
       frames: 0, elapsed_s: 0, gaps: 0, missing_frames: 0,
       storage_ok: true, storage_error: '', error: '', message: '准备中',
-      saving_segments: 0, sealed_count: 0, segments: [], episodes: 0, total_frames: 0, root: '',
+      saving_segments: 0, sealed_count: 0, pending_export_count: 0, total_segments_count: 0,
+      segments: [], episodes: body.repo_id === 'local/existing_100ep' ? 100 : 0,
+      existing_episodes: body.repo_id === 'local/existing_100ep' ? 100 : 0,
+      session_exported_episodes: 0, export_receipt: null,
+      total_frames: body.repo_id === 'local/existing_100ep' ? 1000 : 0,
+      root: body.repo_id === 'local/existing_100ep' ? 'sim-cache/local/existing_100ep' : '',
+      camera_health: { front: { ok: true, age_ms: 10, reason: '' }, wrist: { ok: true, age_ms: 12, reason: '' } },
     }
     return json(status)
   }
@@ -121,6 +130,7 @@ async function mock(route) {
     const prevIdx = status.segment_index || 1
     const nextIdx = prevIdx + 1
     const sealed = {
+      session_id: status.recording_id,
       segment_id: body.segment_id,
       segment_index: prevIdx,
       repo_id: status.repo_id,
@@ -140,13 +150,15 @@ async function mock(route) {
       root: 'sim-recordings/' + body.segment_id,
       bytes_written: 123456,
     }
+    const nextSegs = [sealed, ...(status.segments || [])]
     status = {
       ...status,
       segment_index: nextIdx,
       segment_id: status.recording_id + '-seg' + nextIdx,
       frames: 0, elapsed_s: 0,
       sealed_count: (status.sealed_count || 0) + 1,
-      segments: [sealed, ...(status.segments || [])],
+      segments: nextSegs,
+      pending_export_count: nextSegs.filter(s => s.status === 'committed' && s.trainable && (s.export_state === 'pending' || s.export_state === 'failed')).length,
       message: `第 ${prevIdx} 段已切出封存，正在录制第 ${nextIdx} 段`,
     }
     return json(status)
@@ -158,6 +170,7 @@ async function mock(route) {
     if (body.save) {
       const idx = status.segment_index || 1
       const finalSeg = {
+        session_id: status.recording_id,
         segment_id: body.segment_id || status.segment_id,
         segment_index: idx,
         repo_id: status.repo_id,
@@ -177,13 +190,15 @@ async function mock(route) {
         root: 'sim-recordings/' + (body.segment_id || status.segment_id),
         bytes_written: status.storage_ok === false ? 0 : 98765,
       }
+      const nextSegs = [finalSeg, ...(status.segments || [])]
       status = {
         ...status,
         phase: status.storage_ok === false ? 'error' : 'saved',
         follow_state: 'idle',
         record_state: status.storage_ok === false ? 'storage_error' : 'saved',
         sealed_count: status.storage_ok === false ? status.sealed_count : (status.sealed_count || 0) + 1,
-        segments: [finalSeg, ...(status.segments || [])],
+        segments: nextSegs,
+        pending_export_count: nextSegs.filter(s => s.status === 'committed' && s.trainable && (s.export_state === 'pending' || s.export_state === 'failed')).length,
         message: status.storage_ok === false ? '磁盘已满，本段未保存' : '已封存本地记录，可稍后导出训练集',
       }
     } else {
@@ -217,11 +232,23 @@ async function mock(route) {
       ...status,
       phase: 'saved',
       episodes: ep,
+      session_exported_episodes: (status.session_exported_episodes || 0) + 1,
+      export_receipt: {
+        repo_id: status.repo_id,
+        task: status.task,
+        fps: status.fps,
+        record_shape: status.record_shape,
+        segment_id: nextSegs.find(s => s.export_state === 'exported')?.segment_id || '',
+        root: 'sim-cache/' + status.repo_id,
+        episodes: ep,
+        total_frames: total,
+      },
       total_frames: total,
       root: 'sim-cache/' + status.repo_id,
       segments: nextSegs,
+      pending_export_count: nextSegs.filter(s => s.status === 'committed' && s.trainable && s.export_state !== 'exported').length,
       exporting: false,
-      message: `已导出至 ${status.repo_id}（共 ${ep} 条）`,
+      message: `已加入训练集 · 第 ${ep} 条`,
     }
     return json(status)
   }
@@ -419,17 +446,40 @@ async function run() {
     assert.equal(jobs.length, 2)
     assert.equal('pick_fps' in jobs[1].params, false)
 
-    // Degraded recording ("跟随中 · 录制不完整") + Disk full ("仅跟随 · 未写入") + Stop stays clickable, no fake success
+    // Degraded recording ("跟随中 · 录制不完整") + camera_health role & queue backlog + Disk full ("仅跟随 · 未写入") + Stop stays clickable, no fake success
     await click('nav-pick')
+    // R6: Pre-existing 100-episode repo with pending new segments MUST NOT show fake "已保存共 100 条" or pick-train!
+    await id('pick-repo').fill('local/existing_100ep')
+    await click('pick-start')
+    await click('confirm-action')
+    await id('pick-discard').waitFor()
+    Object.assign(status, {
+      phase: 'recording', follow_state: 'following', record_state: 'recording',
+      frames: 14, elapsed_s: 1.4,
+    })
+    await id('pick-save').waitFor()
+    await click('pick-save')
+    // Still pending export -> pick-train MUST NOT appear even though status.episodes === 100!
+    assert.equal(await id('pick-train').count(), 0)
+    await id('pick-segments').getByText('待导出').first().waitFor()
+
+    await id('pick-repo').fill('local/test_set')
     await click('pick-start')
     await click('confirm-action')
     await id('pick-discard').waitFor()
     Object.assign(status, {
       phase: 'recording', follow_state: 'following', record_state: 'degraded',
       gaps: 2, missing_frames: 5, elapsed_s: 71.2, frames: 707,
+      queue_depth: 12, queue_capacity: 256,
+      camera_health: {
+        front: { ok: true, age_ms: 14, reason: '' },
+        wrist: { ok: false, age_ms: 210.5, reason: 'camera_stopped' },
+      },
     })
     await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
     await id('pick-record-badge').filter({ hasText: '跟随中 · 录制不完整' }).waitFor()
+    await id('pick-cam-health-wrist').filter({ hasText: /camera_stopped.*210\.5 ms/ }).waitFor()
+    await id('pick-queue').filter({ hasText: '12 / 256' }).waitFor()
     Object.assign(status, {
       record_state: 'storage_error', storage_ok: false,
       storage_error: '磁盘剩余空间不足，已降级为仅跟随，已写分片保留',
@@ -468,7 +518,7 @@ async function run() {
     await page.locator('.links span').filter({ hasText: /从臂\s*SIM_F\s*离线/ }).waitFor()
     await click('pick-discard')
     await id('pick-start').waitFor()
-    assert.equal(stops.at(-1).recording_id, 'test-5')
+    assert.equal(stops.at(-1).recording_id, 'test-6')
     assert.equal(stops.at(-1).save, false)
     await expectDisabled('pick-start', true)
 

@@ -660,7 +660,7 @@ def test_o6_segment_idempotency_stale_id_late_callback_and_shutdown(
         # Stop & discard segment 2 while segment 1 is still sealing -> must NOT block follow exit
         # and must NOT delete segment 1!
         t_stop = time.perf_counter()
-        recorder.stop(PickStop(recording_id=rid, save=False))
+        recorder.stop(PickStop(recording_id=rid, save=False, segment_id=seg2))
         assert bus.follow_exited.wait(timeout=1.5)
         assert time.perf_counter() - t_stop < 1.5
         # Release segment 1 seal AFTER session stopped -> late callback must NOT overwrite discarded phase!
@@ -804,4 +804,479 @@ pick_dataset.save_episode('local/o7_ds_v1', {TASK!r}, 10, frames, base_dir=Path(
         base_dir=base, shape=RECORD_SHAPE,
     )
     assert info["episodes"] == 2 and info["total_frames"] == 24
+
+
+# ---------------------------------------------------------------------------
+# Review 02 (R1–R8) regression & reproduction tests
+# ---------------------------------------------------------------------------
+
+
+def test_r1_stale_segment_stop_rejected_without_stopping_follow(tmp_path: Path) -> None:
+    """R1 (P0): Stale segment_id or ambiguous stop after cut MUST be rejected and never stop active follow."""
+    bus = _StubBus()
+    pool = _StubPool()
+    hw = SimpleNamespace(front_cam="1", wrist_cam="2")
+    recorder = PickRecorder(bus, pool, lambda: hw, tmp_path / "datasets", min_free_bytes=0)
+    try:
+        st0 = recorder.start(
+            PickStart(
+                repo_id="local/r1_v1", task=TASK, fps=10, confirmed=True,
+                session=7, page_id="a" * 32, pulse_token="tok",
+            )
+        )
+        rid, seg_a = st0["recording_id"], st0["segment_id"]
+        deadline = time.perf_counter() + 4.0
+        while time.perf_counter() < deadline and recorder.snapshot()["frames"] < 5:
+            time.sleep(0.03)
+        st_b = recorder.segment(
+            PickSegment(recording_id=rid, segment_id=seg_a, request_id="cut-a", session=7, page_id="a" * 32)
+        )
+        seg_b = st_b["segment_id"]
+        assert seg_b != seg_a
+
+        deadline = time.perf_counter() + 4.0
+        while time.perf_counter() < deadline and recorder.snapshot()["frames"] < 4:
+            time.sleep(0.03)
+
+        # Late discard carrying Segment A's ID MUST be rejected (409 / RuntimeError) and NEVER stop B!
+        with pytest.raises(RuntimeError):
+            recorder.stop(PickStop(recording_id=rid, save=False, segment_id=seg_a))
+        # Late save carrying Segment A's ID MUST also be rejected!
+        with pytest.raises(RuntimeError):
+            recorder.stop(PickStop(recording_id=rid, save=True, segment_id=seg_a))
+        # Ambiguous stop with segment_id=None after a cut MUST be rejected!
+        with pytest.raises(RuntimeError):
+            recorder.stop(PickStop(recording_id=rid, save=False, segment_id=None))
+
+        snap = recorder.snapshot()
+        assert snap["follow_state"] == "following"
+        assert snap["phase"] == "recording"
+        assert snap["segment_id"] == seg_b
+        assert not bus.follow_exited.is_set()
+
+        # Stopping WITH active seg_b succeeds cleanly!
+        recorder.stop(PickStop(recording_id=rid, save=True, segment_id=seg_b))
+        assert bus.follow_exited.wait(timeout=2.0)
+        recorder.shutdown(timeout=5.0)
+        final = recorder.snapshot()
+        by_id = {s["segment_id"]: s for s in final["segments"]}
+        assert by_id[seg_a]["status"] == "committed"
+        assert by_id[seg_b]["status"] == "committed" and by_id[seg_b]["frames"] >= 4
+    finally:
+        pool.stop()
+        recorder.shutdown(timeout=3.0)
+
+
+def test_r2_cut_boundary_never_leaks_next_segment_seq_into_old_segment(tmp_path: Path) -> None:
+    """R2 (P1): Deterministic cut while consumer waits -> old segment max_seq <= cutoff_seq < new segment min_seq."""
+    import queue as pyqueue
+    from backend.pick_capture import BoundaryCommand
+
+    bus = _StubBus()
+    pool = _StubPool()
+    hw = SimpleNamespace(front_cam="1", wrist_cam="2")
+    recorder = PickRecorder(bus, pool, lambda: hw, tmp_path / "datasets", min_free_bytes=0)
+    front = FakeCapture("front")
+    wrist = FakeCapture("wrist")
+    t0 = 3000.0
+    for k in range(1, 20):
+        front.push(t0 + k * 0.1 - 0.005)
+        wrist.push(t0 + k * 0.1 - 0.004)
+    sampler = CausalSampler(front, wrist, 10, None, ready_at=t0)
+    sample_q: pyqueue.Queue[ControlRecord] = pyqueue.Queue(maxsize=64)
+    cmd_q: pyqueue.Queue[BoundaryCommand] = pyqueue.Queue()
+    stop_flag = threading.Event()
+    cameras_released = threading.Event()
+    cameras_released.set()
+    req = PickStart(
+        repo_id="local/r2_v1", task=TASK, fps=10, confirmed=True,
+        session=7, page_id="a" * 32, pulse_token="tok",
+    )
+    t = threading.Thread(
+        target=recorder._capture_loop,
+        args=(req, "sess_r2", "seg_1", RECORD_SHAPE, sampler, sample_q, cmd_q, stop_flag, cameras_released),
+        daemon=True,
+    )
+    t.start()
+    try:
+        # Feed seq 1 (t0 + 0.1), wait until consumer processes seq 1 and blocks in sample_q.get(timeout=0.02).
+        sample_q.put(ControlRecord(7, 1, 1, [1000] * 6, [1001] * 6, t0 + 0.1, t0 + 0.101))
+        time.sleep(0.05)
+        # Consumer is now blocked in sample_q.get()! Enqueue cut(cutoff_seq=1) THEN seq=2, seq=3!
+        cmd_q.put(
+            BoundaryCommand(
+                kind="cut", cutoff_seq=1, cutoff_time=t0 + 0.15,
+                old_segment_id="seg_1", new_segment_id="seg_2", new_segment_index=2, request_id="r2-cut",
+            )
+        )
+        sample_q.put(ControlRecord(7, 1, 2, [1010] * 6, [1011] * 6, t0 + 0.2, t0 + 0.201))
+        sample_q.put(ControlRecord(7, 1, 3, [1020] * 6, [1021] * 6, t0 + 0.3, t0 + 0.301))
+        time.sleep(0.08)
+        cmd_q.put(BoundaryCommand(kind="stop_save", cutoff_seq=3, cutoff_time=t0 + 0.35, old_segment_id="seg_2"))
+        stop_flag.set()
+        t.join(timeout=3.0)
+        recorder.shutdown(timeout=5.0)
+
+        seg1_dir = recorder.recordings_dir / "sess_r2" / "seg_1"
+        seg2_dir = recorder.recordings_dir / "sess_r2" / "seg_2"
+        m1 = json.loads((seg1_dir / "manifest.json").read_text(encoding="utf-8"))
+        m2 = json.loads((seg2_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert m1["end_seq"] <= 1, f"old segment leaked seq {m1['end_seq']} > cutoff 1"
+        assert m2["start_seq"] >= 2, f"new segment started at {m2['start_seq']} < 2"
+        assert m1["frames"] == 1 and m2["frames"] == 2
+    finally:
+        stop_flag.set()
+        recorder.shutdown(timeout=3.0)
+
+
+def test_r3_shutdown_while_bus_still_valid_preserves_committed_chunks(tmp_path: Path) -> None:
+    """R3 (P1): stop_for_shutdown() before bus invalidates MUST preserve committed chunks as interrupted draft."""
+    bus = _StubBus()
+    pool = _StubPool()
+    hw = SimpleNamespace(front_cam="1", wrist_cam="2")
+    recorder = PickRecorder(bus, pool, lambda: hw, tmp_path / "datasets", min_free_bytes=0)
+    try:
+        st0 = recorder.start(
+            PickStart(
+                repo_id="local/r3_v1", task=TASK, fps=10, confirmed=True,
+                session=7, page_id="a" * 32, pulse_token="tok",
+            )
+        )
+        seg1 = st0["segment_id"]
+        # Record >= 17 frames so chunk-000000 is committed on disk (15 pairs/chunk).
+        deadline = time.perf_counter() + 5.0
+        while time.perf_counter() < deadline and recorder.snapshot()["frames"] < 17:
+            time.sleep(0.03)
+        assert recorder.snapshot()["frames"] >= 17
+
+        # Trigger shutdown step 1 while bus.valid is STILL True (exact server lifespan race!).
+        recorder.stop_for_shutdown()
+        assert bus.follow_exited.wait(timeout=2.0)
+        time.sleep(0.25)
+        recorder.shutdown(timeout=5.0)
+
+        seg_dir = recorder.recordings_dir / st0["recording_id"] / seg1
+        assert seg_dir.is_dir(), "shutdown deleted the active segment directory!"
+        assert (seg_dir / "chunks" / "chunk-000000.commit.json").is_file()
+        manifest = json.loads((seg_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["status"] == "interrupted" and manifest["trainable"] is False
+        assert len(SegmentReader(seg_dir)) >= 15
+        snap = recorder.snapshot()
+        assert not (snap["phase"] == "recording" and snap["follow_state"] == "stopped")
+    finally:
+        pool.stop()
+        recorder.shutdown(timeout=3.0)
+
+
+def test_r4_trailing_empty_bin_storage_recovery_rollback_and_zero_frame_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 (P1): Complete trailing empty bin marked as gap; storage fault rolls back uncommitted count; 0-frame != committed."""
+    # R4a: Exact Codex scenario (60 Hz control, 30 Hz cameras on even n, wrist stops at n>=53, stop at n=67 -> 1.12s).
+    front = FakeCapture("front")
+    wrist = FakeCapture("wrist")
+    seg_a = tmp_path / "r4a_tail"
+    wa = SegmentWriter(
+        seg_a, session_id="r4", segment_id="r4a", segment_index=1,
+        repo_id="local/r4_v1", task=TASK, fps=10, record_shape=RECORD_SHAPE, min_free_bytes=0,
+    )
+    sa = CausalSampler(front, wrist, 10, wa, ready_at=9.99)
+    for n in range(68):
+        st = 10.0 + n / 60.0
+        at = st + 0.001
+        if n % 2 == 0:
+            front.push(st)
+            if n < 53:
+                wrist.push(st)
+        sa.observe(ControlRecord(1, 1, n + 1, [1000] * 6, [1002] * 6, st, at))
+    elapsed = sa.finalize_segment(10.0 + 67 / 60.0 + 0.001)
+    ma = wa.seal(status="committed", elapsed_s=elapsed)
+    assert ma["status"] == "partial" and ma["trainable"] is False
+    assert ma["gap_count"] >= 1 and ma["missing_frames"] >= 1
+
+    # R4b: Write 1..19 (chunk 0 committed 1..15, chunk 1 open 16..19), error on 20, recover, write 31..40 -> exact counts!
+    f_img = _make_patterned_frame("front", 1)
+    w_img = _make_patterned_frame("wrist", 1)
+    seg_b = tmp_path / "r4b_rollback"
+    wb = SegmentWriter(
+        seg_b, session_id="r4", segment_id="r4b", segment_index=2,
+        repo_id="local/r4_v1", task=TASK, fps=10, record_shape=RECORD_SHAPE, min_free_bytes=0,
+    )
+    for seq in range(1, 20):
+        t = 100.0 + seq * 0.1
+        wb.append_pair(
+            seq=seq, front_bgr=f_img, wrist_bgr=w_img, state=[1000] * 6, action=[1002] * 6,
+            front_time=t, wrist_time=t + 0.004, state_time=t + 0.01, action_time=t + 0.011,
+        )
+    with monkeypatch.context() as mp:
+        mp.setattr(pick_recording, "_encode_jpeg", lambda *_a, **_k: (_ for _ in ()).throw(OSError("jpeg fail")))
+        wb.append_pair(
+            seq=20, front_bgr=f_img, wrist_bgr=w_img, state=[1000] * 6, action=[1002] * 6,
+            front_time=102.0, wrist_time=102.004, state_time=102.01, action_time=102.011,
+        )
+    assert wb.degraded_storage is True
+    wb._last_space_probe = 0.0
+    assert wb.try_recover_storage(seq=31) is True
+    for seq in range(31, 41):
+        t = 100.0 + seq * 0.1
+        wb.append_pair(
+            seq=seq, front_bgr=f_img, wrist_bgr=w_img, state=[1000] * 6, action=[1002] * 6,
+            front_time=t, wrist_time=t + 0.004, state_time=t + 0.01, action_time=t + 0.011,
+        )
+    mb = wb.seal(status="committed", elapsed_s=4.0)
+    assert mb["status"] == "partial" and mb["trainable"] is False
+    assert mb["frames"] == 25 and len(SegmentReader(seg_b)) == 25
+    assert mb["control_records"] == 25, f"control_records drifted: {mb['control_records']} != 25"
+    assert mb["missing_frames"] >= 5, f"lost uncommitted frames 16..20 missing from count: {mb['missing_frames']}"
+
+    # R4c: Zero-frame segment sealed directly MUST NOT be status="committed"!
+    seg_c = tmp_path / "r4c_empty"
+    wc = SegmentWriter(
+        seg_c, session_id="r4", segment_id="r4c", segment_index=3,
+        repo_id="local/r4_v1", task=TASK, fps=10, record_shape=RECORD_SHAPE, min_free_bytes=0,
+    )
+    mc = wc.seal(status="committed", elapsed_s=0.05)
+    assert mc["status"] == "empty" and mc["trainable"] is False and mc["frames"] == 0
+
+
+def test_r5_export_idempotency_reverify_worker_resilience_and_follow_only_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 (P1): Export idempotency receipt, pre-export CRC check, worker resilience, follow_only bypasses corrupt repo."""
+    f_img = _make_patterned_frame("front", 1)
+    w_img = _make_patterned_frame("wrist", 1)
+    base = tmp_path / "datasets"
+    rec_root = recordings_root(base)
+
+    def write_seg(sid: str, idx: int, repo_id: str) -> Path:
+        d = rec_root / "sess_r5" / sid
+        w = SegmentWriter(
+            d, session_id="sess_r5", segment_id=sid, segment_index=idx,
+            repo_id=repo_id, task=TASK, fps=10, record_shape=RECORD_SHAPE, min_free_bytes=0,
+        )
+        for i in range(10):
+            t = 50.0 + idx * 10.0 + i * 0.1
+            w.append_pair(
+                seq=idx * 100 + i + 1, front_bgr=f_img, wrist_bgr=w_img,
+                state=[1000 + i] * 6, action=[1002 + i] * 6,
+                front_time=t, wrist_time=t + 0.004, state_time=t + 0.01, action_time=t + 0.011,
+            )
+        m = w.seal(status="committed", elapsed_s=1.0)
+        assert m["trainable"] is True
+        return d
+
+    # R5a: Publish succeeds, deny writing "exported" manifest once -> retry MUST stay 1 episode (10 frames)!
+    seg_a = write_seg("seg_idem", 1, "local/r5_idem_v1")
+    updates: list[dict] = []
+    eq = ExportQueue(base, on_update=updates.append)
+    try:
+        orig_atomic = pick_recording._atomic_write_json
+        denied = {"once": True}
+
+        def deny_exported_once(path: Path, payload: dict) -> None:
+            if path == seg_a / "manifest.json" and payload.get("export_state") == "exported" and denied["once"]:
+                denied["once"] = False
+                raise OSError("disk hiccup writing receipt")
+            return orig_atomic(path, payload)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pick_recording, "_atomic_write_json", deny_exported_once)
+            eq.submit(seg_a)
+            assert eq.flush(timeout=30.0)
+        # Retry 3 times -> dataset MUST still have ONLY 1 episode / 10 frames!
+        for _ in range(3):
+            eq.submit(seg_a)
+            assert eq.flush(timeout=30.0)
+        info = inspect_dataset("local/r5_idem_v1", TASK, 10, base_dir=base, shape=RECORD_SHAPE)
+        assert info["episodes"] == 1 and info["total_frames"] == 10
+        assert json.loads((seg_a / "manifest.json").read_text(encoding="utf-8"))["export_state"] == "exported"
+
+        # R5b: Tamper action 1002 -> 3002 (same length!) in chunk-000000.jsonl -> MUST be rejected before export!
+        seg_b = write_seg("seg_tamper", 2, "local/r5_tamper_v1")
+        jsonl_p = seg_b / "chunks" / "chunk-000000.jsonl"
+        raw = jsonl_p.read_text(encoding="utf-8")
+        assert "1002" in raw
+        jsonl_p.write_text(raw.replace("1002", "3002", 1), encoding="utf-8")
+        eq.submit(seg_b)
+        assert eq.flush(timeout=15.0)
+        m_b = json.loads((seg_b / "manifest.json").read_text(encoding="utf-8"))
+        assert m_b["export_state"] == "failed"
+        assert not (base / "local" / "r5_tamper_v1").exists()
+
+        # R5c: Disk error writing "exporting" on seg_c1 MUST NOT kill worker thread; seg_c2 MUST still export!
+        seg_c1 = write_seg("seg_c1", 3, "local/r5_resilient_v1")
+        seg_c2 = write_seg("seg_c2", 4, "local/r5_resilient_v1")
+
+        def fail_c1_exporting(path: Path, payload: dict) -> None:
+            if path == seg_c1 / "manifest.json" and payload.get("export_state") == "exporting":
+                raise OSError("cannot write exporting state")
+            return orig_atomic(path, payload)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pick_recording, "_atomic_write_json", fail_c1_exporting)
+            eq.submit(seg_c1)
+            eq.submit(seg_c2)
+            assert eq.flush(timeout=30.0)
+        m_c2 = json.loads((seg_c2 / "manifest.json").read_text(encoding="utf-8"))
+        assert m_c2["export_state"] == "exported"
+    finally:
+        eq.close(timeout=5.0)
+
+    # R5d: Corrupt training dataset MUST NOT block follow_only=True start!
+    corrupt_ds = base / "local" / "r5_corrupt_v1"
+    (corrupt_ds / "meta").mkdir(parents=True)
+    (corrupt_ds / "meta" / "info.json").write_text("{broken", encoding="utf-8")
+    bus = _StubBus()
+    pool = _StubPool()
+    hw = SimpleNamespace(front_cam="bad", wrist_cam="bad")
+    recorder = PickRecorder(bus, pool, lambda: hw, base, min_free_bytes=0)
+    try:
+        st = recorder.start(
+            PickStart(
+                repo_id="local/r5_corrupt_v1", task=TASK, fps=10, confirmed=True,
+                session=7, page_id="a" * 32, pulse_token="tok", follow_only=True,
+            )
+        )
+        assert st["follow_only"] is True
+        deadline = time.perf_counter() + 3.0
+        while time.perf_counter() < deadline and recorder.snapshot()["phase"] != "recording":
+            time.sleep(0.02)
+        assert recorder.snapshot()["phase"] == "recording"
+        recorder.stop(PickStop(recording_id=st["recording_id"], save=False, segment_id=st["segment_id"]))
+        assert bus.follow_exited.wait(timeout=2.0)
+    finally:
+        pool.stop()
+        recorder.shutdown(timeout=3.0)
+
+
+def test_r8_over_30_segments_all_exportable_in_order(tmp_path: Path) -> None:
+    """R8 (P2): 35 committed segments on disk MUST all be discoverable and exportable (not truncated at 30)."""
+    f_img = _make_patterned_frame("front", 1)
+    w_img = _make_patterned_frame("wrist", 1)
+    base = tmp_path / "datasets"
+    rec_root = recordings_root(base)
+    sids = []
+    for idx in range(1, 36):
+        sid = f"{idx:032x}"
+        sids.append(sid)
+        w = SegmentWriter(
+            rec_root / "sess_35" / sid, session_id="sess_35", segment_id=sid, segment_index=idx,
+            repo_id="local/r8_35_v1", task=TASK, fps=10, record_shape=RECORD_SHAPE, min_free_bytes=0,
+        )
+        for i in range(10):
+            t = 100.0 + idx * 2.0 + i * 0.1
+            w.append_pair(
+                seq=idx * 20 + i + 1, front_bgr=f_img, wrist_bgr=w_img,
+                state=[1000] * 6, action=[1002] * 6,
+                front_time=t, wrist_time=t + 0.004, state_time=t + 0.01, action_time=t + 0.011,
+            )
+        w.seal(status="committed", elapsed_s=1.0)
+
+    bus = _StubBus()
+    pool = _StubPool()
+    hw = SimpleNamespace(front_cam="1", wrist_cam="2")
+    recorder = PickRecorder(bus, pool, lambda: hw, base, min_free_bytes=0)
+    try:
+        # Specifically targeting segment #1 (which maxlen=30 evicted!) MUST succeed!
+        snap = recorder.snapshot()
+        assert snap["total_segments_count"] == 35
+        assert snap["pending_export_count"] == 35
+        assert len(snap["segments"]) == 30  # UI pagination slice only!
+        recorder.export_segments(PickExport(segment_id=sids[0]))
+        assert recorder._exporter.flush(timeout=30.0)
+        info = inspect_dataset("local/r8_35_v1", TASK, 10, base_dir=base, shape=RECORD_SHAPE)
+        assert info["episodes"] == 1
+    finally:
+        recorder.shutdown(timeout=3.0)
+
+
+@pytest.mark.parametrize("crash_window", ["after_first_shard", "after_stats", "after_info_before_receipt"])
+def test_r5_mid_publish_transaction_recovery_all_windows(
+    tmp_path: Path, crash_window: str
+) -> None:
+    """R5d / O7: Hard-kill at each _publish window (shard rename, stats replace, info replace before receipt) recovers cleanly."""
+    from lerobot.datasets import LeRobotDataset
+
+    base = tmp_path / "datasets"
+    rec_root = recordings_root(base)
+    img_f = _make_patterned_frame("front", 1)
+    img_w = _make_patterned_frame("wrist", 1)
+
+    def write_seg(sid: str, idx: int) -> Path:
+        d = rec_root / "sess_tx" / sid
+        w = SegmentWriter(
+            d, session_id="sess_tx", segment_id=sid, segment_index=idx,
+            repo_id="local/r5_tx_v1", task=TASK, fps=10, record_shape=RECORD_SHAPE, min_free_bytes=0,
+        )
+        for i in range(10):
+            t = 100.0 + idx * 5.0 + i * 0.1
+            w.append_pair(
+                seq=idx * 50 + i + 1, front_bgr=img_f, wrist_bgr=img_w,
+                state=[1000 + i] * 6, action=[1002 + i] * 6,
+                front_time=t, wrist_time=t + 0.004, state_time=t + 0.01, action_time=t + 0.011,
+            )
+        w.seal(status="committed", elapsed_s=1.0)
+        return d
+
+    s1 = write_seg("1" * 32, 1)
+    s2 = write_seg("2" * 32, 2)
+    save_episode("local/r5_tx_v1", TASK, 10, SegmentReader(s1), base_dir=base, shape=RECORD_SHAPE, export_key="sess_tx:" + "1" * 32)
+
+    # Spawn subprocess that crashes with os._exit(9) (identical to power-loss/SIGKILL!) inside _publish!
+    kill_code = f"""
+import os, sys, json
+from pathlib import Path
+sys.path[:0] = [{str(ROOT)!r}, {str(ROOT / 'studio')!r}]
+from backend import pick_dataset
+from backend.pick_recording import SegmentReader
+
+window = {crash_window!r}
+orig_rename = Path.rename
+orig_replace = Path.replace
+orig_atomic = pick_dataset._atomic_json
+renamed = [0]
+
+def hook_rename(self, target):
+    res = orig_rename(self, target)
+    if window == 'after_first_shard' and 'file-001' in str(target):
+        renamed[0] += 1
+        if renamed[0] == 1:
+            os._exit(9)
+    return res
+
+def hook_replace(self, target):
+    res = orig_replace(self, target)
+    if window == 'after_stats' and target.name == 'stats.json':
+        os._exit(9)
+    if window == 'after_info_before_receipt' and target.name == 'info.json':
+        os._exit(9)
+    return res
+
+Path.rename = hook_rename
+Path.replace = hook_replace
+frames = SegmentReader(Path({str(s2)!r}))
+pick_dataset.save_episode(
+    'local/r5_tx_v1', {TASK!r}, 10, frames, base_dir=Path({str(base)!r}),
+    shape=(240, 320, 3), export_key='sess_tx:' + '2'*32
+)
+"""
+    proc = subprocess.run([sys.executable, "-B", "-c", kill_code], capture_output=True, text=True)
+    assert proc.returncode == 9, (proc.returncode, proc.stderr)
+
+    # Re-run save_episode with the SAME export_key -> MUST recover cleanly to EXACTLY 2 episodes (20 frames)!
+    res = save_episode(
+        "local/r5_tx_v1", TASK, 10, SegmentReader(s2), base_dir=base, shape=RECORD_SHAPE,
+        export_key="sess_tx:" + "2" * 32,
+    )
+    assert res["episodes"] == 2 and res["total_frames"] == 20
+    # Replaying again is strictly idempotent (still 2 episodes / 20 frames)!
+    res2 = save_episode(
+        "local/r5_tx_v1", TASK, 10, SegmentReader(s2), base_dir=base, shape=RECORD_SHAPE,
+        export_key="sess_tx:" + "2" * 32,
+    )
+    assert res2["episodes"] == 2 and res2["total_frames"] == 20
+    ds = LeRobotDataset("local/r5_tx_v1", root=base / "local" / "r5_tx_v1", video_backend="pyav")
+    assert ds.num_episodes == 2 and ds.num_frames == 20
+
+
 

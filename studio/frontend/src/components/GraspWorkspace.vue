@@ -86,10 +86,21 @@ const problem = computed(() => actionError.value || statusError.value || status.
 
 const editedId = ref(false)
 const editingDetails = ref(false)
+const autoSwitchedFromLegacy = ref('')
 watch(() => props.openTable, open => {
   if (editedId.value || editingDetails.value || busy.value || status.value?.repo_id) return
   draft.repo_id = open ? 'local/jade_pick_table_v1' : 'local/jade_pick_place_v1'
   draft.task = open ? '从开放桌面上夹起白色玉石，移到固定垫上方，松开夹爪。' : defaultTask
+}, { immediate: true })
+// R8: If the unedited default repo_id collides with a legacy 640x480 dataset, automatically
+// switch to a clear, distinct 320x240 competition ID while still letting the user manually pick the old ID.
+watch(() => props.datasets, list => {
+  if (editedId.value || busy.value || status.value?.repo_id) return
+  const match = list.find(d => d.repo_id === draft.repo_id.trim() && d.pick_shape?.[0] === 480 && d.pick_shape?.[1] === 640)
+  if (match) {
+    autoSwitchedFromLegacy.value = match.repo_id
+    draft.repo_id = suggestLowResId(match.repo_id)
+  }
 }, { immediate: true })
 watch(() => draft.repo_id, () => { editingDetails.value = false }, { flush: 'sync' })
 const known = computed(() => props.datasets.find(d => d.pick_fps && d.repo_id === draft.repo_id.trim()))
@@ -134,15 +145,27 @@ const recordBadge = computed(() => {
   return labels[phase.value]
 })
 const segments = computed<PickSegmentSummary[]>(() => status.value?.segments ?? [])
-const exportableCount = computed(() =>
-  segments.value.filter(s => s.status === 'committed' && s.trainable && (s.export_state === 'pending' || s.export_state === 'failed')).length
-)
+const exportableCount = computed(() => {
+  if (typeof status.value?.pending_export_count === 'number') return status.value.pending_export_count
+  return segments.value.filter(s => s.status === 'committed' && s.trainable && (s.export_state === 'pending' || s.export_state === 'failed')).length
+})
+// R6: NEVER treat historical episodes already on disk (existing_episodes) as a new export success!
+// Only unlock the ACT training handoff when a verified export_receipt exists for an actual export.
 const savedDataset = computed<LocalDataset | undefined>(() => {
   const s = status.value
-  if (s?.phase === 'saved' && s.episodes > 0 && s.root) {
-    return { repo_id: s.repo_id, root: s.root, pick_fps: s.fps, pick_task: s.task, pick_shape: s.record_shape }
+  const receipt = s?.export_receipt
+  if (receipt && receipt.episodes > 0 && receipt.root) {
+    return {
+      repo_id: receipt.repo_id,
+      root: receipt.root,
+      pick_fps: receipt.fps,
+      pick_task: receipt.task,
+      pick_shape: receipt.record_shape,
+    }
   }
-  const exported = segments.value.find(seg => seg.export_state === 'exported' && seg.export_result)
+  const exported = segments.value.find(
+    seg => seg.export_state === 'exported' && seg.export_result && (!s?.recording_id || !seg.session_id || seg.session_id === s.recording_id),
+  )
   if (exported?.export_result) {
     return {
       repo_id: exported.repo_id,
@@ -153,6 +176,14 @@ const savedDataset = computed<LocalDataset | undefined>(() => {
     }
   }
 })
+const savedEpisodesCount = computed(() => {
+  const s = status.value
+  if (s?.export_receipt?.episodes) return s.export_receipt.episodes
+  const exported = segments.value.find(
+    seg => seg.export_state === 'exported' && seg.export_result && (!s?.recording_id || !seg.session_id || seg.session_id === s.recording_id),
+  )
+  return exported?.export_result?.episodes ?? 0
+})
 watch(busy, value => emit('busy', value))
 watch(savedDataset, (dataset, old) => {
   if (dataset && (dataset.repo_id !== old?.repo_id || dataset.root !== old?.root)) emit('saved', dataset)
@@ -161,21 +192,37 @@ watch(savedDataset, (dataset, old) => {
 function segmentStatusLabel(seg: PickSegmentSummary): string {
   if (seg.status === 'saving') return '正在保存'
   if (seg.status === 'committed') return '本段已保存'
-  if (seg.status === 'partial') return `部分已保存 · 缺失 ${seg.missing_frames || seg.gap_count} 组`
+  if (seg.status === 'empty') return '无有效帧（0 帧）'
+  if (seg.status === 'partial') {
+    const missing = seg.missing_frames > 0 ? `${seg.missing_frames} 组` : `${seg.gap_count || 1} 处缺口`
+    return `部分已保存 · 缺失 ${missing}`
+  }
   if (seg.status === 'interrupted') return '中断草稿'
+  if (seg.status === 'corrupt') return '校验失败 · 已隔离'
   if (seg.status === 'discarded') return '已舍弃'
   return '保存失败'
 }
 function exportStateLabel(seg: PickSegmentSummary): string {
-  if (seg.export_state === 'exported') return '可训练'
+  if (seg.export_state === 'exported') return '已加入训练集'
   if (seg.export_state === 'exporting') return '导出中'
   if (seg.export_state === 'pending') return '待导出'
-  if (seg.export_state === 'failed') return '导出失败'
+  if (seg.export_state === 'failed') return '导出失败 · 可重试'
   return '需复核'
 }
 
 function accept(next: PickStatus) {
   const previous = status.value
+  // R1: Guard against stale out-of-order responses rolling back an active follow session to an earlier segment.
+  if (
+    previous &&
+    previous.follow_state === 'following' &&
+    next.recording_id === previous.recording_id &&
+    (next.segment_index ?? 0) > 0 &&
+    (previous.segment_index ?? 0) > 0 &&
+    (next.segment_index ?? 0) < (previous.segment_index ?? 0)
+  ) {
+    return
+  }
   status.value = next
   statusError.value = ''
   if (next.repo_id && ((!previous && !editedId.value && !editingDetails.value) ||
@@ -187,10 +234,20 @@ function accept(next: PickStatus) {
   }
   if (previous && previous.phase !== next.phase) {
     if (next.phase === 'saved') {
-      const text = next.episodes > 0
-        ? `已保存至 ${next.repo_id}，共 ${next.episodes} 条示教`
-        : next.message || '当前段已保存'
-      emit('notify', text, 'ok')
+      // R6: Distinguish real export receipt vs local-only pending/partial/failed states.
+      const sessionSegs = (next.segments ?? []).filter(
+        seg => !next.recording_id || !seg.session_id || seg.session_id === next.recording_id,
+      )
+      const latest = sessionSegs[0]
+      if (next.export_receipt && (next.session_exported_episodes ?? 0) > 0) {
+        emit('notify', `已加入训练集 · ${next.export_receipt.repo_id}（共 ${next.export_receipt.episodes} 条）`, 'ok')
+      } else if (latest?.export_state === 'failed') {
+        emit('notify', '本地记录已保留，但训练导出失败，可重试', 'err')
+      } else if (latest?.status === 'partial') {
+        emit('notify', `部分保存，需复核（未加入训练集）`, 'warn')
+      } else {
+        emit('notify', '已本地保存，待导出至训练集', 'ok')
+      }
     }
     if (next.phase === 'error') emit('notify', next.error || next.message || '示教采集异常', 'err')
   }
@@ -270,8 +327,8 @@ const reason = computed(() => {
 })
 const followOnlyReason = computed(() => {
   if (!reason.value) return ''
-  // Follow-only does not require distinct cameras.
-  if (reason.value.includes('摄像头')) return ''
+  // R5d / R8: Follow-only bypasses camera config and existing dataset mismatches; retains control auth.
+  if (reason.value.includes('摄像头') || reason.value.includes('同名数据集')) return ''
   return reason.value
 })
 
@@ -398,6 +455,9 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
       <span v-if="(status.gaps ?? 0) > 0 || (status.missing_frames ?? 0) > 0" class="warn">
         缺口 <b>{{ status.gaps ?? 0 }} 处 / {{ status.missing_frames ?? 0 }} 组</b>
       </span>
+      <span v-if="(status.queue_depth ?? 0) > 0" class="warn" data-testid="pick-queue">
+        队列 <b>{{ status.queue_depth }} / {{ status.queue_capacity ?? 256 }}</b>
+      </span>
       <span v-if="(status.sealed_count ?? 0) > 0" class="ok">
         已封存 <b>{{ status.sealed_count }} 段</b>
       </span>
@@ -407,6 +467,16 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
         <h3>
           <Camera class="blue" />{{ CAMERA_LABELS[camera] }}
           <small>设备 {{ camera === 'front' ? yaml.front_cam : yaml.wrist_cam }}</small>
+          <small
+            v-if="status?.camera_health?.[camera] && !status.camera_health[camera].ok"
+            class="warn"
+            :data-testid="`pick-cam-health-${camera}`"
+          >
+            异常：{{ status.camera_health[camera].reason || '无新画面' }}
+            <template v-if="status.camera_health[camera].age_ms != null">
+              （{{ status.camera_health[camera].age_ms }} ms）
+            </template>
+          </small>
           <small class="ml-auto" v-if="preview && !faults[camera]">{{ sizes[camera] || '连接中…' }}</small>
         </h3>
         <div class="pick-feed">
@@ -507,7 +577,7 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
         </section>
 
         <section v-if="savedDataset">
-          <h3 class="inline-flex items-center gap-2"><Database class="ok" />可训练数据集 · {{ status?.episodes || 1 }} 条</h3>
+          <h3 class="inline-flex items-center gap-2"><Database class="ok" />已加入训练集 · {{ savedEpisodesCount }} 条</h3>
           <p class="meta path">{{ savedDataset.root }}</p>
           <button class="btn-industrial" data-testid="pick-train" :disabled="busy" @click="emit('train', savedDataset)">
             填入 ACT 训练页 <ArrowRight />
@@ -516,6 +586,9 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
 
         <section>
           <h3>LeRobot 数据集 <small>源 640×480 → 录制 {{ recordShapeText }}</small></h3>
+          <p v-if="autoSwitchedFromLegacy && !busy" class="meta" data-testid="pick-auto-switched">
+            默认名 {{ autoSwitchedFromLegacy }} 为 640×480 旧库，已自动切换至低分比赛新库；如需按原规格追加可手动选回。
+          </p>
           <label>数据集 ID
             <input v-model="draft.repo_id" :disabled="busy" list="pick-datasets" data-testid="pick-repo" @input="editedId = true" />
           </label>
