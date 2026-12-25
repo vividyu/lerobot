@@ -63,15 +63,47 @@ def require_empty_jaws(frame: np.ndarray, cfg: dict, color: str) -> None:
         raise ValueError("夹持区域过暗或过曝，无法确认脱爪。")
 
 
+def wrist_landing(
+    frame: np.ndarray, cfg: dict, stone: dict, tcp: list, yaw_deg: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Use a positive wrist sighting at the pickup calibration height, not the release setpoint."""
+    table = cfg["table"]
+    expected_z = cfg["pick_z"] + cfg["hover_mm"]
+    if not np.isfinite(tcp).all() or abs(tcp[2] - expected_z) > cfg["hover_mm"] / 4:
+        raise ValueError("夹爪不在近照标定范围，无法换算 B 点坐标。")
+    origin, matrix = vision.wrist_plane(cfg, yaw_deg)
+    uv, contour = vision.wrist_object(frame, stone["color"], cfg=cfg, delivery=True)
+    xy = np.asarray(tcp[:2]) + matrix @ (uv - origin)
+    edges = (contour[:, 0, :] - uv) @ matrix.T
+    radius = float(np.linalg.norm(edges, axis=1).max())
+    # Do not certify a small patch between the pads as the entire released stone.
+    if not 0.55 * stone["radius_mm"] <= radius <= 1.5 * stone["radius_mm"]:
+        raise ValueError("B 点近照与玉石尺寸不符，可能粘爪或遮挡。")
+    target = table["fixed_drop"]["xy"]
+    error = math.dist(xy, target)
+    if error + max(stone["radius_mm"], radius) + table["uncertainty_mm"] >= vision.DROP_RADIUS_MM:
+        raise ValueError(f"玉石偏离 B 点 {error:.1f} mm，超出落点范围。")
+    return xy, contour
+
+
+def wrist_detached(frame: np.ndarray, cfg: dict, color: str, near_contour: np.ndarray) -> None:
+    """A released stone recedes during vertical withdrawal. A stuck one travels with the camera."""
+    uv, contour = vision.wrist_object(frame, color, cfg=cfg, delivery=True)
+    # Compare in the image only. The hover calibration does not apply at transit height.
+    if cv2.pointPolygonTest(near_contour, tuple(map(float, uv)), False) < 0:
+        raise ValueError("抬高后同色目标已偏离近照轮廓，无法确认是同一块玉石。")
+    if cv2.contourArea(contour) >= 0.90 * cv2.contourArea(near_contour):
+        raise ValueError("抬高后玉石轮廓未缩小，可能粘爪。")
+
+
 def require_clear_view(tcp: list, board: dict, table: dict, tray: dict) -> None:
     """Check actual withdrawal and its perspective projection, not just the commanded pose."""
-    fixed = table.get("fixed_drop")
-    center, scale = project_tool(tcp, board, table, table["stone_height_mm" if fixed else "rim_height_mm"])
-    footprint = vision.DROP_RADIUS_MM if fixed else max(table["tray_radius_mm"], tray["outer_radius_mm"])
+    center, scale = project_tool(tcp, board, table, table["rim_height_mm"])
+    footprint = max(table["tray_radius_mm"], tray["outer_radius_mm"])
     radius = footprint + table["uncertainty_mm"]
     # Reserve 35 mm about the tip for the open fingers in addition to the full tray.
     if math.dist(tcp[:2], tray["xy"]) <= radius + 35 or math.dist(center, tray["xy"]) <= radius + scale * 35:
-        raise ValueError("夹爪投影尚未离开 B 点。" if fixed else "夹爪投影尚未离开盘面，无法确认落盘。")
+        raise ValueError("夹爪投影尚未离开盘面，无法确认落盘。")
 
 
 def landed_center(before, after, tray, stone, table, board) -> np.ndarray:

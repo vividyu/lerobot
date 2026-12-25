@@ -16,7 +16,8 @@ const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ')
   <div class="metrics">
     <section v-if="report.board">
       <strong>底板复核 <small>ArUco {{ report.board.ids.length }}/9</small></strong>
-      <div>最大误差 <b>{{ fmt(report.board.max_error_mm) }} mm</b></div>
+      <div v-if="report.board.samples">有效帧 <b>{{ report.board.samples.used }}/{{ report.board.samples.total }}</b></div>
+      <div>独立复核码最大误差 <b>{{ fmt(report.board.max_error_mm) }} mm</b></div>
       <div v-if="report.board.drift_mm != null">坐标漂移 <b>{{ fmt(report.board.drift_mm) }} mm</b></div>
       <details :open="!compact">
         <summary>标记与独立复核</summary>
@@ -24,7 +25,9 @@ const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ')
         <p>用于定位 {{ ids(report.board.fit_ids) }}</p>
         <div v-if="report.board.rms_px!=null">重投影误差 <b>{{ fmt(report.board.rms_px) }} px</b></div>
         <div v-if="report.board.camera_mm">相机 XYZ <b>{{ report.board.camera_mm.map(n=>n.toFixed(1)).join(' / ') }} mm</b></div>
-        <div v-for="(e,k) in report.board.errors_mm" :key="k">{{ String(k).padStart(2,'0') }} 号 <b>{{ fmt(e) }} mm</b></div>
+        <div v-if="report.board.fit_limit_mm != null">定位码角点误差上限 <b>{{ fmt(report.board.fit_limit_mm) }} mm</b></div>
+        <div v-for="(e,k) in report.board.fit_errors_mm" :key="k">定位码 {{ String(k).padStart(2,'0') }} · 最大角点误差 <b>{{ fmt(e) }} mm</b></div>
+        <div v-for="(e,k) in report.board.errors_mm" :key="k">复核码 {{ String(k).padStart(2,'0') }} · 最大角点误差 <b>{{ fmt(e) }} mm</b></div>
       </details>
     </section>
     <section v-for="q in list" :key="q.context">

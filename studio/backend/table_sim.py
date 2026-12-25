@@ -14,7 +14,7 @@ import numpy as np
 from . import color_vision as vision, fixed_vision, table_vision
 from .bus_manager import default_urdf_calibration, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
-from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, preflight
+from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
 from .table_geometry import TIP_ABOVE_TCP_MM
 
 PAINT = {
@@ -139,6 +139,7 @@ class TableSimulation:
                 point[:] = rng.uniform(bounds[:2] + pad, bounds[2:] - pad)
         self.drop = None
         self.grasped = False
+        self._released_grip = False
         self.grasp_attempts = 0
         self._last_step = ""
         self.writes = 0
@@ -280,6 +281,15 @@ class TableSimulation:
             yaw = ticks_to_urdf_joints(self.q, self.cal)["joint1"]
             c, s = math.cos(yaw), math.sin(yaw)
             rot = np.array([[c, -s], [s, c]])
+            if self.fixed and self.drop is not None and step in {"夹爪复核落点", "确认脱爪"}:
+                # Project the simulated resting position, including sag or a missed drop.
+                # At transit height the same physical stone occupies fewer pixels.
+                height = self.planner.tcp(self.q)[2]
+                survey = self.cfg["pick_z"] + self.cfg["hover_mm"]
+                scale *= 1 + (height - survey) / 100
+                uv = pos + rot @ (self.drop - tcp) / [scale, -scale]
+                axes = _point(np.array([self.table["stone_radius_mm"], self.width_mm / 2]) / scale)
+                cv2.ellipse(frame, _point(uv), axes, 0, 0, 360, self.paint, -1)
             if step == "夹爪视觉纠偏":
                 if self.stones and not self.grasped:
                     # Select by physical proximity of the tool, never by task colour.
@@ -354,10 +364,15 @@ class TableSimulation:
                 self.pick += [8.0, 0.0]
         self._last_step = step
         if self.grasped:
-            if (self.stones or not self.release_count) and step != "松爪" and goal[5] < self.contact_tick:
+            # Several successive frames can command fully open. A stuck stone
+            # remains visible after that one release even with the jaws open.
+            if self._released_grip:
+                return self.q.copy()
+            if step != "松爪" and goal[5] < self.contact_tick:
                 raise RuntimeError("模拟夹爪意外张开。")
             self.q[5] = min(goal[5], self.contact_tick)
-            if step == "松爪" and goal[5] == self.cfg["open_tick"] and (self.stones or not self.release_count):
+            if step == "松爪" and goal[5] == self.cfg["open_tick"]:
+                self._released_grip = True
                 self.release()
         elif step == "合爪":
             if self.scenario == "blocked":
@@ -374,6 +389,7 @@ class TableSimulation:
                     and 0 < tip < self.table["stone_height_mm"]
                 ):
                     self.grasped = True
+                    self._released_grip = False
                     self.q[5] = self.contact_tick
         return self.q.copy()
 
@@ -407,9 +423,10 @@ class TableSimulation:
         """Exercise production perception and planning against virtual feedback."""
         result = self.result
         try:
-            raw = self.render_front()
+            sample = fresh_front(self.front, self.cfg)
+            raw = table_vision.raw_frame(sample)
             result.update(raw_image=encode(raw), image=encode(raw))
-            img, rt, board, quality = table_vision.prepare_front(raw, self.cfg)
+            img, rt, board, quality = table_vision.prepare_front(sample, self.cfg)
             scene = vision.scan(img, rt, self.color)
             result.update(
                 scene=scene,
@@ -421,7 +438,9 @@ class TableSimulation:
             result["initial"] = {"image": result["image"], "scene": scene}
             check_scene(scene)
             if self.fixed:
-                fixed_vision.require_empty(img, rt)
+                if any(s["xy"] == self.fixed["xy"] and s["state"] == "occupied"
+                       for s in fixed_vision.observed_slots(img, rt)):
+                    raise ValueError("B 点已被占用，请先清空落点。")
             self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg)
             preflight(self.planner, self.cfg, self.q.copy(), scene, lambda: None, board=board)
             cycle = ColorCycle(
@@ -444,6 +463,11 @@ class TableSimulation:
             )
             result.update(phase="completed", message=message)
         except (ValueError, RuntimeError, cv2.error) as error:
+            if not result.get("raw_image"):
+                # A failed burst can reject the board before a sample is returned.
+                # Keep the simulated obstruction visible for the operator.
+                image = encode(self.render_front())
+                result.update(raw_image=image, image=image)
             result.update(phase="error", message=f"离线演练停止 · {error}")
         result["simulation"] = {
             "writes": self.writes,

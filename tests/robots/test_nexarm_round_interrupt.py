@@ -141,9 +141,10 @@ def test_last_prewrite_occupancy_enters_recheck_without_moving(rig, fixed, monke
         if len(checks) % 3:
             return original(cycle)
         with monkeypatch.context() as patch:
-            def busy(*_):
-                raise ValueError("编号处已占用")
-            patch.setattr(color_task.fixed_vision, "require_empty", busy)
+            def busy(image, cfg):
+                return [{"id": 1, "state": "occupied", "xy": cfg["table"]["fixed_drop"]["xy"]}]
+
+            patch.setattr(color_task.fixed_vision, "observed_slots", busy)
             return original(cycle)
 
     monkeypatch.setattr(color_task.ColorCycle, "_review_target", occupy)
@@ -152,5 +153,6 @@ def test_last_prewrite_occupancy_enters_recheck_without_moving(rig, fixed, monke
     assert len(checks) == 6
     assert result["phase"] == "completed"
     item, = result["batch"]["items"]
-    assert (item["state"], item["rechecks"], item["reason"]) == ("skipped", 1, "编号处已占用")
+    assert (item["state"], item["rechecks"]) == ("skipped", 1)
+    assert "占用" in item["reason"]
     assert CMD_WRITE_POS not in rig.sim.history

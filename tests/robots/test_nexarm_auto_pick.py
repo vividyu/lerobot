@@ -23,7 +23,7 @@ def test_fixed_heights_follow_survey_and_legacy_route_keeps_its_shape():
         shifted = {**cfg, **{key: cfg[key] + offset for key in ("pick_z", "place_z", "transit_z")}}
         stages = route(shifted, a, b)
         assert [goal[2] - offset for goal, _, _ in stages.values() if goal] == [
-            80, 45, 26, 14, 5, 26, 80, 80, 31, 15, 80, 80,
+            80, 45, 26, 14, 5, 26, 80, 80, 31, 15, 45, 80, 80,
         ]
     del cfg["table"]["fixed_drop"]
     legacy = route(cfg, a, b)
@@ -132,7 +132,12 @@ def test_exposure_recheck_never_replays_an_action(fault):
         if sim.result["step"] == "近距复核":
             at_rest.append(sim.writes)
             if len(at_rest) == 1 or fault == "persistent":
-                image[140:156, 516:532] = (70, 202, 106) if fault == "cast" else (230, 230, 230)
+                if fault == "cast":
+                    image[140:156, 516:532] = (70, 202, 106)
+                else:
+                    # A neutral 230 patch can be a perfectly usable white board.
+                    # Saturate 10% of the actual frame to force an exposure retry.
+                    image[:48] = 255
             if fault == "stopped":
                 sim.cancel.set()
         return image

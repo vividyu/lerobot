@@ -33,7 +33,7 @@ def test_shifted_board_has_a_distinct_empty_destination(color: str) -> None:
     assert tuple(view[v, u]) == (128, 128, 128)
 
 
-@pytest.mark.parametrize("scenario", ["normal", "shift", "random"])
+@pytest.mark.parametrize("scenario", ["normal", "shift", "random", "covered"])
 def test_simulation_keeps_b_fixed_and_requires_no_saved_calibration(offline, scenario: str) -> None:  # noqa: F811
     api, service = offline
     cfg = fixed_template()
@@ -53,6 +53,8 @@ def test_simulation_keeps_b_fixed_and_requires_no_saved_calibration(offline, sce
     assert sim["release_count"] == 1 and sim["pick_error_mm"] <= 2.5
     assert 4 < sim["release_error_mm"] < 7  # Known lateral sag, not a perfect commanded landing.
     assert math.dist(state["verification"]["landed_xy"], sim["destination_xy"]) < 8
+    assert state["verification"]["source"] == "wrist"
+    assert state["verification"]["tray_frames"] == state["verification"]["empty_frames"] == 2
     if scenario == "random":
         assert sim["pick_xy"] != pytest.approx([183.6, -129.3])
     assert service.status() == original and not service.path.exists()
@@ -189,7 +191,7 @@ def test_stone_lost_during_transfer_stops_before_descent() -> None:
         ("slip", "持物", 0),
         ("sticky", "粘爪", 1),
         ("outside", "B 点", 1),
-        ("covered", "B 点", 1),
+        ("rim", "B 点", 1),
     ],
 )
 def test_failed_trial_never_claims_a_delivery(offline, scenario: str, reason: str, releases: int) -> None:  # noqa: F811

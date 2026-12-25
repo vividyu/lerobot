@@ -46,7 +46,7 @@ OPEN_STEPS = [
 FIXED_STEPS = [
     *STEPS[:4], "下降至观察高度", "近距复核", STEPS[4], "合爪前预检", "合爪",
     "试提核验", "提起核验", "搬运至 B 点", "释放前缓降", STEPS[8], "松爪前复核",
-    *STEPS[9:11], "确认脱爪", "移出落点", STEPS[11],
+    "松爪", "夹爪复核落点", "垂直撤离", "确认脱爪", "移出落点", STEPS[11],
 ]
 
 
@@ -103,6 +103,24 @@ def fresh(camera: Any) -> np.ndarray:
     if stamp <= after or not 0 <= time.perf_counter() - stamp < 0.4 or frame.shape != (480, 640, 3):
         raise RuntimeError("摄像头画面过期或尺寸错误，请核对双路 640 × 480 标定。")
     return frame
+
+
+def fresh_front(
+    camera: Any, cfg: dict, guard: Callable[[], None] | None = None, *, allow_card: bool = False,
+) -> np.ndarray | table_vision.FrontSample:
+    """Start a new burst after each stop, never using frames from the preceding movement."""
+    if not cfg.get("table"):
+        return fresh(camera)
+
+    def read() -> np.ndarray:
+        if guard:
+            guard()
+        frame = fresh(camera)
+        if guard:
+            guard()
+        return frame
+
+    return table_vision.sample_front(read, cfg["table"], allow_card=allow_card)
 
 
 def observe_at_rest(observe: Callable, cancel: threading.Event, guard: Callable):
@@ -171,6 +189,13 @@ def route(cfg: dict, pick: list, place: list) -> dict[str, tuple]:
         stages["释放前缓降"] = ([*place, intermediate], closed, True)
     stages["下降至释放高度"] = ([*place, cfg["place_z"]], closed, True)
     stages["松爪"] = (None, opened, False)
+    if fixed:
+        # Observe B at the calibrated pickup height on the way up, never descend
+        # again or apply the wrist map to an image taken at transit height.
+        survey_z = z + cfg["hover_mm"]
+        if not cfg["place_z"] < survey_z < high:
+            raise ValueError("夹爪复核高度必须在松爪和搬运高度之间。")
+        stages["夹爪复核落点"] = ([*place, survey_z], opened, True)
     stages["垂直撤离"] = ([*place, high], opened, True)
     if cfg.get("table"):
         # Retrace part of the transport line at transit height, now with open jaws.
@@ -216,7 +241,7 @@ def preflight(
             if planner.contact and xyz is not None and grip == cfg["close_tick"]:
                 # Next segment (especially opening) starts at the obstructed encoder reading.
                 current = [*current[:5], planner.contact["actual"]]
-            if step in ("移出盘面", "移出落点") and board is not None:
+            if step == "移出盘面" and board is not None:
                 table_evidence.require_clear_view(planner.tcp(current), board, cfg["table"], tray)
         except ValueError as exc:
             raise ValueError(f"{step} · {exc}") from exc
@@ -285,12 +310,16 @@ class ColorCycle:
         self.publish(motion_feedback=list(self.motion_history))
 
     def update_slots(self, image: np.ndarray, result: dict) -> None:
-        """Keep confirmed and possible other loads in the sweep after each re-observation."""
-        if not self.fixed or not self.table.get("destinations"):
+        """Track physical obstacles without treating an obscured slot as a new obstacle."""
+        if not self.fixed:
+            return
+        observations = fixed_vision.observed_slots(image, self.runtime_cfg)
+        result["slots"] = observations
+        if not self.table.get("destinations"):
             return
         known = {slot["id"]: slot for slot in self.scene.get("occupied_slots", [])}
-        for slot in fixed_vision.inspect_slots(image, self.runtime_cfg):
-            if slot["xy"] == self.fixed["xy"] or slot["state"] == "empty":
+        for slot in observations:
+            if slot["xy"] == self.fixed["xy"] or slot["state"] != "occupied":
                 continue
             # An obscured neighbouring space cannot erase a previously observed load.
             saved = known.get(slot["id"])
@@ -305,15 +334,15 @@ class ColorCycle:
             self.scene["occupied_slots"] = result["occupied_slots"]
             self.planner.set_scene(self.scene)
 
-    def front_frame(self, *, lifted_at: list | None = None):
+    def front_frame(self, *, lifted_at: list | None = None, before_pick: bool = False):
         """Register the latest overhead image and check stationary neighbours."""
         if not self.table:
             raw = fresh(self.front)
             return raw, vision.scan(raw, self.cfg, self.color)
 
         def observe():
-            frame = fresh(self.front)
-            return frame, *table_vision.prepare_front(frame, self.cfg, self.board)
+            sample = fresh_front(self.front, self.cfg, self.guard)
+            return table_vision.raw_frame(sample), *table_vision.prepare_front(sample, self.cfg, self.board)
 
         raw, image, cfg, board, quality = observe_at_rest(observe, self.cancel, self.guard) if self.fixed else observe()
         self.runtime_cfg = cfg
@@ -326,7 +355,8 @@ class ColorCycle:
         result = vision.scan(
             image, cfg, self.color, held_projection=projection, reference=self.reviewed["stone"],
         )
-        self.update_slots(image, result)
+        if before_pick:
+            self.update_slots(image, result)
         mask = vision.target_pixels(image, self.color, cfg)
         self.publish(
             board=board,
@@ -606,13 +636,17 @@ class ColorCycle:
             if not vision.holding(frame, self.cfg, self.color):
                 raise RuntimeError("夹爪画面未确认夹住目标，已停止。请检查夹持情况。")
 
+    def check_occupancy(self, scene: dict) -> None:
+        """Before pickup reject a positively observed load, never infer one from occlusion."""
+        if any(s["xy"] == self.fixed["xy"] and s["state"] == "occupied" for s in scene["slots"]):
+            raise ValueError("B 点已被占用，请先清空落点。")
+
     def fixed_frame(self, frame, scene, *, update, over_pick):
-        """Check the unobstructed destination before transport, and the source after leaving it."""
+        """Keep registration and pickup checks independent of the overhead view of B."""
         if not scene.get("destination") or destination(scene)["xy"] != self.fixed["xy"]:
             raise RuntimeError("B 点与预检不一致。")
         original = self.reviewed["stone"]
         if over_pick is not None:
-            fixed_vision.require_empty(frame, self.runtime_cfg)
             table_evidence.check_pick_view(
                 scene, original, self.planner.tcp(over_pick), self.latest_board, self.table, lifted=update
             )
@@ -763,6 +797,48 @@ class ColorCycle:
         self.report("松爪")
         return actual
 
+    def verify_fixed_delivery(self, original: dict) -> None:
+        """Observe the released stone at B, then confirm separation before moving sideways."""
+        proof = {"source": "wrist", "empty_frames": 0, "cleared": False, "tray_frames": 0}
+        self.report("夹爪复核落点", verification=proof.copy())
+        near = self.move("夹爪复核落点")
+        centers, contours = [], []
+        try:
+            for i in range(2):
+                self.guard()
+                self.validate()
+                image = self.wrist_frame("wrist_place", released=True)
+                actual = self.bus.sort_read()
+                self.planner.check(actual)
+                yaw = math.degrees(ticks_to_urdf_joints(actual, self.bus.get_calibration())["joint1"])
+                center, contour = table_evidence.wrist_landing(
+                    image, self.cfg, original, self.planner.tcp(actual), yaw,
+                )
+                if centers and math.dist(centers[0], center) > self.table["drift_tol_mm"]:
+                    raise ValueError("连续两帧的落点不稳定。")
+                centers.append(center)
+                contours.append(contour)
+                proof["tray_frames"] = i + 1
+                self.report("夹爪复核落点", verification=proof.copy())
+
+            high = self.move("垂直撤离")
+            if self.planner.tcp(high)[2] <= self.planner.tcp(near)[2]:
+                raise ValueError("夹爪尚未抬高，无法确认脱爪。")
+            self.report("确认脱爪")
+            for i in range(2):
+                self.guard()
+                self.validate()
+                image = self.wrist_frame("wrist_place", released=True)
+                table_evidence.wrist_detached(image, self.cfg, self.color, min(contours, key=cv2.contourArea))
+                proof["empty_frames"] = i + 1
+                self.report("确认脱爪", verification=proof.copy())
+        except ValueError as exc:
+            raise ValueError(f"B 点夹爪复核失败 · {exc}") from exc
+        self.move("移出落点")
+        self.validate()
+        proof.update(cleared=True, landed_xy=np.mean(centers, axis=0).round(2).tolist())
+        self.report("复核落点", verification=proof.copy())
+
     def verify_delivery(self, before: np.ndarray, original: dict) -> None:
         """After opening, verify detachment, clear the tray and check two unobstructed frames."""
         proof = {"empty_frames": 0, "cleared": False, "tray_frames": 0}
@@ -775,7 +851,7 @@ class ColorCycle:
             proof["empty_frames"] = i + 1
             self.report("确认脱爪", verification=proof.copy())
 
-        self.move("移出落点" if self.fixed else "移出盘面")
+        self.move("移出盘面")
         self.report("复核落点")
         last = None
         for i in range(2):
@@ -788,15 +864,11 @@ class ColorCycle:
             table_evidence.require_clear_view(self.planner.tcp(actual), self.latest_board, self.table, tray)
             proof["cleared"] = True
             self.report("复核落点", verification=proof.copy())
-            if self.fixed:
-                center = fixed_vision.landed_center(before, after, self.runtime_cfg, original)
-                proof["landed_xy"] = [round(float(x), 2) for x in center]
-            else:
-                if not drop_change(before, after, tray, original):
-                    raise RuntimeError("盘内变化不足或落点不在可用范围。")
-                center = table_evidence.landed_center(
-                    before, after, tray, original, self.table, self.latest_board
-                )
+            if not drop_change(before, after, tray, original):
+                raise RuntimeError("盘内变化不足或落点不在可用范围。")
+            center = table_evidence.landed_center(
+                before, after, tray, original, self.table, self.latest_board
+            )
             if last is not None and math.dist(last, center) > self.table["drift_tol_mm"]:
                 raise RuntimeError("连续两帧的落点不稳定。")
             last = center
@@ -850,9 +922,9 @@ class ColorCycle:
             self.guard()
             self.validate()
             table_evidence.require_empty_jaws(self.wrist_frame("wrist_place"), self.cfg, self.color)
-            frame, scene = self.front_frame()
+            frame, scene = self.front_frame(before_pick=True)
             check_scene(scene, previous)
-            fixed_vision.require_empty(frame, self.runtime_cfg)
+            self.check_occupancy(scene)
             stone = scene["stone"]
             if (math.dist(stone["xy"], old["xy"]) > 18
                     or abs(stone["radius_mm"] - old["radius_mm"]) > 4
@@ -964,14 +1036,14 @@ class ColorCycle:
         # Only local changes before any writes can defer this target. Camera,
         # board registration and control failures must reach the round owner.
         try:
-            frame, scene = self.front_frame()
+            frame, scene = self.front_frame(before_pick=True)
         except NeighborChanged as exc:
             raise Unavailable(str(exc)) from exc
         self.publish(image=encode(frame), scene=scene)
         try:
             check_scene(scene, self.reviewed)
             if self.fixed:
-                fixed_vision.require_empty(frame, self.runtime_cfg)
+                self.check_occupancy(scene)
         except ValueError as exc:
             raise Unavailable(str(exc)) from exc
 
@@ -1045,8 +1117,11 @@ class ColorCycle:
         self.move("松爪")
         if self.table:
             try:
-                self.move("垂直撤离")
-                self.verify_delivery(before, original)
+                if self.fixed:
+                    self.verify_fixed_delivery(original)
+                else:
+                    self.move("垂直撤离")
+                    self.verify_delivery(before, original)
             except (ValueError, RuntimeError, cv2.error) as exc:
                 raise RuntimeError(f"已松爪，{exc} 请人工复核夹爪与落点。") from exc
             return

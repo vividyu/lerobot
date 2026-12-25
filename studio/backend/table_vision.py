@@ -6,6 +6,10 @@ Detection coordinates stay in a fixed 640 x 480 image across all observations.
 
 from __future__ import annotations
 
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import cv2
@@ -35,6 +39,10 @@ _RANGE = {"exposure": (-20, 10000), "white_balance": (1500, 15000), "gain": (0, 
 # Legacy rectangular-board projection. Corner boards use their own top-left datum.
 _VIEW = np.array([[0.8, 0, 240], [0, -0.8, 240], [0, 0, 1.0]])
 _SIZE = (640, 480)
+_BURST_SIZE = 5
+_FOCUS_TIMEOUT = 1.25  # seconds after the first exposure, excluding camera startup
+_MAX_EXPOSURES = 40
+_FOCUSED_EDGE_RATIO = 0.68  # measured ~0.59 while focusing, ~0.85 when settled
 
 
 def default_vision() -> dict:
@@ -286,6 +294,10 @@ def _check_frame(frame: np.ndarray) -> None:
         raise ValueError("需要与标定一致的 640 × 480 彩色画面")
 
 
+class MissingMarks(ValueError):
+    """A fresh exposure may recover an obscured or out-of-focus tag."""
+
+
 def _read_marks(frame: np.ndarray) -> dict[int, np.ndarray]:
     if not hasattr(cv2, "aruco") or not hasattr(cv2.aruco, "ArucoDetector"):
         raise RuntimeError("请安装包含 ArUco 的 OpenCV 4.7 或更新版本")
@@ -308,13 +320,108 @@ def _read_marks(frame: np.ndarray) -> dict[int, np.ndarray]:
         seen[i] = points
     absent = sorted({7, 8, 9} - seen.keys())
     if absent:
-        raise ValueError(f"缺少独立复核码 {absent}，已识别 {sorted(seen)}")
+        raise MissingMarks(f"缺少独立复核码 {absent}，已识别 {sorted(seen)}")
     return seen
 
 
 def _spread(ids: list[int]) -> None:
     if len(ids) < 4 or not all(set(ids) & group for group in ({1, 2, 3}, {4, 5, 6}, {1, 6}, {3, 4})):
-        raise ValueError(f"底板需要至少 4 个分布在上下左右的定位码，当前 {ids}")
+        raise MissingMarks(f"底板需要至少 4 个分布在上下左右的定位码，当前 {ids}")
+
+
+@dataclass(frozen=True)
+class FrontSample:
+    """Only marker coordinates are combined. Object and occupancy pixels are always the newest."""
+
+    frame: np.ndarray
+    corners: dict[int, np.ndarray]
+    latest: dict[int, np.ndarray]
+    used: int
+    total: int
+
+
+def raw_frame(source: np.ndarray | FrontSample) -> np.ndarray:
+    """Keep raw previews and object detection on exactly the same exposure."""
+    return source.frame if isinstance(source, FrontSample) else source
+
+
+def _sharpness(frame: np.ndarray) -> float:
+    # A saturated stone can match the gray board in luminance. Preserve chromatic edges.
+    _, edge_std = cv2.meanStdDev(cv2.Laplacian(frame, cv2.CV_32F))
+    return float(edge_std.max() ** 2)
+
+
+def _marker_focus(frame: np.ndarray, marks: dict[int, np.ndarray]) -> float:
+    """Two-pixel edge contrast relative to the black and white ink in each tag."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    ratios = []
+    for quad in marks.values():
+        x, y, w, h = cv2.boundingRect(quad.astype("f"))
+        patch = gray[max(0, y - 3) : y + h + 3, max(0, x - 3) : x + w + 3]
+        gradient = cv2.max(
+            cv2.absdiff(patch[2:, 1:-1], patch[:-2, 1:-1]),
+            cv2.absdiff(patch[1:-1, 2:], patch[1:-1, :-2]),
+        )
+        black, white = np.percentile(patch, [5, 95])
+        ratios.append(np.percentile(gradient, 95) / max(1, white - black))
+    return float(np.median(ratios))
+
+
+def sample_front(
+    read: Callable[[], np.ndarray], table: dict, *, allow_card: bool = False,
+) -> FrontSample | np.ndarray:
+    """Collect a short stationary burst, extending it only while the camera settles."""
+    minimum = max(_profile(table, ctx)["min_sharpness"] for ctx in ("front_pick", "front_place"))
+    recent: deque[tuple[int, float, dict[int, np.ndarray]]] = deque(maxlen=_BURST_SIZE)
+    reason = "画面模糊或缺少纹理"
+    deadline = None
+    for total in range(1, _MAX_EXPOSURES + 1):
+        frame = read()  # stale frames, control loss and cancellation must propagate immediately
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + _FOCUS_TIMEOUT
+        if now > deadline:
+            break
+        _check_frame(frame)
+        sharpness = _sharpness(frame)
+        if sharpness < minimum:
+            reason = "画面模糊或缺少纹理"
+            continue
+        try:
+            latest = _read_marks(frame)
+            _spread(sorted(i for i in latest if i <= 6))
+        except MissingMarks as exc:
+            reason = str(exc)
+            continue
+        except cv2.error as exc:
+            raise ValueError("底板定位失败，请检查全景画面与内参") from exc
+        focus = _marker_focus(frame, latest)
+        recent.append((total, focus, latest))
+        if total < _BURST_SIZE:
+            continue
+        # A tag must be visible in the current image and in every contributing exposure.
+        # Never build a seemingly complete board from disjoint partial views.
+        matching = [
+            (score, marks) for index, score, marks in recent
+            if total - index < _BURST_SIZE and latest.keys() <= marks.keys()
+        ]
+        # During autofocus the whole burst can be soft, so relative ranking alone is
+        # insufficient. Wait briefly for strong edges; the threshold is a settling
+        # hint, not a permanent rejection of lower-contrast cameras.
+        focused = [marks for score, marks in matching if score >= _FOCUSED_EDGE_RATIO]
+        if focus >= _FOCUSED_EDGE_RATIO and len(focused) >= 3:
+            group = focused
+        elif (total == _MAX_EXPOSURES or now >= deadline - 0.08) and len(matching) >= 3:
+            group = [marks for _, marks in matching]
+        else:
+            reason = "对焦或定位码可见范围尚未稳定"
+            continue
+        corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
+        return FrontSample(frame, corners, latest, len(group), total)
+    if allow_card:
+        # A light-meter test can deliberately obscure the board. It never authorises a pick.
+        return frame
+    raise ValueError(f"全局摄像头多帧复核失败，{reason}。请检查焦点、光照及遮挡。")
 
 
 def _homography(board: dict, k: np.ndarray, z: float) -> np.ndarray:
@@ -340,10 +447,11 @@ def _sticker_rotation(expected: np.ndarray, measured: np.ndarray) -> tuple[np.nd
     return centre + a @ np.array([[c, s], [-s, c]]), float(np.degrees(angle))
 
 
-def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
+def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) -> dict:
     k, dist = _camera(table)
     marks = _marks(table)
-    seen = _read_marks(frame)
+    burst = frame if isinstance(frame, FrontSample) else None
+    seen = burst.corners if burst else _read_marks(frame)
     fit = sorted(i for i in seen if i <= 6)
     _spread(fit)
     undist = {i: cv2.undistortPoints(pts[:, None], k, dist, P=k)[:, 0] for i, pts in seen.items()}
@@ -400,11 +508,22 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
         raise ValueError("全景角点重投影误差过大")
     back = np.linalg.inv(_homography(board, k, 0))
     errors = {}
+    fit_errors = {}
+    # Only the corners of hand-placed fitting tags get a 1 mm allowance at the
+    # default tolerance. Respect stricter surveys, centres and all independent checks.
+    fit_limit = 4.0 if burst and trial and table["board_tol_mm"] == 3.0 else table["board_tol_mm"]
+    if burst:
+        board["samples"] = {"used": burst.used, "total": burst.total}
     if trial:
         board.update(marker_angles_deg={}, center_errors_mm={})
     for i in seen:
         measured = _project(undist[i], back)
         expected = marks[i - 1, :, :2]
+        if burst:
+            last = cv2.undistortPoints(burst.latest[i][:, None], k, dist, P=k)[:, 0]
+            shift = float(np.linalg.norm((_project(last, back) - measured).mean(axis=0)))
+            if not shift <= table["drift_tol_mm"]:
+                raise ValueError(f"采样期间标记 {i:02} 移动 {shift:.2f} mm，请固定相机和底板后重试")
         if trial:
             center_error = float(np.linalg.norm(measured.mean(axis=0) - expected.mean(axis=0)))
             expected, angle = _sticker_rotation(expected, measured)
@@ -419,11 +538,16 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
             board["center_errors_mm"][str(i)] = round(center_error, 3)
         delta = measured - expected
         error = float(np.linalg.norm(delta, axis=1).max())
-        if error > table["board_tol_mm"]:
-            raise ValueError(f"标记 {i:02} 复核误差 {error:.2f} mm 超限")
-        if i >= 7:
+        limit = fit_limit if i <= 6 else table["board_tol_mm"]
+        if not error <= limit:
+            raise ValueError(f"标记 {i:02} 复核误差 {error:.2f} mm 超限（角点允许 {limit:g} mm）")
+        if i <= 6:
+            fit_errors[str(i)] = round(error, 3)
+        else:
             errors[str(i)] = round(error, 3)
     board.update(
+        fit_errors_mm=fit_errors,
+        fit_limit_mm=fit_limit,
         errors_mm=errors,
         max_error_mm=max(errors.values()),
         centers_uv={str(i): pts.mean(axis=0).tolist() for i, pts in seen.items()},
@@ -463,9 +587,9 @@ def _pose(frame: np.ndarray, table: dict, reference: dict | None) -> dict:
     return board
 
 
-def locate(frame: np.ndarray, table: dict, reference: dict | None = None) -> dict:
+def locate(frame: np.ndarray | FrontSample, table: dict, reference: dict | None = None) -> dict:
     """Solve a fresh board pose and compare task-plane drift against a reviewed frame."""
-    _check_frame(frame)
+    _check_frame(raw_frame(frame))
     validate_vision(table)
     try:
         return _pose(frame, table, reference)
@@ -531,6 +655,34 @@ def _require_quality(report: dict) -> None:
         raise error(report["reason"])
 
 
+def _wrist_board_sample(frame: np.ndarray, profile: dict) -> np.ndarray | None:
+    """Find consistent neutral background near a bright fixed-point wrist sample."""
+    u, v, w, h = profile["gray_roi"]
+    patches = []
+    # Avoid the centre of the image (jade and fingers). Only use local evidence
+    # near the surveyed reference, never the brightest pixels of the whole frame.
+    for y in (v - 2 * h, v, v + 2 * h):
+        for x in (u - 2 * w, u, u + 2 * w):
+            if x < 0 or y < 0 or x + w > frame.shape[1] or y + h > frame.shape[0]:
+                continue
+            patch = frame[y : y + h, x : x + w]
+            lo, gray, hi = np.percentile(patch, (10, 50, 90), axis=(0, 1))
+            if min(gray) < max(28, 0.55 * profile["target_gray"]) or max(hi) >= 250:
+                continue
+            if max(hi - lo) > 35 or 100 * np.ptp(gray) > profile["max_cast_pct"] * gray.mean():
+                continue
+            if min(profile["target_gray"] * np.asarray(profile["gain_bgr"]) / gray) < 0.5:
+                continue  # Too bright to normalise with the permitted gain.
+            patches.append(patch)
+    if len(patches) < 3:
+        return None
+    levels = np.median(patches, axis=(1, 2))
+    distance = np.abs(levels - np.median(levels, axis=0)).max(axis=1)
+    if np.count_nonzero(distance <= 18) < 3:
+        return None
+    return patches[int(distance.argmin())]
+
+
 def _lighting(
     frame: np.ndarray,
     table: dict,
@@ -554,21 +706,29 @@ def _lighting(
     else:
         ref = frame[_sample(profile["gray_roi"])]
     gray = np.median(ref, axis=(0, 1))
-    chroma = 100.0 * float(np.ptp(gray)) / max(float(np.mean(gray)), 1.0)
     target = profile["target_gray"]
+    fixed_wrist = bool(table.get("fixed_drop")) and context in ("wrist_pick", "wrist_place")
+    bright = max(gray) > 215 or max(gray) > 1.85 * target
+    board_ref = None
+    if fixed_wrist and bright and 100 * np.ptp(gray) <= profile["max_cast_pct"] * gray.mean():
+        # A white board is not a grey card. Cross-check neighbouring tiles
+        # before deciding whether the exposure is usable for colour correction.
+        board_ref = _wrist_board_sample(frame, profile)
+        if board_ref is not None:
+            ref = board_ref
+            gray = np.median(ref, axis=(0, 1))
+    chroma = 100.0 * float(np.ptp(gray)) / max(float(np.mean(gray)), 1.0)
     gain = target / np.maximum(gray, 1.0) * profile["gain_bgr"]
     gain = np.clip(gain, 0.5, 2.0)
     corrected = _correct(frame if card or region is None else region, gain)
     levels = np.median(_correct(ref, gain), axis=(0, 1))
     clipped = _clip_pct(frame)
     local_clip = _clip_pct(region) if region is not None else clipped
-    # A saturated stone can match the gray board in luminance. Preserve chromatic edges.
-    _, edge_std = cv2.meanStdDev(cv2.Laplacian(frame, cv2.CV_32F))
-    sharp = float(edge_std.max() ** 2)
+    sharp = _sharpness(frame)
     if min(gray) < 28 or min(gray) < 0.55 * target:
         warnings.append("光照不足")
-    elif max(gray) > 215 or max(gray) > 1.85 * target:
-        warnings.append("灰块过亮")
+    elif bright and board_ref is None:
+        warnings.append("底板取样区过亮" if fixed_wrist else "灰块过亮")
     if max(clipped, local_clip) > profile["max_clip_pct"]:
         warnings.append("过曝")
     if chroma > profile["max_cast_pct"]:
@@ -597,7 +757,7 @@ def _lighting(
         "context": context,
         "ok": not warnings,
         "local_clip_only": warnings == ["过曝"] and clipped <= profile["max_clip_pct"],
-        "exposure_only": bool(warnings) and set(warnings) <= {"光照不足", "灰块过亮", "过曝"},
+        "exposure_only": bool(warnings) and set(warnings) <= {"光照不足", "灰块过亮", "底板取样区过亮", "过曝"},
         "reason": _LABELS[context] + " · " + "、".join(warnings) if warnings else "",
         "gray_bgr": gray.tolist(),
         "corrected_gray_bgr": levels.tolist(),
@@ -611,23 +771,42 @@ def _lighting(
     }
     if quad is not None:
         quality["gray_quad_uv"] = quad
+    if board_ref is not None:
+        quality["reference_source"] = "wrist_board"
     return corrected, quality
 
 
 def _zone_view(
-    undistorted: np.ndarray, board: dict, k: np.ndarray, points: np.ndarray, z: float, view: np.ndarray
+    source: np.ndarray, board: dict, k: np.ndarray, points: np.ndarray, z: float, view: np.ndarray,
+    *, distortion: np.ndarray | None = None, paper: np.ndarray | None = None,
 ) -> tuple[tuple[slice, slice], np.ndarray]:
+    """Sample a plane from either the undistorted preview or the original camera pixels."""
     pixels = np.rint(_project(points[:4], view)).astype(np.int32)
     x, y, width, height = cv2.boundingRect(pixels)
     transform = view @ np.linalg.inv(_homography(board, k, z))
     transform[:2] -= np.outer([x, y], transform[2])
     area = slice(y, y + height), slice(x, x + width)
-    return area, cv2.warpPerspective(undistorted, transform, (width, height))
+    if distortion is None:
+        return area, cv2.warpPerspective(source, transform, (width, height))
+
+    # A small jade stone can be only ~25 camera pixels across. Composing the
+    # undistortion and plane transform avoids smoothing its edge twice.
+    maps = cv2.initUndistortRectifyMap(k, distortion, None, transform @ k, (width, height), cv2.CV_32FC1)
+    region = cv2.remap(source, *maps, cv2.INTER_CUBIC)
+    if paper is not None:
+        # Tags lie on the board, below the stone. Project their full outlines
+        # into the raised tile without changing the original camera frame.
+        to_tile = transform @ _homography(board, k, 0)
+        for corners in paper:
+            polygon = np.rint(_project(corners, to_tile)).astype(np.int32)
+            cv2.fillConvexPoly(region, polygon, (100, 100, 100))
+    return area, region
 
 
-def lighting_check(frame: np.ndarray, table: dict, context: str) -> dict:
+def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -> dict:
     """Read gray/colour references before a run. Never require colour cards during a pick."""
     region = board = None
+    raw = raw_frame(frame)
     if context in ("front_pick", "front_place"):
         try:
             board = locate(frame, table)
@@ -640,8 +819,12 @@ def lighting_check(frame: np.ndarray, table: dict, context: str) -> dict:
         if board:
             k, dist = _camera(table)
             _, points, z = _zones(table)[0 if context == "front_pick" else 1]
-            _, region = _zone_view(cv2.undistort(frame, k, dist), board, k, points, z, _view(table))
-    return _lighting(frame, table, context, card=True, region=region, board=board)[1]
+            direct = context == "front_pick" and bool(table.get("fixed_drop"))
+            _, region = _zone_view(
+                raw if direct else cv2.undistort(raw, k, dist), board, k, points, z, _view(table),
+                distortion=dist if direct else None, paper=_paper(_marks(table)) if direct else None,
+            )
+    return _lighting(raw, table, context, card=True, region=region, board=board)[1]
 
 
 def corrected_preview(frame: np.ndarray, quality: dict) -> np.ndarray:
@@ -659,11 +842,12 @@ def prepare_wrist(frame: np.ndarray, cfg: dict, context: str) -> tuple[np.ndarra
 
 
 def prepare_front(
-    frame: np.ndarray, cfg: dict, reference: dict | None = None
+    frame: np.ndarray | FrontSample, cfg: dict, reference: dict | None = None
 ) -> tuple[np.ndarray, dict, dict, dict]:
     """Return a stable overhead view, using distinct Z planes for stones and tray rims."""
     table = cfg["table"]
     board = locate(frame, table, reference)
+    frame = raw_frame(frame)
     k, dist = _camera(table)
     undistorted = cv2.undistort(frame, k, dist)
     h0 = _homography(board, k, 0)
@@ -671,7 +855,8 @@ def prepare_front(
     view = cv2.warpPerspective(undistorted, projection @ np.linalg.inv(h0), _SIZE)
     # Do not turn the white border of a neighbouring tag into a candidate at a raised plane.
     # Use the projected survey, not a contour search on the current colours.
-    for corners in _paper(_marks(table)):
+    paper = _paper(_marks(table))
+    for corners in paper:
         fixed = np.rint(_project(corners, h0)).astype(np.int32)
         cv2.fillConvexPoly(undistorted, fixed, (100, 100, 100))
     runtime = cfg.copy()
@@ -689,12 +874,16 @@ def prepare_front(
             runtime["drop_zones"][slot["id"]] = survey
         if active:
             runtime[key] = survey
-        area, region = _zone_view(undistorted, board, k, points, z, projection)
+        direct = key == "pick" and bool(table.get("fixed_drop"))
+        area, region = _zone_view(
+            frame if direct else undistorted, board, k, points, z, projection,
+            distortion=dist if direct else None, paper=paper if direct else None,
+        )
         corrected, report = _lighting(frame, table, context, region=region, board=board)
-        if slot and report["local_clip_only"]:
+        if key == "place" and table.get("fixed_drop") and report["local_clip_only"]:
             # A clipped patch belongs to that destination only. Never use its
             # normalised pixels as proof that the space is empty or a drop succeeded.
-            runtime["unverified_slots"][slot["id"]] = "落点局部过曝，无法确认落点。"
+            runtime.setdefault("unverified_slots", {})[slot["id"] if slot else 1] = "落点局部过曝。"
         else:
             _require_quality(report)
         if active:

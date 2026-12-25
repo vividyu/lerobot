@@ -9,7 +9,6 @@ import pytest
 from studio.backend import color_vision as vision, fixed_vision, table_evidence, table_vision
 from studio.backend.color_planner import ColorPlanner
 from studio.backend.color_task import ColorCycle
-from studio.backend.sort_round import Unavailable
 from studio.backend.table_config import fixed_template, validate_open
 from studio.backend.table_sim import PAINT, TableSimulation
 
@@ -146,8 +145,7 @@ def test_local_glare_is_isolated_but_not_usable_as_vacancy_or_delivery_evidence(
         fixed_vision.require_empty(image, rt)
     with pytest.raises(ValueError, match="过曝"):
         fixed_vision.landed_center(image, image, rt, {"color": "brown"})
-    # A patch appearing after the scan but before the first write goes to
-    # the round's one-time recheck queue, not the global camera-failure path.
+    # A local reflection does not establish occupancy or block pickup.
     clean, clean_rt, *_ = table_vision.prepare_front(sim.render_front(), cfg)
     scene = vision.scan(clean, clean_rt, "brown")
     assert scene["stone"] and not scene["reason"]
@@ -156,8 +154,7 @@ def test_local_glare_is_isolated_but_not_usable_as_vacancy_or_delivery_evidence(
         sim, ColorPlanner(sim.cal, sim.limits, None, cfg), cfg, scene, "brown", sim.cancel,
         sim.result.update, lambda: None, sim.front, sim.wrist, board,
     )
-    with pytest.raises(Unavailable, match="过曝"):
-        cycle._review_target()
+    cycle._review_target()
     assert sim.writes == 0
     # The same frame fails globally if the full-frame exposure limit is exceeded.
     table["profiles"]["front_place"]["max_clip_pct"] = 0.01

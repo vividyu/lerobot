@@ -55,11 +55,62 @@ def require_empty(image: np.ndarray, cfg: dict) -> None:
 
 def inspect_slots(image: np.ndarray, runtime_cfg: dict) -> list[dict]:
     """Inspect each corrected tile independently. Occupancy is not delivery evidence."""
+    return _inspect_slots(image, runtime_cfg, pre_pick=False)
+
+
+def observed_slots(image: np.ndarray, runtime_cfg: dict) -> list[dict]:
+    """Report positive evidence of occupancy before picking, including a standalone B point.
+
+    A covered slot is unknown, never evidence of an object or a successful delivery.
+    """
+    return _inspect_slots(image, runtime_cfg, pre_pick=True)
+
+
+def _isolated_objects(
+    image: np.ndarray, area: np.ndarray, transform: np.ndarray, cfg: dict, color: str | None,
+) -> list[dict]:
+    """Require a sharp, closed outline and a clear surround inside the footprint."""
+    if color is None:
+        # A dark neutral stone may have no useful hue. Reject penumbrae and
+        # silhouettes extending in from outside the slot, such as the arm.
+        background = np.median(image[area], axis=0)
+        if not vision._neutral_background(background, cfg, "front_place"):
+            return []
+        mask = np.zeros(area.shape, np.uint8)
+        mask[area] = (background - image[area]).min(axis=1) > 32
+        interior = cv2.erode(area.astype(np.uint8), vision._KERNEL)
+    else:
+        mask = vision.target_pixels(image, color, cfg).astype(np.uint8)
+        interior = area
+    found = []
+    for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+        if cv2.contourArea(contour) < 40 or not interior[contour[:, 0, 1], contour[:, 0, 0]].all():
+            continue
+        try:
+            item = vision._item(
+                image, contour, None, transform, "stone", color or "neutral", fixed_pick=color is not None,
+            )
+            u, v = np.rint(item["uv"]).astype(int)
+            if not mask[v, u]:
+                continue
+            region = cv2.drawContours(np.zeros_like(mask), [contour], -1, 1, -1)
+            _neutral(image, area & ~cv2.dilate(region, vision._KERNEL, iterations=3).astype(bool), cfg)
+        except ValueError:
+            continue
+        found.append(item)
+    return found
+
+
+def _inspect_slots(image: np.ndarray, runtime_cfg: dict, *, pre_pick: bool) -> list[dict]:
     vision._check_frame(image)
     table = runtime_cfg["table"]
     zones = runtime_cfg.get("drop_zones", {})
+    slots = table.get("destinations") or []
+    if pre_pick and not slots and table.get("fixed_drop"):
+        slots = [{"id": 1, "xy": table["fixed_drop"]["xy"]}]
+        zones = {1: runtime_cfg["place"]}
     result = []
-    for slot in table.get("destinations") or []:
+    for slot in slots:
         row = {"id": slot["id"], "xy": list(slot["xy"]), "state": "unknown"}
         result.append(row)
         plane = zones.get(slot["id"])
@@ -79,27 +130,16 @@ def inspect_slots(image: np.ndarray, runtime_cfg: dict) -> list[dict]:
             continue
         # A shadow, a covered camera or an object crossing the footprint
         # cannot prove either vacancy or the position of a previous stone.
-        found = []
-        for color in vision.COLORS:
-            mask = vision.target_pixels(image, color, cfg).astype(np.uint8)
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            for contour in contours:
-                if cv2.contourArea(contour) < 40 or not area[contour[:, 0, 1], contour[:, 0, 0]].all():
-                    continue
-                try:
-                    item = vision._item(image, contour, None, transform, "stone", color, fixed_pick=True)
-                    u, v = np.rint(item["uv"]).astype(int)
-                    if not mask[v, u]:
-                        continue
-                    region = cv2.drawContours(np.zeros_like(mask), [contour], -1, 1, -1)
-                    free = area & ~cv2.dilate(region, vision._KERNEL, iterations=3).astype(bool)
-                    _neutral(image, free, cfg)
-                except ValueError:
-                    continue
-                found.append(item)
+        found = [
+            obj for color in vision.COLORS for obj in _isolated_objects(image, area, transform, cfg, color)
+        ]
+        if pre_pick and not found:
+            found = _isolated_objects(image, area, transform, cfg, None)
         if len(found) == 1:
             item = found[0]
-            row.update(state="occupied", observed_xy=item["xy"], color=item["color"], radius_mm=item["radius_mm"])
+            row.update(state="occupied", observed_xy=item["xy"], radius_mm=item["radius_mm"])
+            if item["color"] in vision.COLORS:
+                row["color"] = item["color"]
     return result
 
 

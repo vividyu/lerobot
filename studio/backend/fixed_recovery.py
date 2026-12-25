@@ -11,8 +11,7 @@ from .table_geometry import destination, on_board
 
 
 def require_view(tcp: list, board: dict, table: dict, scene: dict) -> None:
-    """Keep both the physical fingers and their projection away from A and B."""
-    table_evidence.require_clear_view(tcp, board, table, destination(scene))
+    """Only A must be visible to the overhead camera for an empty-grasp retry."""
     projected, scale = table_evidence.project_tool(tcp, board, table, table["stone_height_mm"])
     stone = scene["stone"]
     radius = max(table["stone_radius_mm"], stone["outer_radius_mm"]) + table["uncertainty_mm"]

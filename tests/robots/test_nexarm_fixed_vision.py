@@ -48,6 +48,88 @@ def _soft_stone(
     return image
 
 
+def _shadowed_jade(
+    point: tuple[int, int], *, offset: int = 11, hard: bool = False, stone: bool = True
+) -> np.ndarray:
+    # Blur the cast shadow separately so the exposed jade edge stays in focus.
+    image = _frame()
+    center = (point[0] + offset, point[1] + offset)
+    cv2.ellipse(image, center, (15, 9), 45, 0, 360, (65, 65, 65), -1)
+    if not hard:
+        image = cv2.GaussianBlur(image, (23, 23), 4)
+    if stone:
+        cv2.ellipse(image, point, (12, 11), 0, 0, 360, (61, 76, 58), -1)
+    return image
+
+
+@pytest.mark.parametrize("offset", [11, 12])
+def test_green_pick_center_and_preview_exclude_soft_shadow(offset: int) -> None:
+    # These two shadow lengths straddle the old 50% green-interior cutoff.
+    cfg = _cfg()
+    image = _shadowed_jade(A, offset=offset)
+    scene = vision.scan(image, cfg, "green")
+    assert scene["reason"] == ""
+    assert scene["stone"]["uv"] == pytest.approx(A, abs=1.2)
+    assert 14 <= scene["stone"]["radius_mm"] <= 19
+    mask = vision.target_pixels(image, "green", cfg)
+    assert mask[A[1], A[0]] and not mask[A[1] + 18, A[0] + 18]
+
+
+@pytest.mark.parametrize("gap", [1, 2, 3, 4])
+def test_preposition_finger_stays_separate_from_green_jade_and_its_shadow(gap: int) -> None:
+    cfg = _cfg()
+    image = _shadowed_jade(A)
+    before = vision.scan(image, cfg, "green")["stone"]
+    mask = vision.target_pixels(image, "green", cfg)
+    top = int(np.where(mask)[0].min())
+    cv2.rectangle(image, (A[0] - 15, 85), (A[0] + 1, top - gap - 1), (44, 45, 45), -1)
+    scene = vision.scan(image, cfg, "green", reference=before)
+    assert not scene["reason"] and len(scene["items"]) == 1
+    assert scene["stone"]["xy"] == pytest.approx(before["xy"], abs=1)
+    assert scene["stone"]["radius_mm"] == pytest.approx(before["radius_mm"], abs=1)
+    np.testing.assert_array_equal(vision.target_pixels(image, "green", cfg), mask)
+
+
+def test_unrelated_finger_at_edge_keeps_pale_vein_inside_one_jade() -> None:
+    cfg = _cfg()
+    image = _frame(A)
+    cv2.line(image, (245, 134), (270, 166), (145, 144, 143), 2)
+    cv2.rectangle(image, (212, 85), (222, 121), (42, 44, 42), -1)
+    scene = vision.scan(image, cfg, "green")
+    assert not scene["reason"] and len(scene["items"]) == 1
+    assert scene["stone"]["uv"] == pytest.approx(A, abs=0.5)
+
+
+def test_finger_covering_center_cannot_reuse_old_grasp_point() -> None:
+    cfg = _cfg()
+    image = _shadowed_jade(A)
+    before = vision.scan(image, cfg, "green")["stone"]
+    cv2.rectangle(image, (A[0] - 15, 85), (A[0] + 9, A[1] + 3), (44, 45, 45), -1)
+    scene = vision.scan(image, cfg, "green", reference=before)
+    assert scene["reason"] and scene["stone"] is None
+
+
+@pytest.mark.parametrize("fault", ["blur", "hole", "shadow_only", "hard_neighbor"])
+def test_green_shadow_recovery_requires_visible_unobstructed_jade(fault: str) -> None:
+    image = _shadowed_jade(A, hard=fault == "hard_neighbor", stone=fault != "shadow_only")
+    if fault == "blur":
+        image = cv2.GaussianBlur(image, (17, 17), 3)
+    if fault == "hole":
+        cv2.circle(image, A, 6, (128, 128, 128), -1)
+    scene = vision.scan(image, _cfg(), "green")
+    assert scene["stone"] is None and scene["reason"]
+
+
+def test_pick_shadow_recovery_does_not_change_wrist_or_delivery_evidence() -> None:
+    cfg = _cfg()
+    with pytest.raises(ValueError, match="模糊"):
+        vision.wrist_center(_shadowed_jade(A), cfg, "green")
+    before = _frame(A)
+    stone = vision.scan(before, cfg, "green")["stone"]
+    with pytest.raises(ValueError, match="轮廓不清晰"):
+        fixed_vision.landed_center(before, _shadowed_jade(B), cfg, stone)
+
+
 def test_lifted_stone_magnification_is_local_to_the_confirmed_payload() -> None:
     cfg = _cfg()
     image = _frame()

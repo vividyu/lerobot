@@ -5,6 +5,7 @@ import struct
 import threading
 import time
 
+import cv2
 import numpy as np
 import pytest
 
@@ -74,6 +75,58 @@ def test_numbered_round_uses_one_approval_and_one_persistent_scene(rig, fixed): 
     assert sum(a[5] >= fixed.contact_tick > b[5] for a, b in zip(goals, goals[1:])) == len(slots)
     assert goals[-1][5] == cfg["open_tick"]
     assert rig.sim.step("STEP 20")["pos"] == fixed.q
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_numbered_round_waits_for_focus_before_any_write(rig, fixed, monkeypatch, persistent):  # noqa: F811
+    """PC ownership, radio exclusion and camera settling use the production acquisition path."""
+    render = fixed.render_front
+    writes = []
+
+    def focusing():
+        frame = render()
+        writes.append(rig.sim.history.count(CMD_WRITE_POS))
+        return np.full_like(frame, 173) if persistent or len(writes) <= 2 else frame
+
+    monkeypatch.setattr(fixed, "render_front", focusing)
+    _approve(rig, fixed, [STONES[0]], colors=["green"])
+    status = _wait(rig)
+    assert writes[:5] == [0] * 5
+    if persistent:
+        assert status["phase"] == "error" and "模糊" in status["message"]
+        assert 5 <= len(writes) <= 40 and CMD_WRITE_POS not in rig.sim.history
+        assert fixed.grasp_attempts == fixed.release_count == 0
+    else:
+        assert status["phase"] == "completed", status["message"]
+        assert status["board"]["samples"] == {"used": 5, "total": 5}
+        assert fixed.grasp_attempts == fixed.release_count == 1
+
+
+def test_green_round_with_a_cast_shadow_releases_once_at_slot_one(rig, fixed, monkeypatch):  # noqa: F811
+    """Add a soft shadow to the synthetic raw A image before it is rectified."""
+    render = fixed.render_front
+
+    def shaded():
+        frame = render()
+        if fixed.grasped or fixed.drop is not None or fixed.release_count:
+            return frame
+        jade = cv2.inRange(frame, fixed.paint, fixed.paint)
+        x, y, w, h = cv2.boundingRect(jade)
+        shade = np.zeros_like(jade)
+        center = (x + w // 2 + 18, y + h // 2 + 18)
+        cv2.ellipse(shade, center, (w // 2, h // 2), 45, 0, 360, 90, -1)
+        shade = cv2.GaussianBlur(shade, (0, 0), 4)
+        frame = cv2.subtract(frame, cv2.merge([shade] * 3))
+        frame[jade != 0] = (84, 104, 80)
+        return frame
+
+    monkeypatch.setattr(fixed, "render_front", shaded)
+    slots = _approve(rig, fixed, [STONES[0]], colors=["green"])
+    result = _wait(rig)
+    assert result["phase"] == "completed", result["message"]
+    assert fixed.grasp_attempts == fixed.release_count == 1, result["batch"]
+    assert result["batch"]["items"][0]["rechecks"] == 0
+    assert math.dist(fixed.releases[0][2], slots[0]["xy"]) + fixed.table["stone_radius_mm"] < 45
 
 
 def test_same_colour_neighbour_is_not_picked_and_unavailable_items_get_one_recheck(rig, fixed):  # noqa: F811

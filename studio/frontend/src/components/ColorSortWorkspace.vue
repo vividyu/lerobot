@@ -146,7 +146,7 @@ const reason = computed(() => {
   if (phase.value === 'completed') return '请核对落点。下一次抓取前请重新识别。'
   if (stale.value) return '方案已过期或控制会话已变化，请重新识别。'
   if (scene.value?.reason) return scene.value.reason
-  if (!hasScan.value) return fixed.value?'请识别 A 点玉石并检查 B 点是否空闲。':'请重新识别一块目标玉石和一个同色盘。'
+  if (!hasScan.value) return fixed.value?'请识别 A 点玉石，并确认指定落点空置。':'请重新识别一块目标玉石和一个同色盘。'
   return controlReason.value
 })
 
@@ -194,7 +194,7 @@ const expectations:Partial<Record<Scenario,string>>={
   covered:'松爪后看不清盘面。无法确认落点时应停止，等待人工核对。',
 }
 const fixedScenarios:Partial<Record<Scenario,string>>={
-  ...scenarios, random:'随机放置玉石', outside:'玉石偏离 B 点', covered:'B 点被遮挡', occupied:'B 点被占用',
+  ...scenarios, random:'随机放置玉石', outside:'玉石偏离 B 点', covered:'全局画面看不清 B 点', occupied:'B 点被占用',
   miss_once:'首次空抓', empty:'连续空抓', blocked:'合爪过早受阻',
 }
 delete fixedScenarios.rim
@@ -209,7 +209,7 @@ const fixedExpectations:Partial<Record<Scenario,string>>={
   blocked:'夹爪刚开始闭合就受阻，应停止，不能视为夹住玉石。',
   unfold:'模拟先抬肘、再抬肩，检查展开和抓放路径。演练不会让机械臂动作。',
   outside:'玉石偏离指定位置，应提示核对 B 点。',
-  covered:'松爪后看不清 B 点，应提示人工复核。',
+  covered:'松爪后全局画面中的 B 点被挡住。夹爪摄像头确认玉石落在 B 点并已脱爪后，抓放应正常完成。',
 }
 const expectation=computed(()=>(draftFixed.value?fixedExpectations:expectations)[scenario.value])
 const simColor=ref<Color>('green')
@@ -490,7 +490,7 @@ function preview() {
   plan.value = { id: '', session: session.value, scan, until: 0 }
   void send('plan', () => colorSort.plan(scan))
 }
-const fixedReview = '夹爪会分步合拢，检测到接触后保持。若确认空抓，重新观察并通过检查后最多重抓一次。松爪撤离后复核 B 点。'
+const fixedReview = '夹爪分步合拢，接触后保持。确认空抓后重新观察，通过检查后最多重抓一次。松爪后由夹爪摄像头复核落点和脱爪情况。'
 // The acknowledgement belongs only to the pending operation, never to the device or page.
 async function confirmGrab(text:string, label:string, title:string) {
   const previousRound=state.value?.batch?.id
@@ -520,8 +520,8 @@ async function autoPick() {
   const source = session.value
   const devices = cameras.value
   const chosen = selected.value
-  const text = '将重新识别一块' + colors[chosen].name + '玉石，检查 B 点（' + describeDrop(config.table) +
-    '）和路径。检查通过后从臂会直接运动，视觉纠偏后抓放。' + unfoldNotice(config.table) + fixedReview +
+  const text = '将重新识别一块' + colors[chosen].name + '玉石，预检到 B 点（' + describeDrop(config.table) +
+    '）的路径。检查通过后从臂会直接运动，视觉纠偏后抓放。' + unfoldNotice(config.table) + fixedReview +
     '请确认夹爪和 B 点空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
   const check = await confirmGrab(text, '确认并开始', '开始一键抓放？')
   if (!check) return
@@ -543,7 +543,7 @@ async function runBatch(){
   const summary=chosen.value.map(d=>colors[d.color].name+' → '+d.id+' 号').join('、')
   const check=await confirmGrab(
     summary+'。从臂将按编号连续运动，每色最多一块，跳过的目标最后复查一次。'+unfoldNotice(saved.value.table)+
-    '请确认夹爪空置、底板与底座未移动、人员已离开运动范围，并准备随时急停。',
+    '松爪后由夹爪摄像头复核落点。请确认夹爪和所选落点空置、底板与底座未移动、人员已离开运动范围，并准备随时急停。',
     '确认并开始','开始本轮抓放？')
   if(!check)return
   if(!props.active||!live.value||locked.value||autoReason.value||source!==session.value||
@@ -564,7 +564,8 @@ async function start() {
   const action=fixed.value
     ? unfoldNotice(saved.value?.table)+'从臂将全开夹爪，纠偏后合爪夹取 A 点'+name(target.value!)+'，放至 B 点（'+describeDrop(mappedTable()!)+'）。'
     : '从臂将张开夹爪，移动至' + name(target.value!) + '，进行视觉纠偏、夹取并放入' + name(tray.value!) + '。'
-  const text = action + review + '请确认目标框和位置正确，夹爪空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
+  const text = action + review + '请确认目标框和位置正确，' + (fixed.value?'夹爪和落点空置':'夹爪空置') +
+    '、路径无障碍、人员已离开运动范围，并准备随时急停。'
   const check = await confirmGrab(text, '确认抓放', '开始实机分拣？')
   if (!check) return
   if (!props.active || !live.value || locked.value || reason.value || phase.value !== 'ready' || !approved.value ||
@@ -695,7 +696,7 @@ function stop() {
             </label>
             <template v-if="!activeTask">
               <button class="btn-industrial primary" data-testid="start-batch" :disabled="locked||!!autoReason||!saved" @click="runBatch"><Play/>开始抓放 · {{chosen.length}} 项</button>
-              <p class="meta" data-testid="batch-reason">{{autoReason||'确认后连续抓放，跳过的目标最后复查一次。'}}</p>
+              <p class="meta" data-testid="batch-reason">{{autoReason||'确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'}}</p>
               <button v-if="unsavedFixed&&!needsReview" class="btn-industrial" data-testid="restore-saved" :disabled="toolsLocked" @click="restoreSaved">放弃草稿，恢复已保存设置</button>
               <button v-else-if="controlReason&&!scanReason" class="btn-industrial" @click="emit('control')">前往控制页<ChevronRight/></button>
               <button class="btn-industrial" :disabled="locked||!!scanReason||!chosen.length" data-testid="only-scan" @click="selected=chosen[0].color;scan()"><Camera/>仅识别{{chosen[0]?colors[chosen[0].color].name:''}} · 不移动</button>
@@ -729,11 +730,11 @@ function stop() {
                         :disabled="locked || !!autoReason || !saved" @click="autoPick">
                   <Play />一键抓放
                 </button>
-                <p class="meta" data-testid="auto-reason">{{ autoReason || '确认后自动识别、预检路径、纠偏抓取并复核落点。确认空抓后最多重抓一次。' }}</p>
+                <p class="meta" data-testid="auto-reason">{{ autoReason || '自动识别、预检和抓放，松爪后由夹爪摄像头复核落点。确认空抓后最多重抓一次。' }}</p>
                 <h3>分步操作 <small>先查看目标与路径</small></h3>
               </template>
               <button class="btn-industrial" data-testid="sort-scan" :disabled="locked || !!scanReason" @click="scan">
-                <Camera />{{ pending === 'scan' ? '正在识别…' : '识别' + colors[selected].name + (fixed?'玉石并检查 B 点':'玉石和盘子') }}
+                <Camera />{{ pending === 'scan' ? '正在识别…' : '识别' + colors[selected].name + (fixed?'玉石并标出落点':'玉石和盘子') }}
               </button>
               <p v-if="reason && (!fixed || reason !== autoReason)" class="meta">{{ reason }}</p>
               <template v-if="phase === 'ready' && approved && remaining">

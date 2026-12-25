@@ -31,6 +31,10 @@ const disabled=computed(()=>waiting.value||props.disabled)
 const failure=ref('')
 const pair=shallowRef<{front:string;wrist:string}>()
 const report=shallowRef<TableCheck>()
+const worstFit=computed(()=>{
+  const errors=Object.entries(report.value?.board?.fit_errors_mm ?? {})
+  return errors.sort((a,b)=>b[1]-a[1])[0]
+})
 const blank=ref(false)
 const complete=computed(()=>entries.value.length===palette.value.length&&!problem.value&&!blank.value)
 const missing=computed(()=>ids.find(n=>!entries.value.some(d=>d.id===n)))
@@ -139,9 +143,9 @@ function next(){
       <div v-else class="scene">
         <TableBoard :table="step===1?candidate:table" :edit-number="step===1&&!disabled?active:undefined" @drop="assign" />
       </div>
-      <p v-if="step===0">全局画面需看清九张定位码、取料区和落点。夹爪画面需看清两指和夹持区。</p>
+      <p v-if="step===0">全局摄像头看清九张定位码和取料区。夹爪摄像头需看清两指和夹持区，松爪后用它复核落点。</p>
       <p v-if="step===1">红框是取料区，紫框随落点调整。每个虚线圈直径 90 mm，圈内留白，数字印在圈外。</p>
-      <p v-if="step===2">请对照实际底板检查每个圆心。实拍检查只验证画面和标记，执行前将按实姿规划路径。</p>
+      <p v-if="step===2">请对照底板核对各圆心。全局画面暂时看不清落点时仍可保存，开始抓放前请确认落点空置。</p>
     </section>
     <Teleport defer to="#sorting-tools">
       <div class="guide-panel tool-forms">
@@ -182,7 +186,13 @@ function next(){
           <div v-for="d in entries" :key="d.id" class="kv"><span><i :style="{background:colors[d.color].swatch}"></i>
             {{colors[d.color].name}} → {{d.id}} 号</span><b>{{onBoard(table,d.xy).join(' / ')}}</b>
           </div>
-          <p v-if="report?.board" class="ok">实拍复核 · 最大误差 {{ report.board.max_error_mm.toFixed(1) }} mm</p>
+          <template v-if="report?.board">
+            <p class="ok">实拍复核
+              <template v-if="report.board.samples"> · 有效帧 {{ report.board.samples.used }}/{{ report.board.samples.total }}</template>
+            </p>
+            <div v-if="worstFit" class="kv">定位码最大角点误差（{{ worstFit[0].padStart(2,'0') }} 号）<b>{{ worstFit[1].toFixed(2) }} mm</b></div>
+            <div class="kv">独立复核码最大误差<b>{{ report.board.max_error_mm.toFixed(2) }} mm</b></div>
+          </template>
           <button class="btn-industrial" :disabled="disabled" @click="inspect"><Camera/>重新拍摄</button>
           <label class="confirm"><input type="checkbox" v-model="confirmed" :disabled="disabled||!previewReady" data-testid="guide-confirm"/>
             落点已对齐，底板周围已清空，实际障碍物均已登记</label>

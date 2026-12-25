@@ -99,6 +99,9 @@ export interface BoardCheck {
   fit_ids: number[]
   rms_px?: number
   camera_mm?: number[]
+  samples?: { used: number; total: number }
+  fit_errors_mm?: Record<string, number>
+  fit_limit_mm?: number
   errors_mm: Record<string, number>
   max_error_mm: number
   drift_mm?: number
@@ -186,7 +189,7 @@ export interface SortState extends TableCheck {
   scene: { stone: SortItem | null; tray: SortItem | null; destination?: FixedDestination | null; items: SortItem[]; reason: string } | null
   wrist_image: string
   wrist_quality?: Quality
-  verification?: { empty_frames:number; tray_frames:number; cleared:boolean; landed_xy?:number[] }
+  verification?: { source?:'wrist'; empty_frames:number; tray_frames:number; cleared:boolean; landed_xy?:number[] }
   alignment?: { error_mm: number; delta:number[]; stone_uv:number[]; tray_uv:number[]; stage:string; margin_mm?:number }
   drop_corrections?: number[][]
   expires_in_ms?: number

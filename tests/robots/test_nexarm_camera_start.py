@@ -1,0 +1,89 @@
+"""Cold dual-camera startup using synthetic frames and the in-memory OEM follower only."""
+
+import threading
+import time
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+
+from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
+from studio.backend import color_sort
+from tests.robots.test_nexarm_fixed_joint import fixed, reviewed, rig  # noqa: F401
+
+pytestmark = pytest.mark.base
+
+
+@pytest.mark.parametrize("case", ["front", "wrist", "cancel", "lost_control", "stopped"])
+def test_reviewed_cycle_waits_for_both_readers_before_issuing_motion(rig, reviewed, monkeypatch, case):  # noqa: F811
+    scene, plan = reviewed
+    acquire = rig.acquire
+    waiting, ready, stopped = threading.Event(), threading.Event(), threading.Event()
+
+    @contextmanager
+    def cold_reader(index):
+        with acquire(index) as stream:
+            class Reader:
+                @property
+                def timestamp(self):
+                    if index == (91 if case == "wrist" else 90) and not ready.is_set():
+                        waiting.set()
+                        return 0.0
+                    return stream.timestamp
+
+                def next_frame(self, after):
+                    if not ready.is_set():
+                        raise RuntimeError("抓放在双摄首帧到达前已开始")
+                    return stream.next_frame(after)
+
+            reader = Reader()
+            reader.stopped = stopped
+            yield reader
+
+    monkeypatch.setattr(rig, "acquire", cold_reader)
+    assert rig.post("start", plan_id=plan, confirmed=True).status_code == 200
+    assert waiting.wait(1)
+    assert CMD_WRITE_POS not in rig.sim.history
+    if case == "cancel":
+        assert rig.post("stop").status_code == 200
+    elif case == "lost_control":
+        monkeypatch.setattr(rig.mgr, "pick_valid", lambda _: False)
+    elif case == "stopped":
+        stopped.set()
+    else:
+        ready.set()
+    state = rig.wait()
+    if case in ("front", "wrist"):
+        assert state["phase"] == "completed", state["message"]
+        assert scene.grasp_attempts == scene.release_count == 1
+    else:
+        assert state["phase"] in ("stopped", "error")
+        assert {"cancel": "停止", "lost_control": "控制已失效", "stopped": "画面已中断"}[case] in state["message"]
+        assert CMD_WRITE_POS not in rig.sim.history
+
+
+def test_first_frame_deadline_does_not_extend_when_one_camera_opens(monkeypatch):
+    now = [1.0]
+    reader = SimpleNamespace(timestamp=0.0, stopped=threading.Event())
+    wrist = SimpleNamespace(timestamp=0.0, stopped=threading.Event())
+
+    def wait(seconds):
+        now[0] += seconds
+        if now[0] > 4.5:
+            wrist.timestamp = now[0]
+
+    task = SimpleNamespace(cancel=SimpleNamespace(wait=wait), _guard_auto=lambda: None)
+    monkeypatch.setattr(color_sort, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    with pytest.raises(RuntimeError, match="全局摄像头首帧等待超时"):
+        color_sort.ColorSort._wait_for_first_frames(task, reader, wrist)
+    assert now[0] == pytest.approx(5.0)
+
+
+def test_already_started_camera_gets_no_extra_frames_or_stall_grace():
+    task = SimpleNamespace(cancel=SimpleNamespace(wait=lambda _: pytest.fail("unexpected wait")), _guard_auto=lambda: None)
+    front = SimpleNamespace(timestamp=time.perf_counter(), stopped=threading.Event())
+    wrist = SimpleNamespace(timestamp=front.timestamp, stopped=threading.Event())
+    color_sort.ColorSort._wait_for_first_frames(task, front, wrist)
+    wrist.timestamp -= 1.0
+    with pytest.raises(RuntimeError, match="夹爪摄像头画面已中断"):
+        color_sort.ColorSort._wait_for_first_frames(task, front, wrist)

@@ -323,7 +323,7 @@ function save(){
             <input type="checkbox" v-model="table.trial_markers" data-testid="trial-markers">
             手贴码试验（允许单张旋转 ≤ 4°）
           </label>
-          <p v-if="table.trial_markers" class="meta">按黑框中心和实际方向复核四角。保留中心误差、移位和碰撞检查。换用印刷底板后可关闭。</p>
+          <p v-if="table.trial_markers" class="meta">手贴码多帧复核时，若使用默认的 3 mm 上限，仅 01–06 号的角点放宽至 4 mm。中心和 07–09 号仍按 3 mm 检查。换用印刷底板后可关闭。</p>
           <p v-if="table.corner">中心从底板左上角向右、向下量，单位 mm。黑框和留白均须避开缺口与搜索区。</p>
           <p>高级标定可在 JSON 填写 table.marker_corners，按左上、右上、右下、左下录入机械臂坐标 XY，板面局部 Z 为 0。填写后优先使用四角。</p>
           <p v-if="table.marker_corners" class="warn">已启用实测四角。需修改位置时请编辑完整草稿。</p>
@@ -403,7 +403,7 @@ function save(){
         </template>
         <template v-if="step===4&&drop">
           <h3>定点放置 · B 点</h3>
-          <p>用底板定位码复核落点。请保持 B 点周围空白，松爪后夹爪会撤离，由双摄核对空爪与落点。</p>
+          <p>全局摄像头通过定位码确定 B 点。抓取前请确认 B 点空置。松爪后由夹爪摄像头核对玉石位置和脱爪情况。</p>
           <p>在「底板与区域」调整 B 点，在「抓取参数」复核松爪高度和夹爪持料框。</p>
         </template>
         <template v-if="step===4&&!drop">

@@ -70,7 +70,7 @@ def test_late_failures_never_approve_delivery(fault):
     sim = TableSimulation(template(), scenario="loaded")
     move = sim.sort_segment
     sent = []
-    count = 0
+    observations = []
 
     def intercept(*args):
         sent.append(sim.result["step"])
@@ -81,14 +81,16 @@ def test_late_failures_never_approve_delivery(fault):
             sim.scenario = "sticky"
 
     def front():
-        nonlocal count
         if sim.result["step"] == "复核落点":
-            count += 1
-            if count == 2:
+            # Each independent delivery observation now takes several exposures.
+            completed = sim.result["verification"]["tray_frames"]
+            if completed == 1 and completed not in observations:
                 if fault == "moved":
                     sim.drop += [7, 0]
                 if fault == "stale_second":
                     sim.front.stopped.set()
+            if completed not in observations:
+                observations.append(completed)
         if sim.result["step"] == "带载视觉纠偏" and fault == "source":
             sim.grasped = False
         return sim.render_front()
@@ -112,7 +114,7 @@ def test_late_failures_never_approve_delivery(fault):
         if fault in {"sticky_after_lift", "stop"}:
             assert sent[-1] == "垂直撤离" and "移出盘面" not in sent
         else:
-            assert count == 2 and data["verification"]["tray_frames"] == 1
+            assert observations == [0, 1] and data["verification"]["tray_frames"] == 1
 
 
 def test_overhead_exception_is_local_and_requires_unique_evidence():

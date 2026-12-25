@@ -13,8 +13,60 @@ import numpy as np
 import pytest
 
 from studio.backend import color_vision, table_vision as vision
+from studio.backend.table_config import fixed_template
+from studio.backend.table_sim import TableSimulation
 
 pytestmark = pytest.mark.base
+
+
+@pytest.mark.parametrize("x", [182, 187, 192, 197, 202, 207])
+def test_fixed_pick_preserves_small_jade_edges_and_rejects_defocus(x: int) -> None:
+    cfg = fixed_template()
+    sim = TableSimulation(cfg)
+    sim.pick[:] = [x, -138]
+    raw = sim.render_front()
+    # The pale jade has limited contrast even with all nine tags in focus.
+    for sigma in (1.2, 2.0):
+        photo = cv2.GaussianBlur(raw, (0, 0), sigma)
+        before = photo.copy()
+        image, runtime, _, _ = vision.prepare_front(photo, cfg)
+        np.testing.assert_array_equal(photo, before)
+        scene = color_vision.scan(image, runtime, "green")
+        if sigma == 1.2:
+            assert not scene["reason"]
+            assert scene["stone"]["xy"] == pytest.approx(sim.pick, abs=1)
+        else:
+            assert not scene["stone"] and "轮廓不清晰" in scene["reason"]
+
+
+def test_direct_tile_samples_distorted_sensor_pixels_and_excludes_tag_paper() -> None:
+    table = fixed_template()["table"]
+    camera, _ = vision._camera(table)
+    distortion = np.array([0.12, -0.03, 0.003, -0.002, 0.01])
+    pose = {"rvec": [3.08, 0.09, -0.02], "tvec": [-115, -30, 330]}
+    _, points, z = vision._zones(table)[0]
+    mapping = vision._view(table)
+    # Each source pixel encodes its own location. Compare against an independent
+    # 3-D projection including camera tilt, distortion and the stone's height.
+    raw = np.indices((480, 640), dtype=np.float32)[::-1].transpose(1, 2, 0).copy()
+    area, tile = vision._zone_view(raw, pose, camera, points, z, mapping, distortion=distortion)
+    rows, cols = area
+    uv = np.array([[8, 10], [60, 75], [94, 96]])
+    xy = vision._project(uv + [cols.start, rows.start], np.linalg.inv(mapping))
+    xyz = np.column_stack((xy, np.full(len(xy), z)))
+    expected = cv2.projectPoints(
+        xyz, np.array(pose["rvec"]), np.array(pose["tvec"], float), camera, distortion
+    )[0][:, 0]
+    np.testing.assert_allclose(tile[uv[:, 1], uv[:, 0]], expected, atol=0.1)
+
+    # A white tag border must not turn into a stone on the raised pick plane.
+    paper = np.array([[[169, -118], [191, -118], [191, -140], [169, -140]]], dtype=float)
+    _, masked = vision._zone_view(
+        np.full((480, 640, 3), 220, np.uint8), pose, camera, points, z, mapping,
+        distortion=distortion, paper=paper,
+    )
+    assert np.all(masked[masked.shape[0] // 2, masked.shape[1] // 2] == 100)
+    assert np.all(masked[3, 3] == 220)
 
 
 def settings() -> dict:
@@ -219,6 +271,53 @@ def test_each_colour_under_dim_light_and_channel_cast(name, paint):
         for context in ("wrist_pick", "wrist_place"):
             corrected, _ = vision.prepare_wrist(np.uint8(wrist * gain), cfg, context)
             assert color_vision.target_pixels(corrected, name)[240, 320]
+
+
+@pytest.mark.parametrize("context", ["wrist_pick", "wrist_place"])
+@pytest.mark.parametrize("reflection", [None, 230, 255])
+def test_fixed_wrist_bright_board_uses_consistent_neighbours(context: str, reflection: int | None) -> None:
+    cfg = fixed_template()
+    # Measured channel medians of the white board at the initial pose.
+    image = np.full((480, 640, 3), (218, 216, 215), np.uint8)
+    cv2.circle(image, (320, 240), 46, (62, 167, 38), -1)
+    if reflection is not None:
+        image[140:156, 516:532] = reflection
+    raw = image.copy()
+    check = vision.lighting_check(image, cfg["table"], context)
+    calibrated, quality = vision.prepare_wrist(image, cfg, context)
+    assert check == quality and check["ok"] and check["reference_source"] == "wrist_board"
+    assert check["gray_bgr"] == [218, 216, 215]
+    assert check["corrected_gray_bgr"] == [128, 128, 128]
+    assert color_vision.target_pixels(calibrated, "green", cfg)[240, 320]
+    assert np.array_equal(image, raw)
+
+
+@pytest.mark.parametrize(
+    ("defect", "reason"),
+    [("clip", "过曝"), ("dark", "光照不足"), ("cast", "偏色"), ("blur", "模糊"),
+     ("no_neighbours", "取样区过亮"), ("tray", "灰块过亮"), ("overhead", "灰块过亮")],
+)
+def test_bright_wrist_fallback_has_limited_scope(defect: str, reason: str) -> None:
+    cfg = fixed_template()
+    context = "front_pick" if defect == "overhead" else "wrist_pick"
+    frame = np.full((480, 640, 3), 230, np.uint8)
+    if defect != "blur":
+        cv2.circle(frame, (320, 240), 46, (62, 167, 38), -1)
+    if defect == "tray":
+        cfg["table"].pop("fixed_drop")
+    elif defect == "clip":
+        frame[:48] = 255
+    elif defect == "no_neighbours":
+        frame[100:196, 475:570] = 255
+    elif defect == "dark":
+        frame //= 5
+    elif defect == "cast":
+        frame[140:156, 516:532] = (220, 135, 90)
+    report = vision.lighting_check(frame, cfg["table"], context)
+    assert not report["ok"] and reason in report["reason"]
+    if context == "wrist_pick":
+        with pytest.raises(ValueError, match=reason):
+            vision.prepare_wrist(frame, cfg, context)
 
 
 def test_white_underexposure_and_channel_cast_corrected_in_only_one_context():

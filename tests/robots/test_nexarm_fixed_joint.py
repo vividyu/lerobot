@@ -7,6 +7,7 @@ import struct
 import threading
 from copy import deepcopy
 
+import cv2
 import pytest
 
 from studio.backend.table_config import fixed_template
@@ -71,6 +72,30 @@ def reviewed(rig, fixed) -> tuple[TableSimulation, str]:  # noqa: F811
     assert state["scene"]["destination"]["xy"] == [24, -188]
     assert CMD_WRITE_POS not in rig.sim.history
     return fixed, state["plan_id"]
+
+
+@pytest.mark.parametrize("clipped", [False, True])
+def test_fixed_wrist_white_board_in_oem_cycle(rig, fixed, monkeypatch, clipped: bool) -> None:  # noqa: F811
+    render = fixed.render_wrist
+
+    def on_white_board():
+        frame = render()
+        frame[(frame == 175).all(axis=2)] = (218, 216, 215)
+        if clipped:
+            frame[:48] = 255
+        return frame
+
+    monkeypatch.setattr(fixed, "render_wrist", on_white_board)
+    assert rig.post("auto", **_approval(rig)).status_code == 200
+    state = rig.wait()
+    if clipped:
+        assert state["phase"] == "error" and "过曝" in state["message"]
+        assert CMD_WRITE_POS not in rig.sim.history
+        assert not fixed.grasp_attempts and not fixed.release_count
+    else:
+        assert state["phase"] == "completed", state["message"]
+        assert state["wrist_quality"]["reference_source"] == "wrist_board"
+        assert state["verification"]["cleared"] and fixed.grasp_attempts == fixed.release_count == 1
 
 
 def test_fixed_drop_contact_hold_and_leader_exclusion(rig, reviewed) -> None:  # noqa: F811
@@ -192,6 +217,39 @@ def _folded(rig, scene, *, support=False, verified=True):
         cfg["table"]["obstacles"] = [[-425, -151, -4, -155, 77, 112]]
     response = rig.post("calibrate", config=cfg, confirmed=True)
     assert response.status_code == 200, response.text[:300]
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_unfold_rechecks_jade_with_finger_in_overhead_view(rig, fixed, monkeypatch, covered: bool) -> None:  # noqa: F811
+    from backend import table_vision
+
+    _folded(rig, fixed)
+    prepare = table_vision.prepare_front
+    observations = []
+
+    def finger(*args, **kwargs):
+        image, cfg, board, quality = prepare(*args, **kwargs)
+        if rig.task.state["step"] == "展开 · 预定位":
+            x, y = map(round, cfg["pick"][-1][:2])
+            end = y + 4 if covered else y - round(board["preview"]["scale"] * fixed.width_mm / 2) - 3
+            # A saturated vein remains visible when the pale body is occluded.
+            # The partial target must not pass as an absent stone under the tool.
+            cv2.ellipse(image, (x + 4, y + 6), (9, 2), 0, 0, 360, (46, 93, 39), -1)
+            cv2.rectangle(image, (x - 17, y - 68), (x + 10, end), (44, 45, 45), -1)
+            observations.append(end)
+        return image, cfg, board, quality
+
+    monkeypatch.setattr(table_vision, "prepare_front", finger)
+    assert rig.post("auto", **_approval(rig)).status_code == 200
+    result = rig.wait()
+    assert observations
+    if covered:
+        assert result["phase"] == "error" and result["step"] == "展开 · 预定位"
+        assert "轮廓形状异常" in result["message"]
+        assert fixed.grasp_attempts == fixed.release_count == 0
+    else:
+        assert result["phase"] == "completed", result["message"]
+        assert len(observations) >= 2 and fixed.grasp_attempts == fixed.release_count == 1
 
 
 @pytest.mark.parametrize("scenario", ["clear", "support", "unverified"])

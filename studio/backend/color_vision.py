@@ -151,19 +151,73 @@ def _sharp(frame: np.ndarray, contour: np.ndarray, *, band: int = 1, fixed_pick:
     return fixed_pick and median >= 16 and np.count_nonzero(slope >= 24) * 4 >= slope.size
 
 
-def _stone_mask(frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None) -> np.ndarray:
-    """Supplement saturated green with a coherent jade silhouette on a neutral work surface."""
+def _green_body(
+    shade: np.ndarray, green: np.ndarray, saturation: np.ndarray, gray: np.ndarray, region: np.ndarray,
+) -> np.ndarray | None:
+    """Separate one green core from a diffuse, neutral shadow on the A plane."""
+    # Preserve the pale rim and veins within two pixels of visible green. Never
+    # fill a hole in the original silhouette or merge neighbouring silhouettes.
+    support = cv2.morphologyEx(green & region, cv2.MORPH_CLOSE, _KERNEL, iterations=2)
+    support = cv2.morphologyEx(support, cv2.MORPH_OPEN, _KERNEL)
+    body = shade & cv2.dilate(support, _KERNEL, iterations=2)
+    tail = (shade != 0) & (body == 0)
+    if np.count_nonzero(tail) < 0.12 * cv2.countNonZero(shade):
+        return None
+    if cv2.connectedComponents(body)[0] != 2:
+        return None
+    core = body != 0
+    if np.mean(green[core] != 0) < 0.65 or np.mean(saturation[core] >= 45) < 0.20:
+        return None
+    # A shadow fades into the board. A coloured neighbour, a flat dark patch
+    # or a hard outer edge must stay in the silhouette for the usual checks.
+    rim = tail & (cv2.erode(region, _KERNEL, borderValue=0) == 0)
+    if not rim.any() or np.mean(saturation[tail] < 25) < 0.9 or np.mean(gray[rim] >= 95) < 0.9:
+        return None
+    if np.ptp(np.percentile(gray[tail], [10, 90])) < 12:
+        return None
+    dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, scale=1 / 8)
+    dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, scale=1 / 8)
+    if np.percentile(cv2.magnitude(dx, dy)[tail], 90) > 16:
+        return None
+    return body
+
+
+def _stone_masks(
+    frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None, *, overhead: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return the stone mask and the subset reconstructed from a shadowed green core."""
     mask = _mask(hsv, color)
     if color != "green" or not cfg or (cfg.get("table") or {}).get("fixed_drop") is None:
-        return mask
+        return mask, None
 
     # On the neutral-normalised board the green stone is dark, with a mix of
     # pale pixels, veins and highlights. Require green across its interior.
     # Lowering saturation globally also selects parts of the arm and shadows.
     green = cv2.inRange(hsv, (50, 25, 30), (83, 255, 255))
+    # A raw camera template has no projected pick plane yet. Do not interpret
+    # wrist or unregistered pixels as a rectified view of the board.
+    survey = np.asarray(cfg.get("pick"), dtype=np.float32) if overhead else None
+    pick = survey[:4, :2].copy() if survey is not None and survey.shape == (5, 4) else None
+    corrected = None
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    silhouette = cv2.inRange(gray, 28, 112) | mask
-    silhouette = cv2.morphologyEx(silhouette, cv2.MORPH_CLOSE, _KERNEL, iterations=2)
+    raw = cv2.inRange(gray, 28, 112) | mask
+    silhouette = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, _KERNEL, iterations=2)
+    if pick is not None:
+        # A finger entering A from the edge may be only a few pixels from
+        # the jade. Keep edge-connected pixels out of the closing operation
+        # inside A so it can still fill fine veins without bridging to a finger.
+        border = np.zeros_like(raw)
+        polygon = np.rint(pick).astype(np.int32)
+        cv2.polylines(border, [polygon], True, 255)
+        if cv2.countNonZero(border & raw):
+            count, labels = cv2.connectedComponents(raw)
+            connected = np.zeros(count, dtype=np.uint8)
+            connected[labels[border != 0]] = 255
+            connected[0] = 0
+            from_edge = connected[labels]
+            interior = cv2.morphologyEx(raw & ~from_edge, cv2.MORPH_CLOSE, _KERNEL, iterations=2)
+            cv2.fillConvexPoly(border, polygon, 255)
+            cv2.copyTo(interior | from_edge, border, silhouette)
     silhouette = cv2.morphologyEx(silhouette, cv2.MORPH_OPEN, _KERNEL)
     for contour in cv2.findContours(silhouette, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         if cv2.contourArea(contour) < 30:
@@ -173,15 +227,34 @@ def _stone_mask(frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None
         region = np.zeros((h, w), dtype=np.uint8)
         cv2.drawContours(region, [contour], -1, 255, -1, offset=(-x, -y))
         inner = cv2.erode(region, _KERNEL, borderValue=0)
-        if cv2.countNonZero(green[crop] & inner) >= 0.5 * max(1, cv2.countNonZero(inner)):
-            # Preserve holes for the centre and occlusion checks below.
-            mask[crop] |= silhouette[crop] & region
-    return mask
+        coverage = cv2.countNonZero(green[crop] & inner) / max(1, cv2.countNonZero(inner))
+        if coverage < 0.35:
+            continue
+        shade = silhouette[crop] & region
+        if pick is not None and all(
+            cv2.pointPolygonTest(pick, pt, True) > 3
+            for pt in ((x, y), (x + w - 1, y), (x, y + h - 1), (x + w - 1, y + h - 1))
+        ):
+            body = _green_body(shade, green[crop], hsv[crop][:, :, 1], gray[crop], region)
+            if body is not None:
+                if corrected is None:
+                    corrected = np.zeros_like(mask)
+                mask[crop] |= body
+                corrected[crop] |= body
+                continue
+        if coverage >= 0.5:
+            mask[crop] |= shade
+    return mask, corrected
+
+
+def _stone_mask(frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None) -> np.ndarray:
+    """Preserve the original silhouette for wrist and empty-source evidence."""
+    return _stone_masks(frame, hsv, color, cfg)[0]
 
 
 def target_pixels(frame: np.ndarray, color: str, cfg: dict | None = None) -> np.ndarray:
     """Use the same colour criteria for a drop as for initial selection."""
-    return _stone_mask(frame, _image(frame, color), color, cfg) != 0
+    return _stone_masks(frame, _image(frame, color), color, cfg, overhead=True)[0] != 0
 
 
 def _compact(contour: np.ndarray) -> bool:
@@ -209,11 +282,17 @@ def _item(
     color: str,
     *,
     fixed_pick: bool = False,
+    shadow_corrected: bool = False,
     held_projection: tuple[np.ndarray, float] | None = None,
 ) -> dict:
     shape = cv2.perspectiveTransform(contour.astype(np.float32), transform)
-    if not _compact(shape) or not _sharp(frame, contour, fixed_pick=fixed_pick):
-        raise ValueError("轮廓不清晰、遮挡或形状异常")
+    if not _compact(shape):
+        raise ValueError("轮廓形状异常，请检查遮挡或相邻物体粘连")
+    # The two-pixel reconstruction shifts the colour edge relative to the
+    # luminance edge. Keep the same gradient requirements at that boundary.
+    band = 3 if shadow_corrected else 1
+    if not _sharp(frame, contour, band=band, fixed_pick=fixed_pick):
+        raise ValueError("轮廓不清晰，请等对焦稳定并检查阴影")
     center = _centroid(shape)
     if kind == "stone":
         if hole is not None:
@@ -340,7 +419,7 @@ def scan(
 ) -> dict:
     """Locate the target and either a measured tray or an explicitly configured B point."""
     hsv = _image(frame, color)
-    masks = {hue: _stone_mask(frame, hsv, hue, cfg) for hue in COLORS}
+    masks = {hue: _stone_masks(frame, hsv, hue, cfg, overhead=True) for hue in COLORS}
     items: list[dict[str, Any]] = []
     result: dict[str, Any] = {"items": items}
     errors = []
@@ -358,7 +437,7 @@ def scan(
         name = _NAMES[kind]
         objects = []
         unverified = []
-        for hue, mask in masks.items():
+        for hue, (mask, corrected) in masks.items():
             # Preserve nesting: a matching stone inside a colored rim is not
             # another plate. A two-level hierarchy would promote it to a root.
             contours, tree = cv2.findContours(region & mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
@@ -380,8 +459,12 @@ def scan(
                         break
                     child = tree[0, child, 0]
                 try:
+                    trimmed = corrected is not None and bool(
+                        np.all(corrected[contour[:, 0, 1], contour[:, 0, 0]])
+                    )
                     item = _item(
                         frame, contour, hole, transform, kind, hue, fixed_pick=fixed and kind == "stone",
+                        shadow_corrected=trimmed,
                         held_projection=held_projection if fixed and hue == color else None,
                     )
                     if kind == "stone" and not mask[round(item["uv"][1]), round(item["uv"][0])]:
@@ -469,14 +552,16 @@ def wrist_mask(frame: np.ndarray, color: str, cfg: dict | None) -> tuple[np.ndar
     return mask | dark, dark
 
 
-def _near(
-    frame: np.ndarray, color: str, box: np.ndarray | None = None, cfg: dict | None = None
-) -> np.ndarray:
+def wrist_object(
+    frame: np.ndarray, color: str, box: np.ndarray | None = None, cfg: dict | None = None,
+    *, delivery: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the measured centre and its own contour. Never focus away a missed drop."""
     mask, dark = wrist_mask(frame, color, cfg)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     matches = []
     focus = None
-    if box is None and cfg and (cfg.get("table") or {}).get("destinations"):
+    if not delivery and box is None and cfg and (cfg.get("table") or {}).get("destinations"):
         focus, matrix, _, _ = _wrist(cfg)
     for contour in contours:
         if cv2.contourArea(contour) < 80:
@@ -505,28 +590,34 @@ def _near(
             raise ValueError("夹爪画面中目标轮廓模糊或遮挡")
         if mask[round(center[1]), round(center[0])] == 0:
             raise ValueError("夹爪画面中目标中心为空")
-        matches.append(center)
+        matches.append((np.asarray(center), contour))
     if len(matches) != 1:
         raise ValueError(f"夹爪画面需唯一同色目标，检测到 {len(matches)} 个")
-    return np.asarray(matches[0])
+    return matches[0]
 
 
 def wrist_center(frame: np.ndarray, cfg: dict, color: str) -> np.ndarray:
     """Locate a unique visible target without applying a different height's hand-eye transform."""
-    return _near(frame, color, cfg=cfg)
+    return wrist_object(frame, color, cfg=cfg)[0]
 
 
-def correction(frame: np.ndarray, cfg: dict, color: str, yaw_deg: float) -> dict:
-    """Map image residual into base XY at the calibrated height and a fixed wrist roll."""
+def wrist_plane(cfg: dict, yaw_deg: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return the aim pixel and pixel-to-base transform at the surveyed hover height."""
     center, matrix, reference, _ = _wrist(cfg)
     if not math.isfinite(yaw_deg):
         raise ValueError("当前夹爪参考角无效")
-    uv = wrist_center(frame, cfg, color)
     # The URDF axis for J1 is (0, 0, -1). Increasing ticks rotate the
     # wrist's local XY correction clockwise in the base frame.
     theta = math.radians(reference - yaw_deg)
     c, s = math.cos(theta), math.sin(theta)
-    delta = np.array([[c, -s], [s, c]]) @ matrix @ (uv - center)
+    return center, np.array([[c, -s], [s, c]]) @ matrix
+
+
+def correction(frame: np.ndarray, cfg: dict, color: str, yaw_deg: float) -> dict:
+    """Map image residual into base XY at the calibrated height and a fixed wrist roll."""
+    center, matrix = wrist_plane(cfg, yaw_deg)
+    uv = wrist_center(frame, cfg, color)
+    delta = matrix @ (uv - center)
     return {"uv": uv.tolist(), "delta": delta.tolist()}
 
 
@@ -534,7 +625,7 @@ def holding(frame: np.ndarray, cfg: dict, color: str) -> bool:
     """Check for one compact same-color patch strictly between the fingers after lifting."""
     _, _, _, box = _wrist(cfg)
     try:
-        _near(frame, color, box, cfg)
+        wrist_object(frame, color, box, cfg)
     except ValueError:
         return False
     return True

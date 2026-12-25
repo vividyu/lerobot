@@ -24,14 +24,15 @@ from .bus_manager import (
 )
 from .color_planner import ColorPlanner
 from .color_task import (
-    FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, observe_at_rest, preflight,
+    FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, fresh_front,
+    observe_at_rest, preflight,
 )
 from .photo_pose import StrictModel, fingerprint, read, store
 from .sort_round import SortRound, Unavailable, for_color
 from .table_config import OpenTable, SortColor, legacy_fixed_vision, restore_fixed_vision, template, validate_open
 from .table_jobs import ReachJob
 from .table_sim import TableSimulation
-from .vision import CameraPool
+from .vision import CameraPool, Capture
 
 PREFIX = "/api/color-sort"
 REVIEW_VISION = "已从旧示例恢复实测九码和全局摄像头内参。请复核双摄、固定障碍物和抓放高度后保存标定。"
@@ -200,27 +201,20 @@ def preview(frame, cfg, color, reference=None, *, stone=None):
     image, runtime, board, quality = table_vision.prepare_front(frame, cfg, reference)
     mask = vision.target_pixels(image, color, runtime)
     scene = vision.scan(image, runtime, color, reference=stone)
-    if cfg["table"].get("destinations"):
-        slots = fixed_vision.inspect_slots(image, runtime)
-        scene["slots"] = slots
-        scene["occupied_slots"] = [
-            slot for slot in slots
-            if slot["state"] != "empty" and slot["xy"] != cfg["table"]["fixed_drop"]["xy"]
-        ]
-        current = next(slot for slot in slots if slot["xy"] == cfg["table"]["fixed_drop"]["xy"])
-        if current["state"] != "empty":
-            scene["reason"] = current.get("reason") or (
-                "落点已被占用" if current["state"] == "occupied" else "落点受遮挡，无法确认空位"
-            )
-    elif cfg["table"].get("fixed_drop"):
-        try:
-            fixed_vision.require_empty(image, runtime)
-        except ValueError as exc:
-            scene["reason"] = str(exc)
+    if cfg["table"].get("fixed_drop"):
+        slots = fixed_vision.observed_slots(image, runtime)
+        target = cfg["table"]["fixed_drop"]["xy"]
+        if cfg["table"].get("destinations"):
+            scene["slots"] = slots
+            scene["occupied_slots"] = [
+                slot for slot in slots if slot["state"] == "occupied" and slot["xy"] != target
+            ]
+        if any(slot["xy"] == target and slot["state"] == "occupied" for slot in slots):
+            scene["reason"] = "落点已被占用" if cfg["table"].get("destinations") else "B 点已被占用"
     return scene, {
         "board": board,
         "quality": quality,
-        "raw_image": encode(frame),
+        "raw_image": encode(table_vision.raw_frame(frame)),
         "image": encode(image),
         "mask_image": encode(mask.astype("uint8") * 255),
     }
@@ -324,16 +318,15 @@ class ColorSort:
                     return {"config": config}
         return {"config": None}
 
-    def _test_frame(self, cfg, simulate, name):
+    def _test_frame(self, cfg: dict, simulate: bool, name: str, *, allow_card: bool = False):
         if simulate:
             sim = TableSimulation(cfg)
-            return (sim.render_front() if name == "front" else sim.render_wrist()), {
-                "mode": "simulated",
-                "values": {},
-            }
+            frame = fresh_front(sim.front, cfg, allow_card=allow_card) if name == "front" else sim.render_wrist()
+            return frame, {"mode": "simulated", "values": {}}
         with self.cameras.acquire(self.indices()[name]) as cam:
             controls = table_vision.configure_camera(cam, cfg["table"], name)
-            return fresh(cam), controls
+            frame = fresh_front(cam, cfg, allow_card=allow_card) if name == "front" else fresh(cam)
+            return frame, controls
 
     def board_check(self, req: Inspection) -> dict:
         """Check board pose and independent witnesses without granting motion."""
@@ -341,7 +334,7 @@ class ColorSort:
             cfg = open_config(req.config)
             frame, controls = self._test_frame(cfg, req.simulate, "front")
             view, runtime, board, quality = table_vision.prepare_front(frame, cfg)
-            slots = fixed_vision.inspect_slots(view, runtime) if cfg["table"].get("destinations") else []
+            slots = fixed_vision.observed_slots(view, runtime) if cfg["table"].get("destinations") else []
             for slot in slots:
                 slot["uv"] = runtime["drop_zones"][slot["id"]][-1][:2]
             return {
@@ -349,7 +342,7 @@ class ColorSort:
                 "board": board,
                 "quality": quality,
                 "image": encode(view),
-                "raw_image": encode(frame),
+                "raw_image": encode(table_vision.raw_frame(frame)),
                 "controls": controls,
                 "simulated": req.simulate,
             }
@@ -358,8 +351,9 @@ class ColorSort:
         """Measure light quality and report any requested camera control readbacks."""
         with checked():
             cfg = open_config(req.config)
-            frame, controls = self._test_frame(cfg, req.simulate, req.context.split("_")[0])
+            frame, controls = self._test_frame(cfg, req.simulate, req.context.split("_")[0], allow_card=True)
             quality = table_vision.lighting_check(frame, cfg["table"], req.context)
+            frame = table_vision.raw_frame(frame)
             return {
                 "quality": quality,
                 "image": encode(table_vision.corrected_preview(frame, quality)),
@@ -629,7 +623,7 @@ class ColorSort:
         with self.cameras.acquire(self.indices()["front"]) as camera:
             if cfg.get("table"):
                 table_vision.configure_camera(camera, cfg["table"], "front")
-            return fresh(camera)
+            return fresh_front(camera, cfg)
 
     def scan(self, req: Scan) -> dict:
         """Revoke previous approvals and identify a unique matching pair."""
@@ -652,7 +646,7 @@ class ColorSort:
                 **view,
                 scene=scene,
                 message=scene["reason"] or (
-                    "已识别 A 点玉石，B 点为空，请核对后预检。"
+                    "已识别 A 点玉石，请确认 B 点空置后预检。"
                     if scene.get("destination") else "已匹配同色玉石和盘子，请核对标记后预检。"
                 ),
             )
@@ -790,14 +784,37 @@ class ColorSort:
         if not self.bus.pick_valid(self.cancel):
             raise RuntimeError("电脑控制已失效，已停止分拣。")
 
+    def _wait_for_first_frames(self, front: Capture, wrist: Capture) -> None:
+        """Give newly opened readers one shared startup window before the first fixed pick."""
+        deadline = time.perf_counter() + 4.0  # Same timeout as Capture.next_frame.
+        while True:
+            self._guard_auto()
+            pending = []
+            for name, camera in (("全局", front), ("夹爪", wrist)):
+                stamp = camera.timestamp
+                if camera.stopped.is_set() or (stamp and time.perf_counter() - stamp > 0.65):
+                    raise RuntimeError(f"{name}摄像头画面已中断，停止分拣。")
+                if stamp == 0:
+                    pending.append(name)
+            if not pending:
+                return
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise RuntimeError(f"{'、'.join(pending)}摄像头首帧等待超时，未启动抓放。")
+            # Capture publishes timestamps asynchronously. Do not consume or reuse
+            # a startup frame as the actual wrist or overhead observation.
+            self.cancel.wait(min(0.05, remaining))
+
     def _prepare_auto(self, front, cfg: dict) -> None:
         """Reobserve before each acquisition. Never defer faults after writes begin."""
         self._guard_auto()
         color = self.state["color"]
-        scene, view = observe_at_rest(lambda: preview(fresh(front), cfg, color), self.cancel, self._guard_auto)
+        scene, view = observe_at_rest(
+            lambda: preview(fresh_front(front, cfg, self._guard_auto), cfg, color), self.cancel, self._guard_auto,
+        )
         if self.round:
             # Include prior deliveries even when a different camera crop or
-            # an occlusion hides their silhouettes. Keep uncertain occupancy.
+            # an occlusion hides their silhouettes. Only add confirmed objects.
             known = self.round.delivered.copy()
             for slot in scene["occupied_slots"]:
                 if slot["id"] not in known or slot.get("observed_xy"):
@@ -872,6 +889,8 @@ class ColorSort:
                 if table:
                     table_vision.configure_camera(front, table, "front")
                     table_vision.configure_camera(wrist, table, "wrist")
+                    if table.get("fixed_drop"):
+                        self._wait_for_first_frames(front, wrist)
                 if self.round:
                     message = self.round.run(
                         lambda item: self._perform(front, wrist, item), self._guard_auto, self.publish,
@@ -880,7 +899,7 @@ class ColorSort:
                     self._perform(front, wrist)
                     message = "已确认脱爪和落盘，请核对画面。" if table else "已完成单次抓放，检测到盘内变化，请核对画面。"
                     if table and table.get("fixed_drop"):
-                        message = "已确认玉石离开 A 点、夹爪已松开，玉石落在 B 点范围内。"
+                        message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"
             with self.lock:
                 if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
                     raise RuntimeError("分拣已中断，请现场复核。")

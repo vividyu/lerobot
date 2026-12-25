@@ -29,6 +29,7 @@ const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scen
 const alignment=computed(()=>props.state?.alignment)
 const contact=computed(()=>props.state?.contact)
 const verification=computed(()=>props.state?.verification)
+const wristCheck=computed(()=>verification.value?.source==='wrist')
 const interrupted=computed(()=>phase.value==='error'||phase.value==='stopped')
 const verifyManually=computed(()=>verification.value &&
   interrupted.value &&
@@ -89,7 +90,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             <div v-else class="empty">
               <Crosshair />
               <strong>{{ state?.simulated ? '演练无可用快照' : activeTask ? state?.message : state?.config ? '请选择颜色并识别目标' : openTable ? '开放桌面分拣' : '灯箱分拣' }}</strong>
-              <p>{{ firstRun?'首次使用只需三步，保存后自动加载。':fixed?'全局画面需同时看清玉石、空白 B 点和定位码。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
+              <p>{{ firstRun?'首次使用只需三步，保存后自动加载。':fixed?'全局摄像头识别玉石和定位码，夹爪摄像头复核落点。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
               <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">
                 {{ openTable ? '设置比赛工位' : '标定灯箱' }}
               </button>
@@ -118,18 +119,21 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <span>已放好</span><b>{{state.batch.items.filter(row=>row.state==='completed').length}} / {{state.batch.items.length}}</b>
             </div>
             <div v-if="activeTask&&state?.color"><span>{{colors[state.color].name}}</span><span>{{state.step||'规划中'}}</span></div>
+            <div v-if="verification&&wristCheck">
+              <span>夹爪摄像头</span><b>落点 {{ verification.tray_frames }}/2 帧 · 脱爪 {{ verification.empty_frames }}/2 帧</b>
+            </div>
             <p v-if="state?.review_reason" class="warn">请打开「设置向导」复核并保存工位。</p>
             <p v-else-if="state?.batch&&!activeTask" class="meta">各颜色的结果见右侧清单。</p>
             <p v-else-if="!activeTask" class="meta">核对勾选项后，点击「开始抓放」自动识别并规划。</p>
           </section>
           <section v-else class="readings">
             <template v-if="verification">
-              <h3 data-testid="release-check">松爪后复核
+              <h3 data-testid="release-check">{{ wristCheck?'夹爪摄像头复核':'松爪后复核' }}
                 <small>{{ verification.cleared?'已移出':'尚未移出' }}{{ fixed?'落点':'盘面' }}</small>
               </h3>
-              <div><span>空爪确认</span><b>{{ verification.empty_frames }} / 2 帧</b></div>
+              <div><span>{{ wristCheck?'脱爪确认':'空爪确认' }}</span><b>{{ verification.empty_frames }} / 2 帧</b></div>
               <div><span>{{ fixed?'玉石在 B 点':'玉石在盘内' }}</span><b>{{ verification.tray_frames }} / 2 帧</b></div>
-              <div v-if="fixed&&verification.landed_xy"><span>实测落点 X / Y</span><b>{{ xy(verification.landed_xy) }} mm</b></div>
+              <div v-if="fixed&&verification.landed_xy"><span>{{ wristCheck?'夹爪估算落点':'实测落点' }} X / Y</span><b>{{ xy(verification.landed_xy) }} mm</b></div>
             </template>
             <template v-if="contact">
               <h3 data-testid="sort-contact">接触停爪 <small>J6 · ticks</small></h3>

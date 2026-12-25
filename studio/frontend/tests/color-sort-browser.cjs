@@ -87,7 +87,7 @@ const state = {
 const stone = { kind:'stone', color:'green', uv:[154,221], xy:[183,-14], radius_mm:15, box:[137,204,34,34] }
 const fixedSteps = ['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降至观察高度','近距复核',
   '下降抓取','合爪前预检','合爪','试提核验','提起核验','搬运至 B 点','释放前缓降','下降至释放高度',
-  '松爪前复核','松爪','垂直撤离','确认脱爪','移出落点','复核落点']
+  '松爪前复核','松爪','夹爪复核落点','垂直撤离','确认脱爪','移出落点','复核落点']
 const contact = {target:1891, actual:1781, hold:1891}
 const retry = {recovery_count:1, recovery_message:'首次空抓，复核通过后重新夹取。'}
 function fixedScene(table) {
@@ -158,7 +158,7 @@ async function mock(route) {
     const [left,,,top]=t.board_bounds
     const scale=.8, origin=t.corner?[-left*scale,top*scale]:[240,240]
     return json({
-      all_slots:t.destinations?.map(d=>({id:d.id,xy:d.xy,uv:[origin[0]+scale*d.xy[0],origin[1]-scale*d.xy[1]],state:'empty'})),
+      all_slots:t.destinations?.map(d=>({id:d.id,xy:d.xy,uv:[origin[0]+scale*d.xy[0],origin[1]-scale*d.xy[1]],state:d.id===1?'unknown':'empty'})),
       image,raw_image:image,board:{...board,preview:{origin,scale}},
       quality:{front_pick:qualityAt(t,'front_pick')},simulated:body.simulate})
   }
@@ -175,7 +175,7 @@ async function mock(route) {
         scene,initial:{scene,image},image,raw_image:image,mask_image:image,wrist_image:wrist,
         contact:ok?contact:null,...(['miss_once','empty'].includes(body.scenario)?retry:{}),
         simulation:{destination_xy:scene.destination.xy,tray_xy:null,writes:body.scenario==='occupied'?0:100,release_count:ok?1:0,release_error_mm:ok?1:null},
-        verification:ok?{empty_frames:2,cleared:true,tray_frames:2,landed_xy:scene.destination.xy}:null,
+        verification:ok?{source:'wrist',empty_frames:2,cleared:true,tray_frames:2,landed_xy:scene.destination.xy}:null,
         message:failure||'模拟已确认 B 点落地'})
     }
     const ok=['normal','random','shift','loaded'].includes(body.scenario)
@@ -745,7 +745,8 @@ async function run() {
       assert.equal(p.target_gray,128)
       assert.equal(p.gray_board_mm,undefined)
     }
-    await page.getByText('实测落点 X / Y').waitFor()
+    await page.getByText('夹爪估算落点 X / Y').waitFor()
+    await page.getByText('脱爪确认').waitFor()
     await page.getByLabel('合成场景').selectOption('occupied')
     await id('sim-run').click()
     await page.getByText('B 点有物体，未执行').first().waitFor()
@@ -851,7 +852,8 @@ async function run() {
     assert.equal(await id('sort-recovery').count(),0)
     Object.assign(state,{phase:'completed',step:'复核落点',message:'已确认玉石落在 B 点范围内。',
       scene:fixedScene(state.config.table),image,wrist_image:wrist,contact,
-      verification:{empty_frames:2,cleared:true,tray_frames:2,landed_xy:[15,-174]}})
+      verification:{source:'wrist',empty_frames:2,cleared:true,tray_frames:2,landed_xy:[15,-174]}})
+    await id('release-check').filter({hasText:'夹爪摄像头复核'}).waitFor()
     await id('release-check').getByText('已移出落点').waitFor()
     await page.getByText('15.0 / -174.0 mm',{exact:true}).waitFor()
     assert.equal(await id('sort-interrupted').count(),0)
@@ -982,6 +984,7 @@ async function run() {
     await shot('contest-destinations')
     await id('guide-next').click()
     await id('camera-drop').nth(2).waitFor()
+    await page.getByText(/全局画面暂时看不清落点时仍可保存/).waitFor()
     assert.ok(await id('camera-drop').evaluateAll(nodes=>nodes.every(node=>{
       const circle=node.querySelector('circle').getBoundingClientRect()
       const frame=node.ownerSVGElement.getBoundingClientRect()
@@ -1066,7 +1069,7 @@ async function run() {
     assert.equal(writes.length,previous+2)
     await id('start-batch').click()
     await btn('已处理，夹爪空置').click()
-    await page.getByText(/请确认夹爪空置、底板与底座未移动/).waitFor()
+    await page.getByText(/请确认夹爪和所选落点空置、底板与底座未移动/).waitFor()
     await id('cancel-action').click()
     assert.equal(writes.length,previous+2)
     await id('start-batch').click()
