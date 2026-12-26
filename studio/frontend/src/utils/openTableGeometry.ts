@@ -1,7 +1,8 @@
 import * as THREE from 'three'
 import { BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from './lightboxGeometry'
 import { colors, type TableConfig, type SortRisk } from '../services/colorSort'
-import { onRobot, outline } from './tableLayout'
+import { FIXED_CLEARANCE_MM, isR1, onRobot, outline } from './tableLayout'
+import r1Print from '../assets/board-r1.png'
 
 // Local coordinates of the real robot root, in metres and Z-up. The plate
 // touches the underside of base_link without moving the calibrated origin.
@@ -19,12 +20,44 @@ export function buildMountPlate(warn = false) {
   return plate
 }
 
+// Page 1 is the uncut print sheet. Map the original, Z-up cap to the full
+// sheet before rotating it into Three's Y-up world, including the left wing.
+function printR1(panel: THREE.BufferGeometry, table: TableConfig, warn: boolean) {
+  const [left, bottom, right, top] = table.board_bounds
+  const pos = panel.getAttribute('position')
+  const normal = panel.getAttribute('normal')
+  const uv = panel.getAttribute('uv')
+  for (let i = 0; i < pos.count; i++) {
+    if (normal.getZ(i) > 0) {
+      uv.setXY(i, (pos.getX(i) - left) / (right - left), (pos.getY(i) - bottom) / (top - bottom))
+    } else {
+      // ExtrudeGeometry shares the cap material on both faces. Sample only
+      // the blank grey margin underneath, never a mirrored second print.
+      uv.setXY(i, .95, .5)
+    }
+  }
+  const texture = new THREE.TextureLoader().load(r1Print)
+  texture.colorSpace = THREE.SRGBColorSpace
+  texture.anisotropy = 8
+  const face = new THREE.MeshStandardMaterial({
+    // Balance the studio's three lights without crushing the white margins.
+    map: texture, color: warn ? 0xff3848 : 0xa0a0a0, roughness: .92, envMapIntensity: .12,
+    toneMapped: false, fog: false,
+  })
+  const edge = new THREE.MeshStandardMaterial({ color: warn ? 0xff3848 : 0x78818b, roughness: .82 })
+  const board = new THREE.Mesh(panel, [face, edge])
+  board.name = 'board-r1'
+  board.receiveShadow = true
+  return board
+}
+
 // Millimetres from the right edge of the base, +Y points away from the operator.
 // This overlay visualises the saved calibration. Motion clearance is computed by the gateway.
 export function buildTableScene(table: TableConfig, risk?:SortRisk) {
   const hits = [risk?.first,risk?.second]
   const warning = 0xff3848
   const plateWarn = hits.some(n=>n?.startsWith('底板'))
+  const printed = isR1(table)
   const root = new THREE.Group()
   root.position.x = BASE_RIGHT_MID_X_MM / 1000
   root.scale.setScalar(.001)
@@ -50,19 +83,29 @@ export function buildTableScene(table: TableConfig, risk?:SortRisk) {
     const panel = depth > 0
       ? new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false })
       : new THREE.ShapeGeometry(shape)
-    panel.translate(0,0,-MOUNT_THICKNESS_MM)
-    panel.rotateX(-Math.PI/2)
-    const solid=new THREE.Mesh(panel,new THREE.MeshBasicMaterial({
+    const solid = printed ? printR1(panel,table,plateWarn) : new THREE.Mesh(panel,new THREE.MeshBasicMaterial({
       color:plateWarn?warning:0x6588a4,transparent:true,opacity:plateWarn?.42:.12,depthWrite:false,
       polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1,
     }))
-    root.add(solid,new THREE.LineSegments(new THREE.EdgesGeometry(panel),new THREE.LineBasicMaterial({color:0x89a9c6})))
+    panel.translate(0,0,-MOUNT_THICKNESS_MM)
+    panel.rotateX(-Math.PI/2)
+    root.add(solid)
+    if (!printed) root.add(new THREE.LineSegments(new THREE.EdgesGeometry(panel),new THREE.LineBasicMaterial({color:0x89a9c6})))
   } else region(table.board_bounds,plateWarn?warning:0x6588a4,.15,.3,plateWarn?.42:.12)
-  region(table.pick_bounds,table.corner?0xff6982:0x40d6ac,z+.55,z+.8,.23)
-  region(table.place_bounds,table.corner?0xbb96ff:0xffbb66,z+.55,z+.8,.23)
+  region(table.pick_bounds,printed?0x057663:table.corner?0xff6982:0x40d6ac,z+.55,z+.8,printed ? .1 : .23)
+  if (!printed) region(table.place_bounds,table.corner?0xbb96ff:0xffbb66,z+.55,z+.8,.23)
   const destinations = table.destinations??(table.fixed_drop?[{xy:table.fixed_drop.xy,color:null}]:[])
   for(const {xy:[x,y],color} of destinations){
     const swatch=color?new THREE.Color(colors[color].swatch).getHex():0x74e6ff
+    if (printed) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(FIXED_CLEARANCE_MM-2.5,FIXED_CLEARANCE_MM,64),
+        new THREE.MeshBasicMaterial({color:swatch,toneMapped:false}),
+      )
+      ring.rotation.x = -Math.PI/2
+      ring.position.set(x,z+.5,-y)
+      root.add(ring)
+    }
     region([x-14,y-1.5,x+14,y+1.5],swatch,z+1,z+1.5,.95)
     region([x-1.5,y-14,x+1.5,y+14],swatch,z+1,z+1.5,.95)
   }
@@ -94,7 +137,7 @@ export function buildTableScene(table: TableConfig, risk?:SortRisk) {
     }
   }
   const d=table.marker_size_mm/2
-  table.marker_xy.forEach(([x,y],i)=>{
+  if (!printed) table.marker_xy.forEach(([x,y],i)=>{
     const corners=table.marker_corners?.[i]??[[x-d,y+d],[x+d,y+d],[x+d,y-d],[x-d,y-d]]
     const pts=corners.map(([a,b])=>new THREE.Vector3(a,z+1,-b))
     root.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),

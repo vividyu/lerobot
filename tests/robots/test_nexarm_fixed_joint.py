@@ -25,11 +25,12 @@ def _approval(rig) -> dict:
 
 
 @pytest.fixture
-def fixed(rig, monkeypatch) -> TableSimulation:  # noqa: F811
+def fixed(rig, monkeypatch, request) -> TableSimulation:  # noqa: F811
     """Save the survey without scanning or authorising a movement."""
-    cfg = fixed_template()
+    cfg = fixed_template(getattr(request, "param", "corner"))
     cfg["table"]["surveyed"] = True
-    cfg["table"]["fixed_drop"]["xy"] = [24.0, -188.0]
+    if not cfg["table"].get("destinations"):
+        cfg["table"]["fixed_drop"]["xy"] = [24.0, -188.0]
     scene = TableSimulation(cfg)
     # Reproduce the real blocked encoder position instead of assuming a linear jaw scale.
     scene.contact_tick = 1781

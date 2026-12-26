@@ -218,10 +218,11 @@ def _zones(table: dict) -> list[tuple[str, np.ndarray, float]]:
     return zones
 
 
-def _paper(marks: np.ndarray) -> np.ndarray:
-    """Include one white cell per side of each six-cell ArUco black square."""
+def _paper(marks: np.ndarray, table: dict | None = None) -> np.ndarray:
+    """R1 has an 8 mm quiet zone even though its black frame is only 46 mm."""
     xy = marks[:, :, :2]
-    return xy + (xy - xy.mean(axis=1, keepdims=True)) / 3
+    extra = 16 / 46 if table and table.get("board_model") == "u_r1" else 1 / 3
+    return xy + (xy - xy.mean(axis=1, keepdims=True)) * extra
 
 
 def _view(table: dict) -> np.ndarray:
@@ -231,7 +232,7 @@ def _view(table: dict) -> np.ndarray:
     left, _, _, top = table["board_bounds"]
     # Keep 0.8 px/mm on the 800 x 600 layout. Only zoom out if an actual
     # marker or search region would be cropped on a custom layout.
-    points = np.vstack([*_paper(_marks(table)), *(area for _, area, _ in _zones(table))])
+    points = np.vstack([*_paper(_marks(table), table), *(area for _, area, _ in _zones(table))])
     width, height = np.max((points - [left, top]) * [1, -1], axis=0)
     scale = min(0.8, 639 / max(1, width), 479 / max(1, height))
     return np.array([[scale, 0, -left * scale], [0, -scale, top * scale], [0, 0, 1.0]])
@@ -259,7 +260,7 @@ def validate_vision(table: dict) -> None:
     marks = _marks(table)
     _array(table.get("board_bounds"), (4,), "底板边界")
     zones = _zones(table)
-    tags = _paper(marks) if table.get("corner") is not None else marks[:, :, :2]
+    tags = _paper(marks, table) if table.get("corner") is not None else marks[:, :, :2]
     for i, tag in enumerate(tags, 1):
         if not on_board(table, tag):
             raise ValueError(f"标记 {i:02} 超出底板或进入左上角缺口，请检查白边")
@@ -282,7 +283,7 @@ def validate_vision(table: dict) -> None:
         card = _gray_card(table, context)
         if card is not None and any(
             cv2.intersectConvexConvex(card.astype("f"), poly.astype("f"))[0] > 0
-            for poly in [*_paper(marks), *(zone[1][:4] for zone in zones)]
+            for poly in [*_paper(marks, table), *(zone[1][:4] for zone in zones)]
         ):
             raise ValueError(f"{_LABELS[context]}灰块与搜索区域或标记纸重叠")
     for camera in ("front", "wrist"):
@@ -822,7 +823,7 @@ def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -
             direct = context == "front_pick" and bool(table.get("fixed_drop"))
             _, region = _zone_view(
                 raw if direct else cv2.undistort(raw, k, dist), board, k, points, z, _view(table),
-                distortion=dist if direct else None, paper=_paper(_marks(table)) if direct else None,
+                distortion=dist if direct else None, paper=_paper(_marks(table), table) if direct else None,
             )
     return _lighting(raw, table, context, card=True, region=region, board=board)[1]
 
@@ -855,7 +856,7 @@ def prepare_front(
     view = cv2.warpPerspective(undistorted, projection @ np.linalg.inv(h0), _SIZE)
     # Do not turn the white border of a neighbouring tag into a candidate at a raised plane.
     # Use the projected survey, not a contour search on the current colours.
-    paper = _paper(_marks(table))
+    paper = _paper(_marks(table), table)
     for corners in paper:
         fixed = np.rint(_project(corners, h0)).astype(np.int32)
         cv2.fillConvexPoly(undistorted, fixed, (100, 100, 100))

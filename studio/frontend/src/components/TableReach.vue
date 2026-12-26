@@ -8,6 +8,14 @@ const props=defineProps<{ draft: OpenConfig; saved?:OpenConfig }>()
 const savedSource=ref(false)
 const config=computed(()=>savedSource.value&&props.saved ? props.saved : props.draft)
 const fixed=computed(()=>!!config.value.table.fixed_drop)
+const slots=computed(()=>config.value.table.destinations??[])
+const gridLabel=computed(()=>slots.value.length
+  ? '9 个取料点 × '+slots.value.length+' 个落点 · '+9*slots.value.length+' 组'
+  : fixed.value?'九个取料点到 B 点 · 9 组':'九取九放 · 81 组')
+function placeLabel(p:number[]){
+  const slot=slots.value.find(d=>d.xy[0]===p[0]&&d.xy[1]===p[1])
+  return slot ? slot.id+' 号' : fixed.value?'B 点':'落盘'
+}
 const step=ref(0)
 const result=shallowRef<Reach>()
 const error=ref('')
@@ -102,7 +110,7 @@ onBeforeUnmount(()=>{disposed=true;clearJob()})
       </div>
       <p v-if="error" class="warn" role="alert">{{ error }}</p>
       <p v-if="result" role="status">{{ result.message }}</p>
-      <p v-if="!pairs.length" class="meta">{{ fixed?'逐个检查取料点到指定 B 点的路径。':'选择取料点后，落盘区会显示对应的可用盘位。' }}单点可达不代表搬运途中无干涉。</p>
+      <p v-if="!pairs.length" class="meta">{{ slots.length?'逐个检查取料点到各编号落点的路径。':fixed?'逐个检查取料点到指定 B 点的路径。':'选择取料点后，落盘区会显示对应的可用盘位。' }}单点可达不代表搬运途中无干涉。</p>
       <template v-if="activePick">
         <label>取料 X / Y
           <select :value="activePick.join(',')" @change="selectPick(picks[($event.target as HTMLSelectElement).selectedIndex])">
@@ -110,13 +118,13 @@ onBeforeUnmount(()=>{disposed=true;clearJob()})
           </select>
         </label>
         <p v-if="activePlace" data-testid="table-combination">
-          <b>{{ fixed?'B 点':'落盘' }} {{ xy(activePlace.place) }}</b><br>
+          <b>{{ placeLabel(activePlace.place) }} {{ xy(activePlace.place) }}</b><br>
           <span :class="activePlace.ok?'ok':'warn'">{{ activePlace.ok?'路径通过':activePlace.reason || '无法到达' }}</span>
           <span v-if="activePlace.min_mm != null"> · 净距下界 {{ activePlace.min_mm.toFixed(2) }} mm</span>
         </p>
         <div class="list">
           <button v-for="row in placements" :key="row.place.join(',')" :class="{active:row===activePlace}" @click="target=row">
-            {{ xy(row.place) }}<span :class="row.ok?'ok':'err'">{{ row.ok?'通过':'拒绝' }}</span>
+            {{ slots.length?placeLabel(row.place):'' }} {{ xy(row.place) }}<span :class="row.ok?'ok':'err'">{{ row.ok?'通过':'拒绝' }}</span>
           </button>
         </div>
       </template>
@@ -133,7 +141,7 @@ onBeforeUnmount(()=>{disposed=true;clearJob()})
           </label>
           <label>取样间距
             <select v-model.number="step" :disabled="busy">
-              <option :value="0">{{ fixed?'九个取料点到 B 点 · 9 组':'九取九放 · 81 组' }}</option>
+              <option :value="0">{{ gridLabel }}</option>
               <option v-for="s in [50,40,30,20,10,5]" :key="s" :value="s">{{ s }} mm</option>
             </select>
           </label>

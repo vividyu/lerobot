@@ -2,7 +2,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Camera, Check, Crosshair, Save, Settings2 } from 'lucide-vue-next'
 import { colorSort, colors, type Color, type NumberedDrop, type OpenConfig, type TableCheck } from '../services/colorSort'
-import { dimensions, layoutProblem, onBoard, onRobot } from '../utils/tableLayout'
+import { dimensions, isR1, layoutProblem, onBoard, onRobot, r1 as slot } from '../utils/tableLayout'
 import { dropProblem, initialColors, initialDrops, withDrops } from '../utils/contestLayout'
 import TableBoard from './TableBoard.vue'
 import BoardMeasure from './BoardMeasure.vue'
@@ -11,9 +11,10 @@ import BoardMarks from './BoardMarks.vue'
 const props=defineProps<{config:OpenConfig;disabled:boolean;cameras:string}>()
 const emit=defineEmits<{checking:[busy:boolean];save:[cfg:OpenConfig];advanced:[]}>()
 const table=computed(()=>props.config.table)
+const r1=computed(()=>isR1(table.value))
 const shape=computed(()=>dimensions(table.value))
 const step=ref(0)
-const steps=['核对底板和双摄','设置编号落点','预览并保存']
+const steps=computed(()=>['核对底板和双摄',r1.value?'分配落点颜色':'设置编号落点','预览并保存'])
 const entries=ref(initialDrops(table.value))
 // Preserve an imported numbering scheme, including sparse and single-item sets.
 const numbered=!!table.value.destinations?.length
@@ -42,7 +43,7 @@ const previewReady=computed(()=>!!report.value?.board&&!!report.value.image&&!re
 const labels=['向右','向下']
 
 function assign(p:number[],advance=true){
-  if(disabled.value||step.value!==1)return
+  if(r1.value||disabled.value||step.value!==1)return
   const item=point.value
   if(item)item.xy=p
   else {
@@ -124,7 +125,7 @@ function next(){
     </ol>
     <section class="preview">
       <div class="spread">
-        <h3>{{ step===0&&pair?'双摄实拍':step===2?'实拍与编号对照':'底板俯视图' }}</h3>
+        <h3>{{ step===0&&pair?'双摄实拍':step===2?'实拍与编号对照':r1?'R1 实体板 · 底板俯视图':'底板俯视图' }}</h3>
         <small>{{ step===1?'从板左上角向右、向下量 · mm':'仅查看 · 机械臂不移动' }}</small>
       </div>
       <div class="scene" v-if="step===0&&pair">
@@ -141,10 +142,11 @@ function next(){
         <p v-else>{{ waiting?'正在核对全局摄像头、九码和目标位置…':'请检查右侧提示，核对后重试。' }}</p>
       </div>
       <div v-else class="scene">
-        <TableBoard :table="step===1?candidate:table" :edit-number="step===1&&!disabled?active:undefined" @drop="assign" />
+        <TableBoard :table="step===1?candidate:table" :edit-number="step===1&&!disabled&&!r1?active:undefined" @drop="assign" />
       </div>
       <p v-if="step===0">全局摄像头看清九张定位码和取料区。夹爪摄像头需看清两指和夹持区，松爪后用它复核落点。</p>
-      <p v-if="step===1">红框是取料区，紫框随落点调整。每个虚线圈直径 90 mm，圈内留白，数字印在圈外。</p>
+      <p v-if="step===1&&r1">三个落点已印在 R1 实体板上，圆心固定。点选编号查看坐标，使用右侧菜单分配颜色。</p>
+      <p v-else-if="step===1">红框是取料区，紫框随落点调整。每个虚线圈直径 90 mm，圈内留白，数字印在圈外。</p>
       <p v-if="step===2">请对照底板核对各圆心。全局画面暂时看不清落点时仍可保存，开始抓放前请确认落点空置。</p>
     </section>
     <Teleport defer to="#sorting-tools">
@@ -152,7 +154,8 @@ function next(){
         <section v-if="step===0">
           <h3>匹配这套工位 <small>毫米</small></h3>
           <div class="kv"><span>底板宽 × 深</span><strong>{{ shape.width }} × {{ shape.depth }}</strong></div>
-          <div v-if="table.corner" class="kv"><span>左上角缺口</span><strong>{{table.corner.width_mm}} × {{table.corner.depth_mm}}</strong></div>
+          <div v-if="r1" class="kv"><span>U 型卡口 · 左翼 {{slot.left}}</span><strong>{{slot.right-slot.left}} × {{slot.depth}}</strong></div>
+          <div v-else-if="table.corner" class="kv"><span>左上角缺口</span><strong>{{table.corner.width_mm}} × {{table.corner.depth_mm}}</strong></div>
           <div class="kv"><span>玉石高度</span><strong>{{table.stone_height_mm}}</strong></div>
           <div class="kv"><span>全局 / 夹爪摄像头</span><strong>{{ cameras }}</strong></div>
           <button class="btn-industrial" data-testid="guide-snapshots" :disabled="disabled" @click="inspect">
@@ -162,18 +165,19 @@ function next(){
             双摄画面正确，底座已对齐，板面、玉石尺寸和夹爪设置与现场相符</label>
         </section>
         <section v-if="step===1">
-          <h3>选择编号，再点图定位</h3>
-          <p class="meta">{{table.destinations?.length?'已加载上次位置。':'1 号沿用旧 B 点作为参考。'}} 修改颜色时，已有的对应关系将互换。</p>
+          <h3>{{r1?'R1 实体板 · 核对颜色':'选择编号，再点图定位'}}</h3>
+          <p class="meta">{{r1?'落点按图纸固定。':table.destinations?.length?'已加载上次位置。':'1 号沿用旧 B 点作为参考。'}} 修改颜色时，已有的对应关系将互换。</p>
           <div class="entry" v-for="(color,i) in palette" :key="i">
             <button class="slot" :aria-pressed="active===ids[i]" :data-testid="'slot-'+ids[i]" :disabled="disabled" @click="active=ids[i]">
               <i :style="{background:colors[color].swatch}"></i>{{ids[i]}} 号
-              <small>{{entries.some(d=>d.id===ids[i])?'已定位':'待点选'}}</small>
+              <small>{{r1?'印刷落点':entries.some(d=>d.id===ids[i])?'已定位':'待点选'}}</small>
             </button>
             <select :value="color" :aria-label="ids[i]+' 号玉石颜色'" :disabled="disabled" @change="swapColor(i,$event)">
               <option v-for="(item,k) in colors" :key="k" :value="k">{{item.name}}</option>
             </select>
           </div>
-          <div v-if="point" class="fields">
+          <div v-if="r1" class="kv"><span>{{active}} 号向右 / 向下</span><strong data-testid="r1-slot-position">{{xy.join(' / ')}} mm</strong></div>
+          <div v-else-if="point" class="fields">
             <label v-for="(v,i) in xy" :key="i">{{ active }} 号{{ labels[i] }}
               <BoardMeasure :disabled="disabled" :value="v" @change-value="changeAxis(i,$event)" @incomplete="blank=$event"/>
             </label>
@@ -195,7 +199,7 @@ function next(){
           </template>
           <button class="btn-industrial" :disabled="disabled" @click="inspect"><Camera/>重新拍摄</button>
           <label class="confirm"><input type="checkbox" v-model="confirmed" :disabled="disabled||!previewReady" data-testid="guide-confirm"/>
-            落点已对齐，底板周围已清空，实际障碍物均已登记</label>
+            落点已对齐，{{r1?'已实测从臂展开净空，':''}}底板周围已清空，实际障碍物均已登记</label>
         </section>
         <section>
           <p class="warn" v-if="failure" role="alert">{{failure}}</p>

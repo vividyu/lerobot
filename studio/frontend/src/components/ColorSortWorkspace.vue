@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { Camera, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert } from 'lucide-vue-next'
 import { colorSort, colors, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
-import { describeDrop, fixedDraft, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
+import { describeDrop, fixedDraft, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
 import SortGuide from './SortGuide.vue'
 import SortRiskPreview from './SortRiskPreview.vue'
 import { LINK_LABELS } from '../utils/lightboxGeometry'
@@ -126,7 +126,9 @@ const scanReason = computed(() => {
   if (state.value?.review_reason) return state.value.review_reason
   if (props.locked) return '请先结束当前操作或任务。'
   if (state.value?.simulated) return '当前仅有演练数据，请重新读取实机标定。'
-  if (needsReview.value) return '请复核实测九码、全局摄像头内参和抓放参数，保存后才能执行。'
+  if (needsReview.value) return isR1(state.value?.config?.table)
+    ? '旧 R1 草稿已恢复左定位翼。请复核固定座、双摄和抓放参数，保存后才能执行。'
+    : '请复核实测九码、全局摄像头内参和抓放参数，保存后才能执行。'
   if (unsavedFixed.value) return '定点抓放草稿尚未保存。请先复核并保存，或恢复已保存设置。'
   if (contest.value&&!slots.value.some(d=>d.color===selected.value))return '所选颜色尚未设置落点。'
   if (props.yaml.front_cam === props.yaml.wrist_cam) return '请在设置中为两个摄像头选择不同设备。'
@@ -178,7 +180,9 @@ function surveyKey(table:TableConfig) {
   return JSON.stringify([table.camera,table.marker_size_mm,table.marker_corners,table.trial_markers,
     table.marker_xy.map(point=>onBoard(table,point))])
 }
-const keyFor=(corner:boolean,fixed:boolean)=>[corner,fixed].join('/')
+type Layout='rect'|'corner'|'r1'
+const layoutOf=(table:TableConfig):Layout=>isR1(table)?'r1':table.corner?'corner':'rect'
+const keyFor=(layout:Layout,fixed:boolean)=>[layout,fixed].join('/')
 const draftFixed=computed(()=>!!draft.value?.table.fixed_drop)
 const draftError=computed(()=>draft.value?layoutProblem(draft.value.table,draft.value.pick_z):'')
 const saved=computed(()=>!needsReview.value&&state.value?.config?.table?.surveyed ? state.value.config as OpenConfig : undefined)
@@ -218,6 +222,11 @@ const fixedExpectations:Partial<Record<Scenario,string>>={
 }
 const expectation=computed(()=>(draftFixed.value?fixedExpectations:expectations)[scenario.value])
 const simColor=ref<Color>('green')
+const simSlots=computed(()=>draft.value?.table.destinations??[])
+const simSlot=computed(()=>simSlots.value.find(d=>d.color===simColor.value))
+watch(simSlots,slots=>{
+  if(slots.length&&!simSlot.value)simColor.value=slots[0].color
+},{deep:true})
 const simulated=shallowRef<SortState>()
 const simBusy=ref(false)
 const offlineBusy=computed(()=>fetching.value||inspecting.value||simBusy.value)
@@ -247,6 +256,16 @@ watch(activeTask,running=>{
   if(running) { mode.value='live'; setup.value=false }
 })
 
+// Reuse an existing survey in its own frame. Only an empty open station
+// starts on R1, never an old L-shaped or rectangular survey relabelled R1.
+async function r1Draft(reset=false){
+  const saved=reset?null:await colorSort.r1SavedLayout()
+  const cfg=saved?.config??await colorSort.r1Template()
+  if(!isR1(cfg.table))throw new Error('网关未返回 R1 实体板，请检查工控台版本。')
+  if(!saved?.config)delete cfg.table.unfold
+  return {cfg,review:!!saved?.needs_review}
+}
+
 async function openMode(next:Mode,chooseFixed=false) {
   if(toolsLocked.value)return
   problem.value=''
@@ -256,11 +275,13 @@ async function openMode(next:Mode,chooseFixed=false) {
     fetching.value=true
     try {
       const current=state.value?.config
-      const cfg=current?.table ? structuredClone(current) as OpenConfig : await colorSort.template(chooseFixed||useTable.value)
+      const restored=!current?.table&&(chooseFixed||useTable.value)?await r1Draft():null
+      const cfg=current?.table ? structuredClone(current) as OpenConfig
+        : restored?.cfg??await colorSort.template(false)
       cfg.table.surveyed=false
       draft.value=cfg
-      if(!current?.table)examples.set(draft.value.table,surveyKey(draft.value.table))
-      if(needsReview.value)migrated.add(draft.value.table)
+      if(!current?.table&&!isR1(cfg.table))examples.set(draft.value.table,surveyKey(draft.value.table))
+      if(needsReview.value||restored?.review)migrated.add(draft.value.table)
     } catch(e){ problem.value=(e as Error).message; return }
     finally { fetching.value=false }
   }
@@ -272,19 +293,12 @@ async function openMode(next:Mode,chooseFixed=false) {
 
 async function openGuide(){
   if(toolsLocked.value||locked.value)return
-  if(!draft.value&&!state.value?.config?.table){
-    fetching.value=true
-    try{
-      const existing=await colorSort.savedLayout(true,true)
-      const cfg=existing.config??await colorSort.template(true,true)
-      if(!props.active)return
-      cfg.table.surveyed=false
-      draft.value=cfg
-    } catch(e){problem.value=(e as Error).message;return}
-    finally{fetching.value=false}
-  }
   await openMode('table',true)
   if(props.active&&draftFixed.value&&!problem.value)mode.value='guide'
+}
+async function openR1(){
+  await openMode('table')
+  if(props.active&&!problem.value)await changeLayout('r1')
 }
 function restoreSaved(){
   if(!live.value||toolsLocked.value)return
@@ -293,14 +307,20 @@ function restoreSaved(){
   drafts.clear()
 }
 async function changeTask(fixed:boolean) {
-  if(draft.value)await changeLayout(!!draft.value.table.corner,false,fixed)
+  const table=draft.value?.table
+  if(!table||!!table.fixed_drop===fixed)return
+  // Tray work uses a separate, editable survey. The R1 print has three fixed circles.
+  await changeLayout(table.corner?'corner':'rect',false,fixed)
 }
 
-async function changeLayout(corner:boolean, reset=false, fixed=draftFixed.value) {
+async function changeLayout(layout:Layout, reset=false, fixed=draftFixed.value) {
   const current=draft.value
-  const old=keyFor(!!current?.table.corner,draftFixed.value)
-  const key=keyFor(corner,fixed)
-  if(!current||toolsLocked.value||mode.value!=='table'||(!reset&&old===key))return
+  if(!current||toolsLocked.value||mode.value!=='table')return
+  const corner=layout!=='rect'
+  if(layout==='r1')fixed=true
+  const old=keyFor(layoutOf(current.table),draftFixed.value)
+  const key=keyFor(layout,fixed)
+  if(!reset&&old===key)return
   fetching.value=true
   invalidate()
   problem.value=''
@@ -308,7 +328,11 @@ async function changeLayout(corner:boolean, reset=false, fixed=draftFixed.value)
     let next=reset?undefined:drafts.get(key)
     let example=false
     let review=false
-    if(!reset&&!next&&(fixed||draftFixed.value)){
+    if(layout==='r1'&&!next){
+      const restored=await r1Draft(reset)
+      next=restored.cfg
+      review=restored.review
+    }else if(!reset&&!next&&(fixed||draftFixed.value)){
       const result=await colorSort.savedLayout(corner,fixed)
       if(result.config){
         next=result.config
@@ -329,7 +353,7 @@ async function changeLayout(corner:boolean, reset=false, fixed=draftFixed.value)
         example=true
       }
     }
-    if(!next.table||!!next.table.corner!==corner||!!next.table.fixed_drop!==fixed)
+    if(!next.table||layoutOf(next.table)!==layout||!!next.table.fixed_drop!==fixed)
       throw new Error('网关未返回所选板型和抓放方式，请检查工控台版本。')
     if(!props.active||mode.value!=='table'||draft.value!==current)return
     if(!reset){
@@ -626,7 +650,8 @@ function stop() {
         <TableBoard :table="draft.table"/>
         <section>
           <h2>{{ simBusy?'正在模拟抓放…':availableScenarios[scenario] }}</h2>
-          <p v-if="draftFixed">定点抓放 · B 点{{ describeDrop(draft.table) }}。按指垫中心定位，接触后停爪保持。</p>
+          <p v-if="simSlot">{{colors[simSlot.color].name}} → {{simSlot.id}} 号落点 · 从板左上角向右 / 向下 {{onBoard(draft.table,simSlot.xy).join(' / ')}} mm</p>
+          <p v-else-if="draftFixed">定点抓放 · B 点{{ describeDrop(draft.table) }}。按指垫中心定位，接触后停爪保持。</p>
           <p v-if="draftError" class="warn">{{ draftError }}</p>
           <p>用合成的底板和双摄图像验证识别、抓取与带载放置。查看每步是否通过，异常时检查停止原因。</p>
           <p>模拟使用本次草稿。实机分拣另用已保存的标定和现场预检结果。</p>
@@ -643,7 +668,7 @@ function stop() {
             </label>
             <p v-if="expectation" class="meta" data-testid="sim-expected">预期 · {{ expectation }}</p>
             <div class="palette">
-              <button v-for="(option,key) in colors" :key="key" :aria-pressed="simColor===key" :disabled="simBusy"
+              <button v-for="(option,key) in colors" :key="key" :aria-pressed="simColor===key" :disabled="simBusy||(simSlots.length>0&&!simSlots.some(slot=>slot.color===key))"
                       :class="{ chosen:simColor===key }" @click="simColor=key">
                 <i :style="{background:option.swatch}"></i>{{ option.name }}
               </button>
@@ -657,7 +682,7 @@ function stop() {
             <h3>{{ simulated.phase==='completed'?'演练完成':'演练停止' }}</h3>
             <p v-if="simulated.phase!=='completed'&&simulated.step" class="warn">停止步骤 · {{ simulated.step }}</p>
             <p>{{ simulated.message }}</p>
-            <p v-if="draftFixed&&simulated.simulation.destination_xy">B 点 X / Y　{{ simulated.simulation.destination_xy.map(n=>n.toFixed(1)).join(' / ') }} mm</p>
+            <p v-if="draftFixed&&simulated.simulation.destination_xy">{{simSlot?simSlot.id+' 号':'B 点'}} X / Y　{{ simulated.simulation.destination_xy.map(n=>n.toFixed(1)).join(' / ') }} mm</p>
             <template v-if="scenario==='random'">
               <p v-if="simulated.simulation.seed!=null">随机种子 {{ simulated.simulation.seed }}</p>
               <p v-if="simulated.simulation.pick_xy">原石 X / Y　{{ simulated.simulation.pick_xy.map(n=>n.toFixed(1)).join(' / ') }} mm</p>
@@ -685,13 +710,17 @@ function stop() {
       <Teleport defer to="#sorting-tools">
         <div class="tool-forms sort-controls">
           <p v-if="state?.possible_load&&!activeTask" class="warn" data-testid="possible-load" role="alert">上轮中断，夹爪可能仍夹有玉石。开始前请确认已人工处理。</p>
+          <button v-if="!activeTask&&state?.config?.table&&!isR1(state.config.table)" data-testid="open-r1"
+                  class="btn-industrial" :disabled="toolsLocked" @click="openR1">
+            <MapPin/>当前为{{state.config.table.corner?' L 形板':'矩形板'}} · {{isR1(draft?.table)?'继续设置':'载入'}} R1 实体板草稿
+          </button>
           <section v-if="firstRun">
             <h3>首次使用</h3>
-            <p class="meta">核对双摄、点选编号落点并保存工位。以后打开自动加载。</p>
+            <p class="meta">默认使用 R1 实体板。核对双摄和三个印刷落点的颜色，确认后保存工位。</p>
             <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide">开始三步设置<ChevronRight/></button>
           </section>
           <section v-if="contest" data-testid="contest">
-            <h3>本轮抓放 <small>{{ activeTask?'按编号执行':'每种颜色只抓一块' }}</small></h3>
+            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small>{{ activeTask?'按编号执行':'每种颜色只抓一块' }}</small></h3>
             <label class="choice" v-for="d in slots" :key="d.id" :class="{picked:checked.includes(d.color),running:slotResult(d.id)?.state==='running'}">
               <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked" :data-testid="'check-'+d.color"/>
               <i :style="{background:colors[d.color].swatch}"/>
@@ -760,7 +789,7 @@ function stop() {
             </template>
           </section>
           <section v-if="state?.config&&(!contest||editing)">
-            <h3>{{ state.config.table?.corner?'左上角 L 形缺口':state.config.table?'开放桌面':'灯箱双摄' }} <small>全局 {{ yaml.front_cam }} · 夹爪 {{ yaml.wrist_cam }}</small></h3>
+            <h3>{{ isR1(state.config.table)?'R1 实体板 · U 型卡口':state.config.table?.corner?'左上角 L 形缺口':state.config.table?'开放桌面':'灯箱双摄' }} <small>全局 {{ yaml.front_cam }} · 夹爪 {{ yaml.wrist_cam }}</small></h3>
             <p class="meta">抓取 Z {{ state.config.pick_z }} · 松爪 Z {{ state.config.place_z }} · 搬运 Z {{ state.config.transit_z }} mm</p>
           </section>
         </div>

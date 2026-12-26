@@ -40,6 +40,7 @@ import {
   type RobotLinkSample,
 } from '../utils/lightboxGeometry'
 import { buildMountPlate, buildTableScene } from '../utils/openTableGeometry'
+import { isR1 } from '../utils/tableLayout'
 import type { SortRisk, TableConfig } from '../services/colorSort'
 
 const props = withDefaults(
@@ -351,6 +352,30 @@ function clearTrail() {
   }
 }
 
+// A sphere enclosing the 800 mm sheet leaves the rig tiny in top view.
+// Fit the two boxes separately, reserving space below for the view controls.
+function fitPrintedTable(cam: THREE.PerspectiveCamera, direction: THREE.Vector3,
+                         target: THREE.Vector3, robotBox: THREE.Box3, boardBox: THREE.Box3) {
+  const right = new THREE.Vector3().crossVectors(cam.up, direction).normalize()
+  const up = new THREE.Vector3().crossVectors(direction, right)
+  const slope = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2))
+  const top = .91 * slope
+  const bottom = slope * (1 - Math.min(.55, 150 / (containerRef.value?.clientHeight || 540)))
+  const side = slope * cam.aspect * .84
+  let high = -Infinity, low = Infinity, distance = 0
+  for (const {min,max} of [robotBox,boardBox]) {
+    for (const x of [min.x,max.x]) for (const y of [min.y,max.y]) for (const z of [min.z,max.z]) {
+      const point = new THREE.Vector3(x,y,z).sub(target)
+      const depth = point.dot(direction)
+      distance = Math.max(distance, depth + Math.abs(point.dot(right)) / side)
+      high = Math.max(high, point.dot(up) + depth * top)
+      low = Math.min(low, point.dot(up) - depth * bottom)
+    }
+  }
+  target.addScaledVector(up, (high * bottom + low * top) / (top + bottom))
+  cam.position.copy(target).addScaledVector(direction, Math.max(distance, (high - low) / (top + bottom)))
+}
+
 function fitRobot() {
   const cam = cameraRef.value,
     ctrl = controlsRef.value,
@@ -359,6 +384,8 @@ function fitRobot() {
   const box = new THREE.Box3().setFromObject(robot)
   if (ghostRobotRef.value?.visible) box.expandByObject(ghostRobotRef.value)
   if (lightboxBuiltRef.value?.root.visible) box.expandByObject(lightboxBuiltRef.value.cavityFrame)
+  const printed = board?.visible && !props.risk && isR1(props.table)
+  const robotBox = printed ? box.clone() : null
   if (board?.visible && !props.risk) box.expandByObject(board)
   // Keep the problem area large enough to see even with an oversized board.
   if (props.risk && board?.visible) {
@@ -367,18 +394,23 @@ function fitRobot() {
     }
   }
   if (box.isEmpty()) return
-  const direction =
-    props.photo && view.value === 'iso'
-      ? new THREE.Vector3(-0.45, 0.4, 1).normalize()
-      : cam.position.clone().sub(ctrl.target).normalize()
+  const direction = cam.position.clone().sub(ctrl.target).normalize()
+  if (view.value === 'iso') {
+    if (printed) direction.set(.32,.92,1).normalize()
+    else if (props.photo) direction.set(-.45,.4,1).normalize()
+  }
   const center = box.getCenter(new THREE.Vector3())
-  const radius = box.getSize(new THREE.Vector3()).length() / 2
-  const halfFov = THREE.MathUtils.degToRad(cam.fov / 2)
-  const fov = Math.min(halfFov, Math.atan(Math.tan(halfFov) * cam.aspect))
   ctrl.target.copy(center)
-  cam.position
-    .copy(center)
-    .addScaledVector(direction, (radius * (view.value === 'iso' && cam.aspect > 1.3 ? 0.94 : 1.06)) / Math.sin(fov))
+  if (robotBox && board) {
+    fitPrintedTable(cam,direction,ctrl.target,robotBox,new THREE.Box3().setFromObject(board))
+  } else {
+    const radius = box.getSize(new THREE.Vector3()).length() / 2
+    const halfFov = THREE.MathUtils.degToRad(cam.fov / 2)
+    const fov = Math.min(halfFov, Math.atan(Math.tan(halfFov) * cam.aspect))
+    cam.position
+      .copy(center)
+      .addScaledVector(direction, (radius * (view.value === 'iso' && cam.aspect > 1.3 ? 0.94 : 1.06)) / Math.sin(fov))
+  }
   ctrl.update()
   autoFit = true
 }
@@ -421,12 +453,10 @@ function addPhotoTarget(root: THREE.Group) {
   root.add(ring)
 }
 
-function rebuildLightboxInScene(cfg: LightboxConfig) {
-  const scene = sceneRef.value
-  if (!scene) return
+function disposeWorkArea() {
   const old = lightboxBuiltRef.value?.root ?? board
   if (old) {
-    scene.remove(old)
+    old.removeFromParent()
     old.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Sprite) {
         obj.geometry.dispose()
@@ -439,6 +469,12 @@ function rebuildLightboxInScene(cfg: LightboxConfig) {
   }
   board=null
   lightboxBuiltRef.value=null
+}
+
+function rebuildLightboxInScene(cfg: LightboxConfig) {
+  const scene = sceneRef.value
+  if (!scene) return
+  disposeWorkArea()
   if(props.table) {
     inspection.value=false
     realClearance.value=previewClearance.value=null
@@ -972,6 +1008,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(animId)
   resizeObserver?.disconnect()
   controlsRef.value?.dispose()
+  disposeWorkArea()
   environment?.dispose()
   rendererRef.value?.dispose()
 })
@@ -982,7 +1019,7 @@ onBeforeUnmount(() => {
     <div ref="containerRef" class="scene-mount" />
     <div v-if="!risk" class="view-info">
       <span v-if="!photo" class="muted" data-testid="scene-label">
-        {{ table ? (table.surveyed ? '开放桌面 · 已标定' : '开放桌面 · 示意，未标定') :
+        {{ table ? (isR1(table) ? '开放桌面 · R1 U 型卡口' : '开放桌面') + (table.surveyed ? ' · 已标定' : ' · 示意，未标定') :
           (lightboxConfig.calibrated ? '灯箱 · 已标定' : '灯箱 · 示意，未标定') }}
       </span>
       <div v-if="fresh" class="source-line">
@@ -1047,7 +1084,7 @@ onBeforeUnmount(() => {
         {{ name }}
       </button>
       <i />
-      <button v-if="table" :title="table.corner?'左上角 L 形缺口 · 红色取料、紫色落盘、橙红障碍物':'开放桌面 · 绿色取料、橙色落盘、红色障碍物'" data-testid="table-overlay"
+      <button v-if="table" :title="isR1(table)?'R1 U 型卡口 · 800 × 600 × 4 mm · 绿色取料框、三个彩色落点、橙红障碍物':table.corner?'左上角 L 形缺口 · 红色取料、紫色落盘、橙红障碍物':'开放桌面 · 绿色取料、橙色落盘、红色障碍物'" data-testid="table-overlay"
               :class="{active:showTable}" @click="showTable=!showTable"><Box/>桌面</button>
       <button v-else title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
         <Box />边界

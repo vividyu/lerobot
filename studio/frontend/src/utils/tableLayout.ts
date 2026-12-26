@@ -2,9 +2,28 @@ import type { OpenConfig, TableConfig } from '../services/colorSort'
 import { BASE_RIGHT_MID_X_MM as base } from './lightboxGeometry'
 import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
-// The board's measurement origin is its missing upper-left corner. Persist all
+// Board coordinates start at the top-left of the uncut sheet. Persist all
 // points in the existing robot frame (+X right, +Y away from the operator).
 const mm=(v:number)=>Number(v.toFixed(6))
+
+export const isR1 = (table?: TableConfig|null) => table?.board_model === 'u_r1'
+
+// R1 cutting sheet, page 2. The slot's right and bottom edges are datums.
+// Its 1 mm of clearance is entirely on the left of the fixed mounting plate.
+export const r1 = {
+  left:79, right:248, depth:120, radius:2.5,
+  // Sheet 3 setup references, never a source of target detections.
+  samples:[[360,140],[450,140],[405,235]],
+} as const
+
+function relief(x:number) {
+  // Both semicircles cut into the board (down in board coordinates). Use
+  // even subdivision to include the exact 122.5 mm lower tangent in both views.
+  return Array.from({length:17},(_,i)=>{
+    const a=i*Math.PI/16
+    return [mm(x-r1.radius*Math.cos(a)),mm(r1.depth+r1.radius*Math.sin(a))]
+  })
+}
 
 export function dimensions(table:TableConfig) {
   const [x0,y0,x1,y1]=table.board_bounds
@@ -51,6 +70,7 @@ export function fixedDraft(source:OpenConfig) {
 }
 
 export function restoreSurvey(table:TableConfig, defaults:TableConfig) {
+  if (isR1(table)!==isR1(defaults)) throw new Error('R1 印刷码与旧板手贴码不能混用。')
   if (!table.fixed_drop || !table.corner || table.marker_corners || !defaults.fixed_drop ||
       !defaults.corner || defaults.marker_xy.length !== 9) {
     throw new Error('无法载入实测九码，请核对板型和四角标定。')
@@ -100,27 +120,44 @@ export function resizeBoard(table:TableConfig,key:keyof ReturnType<typeof dimens
 
 export function outline(table:TableConfig) {
   const {width:w,depth:d}=dimensions(table)
+  if(isR1(table)) return [
+    [0,0],[r1.left,0],
+    ...relief(r1.left+r1.radius), ...relief(r1.right-r1.radius),
+    [r1.right,0],[w,0],[w,d],[0,d],
+  ]
   const c=table.corner
   if(!c)return [[0,0],[w,0],[w,d],[0,d]]
   return [[c.width_mm,0],[w,0],[w,d],[0,d],[0,c.depth_mm],[c.width_mm,c.depth_mm]]
 }
 
-// Include the white border (one cell on each side of a six-cell black frame).
+// R1 has an 8 mm printed margin on each side of a 46 mm black square.
 export function paperCorners(table:TableConfig,i:number){
   const measured=table.marker_corners?.[i]
+  const side=table.marker_size_mm
+  const factor=isR1(table)?1+16/side:4/3
   if(!measured){
-    const [x,y]=table.marker_xy[i],r=table.marker_size_mm*2/3
+    const [x,y]=table.marker_xy[i],r=side*factor/2
     return [[x-r,y+r],[x+r,y+r],[x+r,y-r],[x-r,y-r]]
   }
   const [cx,cy]=[0,1].map(k=>measured.reduce((sum,p)=>sum+p[k],0)/4)
-  return measured.map(([x,y])=>[x+(x-cx)/3,y+(y-cy)/3])
+  return measured.map(([x,y])=>[cx+(x-cx)*factor,cy+(y-cy)*factor])
 }
 
 export function layoutProblem(table:TableConfig,pickZ:number) {
   const c=table.corner
   const {width,depth,left,top}=dimensions(table)
-  const fits=(x:number,y:number,X:number,Y:number)=>
-    x>=0&&y>=0&&X<=width&&Y<=depth&&(!c||x>=c.width_mm||y>=c.depth_mm)
+  if(isR1(table) && (width!==800 || depth!==600 || left!==164 || top!==60 ||
+    c?.width_mm!==r1.right || c.depth_mm!==r1.depth || c.surface_z_mm!==0))
+    return 'R1 板型或固定座位置与图纸不符，请恢复原始 R1 参数。'
+  const fits=(x:number,y:number,X:number,Y:number)=>{
+    if(!(x>=0&&y>=0&&X<=width&&Y<=depth))return false
+    if(!c)return true
+    if(!isR1(table))return x>=c.width_mm||y>=c.depth_mm
+    if(X<=r1.left||x>=r1.right)return true
+    if(y<r1.depth)return false
+    return [r1.left+r1.radius,r1.right-r1.radius].every(cx=>
+      Math.hypot(Math.max(x-cx,cx-X,0),y-r1.depth)>=r1.radius)
+  }
   const drop=table.fixed_drop
   if(drop){
     for (const {id, xy} of table.destinations ?? []) {

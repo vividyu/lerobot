@@ -12,6 +12,7 @@ from .bus_manager import BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, 
 from .color_planner import validate_table_geometry
 from .color_vision import DROP_RADIUS_MM
 from .photo_pose import StrictModel
+from .table_geometry import R1_BOUNDS, R1_CUT
 
 Pair = Annotated[list[float], Field(min_length=2, max_length=2)]
 Rect = Annotated[list[float], Field(min_length=4, max_length=4)]
@@ -86,6 +87,7 @@ class OpenTable(StrictModel):
     """Describe one board relative to the fixed arm datum."""
 
     surveyed: bool
+    board_model: Literal["u_r1"] | None = None
     fixed_drop: FixedDrop | None = None
     destinations: list[NumberedDrop] | None = Field(default=None, min_length=1, max_length=6)
     unfold: UnfoldSpace | None = None
@@ -114,8 +116,10 @@ class OpenTable(StrictModel):
     camera_controls: dict
 
 
-def template(layout: Literal["rect", "corner"] = "rect", fixed: bool = False) -> dict:
-    """Return a fresh draft. Only the corner fixed-drop variant uses the measured camera."""
+def template(layout: Literal["rect", "corner", "r1"] = "rect", fixed: bool = False) -> dict:
+    """Return a fresh, unverified example. R1 always uses the printed numbered drops."""
+    if layout == "r1":
+        return r1_template()
     cfg = {
         "pick": [],
         "place": [],
@@ -165,9 +169,90 @@ def template(layout: Literal["rect", "corner"] = "rect", fixed: bool = False) ->
     return cfg
 
 
-def fixed_template(layout: Literal["rect", "corner"] = "corner") -> dict:
+def fixed_template(layout: Literal["rect", "corner", "r1"] = "corner") -> dict:
     """A non-authorising example for the 4 mm board and 20 mm tall jade."""
     return template(layout, fixed=True)
+
+
+# R1 drawing, sheet 3. Paper coordinates start at the uncut upper-left corner.
+# X goes right, Y goes down. Slot right x=248 minus half the 168 mm mount gives
+# the base centre (164, 60), not the centre of the 169 mm slot.
+R1_TAGS = (
+    (321, 42), (446, 42), (571, 42), (571, 435), (307, 435),
+    (147, 435), (400, 323), (227, 435), (571, 276),
+)
+R1_DROPS = ((266, 294), (156, 232), (150, 344))
+
+
+def _r1_xy(u: float, v: float) -> list[float]:
+    return [round(R1_BOUNDS[0] + u, 3), round(R1_BOUNDS[3] - v, 3)]
+
+
+def _r1_print() -> dict:
+    right, depth, height = R1_CUT
+    return {
+        "board_model": "u_r1",
+        "board_bounds": list(R1_BOUNDS),
+        "corner": {"width_mm": right, "depth_mm": depth, "surface_z_mm": height},
+        "pick_bounds": _r1_xy(350, 245) + _r1_xy(460, 130),
+        # Centre limits of the three numbered drops, with a 3 mm UI margin.
+        "place_bounds": _r1_xy(147, 347) + _r1_xy(269, 229),
+        "marker_xy": [_r1_xy(x, y) for x, y in R1_TAGS],
+        "marker_size_mm": 46.0,
+        "trial_markers": False,
+    }
+
+
+def r1_template() -> dict:
+    """Use the R1 print geometry with the existing camera and motion draft as initial values."""
+    cfg = fixed_template()
+    cfg["wrist"]["hold_box"] = [164, 242, 307, 215]
+    table = cfg["table"]
+    table.update(_r1_print())
+    table["destinations"] = [
+        {"id": i, "xy": _r1_xy(x, y), "color": color}
+        for i, ((x, y), color) in enumerate(zip(R1_DROPS, ("green", "red", "brown"), strict=True), 1)
+    ]
+    table["fixed_drop"] = {"xy": _r1_xy(*R1_DROPS[0])}
+    table["unfold"] = {"left_mm": 200.0, "height_mm": 450.0}
+    return cfg
+
+
+def _check_r1_print(table: dict) -> None:
+    # A different camera, colour assignment or support can be calibrated, but
+    # moving a printed target in a JSON draft must not move its physical goal.
+    for key, expected in _r1_print().items():
+        if table.get(key) != expected:
+            raise ValueError(f"R1 底板参数 {key} 与印刷图不符，请恢复 R1 图纸参数。")
+    if table.get("marker_corners") is not None:
+        raise ValueError("R1 使用印刷九码，请清除手贴码四角覆盖。")
+    slots = table.get("destinations") or []
+    if [(s["id"], s["xy"]) for s in slots] != [
+        (i, _r1_xy(*p)) for i, p in enumerate(R1_DROPS, 1)
+    ]:
+        raise ValueError("R1 的三个编号落点必须与图纸一致，可交换对应颜色。")
+
+
+def legacy_r1(table: dict | None) -> bool:
+    """Identify only the original drawing export which represented the wing as a box."""
+    if not table or table.get("board_model") or not table.get("destinations"):
+        return False
+    try:
+        _check_r1_print({**table, "board_model": "u_r1"})
+    except (ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def restore_r1(cfg: dict) -> bool:
+    """Translate an old on-disk R1 export to a review draft, preserving site-specific data."""
+    table = cfg.get("table")
+    if not legacy_r1(table):
+        return False
+    table.update(board_model="u_r1", surveyed=False)
+    wing = [-219.7, -60, -4, -139.7, 60, 0]
+    table["obstacles"] = [box for box in table["obstacles"] if box != wing]
+    return True
 
 
 def _fixed_drop(cfg: dict) -> None:
@@ -258,6 +343,10 @@ def _corner_layout(table: dict) -> None:
 def validate_open(cfg: dict) -> None:
     """Check cross-field constraints for vision, release and collision geometry."""
     table = cfg["table"]
+    if table.get("board_model") == "u_r1":
+        _check_r1_print(table)
+    elif legacy_r1(table):
+        raise ValueError("检测到旧版 R1 草稿，请载入 R1 实体板并复核工位。")
     if table.get("unfold") and not (table.get("corner") and table.get("fixed_drop")):
         raise ValueError("折叠起姿展开仅适用于左上角开口底板的定点抓放。")
     slots = table.get("destinations") or []

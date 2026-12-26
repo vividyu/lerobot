@@ -24,6 +24,14 @@ _MARGIN = MOTION_LIMITS["margin_mm"]
 # coplanar registration edges, never for collision clearance or path bounds.
 _EDGE_EPS = 1e-4
 
+# R1 drawing, in mm. The mount sits against the right and bottom datums.
+# Its centre is (164, 60) from the printed top left. The existing "corner"
+# fields describe the right edge and depth, not the clear slot width (169).
+R1_BOUNDS = (-219.7, -540.0, 580.3, 60.0)
+R1_CUT = (248.0, 120.0, 0.0)
+R1_WING_MM = 79.0
+R1_RELIEF_MM = 2.5
+
 # Measured on the URDF jaw meshes. The nominal TCP runs along one edge of
 # the pads. The centre is 12.5 mm further along link5 local Z, so the shift
 # must follow wrist yaw/roll, including in the swept payload volume.
@@ -32,6 +40,7 @@ TIP_ABOVE_TCP_MM = 4.0
 
 
 def tool_offset(table: dict | None) -> tuple[float, float, float]:
+    """Use the pad centre for fixed drops and the original TCP for tray transfers."""
     return PAD_OFFSET if table and table.get("fixed_drop") else _GRIPPER_TIP_OFFSET
 
 
@@ -57,14 +66,33 @@ def _edge(xy: list[float], bounds: list[float]) -> float:
 
 
 def _notch_tip(table: dict) -> tuple[float, float]:
-    """Bottom right of the missing rectangle, in Studio XY."""
+    """Right and bottom registration datums, in Studio XY."""
     left, _, _, top = table["board_bounds"]
     cut = table["corner"]
     return left + cut["width_mm"], top - cut["depth_mm"]
 
 
+def _cut_gap(table: dict, low_x: float, high_x: float, high_y: float) -> float:
+    """Signed distance of a horizontal span to the material cut away above the slot floor.
+
+    A bounding box only needs its highest Y edge: the opening continues up to the top
+    of the board. A degenerate span gives the clearance for a circular footprint.
+    """
+    right, bottom = _notch_tip(table)
+    r1 = table.get("board_model") == "u_r1"
+    left = table["board_bounds"][0] + R1_WING_MM if r1 else -math.inf
+    dx, dy = max(left - high_x, low_x - right), bottom - high_y
+    gap = math.hypot(max(dx, 0), max(dy, 0)) + min(max(dx, dy), 0)
+    if r1:
+        # The upper halves of the two relief circles are already inside the slot.
+        for center in (left + R1_RELIEF_MM, right - R1_RELIEF_MM):
+            rx = max(low_x - center, center - high_x, 0)
+            gap = min(gap, math.hypot(rx, max(dy, 0)) - R1_RELIEF_MM)
+    return gap
+
+
 def on_board(table: dict, points: np.ndarray) -> bool:
-    """Require the entire bounding rectangle, including its upper left corner, on material."""
+    """Require the complete bounding rectangle to lie on board material."""
     x0, y0, x1, y1 = table["board_bounds"]
     low_x, low_y = np.min(points, axis=0)
     high_x, high_y = np.max(points, axis=0)
@@ -73,8 +101,7 @@ def on_board(table: dict, points: np.ndarray) -> bool:
         return False
     if table.get("corner") is None:
         return True
-    right, bottom = _notch_tip(table)
-    return bool(low_x >= right - _EDGE_EPS or high_y <= bottom + _EDGE_EPS)
+    return bool(_cut_gap(table, low_x, high_x, high_y) >= -_EDGE_EPS)
 
 
 def _mount_gap(x0: float, y0: float, x1: float, y1: float) -> float:
@@ -90,25 +117,35 @@ def _mount_gap(x0: float, y0: float, x1: float, y1: float) -> float:
 def _validate_mount(table: dict, cfg: dict) -> None:
     x0, y0, x1, y1 = table["board_bounds"]
     cut = table.get("corner")
+    r1 = table.get("board_model") == "u_r1"
     if cut is None:
+        if r1:
+            raise ValueError("R1 底板缺少 U 型卡口定位参数。")
         if _mount_gap(x0, y0, x1, y1) <= _MARGIN:
             raise ValueError("底板没有完整容纳机械臂底座及下方固定座。")
         return
+    label = "R1 U 型卡口" if r1 else "左上角缺口"
     if not isinstance(cut, dict):
-        raise ValueError("左上角缺口配置无效。")
+        raise ValueError(f"{label}配置无效。")
     width, depth, z = _vector(
-        [cut.get(k) for k in ("width_mm", "depth_mm", "surface_z_mm")], 3, "左上角缺口"
+        [cut.get(k) for k in ("width_mm", "depth_mm", "surface_z_mm")], 3, label
     )
+    if r1:
+        if not np.allclose(table["board_bounds"], R1_BOUNDS, atol=1e-6, rtol=0):
+            raise ValueError("R1 底板应为 800 × 600 mm，固定座中心距左侧 164 mm、距上侧 60 mm。")
+        if not np.allclose((width, depth, z), R1_CUT, atol=1e-6, rtol=0):
+            raise ValueError("R1 卡口右边距板左侧 248 mm，槽深 120 mm，板面与固定座齐平。")
     if not (0 < width < x1 - x0 and 0 < depth < y1 - y0):
-        raise ValueError("左上角缺口宽、深必须大于零且小于底板宽、深。")
+        raise ValueError(f"{label}宽、深必须大于零且小于底板宽、深。")
     if not -MOUNT_THICKNESS_MM <= z <= 100 or cfg["pick_z"] <= z:
         raise ValueError(f"板面高差应为 {-MOUNT_THICKNESS_MM:g}～100 mm，抓取 Z 必须高于板面。")
     # The fixed base can touch both datum edges. Its complete footprint must fit
     # in the missing rectangle, even when the mounting plate is offset or oversized.
     right, bottom = _notch_tip(table)
-    if _mount_gap(x0, bottom, right, y1) < -1e-6:
+    left = x0 + R1_WING_MM if r1 else x0
+    if _mount_gap(left, bottom, right, y1) < -1e-6:
         raise ValueError(
-            f"左上角缺口未完整容纳底座下方的 {2 * MOUNT_HALF_X_MM:g}×{2 * MOUNT_HALF_Y_MM:g} mm 固定座，"
+            f"{label}未完整容纳底座下方的 {2 * MOUNT_HALF_X_MM:g}×{2 * MOUNT_HALF_Y_MM:g} mm 固定座，"
             "请核对缺口宽深和底座中心距左、上边的距离。"
         )
 
@@ -130,6 +167,8 @@ def validate_table_geometry(table: dict, cfg: dict) -> None:
         if key == "board_bounds":
             _validate_mount(table, cfg)
         elif not on_board(table, np.array([[x0, y0], [x1, y1]])):
+            if table.get("board_model") == "u_r1":
+                raise ValueError("取放区必须位于 R1 底板内，避开 U 型卡口和槽底避空。")
             raise ValueError("取放区必须位于底板内，避开左上角缺口。")
     p, d = table["pick_bounds"], table["place_bounds"]
     if min(p[2], d[2]) >= max(p[0], d[0]) and min(p[3], d[3]) >= max(p[1], d[1]):
@@ -194,8 +233,9 @@ def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> 
         raise ValueError(f"{label}轮廓过于靠近底板边界。")
     surface = 0.0
     if table.get("corner") is not None:
-        right, bottom = _notch_tip(table)
-        if math.hypot(max(0, x - right), max(0, bottom - y)) <= budget:
+        if _cut_gap(table, x, x, y) <= budget:
+            if table.get("board_model") == "u_r1":
+                raise ValueError(f"{label}轮廓过于靠近 R1 卡口或槽底避空。")
             raise ValueError(f"{label}轮廓过于靠近左上角缺口。")
         surface = table["corner"]["surface_z_mm"]
     dx = max(0, abs(x + BASE_RIGHT_MID_X_MM) - MOUNT_HALF_X_MM)
@@ -331,8 +371,8 @@ class TableWorld(physics.CollisionWorld):
 
         x0, y0, x1, y1 = table["board_bounds"]
         surface = cut["surface_z_mm"] if cut else 0.0
-        # Two non-overlapping solids make up the L. Both the mount and the
-        # board stand on the same desk, including when the board is thinner.
+        # The U adds a real left wing to the two rectangular L sections.
+        # The board and mount stand on the same desk.
         panels = ("底板右侧", "底板左下侧")
         desk = -MOUNT_THICKNESS_MM if cut else 0.0
         # The board edge and cutout constrain where objects can be placed.
@@ -345,6 +385,11 @@ class TableWorld(physics.CollisionWorld):
             underside = min(desk, surface - 0.01)
             box(panels[0], [right, y0, underside, x1, y1, surface])
             box(panels[1], [x0, y0, underside, right, bottom, surface])
+            if table.get("board_model") == "u_r1":
+                # Keep both R2.5 recesses conservatively filled for motion clearance;
+                # _cut_gap excludes them exactly when checking board support.
+                panels += ("底板左定位翼",)
+                box(panels[2], [x0, bottom, underside, x0 + R1_WING_MM, y1, surface])
         for i, bounds in enumerate(table["obstacles"]):
             box(f"固定障碍物 {i + 1}", bounds)
         for i, (x, y, radius, height) in enumerate(extras):
@@ -403,7 +448,7 @@ class TableWorld(physics.CollisionWorld):
             for i, body in enumerate(model.geom_bodyid)
         ]
         self.names[payload] = "夹持物"
-        # The fixed base seats against the two panels. Every other pair
+        # The fixed base seats against the board. Every other pair
         # remains active, including the arm, its camera and the held stone.
         pairs = np.asarray([
             (i, j) for i in added for j in arm

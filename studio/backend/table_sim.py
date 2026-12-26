@@ -7,6 +7,8 @@ import secrets
 import threading
 import time
 from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -15,7 +17,7 @@ from . import color_vision as vision, fixed_vision, table_vision
 from .bus_manager import default_urdf_calibration, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
-from .table_geometry import TIP_ABOVE_TCP_MM
+from .table_geometry import R1_BOUNDS, R1_CUT, R1_RELIEF_MM, R1_WING_MM, TIP_ABOVE_TCP_MM
 
 PAINT = {
     "red": (34, 32, 194),
@@ -25,6 +27,9 @@ PAINT = {
     "white": (233, 233, 233),
     "brown": (48, 91, 149),
 }
+_R1_HEIGHT = 392.0
+_WIDE_FOCAL = 272.18
+_WIDE_K1 = 0.010001
 
 
 def _mid(bounds):
@@ -43,16 +48,53 @@ def _camera_pose(table: dict, focal: float) -> tuple[np.ndarray, float]:
     """Simulate the sight line independently of the operator's intrinsic calibration."""
     if table.get("corner") is None:
         return np.array([100, 0]), 650.0
+    if table.get("board_model") == "u_r1":
+        return np.array([R1_BOUNDS[0] + 400, R1_BOUNDS[3] - 300]), _R1_HEIGHT
     left, _, _, top = table["board_bounds"]
     centre = np.array([left + 280, top - 250])
     # A larger blank border needs no zoom. Allow for the shifted-camera test
     # and the different object heights if the targets or tags are moved.
     height = 600.0 * focal / 465
-    tags = table_vision._paper(table_vision._marks(table)).reshape(-1, 2)
+    tags = table_vision._paper(table_vision._marks(table), table).reshape(-1, 2)
     for _, points, z in [("tags", tags, 0), *table_vision._zones(table)]:
         distance = np.max(np.abs(points - centre) * focal / [286, 222])
         height = max(height, float(distance) + z)
     return centre, height
+
+
+@lru_cache(maxsize=4)
+def _r1_background(shift: float, missing: bool) -> np.ndarray:
+    """Project the actual print, independently of the tag coordinates supplied for recognition."""
+    frontend = Path(__file__).resolve().parents[1] / "frontend"
+    path = frontend / "src/assets/board-r1.png"
+    if not path.exists():
+        path = next((frontend / "dist/assets").glob("board-r1-*.png"), None)
+    if not path:
+        raise ValueError("缺少 R1 印刷底图，请更新 Studio 前端资源。")
+    art = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if art is None or art.shape[:2] != (1800, 2400):
+        raise ValueError("R1 印刷底图应为 3 px/mm。")
+    # Sub-pixel sampling retains the printed quiet zones and thin guide arcs.
+    f = _WIDE_FOCAL
+    camera = np.array([[f, 0, 320], [0, f, 240], [0, 0, 1]])
+    y, x = np.indices((960, 1280), dtype=np.float32)
+    pixels = np.stack((x, y), axis=-1) / 2 - 0.25
+    rays = cv2.undistortPoints(
+        pixels.reshape(-1, 1, 2), camera, np.array([_WIDE_K1, 0, 0, 0, 0])
+    ).reshape(pixels.shape)
+    u = 400 + (rays[..., 0] - shift / f) * _R1_HEIGHT
+    v = 300 + rays[..., 1] * _R1_HEIGHT
+    frame = cv2.remap(art, u * 3 - 0.5, v * 3 - 0.5, cv2.INTER_LINEAR, borderValue=(88,) * 3)
+    right, depth, _ = R1_CUT
+    slot = (u >= R1_WING_MM) & (u <= right) & (v >= 0) & (v <= depth)
+    for cx in (R1_WING_MM + R1_RELIEF_MM, right - R1_RELIEF_MM):
+        slot |= (u - cx) ** 2 + (v - depth) ** 2 <= R1_RELIEF_MM**2
+    frame[slot] = 88
+    frame[slot & (u >= right - 168) & (v <= depth)] = 125
+    if missing:
+        frame[(abs(u - 571) <= 31) & (abs(v - 276) <= 31)] = 222
+    small = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_AREA)
+    return cv2.convertScaleAbs(small, alpha=175 / 222)
 
 
 def _tags(img, table, project, missing):
@@ -60,7 +102,7 @@ def _tags(img, table, project, missing):
         raise ValueError("OpenCV 缺少 ArUco 模块。")
     ar = cv2.aruco
     dictionary = ar.getPredefinedDictionary(ar.DICT_4X4_50)
-    for i, corners in enumerate(table_vision._paper(table_vision._marks(table)), 1):
+    for i, corners in enumerate(table_vision._paper(table_vision._marks(table), table), 1):
         if missing and i == 9:
             continue
         quad = np.float32(project(corners))
@@ -194,7 +236,7 @@ class TableSimulation:
         # The fixed notched rig uses a wide-angle lens. Its actual optics must
         # stay independent of the calibration under test, including in a bad survey.
         wide = self.fixed and self.table.get("corner")
-        focal, k1 = (272.18, 0.010001) if wide else (465, 0)
+        focal, k1 = (_WIDE_FOCAL, _WIDE_K1) if wide else (465, 0)
         centre, height = _camera_pose(self.table, focal)
 
         def project(xy, z=0):
@@ -203,7 +245,10 @@ class TableSimulation:
             return [320, 240] + focal * uv * (1 + k1 * np.sum(uv**2, axis=-1, keepdims=True))
 
         corner = self.table.get("corner")
-        if corner is not None:
+        printed = self.table.get("board_model") == "u_r1"
+        if printed:
+            frame = _r1_background(self.shift, self.scenario == "occluded").copy()
+        elif corner is not None:
             left, bottom, right, top = self.table["board_bounds"]
             tip_x, tip_y = left + corner["width_mm"], top - corner["depth_mm"]
             shape = [
@@ -223,7 +268,8 @@ class TableSimulation:
             if corner is None:
                 cv2.rectangle(frame, _point(a - 5), _point(b + 5), (125, 125, 125), -1)
             cv2.rectangle(frame, _point(a), _point(b), (100, 100, 100), -1)
-        _tags(frame, self.table, project, self.scenario == "occluded")
+        if not printed:
+            _tags(frame, self.table, project, self.scenario == "occluded")
 
         def draw(xy, z, rad, color):
             scale = focal / (height - z)
@@ -318,6 +364,10 @@ class TableSimulation:
             if self.fixed and self.grasped:
                 # Only the patch visible between the two finger pads remains in view.
                 radius = min(radius, 45)
+                if self.table.get("board_model") == "u_r1":
+                    # The R1 draft views the lifted stone below the aiming crosshair.
+                    # Keep this independent of the operator's hold_box under test.
+                    pos = np.array([318, 350])
             cv2.circle(frame, _point(pos), radius, self.paint, -1)
         return frame
 

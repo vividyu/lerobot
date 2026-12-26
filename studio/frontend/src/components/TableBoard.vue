@@ -3,7 +3,8 @@ import { computed, useId } from 'vue'
 import { colors } from '../services/colorSort'
 import type { TableConfig, Combination, BoardCheck, Context } from '../services/colorSort'
 import { BASE_RIGHT_MID_X_MM as base, MOUNT_HALF_X_MM as halfX, MOUNT_HALF_Y_MM as halfY, MOUNT_THICKNESS_MM } from '../utils/lightboxGeometry'
-import { FIXED_CLEARANCE_MM, dimensions, dropAllowed, onBoard, onRobot, outline, paperCorners } from '../utils/tableLayout'
+import { FIXED_CLEARANCE_MM, dimensions, dropAllowed, isR1, onBoard, onRobot, outline, paperCorners, r1 } from '../utils/tableLayout'
+import r1Print from '../assets/board-r1.png'
 
 const props = defineProps<{
   table: TableConfig
@@ -15,9 +16,12 @@ const props = defineProps<{
   current?: Combination
   editDrop?: boolean
   editNumber?: number
+  trialPositions?: boolean
 }>()
 const emit = defineEmits<{ pick: [point:number[]]; place: [pair:Combination]; drop:[point:number[]] }>()
 const gridId=useId()
+const cutId=useId()
+const printed=computed(()=>isR1(props.table))
 const polygon=computed(()=>outline(props.table).map(point=>point.join(',')).join(' '))
 const paper=computed(()=>props.table.marker_xy.map((_,i)=>
   paperCorners(props.table,i).map(p=>onBoard(props.table,p).join(',')).join(' ')))
@@ -55,9 +59,9 @@ const grayPatches=computed(()=>{
 const canDraw=computed(()=>width.value>0&&height.value>0&&(!corner.value||
   (corner.value.width_mm>0&&corner.value.width_mm<width.value&&corner.value.depth_mm>0&&corner.value.depth_mm<height.value)))
 const regions = computed(() => [
-  { bounds:props.table.pick_bounds, name:drop.value?'A 取料':'取料', color:corner.value?'#ff6982':'#40d6ac', pad:+props.table.stone_radius_mm+8 },
+  { bounds:props.table.pick_bounds, name:drop.value?'A 取料':'取料', color:printed.value?'#057663':corner.value?'#ff6982':'#40d6ac', pad:+props.table.stone_radius_mm+8 },
   { bounds:props.table.place_bounds, name:drop.value?'B 落点':'落盘', color:corner.value?'#bb96ff':'#ffbb66', pad:drop.value?0:+props.table.tray_radius_mm+8 },
-])
+].filter(region=>!printed.value||region.pad>0))
 function regionLabel([x,y,X,Y]:number[],pad:number) {
   if(!corner.value)return {x:0,y:-15}
   // Keep names off the interactive points. Narrow search margins have no
@@ -80,13 +84,16 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
       <pattern :id="gridId" width="50" height="50" patternUnits="userSpaceOnUse">
         <rect width="50" height="50" fill="#1b2734" stroke="#2a3949" stroke-width="1"/>
       </pattern>
+      <clipPath v-if="printed" :id="cutId"><polygon :points="polygon"/></clipPath>
     </defs>
-    <polygon data-testid="table-outline" :points="polygon" stroke="#74879b" stroke-width="2" :fill="'url(#'+gridId+')'"/>
-    <path v-if="corner" :d="'M0 '+corner.depth_mm+'V0H'+corner.width_mm" stroke="#ffbd73" stroke-width="2" stroke-dasharray="6 6" fill="none"/>
+    <polygon data-testid="table-outline" :points="polygon" stroke="#74879b" :stroke-width="printed?0.5:2" :fill="printed?'#dedede':'url(#'+gridId+')'"/>
+    <image v-if="printed" :clip-path="'url(#'+cutId+')'" :href="r1Print" :width="width" :height="height"
+           preserveAspectRatio="none" data-testid="r1-artwork" pointer-events="none"/>
+    <path v-else-if="corner" :d="'M0 '+corner.depth_mm+'V0H'+corner.width_mm" stroke="#ffbd73" stroke-width="2" stroke-dasharray="6 6" fill="none"/>
     <g :transform="loc([-base,0])">
       <title>固定座 {{ 2*halfX }} × {{ 2*halfY }} × {{ MOUNT_THICKNESS_MM }} mm，与机械臂底座同心</title>
       <rect data-testid="mount-plate" :x="-halfX" :y="-halfY" :width="2*halfX" :height="2*halfY"
-            fill="#374351" stroke="#ffbd73" stroke-width="2" />
+            fill="#374351" stroke="#ffbd73" :stroke-width="printed?0.5:2" />
       <rect :x="-base" :y="-base" :width="2*base" :height="2*base" rx="12"
             :fill="corner?'#684528':'#49586a'" :stroke="corner?'#ffbd73':'#91a3b5'" />
       <circle r="41" fill="#1b2734" :stroke="corner?'#ffbd73':'#91a3b5'" stroke-width="6" />
@@ -102,22 +109,28 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
       <rect :x="x" :y="y" :width="w" :height="h" fill="#717986" stroke="#abbdcb" stroke-width="1.5"/>
       <rect :x="x+w/4" :y="y+h/4" :width="w/2" :height="h/2" fill="none" stroke="#68f6ea" stroke-width="1.5"/>
     </g>
-    <g v-if="corner" stroke="#d9e5f6" fill="#d9e5f611" stroke-width="1">
+    <g v-if="corner&&!printed" stroke="#d9e5f6" fill="#d9e5f611" stroke-width="1">
       <polygon v-for="(points,i) in paper" :key="i" :points="points"/>
     </g>
-    <g v-for="(mark, i) in markers" :key="i" :transform="loc(mark)">
+    <g v-for="(mark, i) in markers" :key="i" :transform="loc(mark)" v-show="!printed||!!board">
+      <title>ArUco {{ String(i+1).padStart(2,'0') }}</title>
       <rect :x="-table.marker_size_mm/2" :y="-table.marker_size_mm/2" :width="table.marker_size_mm"
-            :height="table.marker_size_mm" rx="4" stroke-width="2" fill="#1b2734"
+            :height="table.marker_size_mm" :rx="printed?0:4" stroke-width="2" :fill="printed?'none':'#1b2734'"
             :stroke="board && !board.ids.includes(i+1) ? '#ef6565' : i<6 ? '#6faaff' : '#c59df8'" />
-      <text y="7" text-anchor="middle">{{ String(i+1).padStart(2,'0') }}</text>
+      <text v-if="!printed" y="7" text-anchor="middle">{{ String(i+1).padStart(2,'0') }}</text>
     </g>
     <g v-for="{bounds,name,color,pad} in regions" :key="name" :transform="loc([bounds[0],bounds[3]])">
-      <rect v-if="corner&&pad" :x="-pad" :y="-pad"
+      <rect v-if="corner&&pad&&!printed" :x="-pad" :y="-pad"
             :width="Math.max(0,bounds[2]-bounds[0]+pad*2)" :height="Math.max(0,bounds[3]-bounds[1]+pad*2)"
             fill="none" :stroke="color" stroke-width="2" stroke-dasharray="6 5"/>
       <rect :width="Math.max(0,bounds[2]-bounds[0])" :height="Math.max(0,bounds[3]-bounds[1])"
             :fill="color" fill-opacity=".11" :stroke="color" stroke-width="2" :stroke-dasharray="corner?'none':'6 5'" />
-      <text v-if="pad" v-bind="regionLabel(bounds,pad)" :style="{fill:color}" pointer-events="none">{{ name }}</text>
+      <text v-if="pad&&!printed" v-bind="regionLabel(bounds,pad)" :style="{fill:color}" pointer-events="none">{{ name }}</text>
+    </g>
+    <g v-if="printed && trialPositions" data-testid="r1-trial-points">
+      <circle v-for="[u,v] in r1.samples" :key="u" :cx="u" :cy="v" r="7" fill="#00615b" stroke="white" stroke-width="2">
+        <title>试摆中心 {{u}}, {{v}} mm</title>
+      </circle>
     </g>
     <rect v-for="(obs,i) in table.obstacles" :key="i" :transform="loc([obs[0],obs[4]])"
           :width="Math.max(0,obs[3]-obs[0])" :height="Math.max(0,obs[4]-obs[1])" fill="#f85e5540" stroke="#ff8b81" />
@@ -128,9 +141,13 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
           @click="selectDrop"><title>点击选择 B 点，也可在表单输入位置</title></rect>
     <g v-if="table.destinations?.length" pointer-events="none">
       <g v-for="entry in table.destinations" :key="entry.id" data-testid="numbered-drop" :transform="loc(entry.xy)" :color="colors[entry.color].swatch">
-        <circle :r="FIXED_CLEARANCE_MM" fill="currentColor" fill-opacity=".14" stroke="currentColor" :stroke-width="editNumber===entry.id?4:2" :stroke-dasharray="editNumber===entry.id?'':'6 4'"/>
-        <circle r="18" fill="currentColor"/>
-        <text y="7" text-anchor="middle" style="fill:#101925;font-size:21px">{{entry.id}}</text>
+        <title>{{entry.id}} 号 · {{colors[entry.color].name}}</title>
+        <circle :r="FIXED_CLEARANCE_MM" fill="currentColor" :fill-opacity="printed ? .28 : .14" stroke="currentColor" :stroke-width="editNumber===entry.id?4:2" :stroke-dasharray="editNumber===entry.id?'':'6 4'"/>
+        <path v-if="printed" d="M-10 0H10 M0 -10V10" stroke="#16272c" stroke-width="2"/>
+        <template v-else>
+          <circle r="18" fill="currentColor"/>
+          <text y="7" text-anchor="middle" style="fill:#101925;font-size:21px">{{entry.id}}</text>
+        </template>
       </g>
     </g>
     <rect v-if="editNumber" data-testid="number-area" width="100%" height="100%" class="target-area" @click="selectDrop">
@@ -152,7 +169,11 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
       <title>{{ label(pair.place) }} · {{ pair.reason || '通过' }}</title>
       <circle :r="current === pair ? 11 : 8" :fill="pair.ok ? '#47d294' : '#ff7676'" :stroke="current === pair?'white':'#1b2734'" stroke-width="3" />
     </g>
-    <g pointer-events="none" text-anchor="end">
+    <g v-if="printed" pointer-events="none" text-anchor="middle">
+      <text :x="width/2" :y="height-41" style="fill:#2a434b">R1 · {{ width }} × {{ height }} × {{ MOUNT_THICKNESS_MM }} mm</text>
+      <text :x="width/2" :y="height-17" style="fill:#2a434b">U 型卡口 {{ r1.right-r1.left }} × {{ r1.depth }} mm</text>
+    </g>
+    <g v-else pointer-events="none" text-anchor="end">
       <text :x="width-14" :y="height-16">{{ width }} × {{ height }} mm</text>
       <text v-if="corner" :x="width-14" :y="height-45" style="fill:#ffbd73">缺口 {{ corner.width_mm }} × {{ corner.depth_mm }}</text>
     </g>

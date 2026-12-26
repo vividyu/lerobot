@@ -7,15 +7,17 @@ import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
 import BoardMeasure from './BoardMeasure.vue'
 import GrayProjection from './GrayProjection.vue'
-import { dimensions, fixedHeights, layoutProblem, onBoard, onRobot, resizeBoard, restoreSurvey } from '../utils/tableLayout'
+import { dimensions, fixedHeights, isR1, layoutProblem, onBoard, onRobot, r1 as slot, resizeBoard, restoreSurvey } from '../utils/tableLayout'
 import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
 const config=defineModel<OpenConfig>({required:true})
 const props=defineProps<{ disabled:boolean; needsReview?:boolean }>()
-const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[corner:boolean,reset?:boolean]; task:[fixed:boolean]; checking:[boolean]}>()
+const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[layout:'rect'|'corner'|'r1',reset?:boolean]; task:[fixed:boolean]; checking:[boolean]}>()
 const pages=['底板与区域','标记与相机','照明校色','抓取参数','带载放置','完整草稿']
 const step=ref(0)
 const table=computed(()=>config.value.table)
+const r1=computed(()=>isR1(table.value))
+const showTrial=ref(false)
 const drop=computed(()=>table.value.fixed_drop)
 const dropPosition=computed(()=>drop.value?onBoard(table.value,drop.value.xy):[])
 const placeName=computed(()=>drop.value?'落点':'盘心')
@@ -117,7 +119,7 @@ async function inspect(){
 }
 
 async function restoreMarks(){
-  if(locked.value||!drop.value||!table.value.corner||table.value.marker_corners)return
+  if(r1.value||locked.value||!drop.value||!table.value.corner||table.value.marker_corners)return
   const current=table.value
   pending.value=true
   emit('checking',true)
@@ -166,14 +168,38 @@ function checkShape(next:OpenConfig) {
   if(t.destinations && (!Array.isArray(t.destinations) || !t.fixed_drop ||
     !t.destinations.every(item=>item&&Number.isInteger(item.id)&&Object.hasOwn(colors,item.color)&&numeric(item.xy,2))))
     throw new Error('请核对编号、对应颜色及落点坐标。')
+  if(!isR1(t)&&t.corner?.width_mm===slot.right&&t.corner.depth_mm===slot.depth&&
+    dimensions(t).left===164&&t.destinations?.length===3)
+    throw new Error('这份草稿缺少 R1 板型标识。请在「底板与区域」选择「R1 实体板」，再核对相机和现场参数。')
   const invalid=layoutProblem(t,next.pick_z)
   if(invalid)throw new Error(invalid)
 }
-function applyDraft(text:string){
+// Keep the gateway as the source of the printed coordinates. Importing a
+// camera tune or changing the colour mapping must not move a physical mark.
+async function checkPrint(next:OpenConfig) {
+  const t=next.table
+  const template=(await colorSort.r1Template()).table
+  const print=(p:OpenConfig['table'])=>JSON.stringify([
+    p.board_bounds,p.pick_bounds,p.place_bounds,p.marker_xy,p.marker_size_mm,
+    p.fixed_drop?.xy,p.destinations?.map(d=>[d.id,d.xy]),
+  ])
+  if(!isR1(template)||t.marker_corners||t.trial_markers!==false||print(t)!==print(template))
+    throw new Error('R1 九码、取料区和三个编号落点须与图纸一致。请恢复 R1 图纸参数。')
+  if(new Set(t.destinations?.map(d=>d.color)).size!==3)
+    throw new Error('三个编号须分配不同颜色。')
+}
+async function applyDraft(text:string){
   if(locked.value) return
   try {
     const next=JSON.parse(text) as OpenConfig
     checkShape(next)
+    if(isR1(next.table)){
+      pending.value=true
+      emit('checking',true)
+      try { await checkPrint(next) }
+      finally { pending.value=false; emit('checking',false) }
+      delete next.table.unfold
+    }
     next.table.surveyed=false
     config.value=next
     go(0)
@@ -211,6 +237,8 @@ function save(){
       <section class="sample">
         <div class="spread"><h3>{{ report ? (simulation?'合成样本':'实拍复核') : '底板俯视图' }}</h3>
           <button v-if="report?.raw_image" @click="raw=!raw">{{ raw?'查看校正图':'查看原图' }}</button>
+          <button v-else-if="r1&&step===0" data-testid="r1-trial" :aria-pressed="showTrial"
+                  @click="showTrial=!showTrial">{{showTrial?'隐藏试摆点':'三石试摆'}}</button>
           <small v-else>{{ table.surveyed?'已测量':'未保存的草稿' }}</small>
         </div>
         <div class="picture">
@@ -223,10 +251,13 @@ function save(){
               <rect v-for="[name,roi] in samples" :key="name" :x="roi[0]" :y="roi[1]" :width="roi[2]" :height="roi[3]" :stroke="colors[name].swatch"/>
             </g>
           </svg>
-          <TableBoard v-else :table="table" :gray-context="step===2?context:undefined"
-                      :edit-drop="step===0&&!locked&&!table.destinations?.length" @drop="p=>{ if(drop&&!locked)drop.xy=p }" />
+          <TableBoard v-else :table="table" :gray-context="step===2?context:undefined" :trial-positions="showTrial&&step===0"
+                      :edit-drop="step===0&&!r1&&!locked&&!table.destinations?.length" @drop="p=>{ if(drop&&!r1&&!locked)drop.xy=p }" />
         </div>
-        <p v-if="!report&&table.destinations?.length" class="meta">圆圈内保留白色，编号印在圈外。</p>
+        <p v-if="!report&&r1&&showTrial&&step===0" class="meta">试摆参考 · 从板左上角向右、向下量（mm）<br>
+          {{slot.samples.map(p=>'('+p.join(', ')+')').join('　')}}。石心避开边线。</p>
+        <p v-else-if="!report&&r1" class="meta">R1 实体板 · 01–06 定位，07–09 独立复核。三个编号圈为固定落点。</p>
+        <p v-else-if="!report&&table.destinations?.length" class="meta">圆圈内保留白色，编号印在圈外。</p>
         <p v-else-if="!report&&drop" class="meta">A 由全局摄像头识别。{{ step===0?'点击落点框设置 B，':'' }}青色十字为 B 点，周围虚线圈内留空。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report&&table.corner" class="meta">红框为玉石中心，紫框为盘心，虚线为完整搜索区。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report" class="meta">01–06 参与定位，07–09 独立复核。红色框为障碍物投影，坐标原点在底座右缘中点。</p>
@@ -234,11 +265,23 @@ function save(){
       </section>
       <fieldset :disabled="locked">
         <template v-if="step===0">
-          <div class="tabs layout" aria-label="抓放方式">
-            <button data-testid="mode-fixed" :aria-pressed="!!drop" :class="{active:!!drop}" @click="emit('task',true)">定点抓放 A → B</button>
-            <button data-testid="mode-tray" :aria-pressed="!drop" :class="{active:!drop}" @click="emit('task',false)">同色盘分拣</button>
+          <div class="tabs layout" aria-label="底板形状">
+            <button data-testid="layout-r1" :aria-pressed="r1" :class="{active:r1}" @click="emit('layout','r1')">R1 实体板</button>
+            <button data-testid="layout-rect" :aria-pressed="!table.corner" :class="{active:!table.corner}" @click="emit('layout','rect')">矩形整板</button>
+            <button data-testid="layout-corner" :aria-pressed="!!table.corner&&!r1" :class="{active:!!table.corner&&!r1}" @click="emit('layout','corner')">左上角 L 形缺口</button>
           </div>
-          <div v-if="table.destinations?.length" class="destination">
+          <div class="tabs layout" aria-label="抓放方式">
+            <button data-testid="mode-fixed" :aria-pressed="!!drop" :class="{active:!!drop}" @click="emit('task',true)">{{r1?'三色定点抓放':'定点抓放 A → B'}}</button>
+            <button data-testid="mode-tray" :aria-pressed="!drop" :class="{active:!drop}" @click="emit('task',false)">{{r1?'同色盘分拣 · 切至旧板':'同色盘分拣'}}</button>
+          </div>
+          <div v-if="r1" class="destination">
+            <h3>印刷落点 · 向右 / 向下（mm）</h3>
+            <div v-for="d in table.destinations" :key="d.id" class="spread">
+              <span>{{d.id}} 号 · {{colors[d.color].name}}</span><b>{{onBoard(table,d.xy).join(' / ')}}</b>
+            </div>
+            <p>可在设置向导交换颜色。圆心、取料区和九码坐标按 R1 图纸固定。</p>
+          </div>
+          <div v-else-if="table.destinations?.length" class="destination">
             <h3>比赛落点</h3>
             <p>已配置 {{ table.destinations.length }} 个编号。请用「设置向导」调整编号与颜色。</p>
           </div>
@@ -253,11 +296,19 @@ function save(){
             <p>机械臂 X / Y　{{ drop.xy.join(' / ') }} mm · 免灰卡 · 接触停爪</p>
             <p>只改当前草稿。先用离线演练验证，实机使用前须实测并保存。</p>
           </div>
-          <div class="tabs layout" aria-label="底板形状">
-            <button data-testid="layout-rect" :aria-pressed="!table.corner" :class="{active:!table.corner}" @click="emit('layout',false)">矩形整板</button>
-            <button data-testid="layout-corner" :aria-pressed="!!table.corner" :class="{active:!!table.corner}" @click="emit('layout',true)">左上角 L 形缺口</button>
-          </div>
-          <template v-if="table.corner">
+          <template v-if="r1">
+            <h3>R1 · U 型卡口 · mm</h3>
+            <dl class="r1-sheet" data-testid="r1-dimensions">
+              <dt>底板宽 × 深 × 厚</dt><dd>{{shape.width}} × {{shape.depth}} × 4</dd>
+              <dt>卡口宽 × 深</dt><dd>{{slot.right-slot.left}} × {{slot.depth}}</dd>
+              <dt>左翼 / 卡口右边</dt><dd>{{slot.left}} / {{slot.right}}</dd>
+              <dt>固定座中心</dt><dd>{{shape.left}} / {{shape.top}}</dd>
+              <dt>板面高差</dt><dd>{{table.corner?.surface_z_mm}}</dd>
+              <dt>取料区左上 / 右下</dt><dd>{{zoneLimits(table.pick_bounds).slice(0,2).join(', ')}} / {{zoneLimits(table.pick_bounds).slice(2).join(', ')}}</dd>
+            </dl>
+            <p>坐标从底板左上角向右、向下量。固定座靠紧卡口右边和底边，左侧留 1 mm。使用实机前需现场量取展开净空，登记支架和夹具。</p>
+          </template>
+          <template v-else-if="table.corner">
             <h3>底板与卡口 · mm</h3>
             <p>固定座 {{ 2*MOUNT_HALF_X_MM }} × {{ 2*MOUNT_HALF_Y_MM }} × {{ MOUNT_THICKNESS_MM }} mm，与机械臂底座同心。左边和上边齐平时，中心距左边 {{ MOUNT_HALF_X_MM }} mm、距上边 {{ MOUNT_HALF_Y_MM }} mm。</p>
             <div class="fields four">
@@ -307,7 +358,7 @@ function save(){
           <div class="fields"><input v-for="(_,j) in table.start_ticks" :key="j" type="number" :aria-label="'起姿 J'+(j+1)" v-model.number="table.start_ticks[j]"></div>
         </template>
         <template v-if="step===1">
-          <template v-if="table.corner && drop && !table.marker_corners">
+          <template v-if="!r1 && table.corner && drop && !table.marker_corners">
             <button data-testid="restore-survey" @click="restoreMarks">恢复实测九码和全局摄像头内参</button>
             <p>只更新草稿中的九码中心、黑框边长、手贴码选项和相机内参。保留 B 点、板型和障碍物。</p>
           </template>
@@ -319,19 +370,20 @@ function save(){
             <label v-for="(k,i) in ['k1','k2','p1','p2','k3']" :key="k">{{ k }}<input type="number" step="any" v-model.number="table.camera.dist[i]"></label>
           </div>
           <h3>ArUco · DICT_4X4_50 · mm</h3>
-          <label v-if="drop && !table.marker_corners">
+          <p v-if="r1">印刷黑框 46 × 46 mm，四边各留白 8 mm。请核对相机内参和现场误差上限。</p>
+          <label v-else-if="drop && !table.marker_corners">
             <input type="checkbox" v-model="table.trial_markers" data-testid="trial-markers">
             手贴码试验（允许单张旋转 ≤ 4°）
           </label>
           <p v-if="table.trial_markers" class="meta">手贴码多帧复核时，若使用默认的 3 mm 上限，仅 01–06 号的角点放宽至 4 mm。中心和 07–09 号仍按 3 mm 检查。换用印刷底板后可关闭。</p>
           <p v-if="table.corner">中心从底板左上角向右、向下量，单位 mm。黑框和留白均须避开缺口与搜索区。</p>
-          <p>高级标定可在 JSON 填写 table.marker_corners，按左上、右上、右下、左下录入机械臂坐标 XY，板面局部 Z 为 0。填写后优先使用四角。</p>
+          <p v-if="!r1">高级标定可在 JSON 填写 table.marker_corners，按左上、右上、右下、左下录入机械臂坐标 XY，板面局部 Z 为 0。填写后优先使用四角。</p>
           <p v-if="table.marker_corners" class="warn">已启用实测四角。需修改位置时请编辑完整草稿。</p>
-          <div class="fields"><label v-for="k in tagKeys" :key="k">{{ fields[k] }}<input v-model.number="table[k]" type="number" step="any"></label></div>
+          <div class="fields"><label v-for="k in tagKeys" :key="k">{{ fields[k] }}<input v-model.number="table[k]" :disabled="r1&&k==='marker_size_mm'" type="number" step="any"></label></div>
           <div v-for="(m,i) in table.marker_xy" :key="i" class="marker">
             <span>{{ i+1 }} 号 · {{ i<6?'定位':'复核' }}</span>
             <label v-for="(k,j) in table.corner?['向右','向下']:['中心 X','中心 Y']" :key="k">{{ k }}
-              <BoardMeasure v-if="table.corner" :value="onBoard(table,m)[j]" :aria-label="(i+1)+' 号'+k" :disabled="!!table.marker_corners"
+              <BoardMeasure v-if="table.corner" :value="onBoard(table,m)[j]" :aria-label="(i+1)+' 号'+k" :disabled="r1||!!table.marker_corners"
                             @incomplete="incomplete=$event" @change-value="editPoint(m,j,$event)"/>
               <input v-else type="number" step="any" v-model.number="m[j]" :disabled="!!table.marker_corners">
             </label>
@@ -402,9 +454,9 @@ function save(){
           <label>参考 J1 ° <input type="number" step="any" v-model.number="config.wrist.yaw_deg"></label>
         </template>
         <template v-if="step===4&&drop">
-          <h3>定点放置 · B 点</h3>
-          <p>全局摄像头通过定位码确定 B 点。抓取前请确认 B 点空置。松爪后由夹爪摄像头核对玉石位置和脱爪情况。</p>
-          <p>在「底板与区域」调整 B 点，在「抓取参数」复核松爪高度和夹爪持料框。</p>
+          <h3>{{ r1?'定点放置 · 编号落点':'定点放置 · B 点' }}</h3>
+          <p>全局摄像头通过定位码确定落点。抓取前请确认落点空置。松爪后由夹爪摄像头核对玉石位置和脱爪情况。</p>
+          <p>{{ r1?'R1 圆心固定，可在设置向导交换颜色。':'在「底板与区域」调整 B 点。' }}请在「抓取参数」复核松爪高度和夹爪持料框。</p>
         </template>
         <template v-if="step===4&&!drop">
           <h3>带载放置 · 两帧复核</h3>
@@ -448,7 +500,7 @@ function save(){
         <section>
           <h3>标定检查</h3>
           <p v-if="props.needsReview" class="warn" data-testid="draft-review">
-            已用实测九码和内参更新旧示例草稿。请在「标记与相机」核对参数，切换「实拍核对」复核底板，再确认并保存。
+            {{ r1?'已按 R1 图纸恢复左定位翼，请核对固定座位置和现场障碍。':'已用实测九码和内参更新旧示例草稿。' }}请在「标记与相机」核对参数，切换「实拍核对」复核底板，再确认并保存。
           </p>
           <div class="tabs">
             <button :class="{active:simulation}" :disabled="locked" @click="simulation=true">模拟样本</button>
@@ -468,12 +520,13 @@ function save(){
             <button @click="file?.click()" :disabled="locked"><Upload/>导入</button>
             <button @click="download" :disabled="locked"><Download/>导出</button>
           </div>
-          <button :disabled="locked" data-testid="reset-table" @click="emit('layout',!!table.corner,true)">{{drop&&table.corner?'重置整份定点草稿':'恢复示例参数'}}</button>
+          <button :disabled="locked" data-testid="reset-table" @click="emit('layout',r1?'r1':table.corner?'corner':'rect',true)">{{r1?'恢复 R1 图纸参数':drop&&table.corner?'重置整份定点草稿':'恢复示例参数'}}</button>
+          <p v-if="r1" class="meta">恢复会重置整份 R1 草稿，包括相机、支架和抓取参数。已保存的标定不变。</p>
         </section>
         <section v-if="!simulation">
           <h3>更新实机标定</h3>
           <label class="check"><input type="checkbox" :disabled="locked||step===5" v-model="confirmed">
-            已实测底板、双摄、障碍物、物料尺寸和{{ drop?'指垫中心、抓放高度及 B 点':'带载参数' }}，确认更新分拣标定</label>
+            已实测底板、双摄、障碍物、物料尺寸和{{ r1?'指垫中心、抓放高度及三个印刷落点':drop?'指垫中心、抓放高度及 B 点':'带载参数' }}，确认更新分拣标定</label>
           <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||step===5||!!geometryError" @click="save"><Save/>保存开放桌面标定</button>
         </section>
       </div>
@@ -498,6 +551,10 @@ fieldset > .tabs.layout { margin-top:0; }
 .layout button.active { box-shadow:inset 0 0 0 1px #6092cb; }
 .destination { border:1px solid #325465; border-radius:6px; padding:10px; margin:10px 0; background:#142632; }
 .tabs.layout + .tabs.layout { margin-top:10px; }
+.r1-sheet { display:grid; grid-template-columns:auto 1fr; gap:5px 12px; margin:10px 0; }
+.r1-sheet dt { color:var(--muted); }
+.r1-sheet dd { text-align:right; font-variant-numeric:tabular-nums; margin:0; }
+.destination .spread { margin-top:6px; font-variant-numeric:tabular-nums; }
 .spread { display:flex; justify-content:space-between; align-items:center; gap:6px; }
 .fields, .row, .marker { display:grid; gap:6px; align-items:end; margin-top:8px; grid-template-columns:repeat(3,minmax(0,1fr)); }
 .four { grid-template-columns:repeat(4,minmax(0,1fr)); }

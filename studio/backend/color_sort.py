@@ -29,7 +29,9 @@ from .color_task import (
 )
 from .photo_pose import StrictModel, fingerprint, read, store
 from .sort_round import SortRound, Unavailable, for_color
-from .table_config import OpenTable, SortColor, legacy_fixed_vision, restore_fixed_vision, template, validate_open
+from .table_config import (
+    OpenTable, SortColor, legacy_fixed_vision, legacy_r1, restore_fixed_vision, restore_r1, template, validate_open,
+)
 from .table_jobs import ReachJob
 from .table_sim import TableSimulation
 from .vision import CameraPool, Capture
@@ -37,6 +39,7 @@ from .vision_samples import VisionSampleStore
 
 PREFIX = "/api/color-sort"
 REVIEW_VISION = "已从旧示例恢复实测九码和全局摄像头内参。请复核双摄、固定障碍物和抓放高度后保存标定。"
+REVIEW_R1 = "旧 R1 草稿已按 U 型卡口恢复左定位翼。请复核工位、双摄和抓放参数后重新保存。"
 Id = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Plane = Literal["pick", "place"]
 SceneType = Literal["lightbox", "open_table"]
@@ -177,10 +180,22 @@ def open_config(data: SortConfig) -> dict:
     return validate_config(data)
 
 
+def _read_survey(saved: dict) -> tuple[dict, str]:
+    """Review old examples in memory. No file writes or calibration ID until confirmed."""
+    parsed = SortConfig.model_validate(saved.get("config"))
+    draft = parsed.model_dump(exclude_none=True)
+    if restore_r1(draft):
+        return validate_config(SortConfig.model_validate(draft)), REVIEW_R1
+    cfg = validate_config(parsed)
+    return cfg, REVIEW_VISION if restore_fixed_vision(cfg) else ""
+
+
 def _layout_key(config: dict) -> str:
     """Keep the last saved survey for each mounting arrangement on this machine."""
     if not config.get("table"):
         return "legacy"
+    if config["table"].get("board_model") == "u_r1" or legacy_r1(config["table"]):
+        return "r1_fixed"
     layout = "corner" if config["table"].get("corner") else "table"
     return layout + ("_fixed" if config["table"].get("fixed_drop") else "")
 
@@ -269,13 +284,15 @@ class ColorSort:
         try:
             saved = read(self.path)
             if saved:
-                cfg = validate_config(SortConfig.model_validate(saved["config"]))
+                if not isinstance(saved, dict):
+                    raise ValueError("分拣标定文件格式异常。")
+                cfg, review = _read_survey(saved)
                 if default_scene and _scene_type(cfg) != default_scene:
                     self.state["message"] = "已有标定属于另一场景，已保留原文件。请先标定当前工位。"
-                elif restore_fixed_vision(cfg):
+                elif review:
                     self.state.update(
                         config=cfg, needs_review=True, scene_type="open_table", steps=_steps(cfg),
-                        message=REVIEW_VISION,
+                        message=review,
                     )
                 elif cfg.get("table") and not cfg["table"]["surveyed"]:
                     self.state.update(scene_type="open_table", steps=OPEN_STEPS, message="请先完成开放桌面实测标定。")
@@ -304,20 +321,24 @@ class ColorSort:
         for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "auto", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
 
-    def saved_layout(self, layout: Literal["corner", "rect"], fixed: bool) -> dict:
+    def saved_layout(self, layout: Literal["corner", "rect", "r1"], fixed: bool) -> dict:
         """Recover only a draft. Never adopt a saved survey or issue approval IDs on read."""
-        key = ("corner" if layout == "corner" else "table") + ("_fixed" if fixed else "")
+        key = ("table" if layout == "rect" else layout) + ("_fixed" if fixed else "")
         with checked(), self.lock:
-            for path in (self.path, self.path.with_name(f"color_sort_{key}.json")):
+            paths = [self.path, self.path.with_name(f"color_sort_{key}.json")]
+            if key == "r1_fixed":
+                # Older gateways archived R1 under the generic L-shaped layout.
+                paths.append(self.path.with_name("color_sort_corner_fixed.json"))
+            for path in paths:
                 saved = read(path)
                 if not saved:
                     continue
                 if not isinstance(saved, dict):
                     raise ValueError("标定文件格式异常，请核对保存的标定。")
-                config = validate_config(SortConfig.model_validate(saved.get("config")))
+                config, review = _read_survey(saved)
                 if _layout_key(config) == key:
-                    if restore_fixed_vision(config):
-                        return {"config": config, "needs_review": True, "message": REVIEW_VISION}
+                    if review:
+                        return {"config": config, "needs_review": True, "message": review}
                     return {"config": config}
         return {"config": None}
 
@@ -373,8 +394,8 @@ class ColorSort:
                 raise ValueError("B 点占用演练仅适用于定点抓放。")
             if req.scenario in ("miss_once", "empty", "blocked") and not cfg["table"].get("fixed_drop"):
                 raise ValueError("夹爪接触与空夹恢复演练仅适用于定点抓放。")
-            if req.scenario == "unfold" and _layout_key(cfg) != "corner_fixed":
-                raise ValueError("折叠起姿展开演练仅适用于左上角开口底板的定点抓放。")
+            if req.scenario == "unfold" and _layout_key(cfg) not in ("corner_fixed", "r1_fixed"):
+                raise ValueError("折叠起姿展开演练仅适用于缺口底板的定点抓放。")
             # Simulation has no reference to the camera pool, active job, or a real bus.
             return TableSimulation(for_color(cfg, req.color), req.color, req.scenario, req.seed).run()
 
@@ -418,7 +439,7 @@ class ColorSort:
             return {
                 "scene_type": scene,
                 "sort_table": table,
-                "scene_preview": template("corner")["table"] if scene == "open_table" and table is None else None,
+                "scene_preview": template("r1")["table"] if scene == "open_table" and table is None else None,
             }
 
     def busy(self) -> bool:
@@ -582,6 +603,10 @@ class ColorSort:
                 if not isinstance(old_config, dict) or not isinstance(old_config.get("table") or {}, dict):
                     raise ValueError("原分拣标定格式异常，请检查 color_sort.json，原文件未改动。")
                 old_layout = _layout_key(old_config)
+                if legacy_r1(old_config.get("table")):
+                    original = self.path.with_name("color_sort_r1_before_upgrade.json")
+                    if not original.exists():
+                        store(original, previous)
                 if (old_config.get("table") or {}).get("fixed_drop") and not (
                     old_config["table"].get("destinations")
                 ) and (config.get("table") or {}).get("destinations"):
@@ -591,7 +616,9 @@ class ColorSort:
                 if old_layout != _layout_key(config):
                     backup = self.path.with_name(f"color_sort_{old_layout}.json")
                     # An unreviewed legacy example must not displace a previous field survey.
-                    if not backup.exists() or not legacy_fixed_vision(old_config.get("table")):
+                    if not backup.exists() or not (
+                        legacy_fixed_vision(old_config.get("table")) or legacy_r1(old_config.get("table"))
+                    ):
                         store(backup, previous)
             store(self.path, saved)
             self.reach.invalidate()
@@ -608,7 +635,7 @@ class ColorSort:
     def require_saved(self, cfg):
         """Verify that the selected devices and zero calibration still match disk."""
         if self.state["needs_review"]:
-            raise ValueError(REVIEW_VISION)
+            raise ValueError(REVIEW_R1 if self.state["config"]["table"].get("board_model") == "u_r1" else REVIEW_VISION)
         saved = read(self.path)
         if not saved or not cfg:
             raise ValueError("请先完成分拣双摄标定。")

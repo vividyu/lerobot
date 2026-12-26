@@ -86,7 +86,7 @@ class ReachJob:
                     self.status.update(phase="stopped", message="已取消，未计算的组合不能用于判断。")
                 else:
                     self.status.update(
-                        phase="completed", message="单石单盘试算完成。执行前仍需按实际场景预检。"
+                        phase="completed", message="取放组合试算完成。执行前仍需按实际场景预检。"
                     )
         except Exception as exc:
             with self.lock:

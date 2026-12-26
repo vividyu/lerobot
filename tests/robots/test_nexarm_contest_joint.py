@@ -21,7 +21,7 @@ pytestmark = pytest.mark.base
 
 
 def _approve(rig, scene, stones, colors=None):
-    cfg = numbered_layout(scene.cfg)
+    cfg = scene.cfg if scene.cfg["table"].get("destinations") else numbered_layout(scene.cfg)
     scene.set_stones(stones)
     saved = rig.post("calibrate", config=cfg, confirmed=True)
     assert saved.status_code == 200, saved.text[:300]
@@ -52,8 +52,13 @@ def _wait(rig, *, until_pause=False):
     pytest.fail("round did not finish")
 
 
+@pytest.mark.parametrize("fixed", ["corner", "r1"], indirect=True)
 def test_numbered_round_uses_one_approval_and_one_persistent_scene(rig, fixed):  # noqa: F811
-    slots = _approve(rig, fixed, STONES)
+    # Sheet 3's three suggested positions, expressed in the Studio coordinate system.
+    stones = STONES
+    if fixed.table.get("board_model") == "u_r1":
+        stones = [("green", [140.3, -80]), ("red", [230.3, -80]), ("brown", [185.3, -175])]
+    slots = _approve(rig, fixed, stones)
     cfg = fixed.cfg
     result = _wait(rig)
     report = result["batch"]["items"]
@@ -62,7 +67,7 @@ def test_numbered_round_uses_one_approval_and_one_persistent_scene(rig, fixed): 
         (slot["color"], slot["id"], "completed") for slot in slots
     ], report
     assert fixed.release_count == fixed.grasp_attempts == len(slots)
-    for (color, source, actual), slot, stone in zip(fixed.releases, slots, STONES, strict=True):
+    for (color, source, actual), slot, stone in zip(fixed.releases, slots, stones, strict=True):
         assert color == slot["color"] == stone[0] and source == stone[1]
         assert math.dist(actual, slot["xy"]) + cfg["table"]["stone_radius_mm"] < 45
     # A completed status alone cannot establish a successful release.

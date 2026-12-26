@@ -63,6 +63,7 @@ export interface SortRisk {
   message: string
 }
 export interface TableConfig {
+  board_model?: 'u_r1'
   destinations?: NumberedDrop[]
   surveyed: boolean
   trial_markers?: boolean
@@ -217,6 +218,10 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
 }
 
 export const colorSort = {
+  r1Template: () => requestJson<OpenConfig>(root+'/template?layout=r1&fixed=true',
+    {cache:'no-store',signal:AbortSignal.timeout(5000)}),
+  r1SavedLayout: () => requestJson<{config:OpenConfig|null;needs_review?:boolean}>(
+    root+'/saved-layout?layout=r1&fixed=true', {cache:'no-store',signal:AbortSignal.timeout(5000)}),
   template: (corner=false, fixed=false) => requestJson<OpenConfig>(
     root+'/template?layout='+(corner?'corner':'rect')+(fixed?'&fixed=true':''), {
     cache:'no-store', signal:AbortSignal.timeout(5000),

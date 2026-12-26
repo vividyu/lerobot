@@ -68,6 +68,16 @@ Object.assign(measured.table,{
   marker_xy:paper.map(([u,v])=>[u-139.7,60-v]),
 })
 for(const p of Object.values(measured.table.profiles))delete p.gray_board_mm
+const r1=structuredClone(measured)
+r1.wrist.hold_box=[164,242,307,215]
+const r1Codes=[[321,42],[446,42],[571,42],[571,435],[307,435],[147,435],[400,323],[227,435],[571,276]]
+Object.assign(r1.table,{
+  board_model:'u_r1',board_bounds:[-219.7,-540,580.3,60],corner:{width_mm:248,depth_mm:120,surface_z_mm:0},
+  pick_bounds:[130.3,-185,240.3,-70],place_bounds:[-72.7,-287,49.3,-169],
+  marker_xy:r1Codes.map(([u,v])=>[Number((u-219.7).toFixed(1)),60-v]),trial_markers:false,
+  fixed_drop:{xy:[46.3,-234]},unfold:{left_mm:200,height_mm:450},
+  destinations:[{id:1,color:'green',xy:[46.3,-234]},{id:2,color:'red',xy:[-63.7,-172]},{id:3,color:'brown',xy:[-69.7,-284]}],
+})
 const board={ids:[1,2,3,4,5,6,7,8,9],fit_ids:[1,2,3,4,5,6],errors_mm:{7:0.5,8:0.9,9:1.3},max_error_mm:1.3}
 const quality={context:'front_pick',ok:true,gray_bgr:[91,92,94],corrected_gray_bgr:[98,99,100],cast_pct:2,clip_pct:0,sharpness:40}
 const quad=[[493,278],[520,277],[522,303],[492,305]]
@@ -77,7 +87,7 @@ function qualityAt(table,context) {
 const job={id:'c'.repeat(32),phase:'running',message:'试算中',results:[],total:2}
 let mapDone=true
 const surveys=new Map()
-const surveyKey=table=>(table.corner?'corner':'rect')+'-'+!!table.fixed_drop
+const surveyKey=table=>(table.board_model==='u_r1'?'r1':table.corner?'corner':'rect')+'-'+!!table.fixed_drop
 const state = {
   scene_type: health.scene_type, calibration_id:'',
   phase:'idle', config:null, message:'请先完成双摄标定。', scene:null, scan_id:'', plan_id:'', image:'', wrist_image:'',
@@ -122,6 +132,7 @@ async function mock(route) {
     const query=new URL(request.url()).searchParams
     const shaped=query.get('layout')==='corner'
     if(query.get('fixed')!=='true')return json(shaped?corner:open)
+    if(query.get('layout')==='r1')return json(r1)
     if(shaped)return json(measured)
     const rect=structuredClone(open)
     Object.assign(rect,{open_tick:1195,close_tick:2833,pick_z:5,place_z:15})
@@ -246,7 +257,7 @@ async function run() {
     // classification and setup must keep the same preview without saving it.
     for (const scene_type of ['open_table','lightbox']) {
       const isTable = scene_type === 'open_table'
-      Object.assign(health, {scene_type, sort_table:null, scene_preview:isTable ? corner.table : null})
+      Object.assign(health, {scene_type, sort_table:null, scene_preview:isTable ? r1.table : null})
       state.scene_type = scene_type
       const table = id('table-overlay')
       const lamp = page.locator('button[title="显示灯箱边界"]')
@@ -254,7 +265,7 @@ async function run() {
         // The classification tile hides its view toolbar with CSS.
         await (isTable ? table : lamp).waitFor({state:photo ? 'attached' : 'visible'})
         assert.equal(await (isTable ? lamp : table).count(), 0)
-        if (isTable) assert.match(await table.getAttribute('title'), /左上角 L 形缺口/)
+        if (isTable) assert.match(await table.getAttribute('title'), /R1 U 型卡口/)
       }
       await Promise.all([
         page.waitForResponse('**/api/health'),
@@ -281,6 +292,47 @@ async function run() {
       assert.equal(await id('sort-auto').count(),0)
       if (isTable) {
         await id('table-calibration').waitFor()
+        assert.equal(await id('layout-r1').getAttribute('aria-pressed'), 'true')
+        assert.match(await id('r1-dimensions').innerText(), /169 × 120/)
+        assert.equal(await id('numbered-drop').count(),3)
+        assert.equal(await id('table-geometry-error').count(),0)
+        assert.equal(await id('drop-right').count(),0)
+        await shot('r1-table')
+        await id('r1-trial').click()
+        assert.deepEqual(await id('r1-trial-points').locator('circle').evaluateAll(els=>
+          els.map(c=>[c.cx.baseVal.value,c.cy.baseVal.value])),[[360,140],[450,140],[405,235]])
+        await shot('r1-trial')
+        await id('r1-trial').click()
+        assert.equal(await id('r1-trial-points').count(),0)
+        await id('table-reach').click()
+        await id('table-map').waitFor()
+        assert.match(await page.getByLabel('取样间距').innerText(), /9 个取料点 × 3 个落点 · 27 组/)
+        await id('table-setup').click()
+        await click('标记与相机')
+        assert.equal(await id('restore-survey').count(),0)
+        assert.equal(await id('trial-markers').count(),0)
+        assert.ok(await page.getByLabel('标记黑框边长').isDisabled())
+        for(const [i,[x,y]] of r1Codes.entries()){
+          const right=page.getByLabel((i+1)+' 号向右',{exact:true})
+          assert.ok(await right.isDisabled())
+          assert.equal(await right.inputValue(),String(x))
+          assert.equal(await page.getByLabel((i+1)+' 号向下',{exact:true}).inputValue(),String(y))
+        }
+        await page.getByLabel('fx',{exact:true}).fill('296')
+        await click('完整草稿')
+        const raw=page.getByLabel('完整标定 JSON')
+        const draft=JSON.parse(await raw.inputValue())
+        assert.equal(draft.table.unfold,undefined)
+        assert.deepEqual(draft.table.obstacles,[])
+        draft.table.destinations[1].xy[0]+=1
+        await raw.fill(JSON.stringify(draft))
+        await click('应用到草稿')
+        await page.getByText(/须与图纸一致/).waitFor()
+        await raw.fill(JSON.stringify(r1))
+        await click('应用到草稿')
+        await id('r1-dimensions').waitFor()
+        await id('layout-corner').click()
+        await id('board-width').waitFor()
         assert.equal(await id('layout-corner').getAttribute('aria-pressed'), 'true')
         assert.equal(await id('board-width').inputValue(), '800')
         assert.equal(await id('board-depth').inputValue(), '600')
@@ -317,6 +369,12 @@ async function run() {
         assert.equal(await id('allow-unfold').count(),0)
         await id('layout-corner').click()
         await id('board-width').waitFor()
+        await id('layout-r1').click()
+        await id('r1-dimensions').waitFor()
+        await id('reset-table').click()
+        await id('layout-corner').click()
+        await id('drop-right').waitFor()
+        assert.equal(await id('drop-right').inputValue(),'155')
         await id('reset-table').click()
         await page.getByText(/机械臂 X .*13.6/).waitFor()
         assert.equal(await id('drop-right').inputValue(),'153.3')
@@ -1097,6 +1155,45 @@ async function run() {
     await page.getByText('夹爪视觉纠偏 · 夹爪画面中目标轮廓完整度 77.8%，要求至少 82%').first().waitFor()
     await id('global-occlusion').filter({hasText:'全局视角受夹爪遮挡，已转夹爪复核'}).waitFor()
     assert.equal(await page.getByText('玉石区 · 未找到指定颜色').count(), 0)
+    const beforeR1=writes.length
+    const installed=structuredClone(r1)
+    installed.table.surveyed=true
+    installed.table.camera.fx=300
+    surveys.set('r1-true',installed)
+    const prior=structuredClone(state.config)
+    await id('open-r1').click()
+    await id('r1-dimensions').waitFor()
+    await click('标记与相机')
+    assert.equal(await page.getByLabel('fx',{exact:true}).inputValue(),'300')
+    await id('table-sim').click()
+    await click('棕色')
+    await page.getByText(/棕色 → 3 号落点.*150 \/ 344 mm/).waitFor()
+    assert.ok(await btn('蓝色').isDisabled())
+    assert.equal(writes.length,beforeR1)
+    assert.deepEqual(state.config,prior)
+    // A saved R1 must still pass setup when drop 1's margin just touches
+    // the pick region. Swapping colours never moves a printed target.
+    Object.assign(health,{scene_type:'open_table',sort_table:installed.table,scene_preview:null})
+    Object.assign(state,{scene_type:'open_table',config:installed,phase:'idle',scene:null,step:'',message:'',batch:null,risk:null})
+    await page.reload()
+    await id('nav-sorting').click()
+    await id('sort-guide-open').click()
+    await id('guide-snapshots').click()
+    await id('guide-checked').check()
+    await id('guide-next').click()
+    assert.equal(await id('number-area').count(),0)
+    assert.equal(await id('r1-slot-position').innerText(),'266 / 294 mm')
+    await id('slot-2').click()
+    assert.equal(await id('r1-slot-position').innerText(),'156 / 232 mm')
+    await page.getByLabel('1 号玉石颜色').selectOption('red')
+    assert.equal(await page.getByLabel('2 号玉石颜色').inputValue(),'green')
+    await shot('r1-guide')
+    await id('guide-next').click()
+    await id('guide-confirm').waitFor()
+    assert.deepEqual(writes.slice(beforeR1).map(w=>w.action),['snapshot','snapshot','board/check'])
+    const checked=writes.at(-1).body.config.table
+    assert.deepEqual(checked.destinations.map(d=>d.xy),r1.table.destinations.map(d=>d.xy))
+    assert.deepEqual(checked.destinations.map(d=>d.color),['red','green','brown'])
     assert.deepEqual(errors,[])
     console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {
