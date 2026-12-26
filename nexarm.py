@@ -585,6 +585,80 @@ def check_planner(probe: EnvProbeResult, install: bool) -> bool:
     return True
 
 
+def vision_training_python() -> Path:
+    """Resolve Studio's segmentation interpreter without following venv symlinks."""
+    custom = os.environ.get("NEXARM_SEG_PYTHON", "").strip()
+    if custom:
+        return (FINSH_ROOT / Path(custom).expanduser()).absolute()
+    return OUTPUTS_DIR / "seg-env" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def check_vision(probe: EnvProbeResult, install: bool) -> bool:
+    """Set up or probe the optional local segmentation stack without starting Studio."""
+    worker = vision_training_python()
+    gateway = probe.python_exe
+    env = build_conda_subproc_env(probe)
+    requirements = FINSH_ROOT / "studio" / "requirements-seg-train.txt"
+    script = FINSH_ROOT / "studio" / "backend" / "seg_train.py"
+    print(f"Studio 推理环境 {gateway}\n分割训练环境 {worker}")
+
+    def check(command: list[str]) -> str:
+        result = subprocess.run(
+            command,
+            cwd=FINSH_ROOT,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=True,
+        )
+        return result.stdout.strip().splitlines()[-1]
+
+    try:
+        if install:
+            if os.environ.get("NEXARM_SEG_PYTHON", "").strip():
+                if not worker.is_file() or worker == gateway.absolute():
+                    raise ValueError("请将 NEXARM_SEG_PYTHON 指向已有独立 Python 环境，或取消该变量。")
+            else:
+                subprocess.run(
+                    [str(gateway), "-m", "venv", "--system-site-packages", str(OUTPUTS_DIR / "seg-env")],
+                    cwd=FINSH_ROOT,
+                    env=env,
+                    check=True,
+                )
+            for python, packages in ((gateway, ["onnxruntime==1.24.4"]), (worker, ["-r", str(requirements)])):
+                subprocess.run(
+                    [str(python), "-m", "pip", "install", *packages], cwd=FINSH_ROOT, env=env, check=True
+                )
+        runtime = check(
+            [
+                str(gateway),
+                "-c",
+                "import onnxruntime as ort\n"
+                "if 'CPUExecutionProvider' not in ort.get_available_providers(): raise RuntimeError('缺少 CPU 推理后端')\n"
+                "print(ort.__version__)",
+            ]
+        )
+        print(green(f"Studio CPU 推理已就绪，ONNX Runtime {runtime}。"))
+        details = json.loads(check([str(worker), "-I", "-X", "utf8", str(script), "--probe"]))
+        if details["ultralytics"] != "8.4.258":
+            raise ValueError("请按训练依赖清单使用 ultralytics 8.4.258。")
+        devices = "、".join(["CPU", *details["gpus"]])
+        print(
+            green(
+                f"分割训练已就绪，Ultralytics {details['ultralytics']}，PyTorch {details['torch']}，{devices}。"
+            )
+        )
+        print("请在 Studio 中导入受信任的本地预训练权重。")
+        return True
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:
+        error = exc.stderr if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        print(red(f"视觉环境检查失败，{error.strip()}"))
+        print("可运行 python nexarm.py --setup-vision 安装分割依赖。")
+        return False
+
+
 def ensure_studio_dependencies(probe: EnvProbeResult, *, install: bool, check_only: bool) -> bool:
     print(f"Studio 目标环境: {probe.env_name} ({probe.python_exe})")
     try:
@@ -2080,6 +2154,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     setup.add_argument("--setup-planner", action="store_true", help="安装并检查拍照位规划引擎后退出")
     setup.add_argument(
+        "--setup-vision", action="store_true", help="安装并检查分割训练环境和 Studio ONNX 推理依赖后退出"
+    )
+    setup.add_argument("--check-vision", action="store_true", help="只检查本地分割训练和 ONNX 推理环境后退出")
+    setup.add_argument(
         "--setup-studio",
         action="store_true",
         help="为已有 NexArm 环境补装并校验 Studio 网关依赖后退出，不启动网关",
@@ -2359,9 +2437,13 @@ def main(argv: list[str] | None = None) -> int:
     print(bold("  NexArm 模仿学习机械臂（LeRobot / finsh）环境自检"))
     print(cyan("═" * 64))
 
-    interactive = bool(sys.stdin and sys.stdin.isatty()) and not (args.check_only or args.setup_planner or args.setup_studio or args.setup)
+    vision = args.setup_vision or args.check_vision
+    interactive = bool(sys.stdin and sys.stdin.isatty()) and not (
+        args.check_only or args.setup_planner or args.setup_studio or args.setup or vision
+    )
     env_probe = resolve_target_env(
-        requested_env=args.conda_env or (DEFAULT_CONDA_ENV if args.setup_studio or args.setup_planner else None),
+        requested_env=args.conda_env
+        or (DEFAULT_CONDA_ENV if args.setup_studio or args.setup_planner or vision else None),
         setup_flag=args.setup,
         conda_exe=conda_exe,
         non_interactive=not interactive,
@@ -2373,6 +2455,9 @@ def main(argv: list[str] | None = None) -> int:
         print("可执行 python nexarm.py --setup --check-only 创建或修复完整环境。")
         if not args.check_only:
             return 1
+
+    if vision:
+        return 0 if env_probe.ok and check_vision(env_probe, install=args.setup_vision) else 1
 
     if args.setup_planner:
         return 0 if env_probe.ok and check_planner(env_probe, True) else 1

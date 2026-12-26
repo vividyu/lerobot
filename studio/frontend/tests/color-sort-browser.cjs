@@ -1138,8 +1138,39 @@ async function run() {
     await id('sort-stop').click()
     await id('start-batch').waitFor()
     assert.deepEqual(writes.slice(previous).map(w=>w.action),['auto','stop','auto','stop'])
+    // Continuing a finished round is opt-in and bound to its original selection.
+    assert.equal(await id('resume-batch').count(),0)
+    Object.assign(state.batch,{can_resume:true,current:null})
+    state.quality={
+      front_pick:quality,
+      segmentation:{model_id:'9'.repeat(32),stable_frames:3,instances:2,unknown:1,elapsed_ms:114.5},
+      seg_light:{ok:false,reason:'偏色',zones:{
+        pick:{ok:true,reason:'',gain_bgr:[1.01,1,0.99],coverage_pct:72,patches:7},
+        drop_3:{ok:false,reason:'分区过曝',gain_bgr:[1,1,1]},
+      }},
+    }
+    state.batch.items[0].state='completed'
+    state.batch.items[1].state='skipped'
+    state.phase='completed'
+    await id('resume-batch').waitFor()
+    await id('sort-seg-summary').filter({hasText:'1 个未确认轮廓'}).waitFor()
+    await id('check-red').check()
+    await id('resume-batch').click()
+    await page.getByText(/确认玉石已人工分开、夹爪空置、从臂待命/).waitFor()
+    await id('cancel-action').click()
+    assert.equal(writes.length,previous+4)
+    await id('resume-batch').click()
+    await id('confirm-action').click()
+    await id('sort-stop').waitFor()
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,resume_id:'roundA',calibration_id:state.calibration_id})
+    await id('sort-stop').click()
+    await id('start-batch').waitFor()
     // Verify wrist alignment abort reason is shown verbatim and never masked by overhead scene.reason.
     await id('sort-advanced').click()
+    await id('sort-jade').waitFor()
+    await id('sort-segmentation').filter({hasText:'114.5 ms'}).waitFor()
+    await id('sort-seg-light').getByText('3 号落点 · 未校正').click()
+    await id('sort-seg-light').getByText('分区过曝').waitFor()
     Object.assign(state, {
       phase: 'error',
       step: '夹爪视觉纠偏',

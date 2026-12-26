@@ -28,6 +28,10 @@ const fixed=computed(()=>!!props.state?.config?.table?.fixed_drop||!!dest.value)
 const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scene?.stone:null),dest.value??tray.value])
 const alignment=computed(()=>props.state?.alignment)
 const contact=computed(()=>props.state?.contact)
+const segmentation = computed(() => {
+  const quality = props.state?.quality
+  return quality && !('context' in quality) ? quality.segmentation : undefined
+})
 const verification=computed(()=>props.state?.verification)
 const wristCheck=computed(()=>verification.value?.source==='wrist')
 const interrupted=computed(()=>phase.value==='error'||phase.value==='stopped')
@@ -115,6 +119,10 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
           </section>
           <section v-if="compact" class="readings">
             <h3>{{activeTask?'当前任务':state?.review_reason?'请复核工位':state?.batch?'本轮结果':'比赛工位'}}</h3>
+            <div v-if="segmentation" :title="segmentation.model_id" data-testid="sort-seg-summary">
+              <span>YOLO · {{ segmentation.stable_frames }} 帧稳定</span>
+              <span :class="{warn:segmentation.unknown>0}">{{ segmentation.unknown ? segmentation.unknown+' 个未确认轮廓' : segmentation.elapsed_ms+' ms' }}</span>
+            </div>
             <div v-if="state?.batch">
               <span>已放好</span><b>{{state.batch.items.filter(row=>row.state==='completed').length}} / {{state.batch.items.length}}</b>
             </div>

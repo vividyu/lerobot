@@ -13,7 +13,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import color_vision as vision, fixed_recovery, fixed_vision, table_evidence, table_unfold, table_vision
+from . import color_vision as vision, fixed_recovery, fixed_vision, seg_perception, table_evidence, table_unfold, table_vision
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
 from .grip_contact import EmptyGrip, close_until_contact
@@ -75,7 +75,11 @@ def check_neighbors(reference: dict, measured: dict) -> None:
                 obj
                 for obj in unmatched
                 if obj["kind"] == before["kind"]
-                and obj["color"] == before["color"]
+                # A previously unclassified obstacle can become identifiable after a lift.
+                # Its envelope must still match. Loss of a known identity remains a stop.
+                and (obj["color"] == before["color"] or (
+                    before.get("unverified") and before["color"] == "unknown" and not obj.get("unverified")
+                ))
                 and math.dist(obj["xy"], before["xy"]) <= 2
                 and abs(obj["outer_radius_mm"] - before["outer_radius_mm"]) <= 2
             ),
@@ -305,6 +309,7 @@ class ColorCycle:
         self.release_xy = None
         self.drop_steps: list[list[float]] = []
         self.runtime_cfg = cfg
+        self.segmenter = None
         self.recovered = False
         self.motion_history: list[dict] = []
         self.samples = samples
@@ -312,6 +317,7 @@ class ColorCycle:
         self.round_info = round_info
         self.latest_wrist_raw: np.ndarray | None = None
         self.latest_wrist_quality: dict | None = None
+        self.front_context: dict | None = None
 
     def _record_wrist(
         self,
@@ -352,6 +358,8 @@ class ColorCycle:
                 cfg=self.cfg,
                 wrist_quality=wrist_quality,
                 extra=extra,
+                front_frame=self.latest_raw if self.front_context else None,
+                front_context=self.front_context,
             )
         except Exception:
             pass
@@ -367,6 +375,10 @@ class ColorCycle:
             return
         observations = fixed_vision.observed_slots(image, self.runtime_cfg)
         result["slots"] = observations
+        if "_seg_masks" in self.runtime_cfg and not any(
+            row["xy"] == self.fixed["xy"] and row["state"] == "empty" for row in observations
+        ):
+            raise ValueError("当前落点空闲状态无法复核，请检查遮挡。")
         if not self.table.get("destinations"):
             return
         known = {slot["id"]: slot for slot in self.scene.get("occupied_slots", [])}
@@ -394,11 +406,20 @@ class ColorCycle:
 
         def observe():
             sample = fresh_front(self.front, self.cfg, self.guard)
-            return table_vision.raw_frame(sample), *table_vision.prepare_front(sample, self.cfg, self.board)
+            prepared = table_vision.prepare_front(sample, self.cfg, self.board)
+            # Neighbour comparisons must use the same detector on both exposures.
+            seg_perception.apply(self.segmenter, sample, *prepared)
+            return table_vision.raw_frame(sample), *prepared
 
         raw, image, cfg, board, quality = observe_at_rest(observe, self.cancel, self.guard) if self.fixed else observe()
         self.runtime_cfg = cfg
         self.latest_raw, self.latest_board = raw, board
+        if self.table.get("board_model") == "u_r1":
+            # This is the last registered overhead view, not a synchronised camera pair.
+            self.front_context = {
+                "observed_at": time.time(), "board": board, "quality": quality,
+                "source": "last_registered_front",
+            }
         projection = None
         if self.fixed and lifted_at is not None and self.planner.contact:
             projection = table_evidence.project_tool(
@@ -407,9 +428,17 @@ class ColorCycle:
         result = vision.scan(
             image, cfg, self.color, held_projection=projection, reference=self.reviewed["stone"],
         )
+        neighbors = result
         if before_pick:
             self.update_slots(image, result)
-        mask = vision.target_pixels(image, self.color, cfg)
+        elif "_seg_masks" in cfg:
+            # A model miss under the gripper is never proof that A is empty.
+            # Retain the original optical occlusion, lift and release evidence.
+            independent = {k: v for k, v in cfg.items() if not k.startswith("_seg_")}
+            result = vision.scan(
+                image, independent, self.color, held_projection=projection, reference=self.reviewed["stone"],
+            )
+        mask = vision.pick_pixels(image, self.color, cfg)
         self.publish(
             board=board,
             quality=quality,
@@ -418,7 +447,7 @@ class ColorCycle:
             scene=result,
             mask_image=encode(mask.astype("uint8") * 255),
         )
-        check_neighbors(self.reviewed, result)
+        check_neighbors(self.reviewed, neighbors)
         return image, result
 
     def wrist_frame(self, context="wrist_pick", *, released=False):

@@ -332,13 +332,14 @@ def _spread(ids: list[int]) -> None:
 
 @dataclass(frozen=True)
 class FrontSample:
-    """Only marker coordinates are combined. Object and occupancy pixels are always the newest."""
+    """Latest pixels remain authoritative. Retain matching R1 exposures to reject unstable detections."""
 
     frame: np.ndarray
     corners: dict[int, np.ndarray]
     latest: dict[int, np.ndarray]
     used: int
     total: int
+    exposures: tuple[np.ndarray, ...] = ()
 
 
 def raw_frame(source: np.ndarray | FrontSample) -> np.ndarray:
@@ -374,6 +375,7 @@ def sample_front(
     """Collect a short stationary burst, extending it only while the camera settles."""
     minimum = max(_profile(table, ctx)["min_sharpness"] for ctx in ("front_pick", "front_place"))
     recent: deque[tuple[int, float, dict[int, np.ndarray]]] = deque(maxlen=_BURST_SIZE)
+    images: deque[tuple[dict, np.ndarray]] = deque(maxlen=_BURST_SIZE)
     reason = "画面模糊或缺少纹理"
     deadline = None
     for total in range(1, _MAX_EXPOSURES + 1):
@@ -398,6 +400,8 @@ def sample_front(
             raise ValueError("底板定位失败，请检查全景画面与内参") from exc
         focus = _marker_focus(frame, latest)
         recent.append((total, focus, latest))
+        if table.get("board_model") == "u_r1":
+            images.append((latest, frame.copy()))
         if total < _BURST_SIZE:
             continue
         # A tag must be visible in the current image and in every contributing exposure.
@@ -418,7 +422,8 @@ def sample_front(
             reason = "对焦或定位码可见范围尚未稳定"
             continue
         corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
-        return FrontSample(frame, corners, latest, len(group), total)
+        exposures = tuple(img for marks, img in images if any(marks is current for current in group))
+        return FrontSample(frame, corners, latest, len(group), total, exposures)
     if allow_card:
         # A light-meter test can deliberately obscure the board. It never authorises a pick.
         return frame

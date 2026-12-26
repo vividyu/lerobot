@@ -27,7 +27,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import uvicorn
 from dotenv import dotenv_values
@@ -44,6 +44,7 @@ if str(FINSH_ROOT) not in sys.path:
 if str(STUDIO_ROOT) not in sys.path:
     sys.path.insert(0, str(STUDIO_ROOT))
 
+from backend import seg_data, seg_runtime, seg_train  # noqa: E402
 from backend.photo_pose import PhotoService  # noqa: E402
 from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, device_error, parse_mac  # noqa: E402
 from backend.instance import TITLE, gateway_lock  # noqa: E402
@@ -239,7 +240,7 @@ def hardware_yaml(tele: launcher_core.NexArmYamlSummary) -> dict[str, Any]:
 
 
 class ExternalJobRequest(BaseModel):
-    kind: str = Field(..., pattern="^(train|jade_sorting|check_backend|classify_once)$")
+    kind: str = Field(..., pattern="^(train|yolo_train|jade_sorting|check_backend|classify_once)$")
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -290,7 +291,7 @@ class ExternalJobManager:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            running = self._starting or (self._proc is not None and self._proc.poll() is None)
+            running = self._starting or self._proc is not None
             return {
                 "running": running,
                 "uses_camera": running and self._uses_camera,
@@ -305,11 +306,12 @@ class ExternalJobManager:
         *,
         uses_camera: bool = False,
         new_console: bool = False,
+        on_exit: Callable[[int, bool], None] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            if self._starting or (self._proc is not None and self._proc.poll() is None):
+            if self._starting or self._proc is not None:
                 raise RuntimeError(f"已有外部任务正在运行：{self._active_kind}，请先停止。")
-            if kind not in {"train", "check_backend", "classify_once", "jade_sorting"}:
+            if kind not in {"train", "yolo_train", "check_backend", "classify_once", "jade_sorting"}:
                 raise RuntimeError("比赛版禁止外部任务直接控制机械臂")
             if kind == "jade_sorting" and "--vision-only" not in cmd:
                 raise RuntimeError("比赛版外部分拣任务仅支持视觉演练")
@@ -383,6 +385,13 @@ class ExternalJobManager:
                 except Exception as exc:
                     self.logs.emit(f"[任务异常] {kind}: {exc}", "err")
                 finally:
+                    # Keep the exclusive slot through model verification and registration.
+                    if on_exit is not None:
+                        try:
+                            on_exit(rc, epoch != self._stop_epoch)
+                        except Exception as exc:
+                            rc = -1
+                            self.logs.emit(f"分割模型登记失败：{exc}", "err")
                     self.logs.emit(f"[{'完成' if rc == 0 else f'退出码 {rc}'}] {kind}", "ok" if rc == 0 else "warn")
                     with self._lock:
                         if self._proc is proc:
@@ -402,9 +411,27 @@ class ExternalJobManager:
         with self._lock:
             self._stop_epoch += 1
             proc = self._proc
+            kind = self._active_kind
         if proc is None or proc.poll() is not None:
             return self.status()
-        self.logs.emit(f"⏹ 正在停止外部任务 {self._active_kind}...", "warn")
+        self.logs.emit(f"⏹ 正在停止外部任务 {kind}...", "warn")
+        if os.name == "nt" and kind == "yolo_train":
+            # The Windows venv redirector launches a second Python process. During
+            # native imports CTRL_BREAK may strand both processes and the stdout pipe.
+            # Stop just this owned worker tree. The pump still finalizes the run.
+            try:
+                if proc.poll() is None:
+                    subprocess.run(
+                        [str(Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"),
+                         "/T", "/F", "/PID", str(proc.pid)],
+                        timeout=5, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                        check=True,
+                    )
+                return self.status()
+            except (KeyError, OSError, subprocess.SubprocessError) as exc:
+                if proc.poll() is not None:
+                    return self.status()
+                self.logs.emit(f"分割训练进程未退出，尝试中断：{exc}", "warn")
         try:
             if os.name == "nt":
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -450,6 +477,7 @@ def create_app(
     exit_on_window_close: bool = False,
     audit_log_path: Path | None = DEFAULT_AUDIT_LOG_PATH,
     pairing_path: Path = DEFAULT_PAIRING_PATH,
+    seg_root: Path | None = None,
 ) -> FastAPI:
     log_hub = LogHub()
     audit_lock = threading.Lock()
@@ -490,6 +518,11 @@ def create_app(
         default_scene=read_default_scene(log_hub),
         record_feedback=lambda data: _record_audit(SORT_PREFIX, "motion_feedback", data, visible=False),
     )
+    seg_root = seg_root or sorting.path.parent / "seg"
+    data = seg_data.SegData(seg_root)
+    training = seg_train.SegTrain(seg_root, launcher_core.vision_training_python(),
+                                  version_sha256=data.version_sha256)
+    sorting.segmenter = seg_runtime.Segmenter(training)
     pick = PickRecorder(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
                         launcher_core.HF_LEROBOT_CACHE)
     ws_state_lock = threading.Lock()
@@ -576,6 +609,9 @@ def create_app(
     app.include_router(photos.router)
     app.include_router(mechanical_router(bus))
     app.include_router(sorting.router)
+    app.include_router(seg_data.router(data))
+    app.include_router(seg_train.router(training))
+    app.include_router(seg_runtime.router(data, sorting))
     # Never queue stale requests behind a control handoff, reset or firmware transition.
     writes = 0
     transitioning = False
@@ -606,10 +642,16 @@ def create_app(
             return await call_next(request)
         if path.startswith(SORT_PREFIX + "/reachability/") and path.endswith("/cancel"):
             return await call_next(request)
-        sort_request = path.startswith(SORT_PREFIX + "/")
+        sort_request = path.startswith((SORT_PREFIX + "/", "/api/seg/"))
+        if path in session_paths or path == "/api/photo-pose/plan":
+            job = jobs.status()
+            if job["running"] and job.get("kind") == "yolo_train":
+                return JSONResponse({"detail": "玉石识别训练中，请先停止训练再操作设备。"}, status_code=409)
+        if path == "/api/seg/activate" and sorting.load_marker.exists():
+            return JSONResponse({"detail": "请先核实夹爪已卸料再切换模型"}, status_code=409)
         if sorting.busy():
             return JSONResponse({"detail": "正在分拣，请先停止当前任务。"}, status_code=409)
-        if sort_request and photos.plan.get("state") in ("planning", "executing"):
+        if (sort_request or path == "/api/jobs/start") and photos.plan.get("state") in ("planning", "executing"):
             return JSONResponse({"detail": "请先结束当前轨迹规划或运动。"}, status_code=409)
         if pick.is_following_busy() and (
             sort_request
@@ -630,7 +672,7 @@ def create_app(
                 return JSONResponse({"detail": "正在切换控制方式，请等待完成或取消切换"}, status_code=409)
             if board and board["authorized"] and not bus.owns_control(request.headers.get("X-NexArm-Page")):
                 return JSONResponse({"detail": "请在本次申请上电的页面操作"}, status_code=409)
-        if path == "/api/jobs/start" and (
+        if path in ("/api/jobs/start", "/api/seg/activate", "/api/seg/capture") and (
             snapshot["state"] not in ("IDLE_MONITOR", "DISCONNECTED")
             or (board and board["mode"] not in ("pc", "idle"))
         ):
@@ -639,14 +681,17 @@ def create_app(
             requested = request.headers.get("X-NexArm-Session")
             if not board or requested != str(board["session"]):
                 return JSONResponse({"detail": "控制方式已变化，请重新确认动作"}, status_code=409)
-        exclusive = sort_request or path in {
+        # The two same-image comparisons are read-only and can run together. They still
+        # count towards writes, excluding model activation, job start and camera handover.
+        comparison = path.startswith("/api/seg/samples/") and path.endswith("/suggest")
+        exclusive = (sort_request and not comparison) or path in {
             sample_path,
             "/api/connect", "/api/disconnect", "/api/follower/control", "/api/follower/preflight", "/api/ports/probe",
             "/api/config/hardware", "/api/motion/torque", "/api/jobs/start", "/api/follower/pairing", "/api/pick/start",
         } or reset
         if transitioning or (exclusive and writes):
             return JSONResponse({"detail": "串口交接或操作进行中，请等待完成"}, status_code=409)
-        if exclusive and jobs.status()["running"]:
+        if (exclusive or comparison) and jobs.status()["running"]:
             return JSONResponse({"detail": "外部任务仍在运行，请等待退出"}, status_code=409)
         if path in ("/api/follower/control", "/api/follower/preflight", "/api/motion/torque"):
             # Reject at arrival, even when the worker would finish before the
@@ -669,6 +714,8 @@ def create_app(
 
     app.state.shutdown_flag = shutdown_flag
     app.state.color_sort = sorting
+    app.state.seg_training = training
+    app.state.seg_data = data
     app.state.uvicorn_server = None
     app.state.exit_on_window_close = exit_on_window_close
     app.add_middleware(
@@ -1203,6 +1250,13 @@ def create_app(
         p = req.params
         kind = req.kind
         try:
+            if kind == "yolo_train":
+                cmd = training.command(p)
+                try:
+                    return jobs.start(kind, cmd, on_exit=training.finish)
+                except Exception:
+                    training.finish(-1, False)
+                    raise
             if kind == "train":
                 cmd = [
                     py,

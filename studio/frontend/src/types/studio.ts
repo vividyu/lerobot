@@ -453,6 +453,7 @@ export interface ArmConnection {
 
 export type StudioJob =
   | { kind: 'train'; params: Record<string, unknown> }
+  | { kind: 'yolo_train'; params: { version: string; weight: string; device: string; epochs: number; batch: number; imgsz: number } }
   | { kind: 'jade_sorting'; params: { backend_url: string; vision_only: true } }
 
 export const JOINT_META = [

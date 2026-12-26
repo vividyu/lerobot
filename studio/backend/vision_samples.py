@@ -175,6 +175,8 @@ class VisionSampleStore:
         cfg: dict | None = None,
         wrist_quality: dict[str, Any] | None = None,
         extra: dict[str, Any] | None = None,
+        front_frame: np.ndarray | None = None,
+        front_context: dict[str, Any] | None = None,
     ) -> str | None:
         """Copy required frames and enqueue one event without ever blocking or raising."""
         if not self.enabled or self._closed:
@@ -220,12 +222,15 @@ class VisionSampleStore:
         }
         if extra:
             meta["extra"] = extra
+        if front_context and front_frame is not None:
+            meta["front"] = front_context
 
         job = {
             "event_id": event_id,
             "day": day,
             "priority_error": outcome != "ok",
             "raw_frame": raw_frame.copy() if isinstance(raw_frame, np.ndarray) else None,
+            "front_frame": front_frame.copy() if isinstance(front_frame, np.ndarray) else None,
             "norm_frame": norm_frame.copy() if isinstance(norm_frame, np.ndarray) else None,
             "masks": masks_copy,
             "meta": meta,
@@ -318,6 +323,7 @@ class VisionSampleStore:
                 files[key] = filename
 
             save_png("raw_wrist", "raw_wrist.png", job["raw_frame"])
+            save_png("raw_front", "raw_front.png", job.get("front_frame"))
             save_png("norm_wrist", "norm_wrist.png", job["norm_frame"])
             masks = job["masks"]
             save_png("mask_base", "mask_base.png", masks.get("base"))

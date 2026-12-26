@@ -1,0 +1,9 @@
+# Install in the separate NexArm training interpreter with matching torch/torchvision builds.
+ultralytics==8.4.258
+onnx>=1.17,<2
+onnxruntime==1.24.4
+onnxscript>=0.3
+scipy>=1.10
+matplotlib>=3.7
+polars>=1.0
+PyYAML>=6.0

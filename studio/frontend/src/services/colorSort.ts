@@ -120,11 +120,28 @@ export interface Quality {
   cast_pct: number
   sample_colors?: Partial<Record<Color, {ok: boolean; hsv:number[]; coverage_pct:number}>>
 }
+interface LightZone {
+  ok: boolean
+  reason: string
+  gain_bgr: number[]
+  coverage_pct?: number
+  clip_pct?: number
+  patches?: number
+}
+interface FrontQuality extends Partial<Record<Context, Quality>> {
+  segmentation?: {model_id: string; stable_frames: number; instances: number; unknown: number; elapsed_ms: number}
+  seg_light?: {ok: boolean; reason: string; zones: Record<string, LightZone>}
+}
+export function qualityReadings(report?: Quality | FrontQuality): Quality[] {
+  if (!report) return []
+  if ('context' in report) return [report]
+  return (Object.keys(contexts) as Context[]).flatMap(key => report[key] ?? [])
+}
 export interface TableCheck {
   all_slots?: {id: number; xy: number[]; uv: number[]; state: string}[]
   simulated?: boolean
   board?: BoardCheck
-  quality?: Quality | Partial<Record<Context, Quality>>
+  quality?: Quality | FrontQuality
   controls?: { mode: string; values: Record<string, number> }
   image: string
   raw_image?: string
@@ -170,13 +187,14 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
 }
 
 export interface SortState extends TableCheck {
+  seg_model_id?: string
   scene_type?: SceneType
   needs_review?: boolean
   review_reason?: string
   possible_load?: boolean
   phase: 'idle' | 'scanned' | 'planning' | 'ready' | 'running' | 'completed' | 'stopped' | 'error'
   auto_run?: boolean
-  batch?: {id: string; items: BatchItem[]; current: number | null} | null
+  batch?: {id: string; items: BatchItem[]; current: number | null; can_resume?: boolean} | null
   risk?: SortRisk | null
   contact?: { target: number; actual: number; hold: number } | null
   recovery_count?: number
@@ -245,6 +263,7 @@ export const colorSort = {
   plan: (scan_id: string) => post('/plan', { scan_id }, 30000),
   start: (plan_id: string, confirmed_empty?: true) => post('/start', { plan_id, confirmed: true, confirmed_empty }),
   auto: (color: Color, calibration_id: string, confirmed_empty?: true) => post('/auto', { color, calibration_id, confirmed: true, confirmed_empty }),
-  batch: (colors: Color[], calibration_id: string, confirmed_empty?: true) => post('/auto', { colors, calibration_id, confirmed: true, confirmed_empty }),
+  batch: (colors: Color[], calibration_id: string, confirmed_empty?: true, resume_id?: string, seg_model_id?: string) =>
+    post('/auto', { colors, calibration_id, confirmed: true, confirmed_empty, resume_id, seg_model_id }),
   stop: () => post('/stop', {}, 5000),
 }

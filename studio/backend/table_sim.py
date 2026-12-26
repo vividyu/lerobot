@@ -13,7 +13,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import color_vision as vision, fixed_vision, table_vision
+from . import color_vision as vision, fixed_vision, seg_perception, table_vision
 from .bus_manager import default_urdf_calibration, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
@@ -150,6 +150,7 @@ class TableSimulation:
             cfg["table"].setdefault("unfold", {"left_mm": 300, "height_mm": 500})
             cfg["table"]["start_ticks"] = [972, 3044, 1071, 2078, 2052, 1198]
         self.cfg = cfg
+        self.segmenter = None
         self.table = cfg["table"]
         self.fixed = self.table.get("fixed_drop")
         self.color = color
@@ -477,13 +478,14 @@ class TableSimulation:
             raw = table_vision.raw_frame(sample)
             result.update(raw_image=encode(raw), image=encode(raw))
             img, rt, board, quality = table_vision.prepare_front(sample, self.cfg)
+            seg_perception.apply(self.segmenter, sample, img, rt, board, quality)
             scene = vision.scan(img, rt, self.color)
             result.update(
                 scene=scene,
                 board=board,
                 quality=quality,
                 image=encode(img),
-                mask_image=encode(vision.target_pixels(img, self.color, rt).astype(np.uint8) * 255),
+                mask_image=encode(vision.pick_pixels(img, self.color, rt).astype(np.uint8) * 255),
             )
             result["initial"] = {"image": result["image"], "scene": scene}
             check_scene(scene)
@@ -506,12 +508,13 @@ class TableSimulation:
                 self.wrist,
                 board,
             )
+            cycle.segmenter = self.segmenter
             cycle.run(self.q.copy())
             message = (
                 "离线演练完成，已复核 A 点取走和 B 点放下。"
                 if self.fixed else "离线演练完成，已按模拟释放位置复核落盘。"
             )
-            result.update(phase="completed", message=message)
+            result.update(phase="completed", message=message, possible_load=False)
         except (ValueError, RuntimeError, cv2.error) as error:
             if not result.get("raw_image"):
                 # A failed burst can reject the board before a sample is returned.

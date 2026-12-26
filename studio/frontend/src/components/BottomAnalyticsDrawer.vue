@@ -18,13 +18,19 @@ const props = defineProps<{
   poseDisabledReason: string
   fps: number
   presenting: boolean
+  compact?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'clear-logs'): void
 }>()
 
-const open = ref(true)
+const regularOpen = ref(true)
+const compactOpen = ref(false)
+const open = computed({
+  get: () => props.compact ? compactOpen.value : regularOpen.value,
+  set: value => { if (props.compact) compactOpen.value = value; else regularOpen.value = value },
+})
 const expanded = computed(() => open.value && !props.presenting)
 const height = ref(Number(localStorage.getItem('studio.drawer')) || 180)
 const filter = ref('all')

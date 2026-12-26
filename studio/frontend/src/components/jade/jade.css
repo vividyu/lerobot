@@ -1,0 +1,112 @@
+.jade-workspace {
+  --inspector: clamp(303px, 25.3vw, 382px);
+  position: absolute;
+  inset: 52px 0 0;
+  display: flex;
+  flex-direction: column;
+  color: #dee5f0;
+  background: var(--bg);
+  overflow: auto;
+}
+.jade-workspace .jade-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.jade-workspace .jade-row > .jade-action { flex: none; }
+.jade-workspace .between { justify-content: space-between; }
+.jade-workspace .jade-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; }
+.jade-workspace .jade-truncate { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.jade-workspace .jade-header { padding: 0 14px; background: #161b21; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.jade-workspace .jade-header, .jade-workspace footer { flex: none; }
+.jade-workspace .jade-header .jade-flow { gap: 0; }
+.jade-workspace .jade-flow button {
+  min-height: 45px;
+  padding: 0 clamp(10px,1.6vw,26px);
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  font-weight: 500;
+  font-size: 14px;
+  color: #abb6c6;
+}
+.jade-workspace .jade-flow button span { font: 12px var(--mono); opacity: .88; }
+.jade-workspace .jade-flow button[aria-pressed=true] { color: #8ebeff; border-color: #5898ff; background: #1a2a3e; }
+.jade-workspace .jade-problem { padding: 6px 18px; background: #422c21; color: #ffcb88; overflow-wrap: anywhere; max-height: 96px; overflow: auto; flex: none; }
+.jade-workspace .jade-layout {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) var(--inspector);
+  grid-template-rows: minmax(0,1fr);
+  min-width: 945px;
+  min-height: 455px;
+  flex: 1;
+}
+.jade-workspace .jade-side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: auto;
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.jade-workspace .jade-side > section {
+  padding: 16px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.jade-workspace h3 { font-size: 15px; color: #eef3fc; font-weight: 600; }
+.jade-workspace h3 small { font-weight: 400; margin-left: 6px; }
+.jade-workspace label { color: #bdc8d7; font-size: 13px; }
+.jade-workspace input:not([type=checkbox],[type=file]), .jade-workspace select {
+  display: block;
+  width: 100%;
+  height: 33px;
+  border-radius: 5px;
+  color: #e5ebf6;
+  padding: 4px 8px;
+  background: #11161c;
+  border: 1px solid #39414e;
+}
+.jade-workspace label > input:not([type=checkbox]), .jade-workspace label > select { margin-top: 4px; }
+.jade-workspace input:disabled, .jade-workspace select:disabled { opacity: .62; cursor: not-allowed; }
+.jade-workspace .jade-check { display: flex; gap: 8px; align-items: center; }
+.jade-workspace .jade-action, .jade-workspace .jade-primary, .jade-workspace .jade-danger {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid #3b4655;
+  border-radius: 6px;
+  background: #29313d;
+  color: #e9eff9;
+  white-space: nowrap;
+}
+.jade-workspace .jade-primary { background: #296bd5; border-color: #4a88e8; color: #fff; font-weight: 500; }
+.jade-workspace .jade-danger { background: #803b29; border-color: #ae5538; }
+.jade-workspace .jade-primary:enabled:hover { background: #357be7; }
+.jade-workspace a.jade-action:hover { background: #384456; }
+.jade-workspace .jade-empty {
+  flex: 1;
+  min-height: 200px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  text-align: center;
+  padding: 18px;
+  line-height: 1.7;
+  gap: 10px;
+  background: radial-gradient(#25303b 1px,transparent 1px) center / 20px 20px, #10151b;
+  color: var(--muted);
+}
+.jade-workspace .jade-empty > svg { height: 46px; width: 46px; color: #739acb; stroke-width: 1.3; }
+.jade-workspace footer { border-top: 1px solid var(--line); padding: 0 17px; min-height: 36px; font-size: 12px; color: #aab7c8; background: #181c22; }
+.jade-workspace footer b { font: 13px var(--mono); color: #65d7ab; }
+@media (max-height: 810px) {
+  .jade-workspace .jade-side > section { padding: 10px 15px; gap: 6px; }
+  .jade-workspace .jade-side { line-height: 1.48; }
+  .jade-workspace .jade-side .jade-pair { gap: 6px 9px; }
+  .jade-workspace .jade-flow button { min-height: 40px; }
+  .jade-workspace footer { min-height: 32px; }
+}

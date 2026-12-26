@@ -1,0 +1,277 @@
+"""CPU-only inference for local segmentation packages. No Torch or arm control here."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import threading
+import time
+from datetime import datetime
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from . import color_vision, seg_data, table_vision
+from .photo_pose import fingerprint
+
+COLORS = ("green", "red", "brown")
+
+
+def _letterbox(image: np.ndarray, size: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    h, w = image.shape[:2]
+    ratio = size / max(h, w)
+    nw, nh = max(1, round(w * ratio)), max(1, round(h * ratio))
+    left, top = (size - nw) // 2, (size - nh) // 2
+    padded = np.full((size, size, 3), 114, np.uint8)
+    padded[top : top + nh, left : left + nw] = cv2.resize(image, (nw, nh))
+    blob = cv2.dnn.blobFromImage(padded, 1 / 255.0, swapRB=True)
+    return blob, (left, top, nw, nh)
+
+
+def _decode(outputs: list[np.ndarray], shape: tuple, size: int, pad: tuple, single: bool) -> list[dict]:
+    """Decode YOLO26 segment export with external NMS, retaining per-instance masks."""
+    nc = 1 if single else 3
+    n = sum((size // stride) ** 2 for stride in (8, 16, 32))
+    if [a.shape for a in outputs] != [(1, 36 + nc, n), (1, 32, size // 4, size // 4)] or not all(
+        np.isfinite(a).all() for a in outputs
+    ):
+        raise ValueError("分割模型输出异常，请核对输入尺寸和模型版本。")
+    rows = outputs[0][0].T
+    proto = outputs[1][0]
+    scores = rows[:, 4 : 4 + nc].max(axis=1)
+    indices = np.flatnonzero(scores >= 0.35)
+    if not len(indices):
+        return []
+    if len(indices) > 1024 or np.any(scores > 1.001):
+        raise ValueError("分割输出候选异常，请检查模型。")
+    boxes = rows[indices, :4].copy()
+    boxes[:, :2] -= boxes[:, 2:] / 2
+    keep = cv2.dnn.NMSBoxes(boxes.tolist(), scores[indices].tolist(), 0.349, 0.6)
+    if len(keep) > 64:
+        raise ValueError("检测实例过多，无法可靠分离。")
+    h, w = shape[:2]
+    left, top, nw, nh = pad
+    result = []
+    for k in np.asarray(keep).ravel():
+        row = rows[indices[k]]
+        x, y, bw, bh = boxes[k]
+        if bw <= 0 or bh <= 0:
+            raise ValueError("分割框尺寸异常。")
+        logits = (row[-32:] @ proto.reshape(32, -1)).reshape(proto.shape[1:])
+        if not np.isfinite(logits).all():
+            raise ValueError("分割掩膜异常。")
+        logits = cv2.resize(logits, (size, size))[top : top + nh, left : left + nw]
+        mask = (cv2.resize(logits, (w, h)) > 0).astype(np.uint8)
+        x0, y0 = max(0, math.floor((x - left) * w / nw)), max(0, math.floor((y - top) * h / nh))
+        x1, y1 = max(0, math.ceil((x + bw - left) * w / nw)), max(0, math.ceil((y + bh - top) * h / nh))
+        mask[:, :x0] = mask[:, x1:] = mask[:y0] = mask[y1:] = 0
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            continue
+        contour = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(contour) < 12:
+            continue
+        points = cv2.approxPolyDP(contour, max(0.8, cv2.arcLength(contour, True) * 0.007), True)
+        if 3 <= len(points) <= 256:
+            result.append(
+                {
+                    "color": None if single else COLORS[int(row[4:7].argmax())],
+                    "points": points[:, 0].tolist(),
+                    "score": float(scores[indices[k]]),
+                }
+            )
+    return result
+
+
+def _single_color(image: np.ndarray, points: list) -> str | None:
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    region = cv2.fillPoly(np.zeros(hsv.shape[:2], np.uint8), [np.int32(points)], 255)
+    votes = sorted((cv2.countNonZero(color_vision._mask(hsv, c) & region), c) for c in COLORS)
+    return votes[-1][1] if votes[-1][0] > max(votes[-2][0] * 1.5, cv2.countNonZero(region) * 0.2) else None
+
+
+class Segmenter:
+    """Cache one immutable, digest-checked model, never a previous image or prediction."""
+
+    def __init__(self, models: Any):
+        """Bind the model catalogue without importing any optional runtime yet."""
+        self.models = models
+        self.lock = threading.Lock()
+        self._key = None
+        self._session = None
+
+    def active(self) -> str:
+        """Read the operator's current selection."""
+        return self.models.active()
+
+    def predict(self, image: np.ndarray, model_id: str) -> list[dict]:
+        """Return scored polygons in the supplied BGR frame's original pixels."""
+        with self.lock:
+            info = self.models.info(model_id)
+            path = self.models.model_path(model_id)
+            size, single = info["imgsz"], info["single_class"]
+            if info["classes"] != (["stone"] if single else list(COLORS)):
+                raise ValueError("模型类别顺序不匹配，已停止识别。")
+            key = (model_id, info["onnx_sha256"], size, single)
+            try:
+                if self._key != key:
+                    import onnxruntime as ort
+
+                    opts = ort.SessionOptions()
+                    opts.intra_op_num_threads = 2
+                    self._session = ort.InferenceSession(
+                        path.read_bytes(), sess_options=opts, providers=["CPUExecutionProvider"]
+                    )
+                    self._key = key
+                tensor, pad = _letterbox(image, size)
+                outputs = self._session.run(None, {self._session.get_inputs()[0].name: tensor})
+            except Exception as exc:
+                raise ValueError("分割推理失败，请检查 ONNX Runtime 或手动切回 OpenCV。") from exc
+            return _decode(outputs, image.shape, size, pad, single)
+
+    def suggest(self, image: np.ndarray, model_id: str) -> list[dict]:
+        """Build editable proposals without changing any annotations or active model."""
+        if model_id == "opencv":
+            return seg_data.suggest(image)
+        result = []
+        for obj in self.predict(image, model_id):
+            color = obj["color"] or _single_color(image, obj["points"])
+            if color:
+                result.append({"color": color, "points": obj["points"]})
+        return result
+
+
+def projection(board: dict, table: dict) -> dict:
+    """Raw pixels to the measured stone surface, independent of the desktop plane."""
+    k, d = table_vision._camera(table)
+    inverse = np.linalg.inv(table_vision._homography(board, k, table["stone_height_mm"]))
+    return {"k": k.tolist(), "dist": d.tolist(), "inverse": inverse.tolist()}
+
+
+def project(points: list, mapping: dict) -> np.ndarray:
+    """Map distorted raw-camera points onto the recorded stone plane in mm."""
+    k = np.asarray(mapping["k"], float).reshape(3, 3)
+    dist = np.asarray(mapping["dist"], float).ravel()
+    inverse = np.asarray(mapping["inverse"], float).reshape(3, 3)
+    corrected = cv2.undistortPoints(np.float64(points).reshape(-1, 1, 2), k, dist, P=k)
+    return table_vision._project(corrected[:, 0], inverse)
+
+
+def _shape(obj: dict) -> tuple:
+    points = np.asarray(obj["points"], np.float32)
+    center, _ = cv2.minEnclosingCircle(points)
+    x, y, w, h = cv2.boundingRect(points)
+    mask = cv2.fillPoly(np.zeros((h, w), np.uint8), [points.astype(np.int32) - [x, y]], 1)
+    return (x, y, x + w, y + h), mask, center, obj["color"]
+
+
+def _iou(a: tuple, b: tuple) -> float:
+    x, y, r, s = a[0]
+    u, v, w, h = b[0]
+    x0, y0, x1, y1 = max(x, u), max(y, v), min(r, w), min(s, h)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    inter = cv2.countNonZero(a[1][y0 - y : y1 - y, x0 - x : x1 - x] & b[1][y0 - v : y1 - v, x0 - u : x1 - u])
+    return inter / max(1, cv2.countNonZero(a[1]) + cv2.countNonZero(b[1]) - inter)
+
+
+def compare(sample: dict, predictions: list[dict]) -> dict:
+    """One-to-one contour matching independent of class; count colour errors separately."""
+    truth = [_shape(p) for p in sample["polygons"]]
+    found = [_shape(p) for p in predictions]
+    pairs = sorted(
+        ((_iou(a, b), i, j) for i, a in enumerate(truth) for j, b in enumerate(found)), reverse=True
+    )
+    matched, used = set(), set()
+    ious, px, mm = [], [], []
+    wrong = 0
+    for overlap, i, j in pairs:
+        if overlap < 0.3 or i in matched or j in used:
+            continue
+        matched.add(i)
+        used.add(j)
+        a, b = truth[i], found[j]
+        wrong += int(a[3] != b[3])
+        ious.append(overlap)
+        px.append(math.dist(a[2], b[2]))
+        mapping = sample["meta"].get("projection")
+        if mapping:
+            with contextlib.suppress(KeyError, TypeError, ValueError, cv2.error):
+                mm.append(math.dist(*project([a[2], b[2]], mapping)))
+    return {
+        "expected": len(truth),
+        "found": len(found),
+        "missing": len(truth) - len(matched),
+        "extra": len(found) - len(used),
+        "wrong_color": wrong,
+        "mean_iou": float(np.mean(ious)) if ious else 0.0,
+        "center_error_px": float(np.mean(px)) if px else None,
+        "center_error_mm": float(np.mean(mm)) if mm else None,
+    }
+
+
+class Capture(BaseModel, extra="forbid"):
+    """Group each new exposure by physical recording session."""
+
+    session: str = Field(min_length=1, max_length=64)
+    split: Literal["train", "val", "test"]
+
+
+class Suggest(BaseModel, extra="forbid"):
+    """Run a local candidate or OpenCV without selecting it for the arm."""
+
+    model_id: str = Field(min_length=1, max_length=64)
+
+
+def router(data: seg_data.SegData, sorting: Any) -> APIRouter:
+    """Mount explicit raw capture and offline read-only comparisons."""
+    api = APIRouter(prefix="/api/seg")
+
+    @api.post("/capture")
+    def capture(body: Capture) -> dict:
+        try:
+            device, image = sorting.seg_image()
+            now = datetime.now().isoformat(timespec="milliseconds")
+            meta = {
+                "camera": "front",
+                "device": device,
+                "captured": now,
+                "calibration_id": "",
+                "brightness": float(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).mean()),
+            }
+            cfg = sorting.state.get("config") or {}
+            table = cfg.get("table") or {}
+            if table.get("board_model") == "u_r1" and table.get("surveyed"):
+                try:
+                    sorting.require_saved(cfg)
+                    board = table_vision.locate(image, table)
+                    meta.update(
+                        calibration_id=fingerprint(cfg),
+                        board=board,
+                        board_error_mm=board["max_error_mm"],
+                        projection=projection(board, table),
+                        profile=table["profiles"]["front_pick"],
+                    )
+                except (KeyError, ValueError, cv2.error, np.linalg.LinAlgError) as exc:
+                    # Marker failures are useful training samples too, but never yield mm metrics.
+                    meta["registration_error"] = str(exc)[:240]
+            return data.add_image(image, body.session, body.split, f"front-{now.replace(':', '-')}.png", meta)
+        except (ValueError, RuntimeError, OSError, TimeoutError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @api.post("/samples/{sample_id}/suggest")
+    def suggest(sample_id: str, req: Suggest) -> dict:
+        try:
+            sample = data.sample(sample_id)
+            image = data.image(sample_id)
+            start = time.monotonic()
+            polygons = sorting.segmenter.suggest(image, req.model_id)
+            elapsed = round((time.monotonic() - start) * 1000, 1)
+            return {"polygons": polygons, "comparison": compare(sample, polygons), "elapsed_ms": elapsed}
+        except (ValueError, RuntimeError, OSError, cv2.error) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    return api

@@ -264,8 +264,15 @@ def _stone_mask(frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None
     return _stone_masks(frame, hsv, color, cfg)[0]
 
 
+def pick_pixels(frame: np.ndarray, color: str, cfg: dict) -> np.ndarray:
+    """Preview a pick-plane mask without replacing independent landing evidence."""
+    if cfg and "_seg_masks" in cfg and color in cfg["_seg_masks"]:
+        return cfg["_seg_masks"][color] != 0
+    return target_pixels(frame, color, cfg)
+
+
 def target_pixels(frame: np.ndarray, color: str, cfg: dict | None = None) -> np.ndarray:
-    """Use the same colour criteria for a drop as for initial selection."""
+    """Colour evidence for independent checks, including at the drop plane."""
     return _stone_masks(frame, _image(frame, color), color, cfg, overhead=True)[0] != 0
 
 
@@ -478,7 +485,14 @@ def scan(
         name = _NAMES[kind]
         objects = []
         unverified = []
-        for hue, (mask, corrected) in masks.items():
+        segmented = kind == "stone" and contest and "_seg_masks" in cfg
+        layers = masks
+        if segmented:
+            layers = {hue: (mask, None) for hue, mask in cfg["_seg_masks"].items()}
+            for contour in cfg["_seg_unknown"]:
+                clipped = bool(np.any(edge[contour[:, 0, 1], contour[:, 0, 0]]))
+                unverified.append(_unverified_stone(contour, transform, "unknown", table, clipped=clipped))
+        for hue, (mask, corrected) in layers.items():
             # Preserve nesting: a matching stone inside a colored rim is not
             # another plate. A two-level hierarchy would promote it to a root.
             contours, tree = cv2.findContours(region & mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
@@ -486,8 +500,9 @@ def scan(
                 if tree[0, idx, 3] != -1 or cv2.contourArea(contour) < (40 if kind == "stone" else 240):
                     continue
                 if np.any(edge[contour[:, 0, 1], contour[:, 0, 0]]):
-                    if hue == color:
-                        problem = "目标贴边、超出标定区或背景同色"
+                    if hue == color or segmented:
+                        if hue == color:
+                            problem = "目标贴边、超出标定区或背景同色"
                         if contest:
                             unverified.append(_unverified_stone(contour, transform, hue, table, clipped=True))
                     continue
@@ -512,8 +527,9 @@ def scan(
                         raise ValueError("玉石中心不可见")
                     objects.append((item, contour))
                 except ValueError as exc:
-                    if hue == color:
-                        problem = str(exc)
+                    if hue == color or segmented:
+                        if hue == color:
+                            problem = str(exc)
                         if contest:
                             unverified.append(_unverified_stone(contour, transform, hue, table, clipped=False))
         # A contrasting plate interior (e.g. white inside a green rim) is not a
@@ -550,7 +566,10 @@ def scan(
                 elif eligible:
                     problem = ""
             if reference is None and not eligible and candidates:
-                problem = problem or "玉石中心在取料区外"
+                problem = problem or ("周围存在未核实轮廓，请检查贴靠和阴影" if segmented and unverified
+                                      else "玉石中心在取料区外")
+            if segmented and not eligible and not problem and unverified:
+                problem = "存在未核实轮廓，无法确认目标颜色或位置"
             result["candidates"] = candidates = eligible
         if len(candidates) > 1 and (not contest or reference is not None):
             problem = "存在多个同色目标"

@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
-from . import color_vision as vision, fixed_vision, table_unfold, table_vision
+from . import color_vision as vision, fixed_vision, seg_perception, table_unfold, table_vision
 from .bus_manager import (
     STUDIO_ROOT,
     URDF_CALIBRATION_PATH,
@@ -98,6 +98,8 @@ class Automatic(StrictModel):
 
     color: SortColor | None = None
     colors: list[SortColor] | None = Field(default=None, min_length=1, max_length=6)
+    resume_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
+    seg_model_id: str | None = Field(default=None, pattern="^(opencv|[a-f0-9]{32})$")
     confirmed: bool
     confirmed_empty: bool = False
     calibration_id: str
@@ -210,12 +212,13 @@ def _scene_type(config: dict) -> SceneType:
     return "open_table" if config.get("table") else "lightbox"
 
 
-def preview(frame, cfg, color, reference=None, *, stone=None):
+def preview(frame, cfg, color, reference=None, *, stone=None, segmenter=None):
     """Return detections and the matching operator views from one exposure."""
     if not cfg.get("table"):
         return vision.scan(frame, cfg, color), {"image": encode(frame)}
     image, runtime, board, quality = table_vision.prepare_front(frame, cfg, reference)
-    mask = vision.target_pixels(image, color, runtime)
+    seg_perception.apply(segmenter, frame, image, runtime, board, quality)
+    mask = vision.pick_pixels(image, color, runtime)
     scene = vision.scan(image, runtime, color, reference=stone)
     if cfg["table"].get("fixed_drop"):
         slots = fixed_vision.observed_slots(image, runtime)
@@ -227,6 +230,8 @@ def preview(frame, cfg, color, reference=None, *, stone=None):
             ]
         if any(slot["xy"] == target and slot["state"] == "occupied" for slot in slots):
             scene["reason"] = "落点已被占用" if cfg["table"].get("destinations") else "B 点已被占用"
+        if "_seg_masks" in runtime and not any(s["xy"] == target and s["state"] == "empty" for s in slots):
+            scene["reason"] = scene["reason"] or "目标落点尚未确认空闲，请检查遮挡或阴影。"
     return scene, {
         "board": board,
         "quality": quality,
@@ -249,6 +254,7 @@ class ColorSort:
         self.bus, self.cameras, self.hardware, self.logs = bus, cameras, hardware, logs
         folder = STUDIO_ROOT / "data" if bus.cal_path == URDF_CALIBRATION_PATH else bus.cal_path.parent
         self.path = folder / "color_sort.json"
+        self.segmenter = None
         self.record_feedback = record_feedback
         self.samples = samples if samples is not None else VisionSampleStore(folder / "vision_samples")
         self.load_marker = folder / "color_sort_pending_load.flag"
@@ -397,7 +403,9 @@ class ColorSort:
             if req.scenario == "unfold" and _layout_key(cfg) not in ("corner_fixed", "r1_fixed"):
                 raise ValueError("折叠起姿展开演练仅适用于缺口底板的定点抓放。")
             # Simulation has no reference to the camera pool, active job, or a real bus.
-            return TableSimulation(for_color(cfg, req.color), req.color, req.scenario, req.seed).run()
+            trial = TableSimulation(for_color(cfg, req.color), req.color, req.scenario, req.seed)
+            trial.segmenter = self.segmenter
+            return trial.run()
 
     def _map_environment(self) -> dict:
         return {
@@ -456,6 +464,11 @@ class ColorSort:
                 max(0, int((self.expires - time.monotonic()) * 1000)) if self.state["phase"] == "ready" else 0
             )
             status = dict(self.state, expires_in_ms=remaining)
+            if ((self.state.get("config") or {}).get("table") or {}).get("board_model") == "u_r1":
+                try:
+                    status["seg_model_id"] = self._seg_model()
+                except (ValueError, OSError) as exc:
+                    status["review_reason"] = str(exc)
             if (self.state["config"] or {}).get("table") and not self.busy() and not self.state["needs_review"]:
                 try:
                     self.require_saved(self.state["config"])
@@ -542,10 +555,17 @@ class ColorSort:
             "limits": v1_joint_limits(qt.load_sorting_config(self.bus.config_path)),
         }
 
+    def _seg_model(self) -> str:
+        table = (self.state.get("config") or {}).get("table") or {}
+        if self.segmenter and table.get("board_model") == "u_r1" and table.get("destinations"):
+            return self.segmenter.active()
+        return "opencv"
+
     def signature(self) -> str:
         """Bind the reviewed scene to its hardware and survey."""
         return fingerprint(
-            {"devices": self.indices(), "environment": self.environment(), "saved": read(self.path)}
+            {"devices": self.indices(), "environment": self.environment(), "saved": read(self.path),
+             "segmentation": self._seg_model()}
         )
 
     def snapshot(self, req: Snapshot) -> dict:
@@ -648,6 +668,15 @@ class ColorSort:
         if saved.get("calibration") != fingerprint(self.bus.get_calibration()):
             raise ValueError("机械臂零位已改变，请复核底座和落点后保存标定。")
 
+    def seg_image(self):
+        """Capture a raw front sample without requiring a wrist camera or arm."""
+        hardware = self.hardware()
+        device = str(hardware.front_cam)
+        if not device.isdigit() or not getattr(hardware, "front_enabled", True):
+            raise ValueError("请在设置中启用全景相机。")
+        with self.cameras.acquire(int(device)) as camera:
+            return device, fresh(camera)
+
     def capture_front(self, cfg):
         """Apply table camera controls before sampling the overhead view."""
         with self.cameras.acquire(self.indices()["front"]) as camera:
@@ -665,7 +694,7 @@ class ColorSort:
             self.require_saved(cfg)
             self.stamp = self.signature()
             cfg = for_color(cfg, req.color)
-            scene, view = preview(self.capture_front(cfg), cfg, req.color)
+            scene, view = preview(self.capture_front(cfg), cfg, req.color, segmenter=self.segmenter)
             try:
                 check_scene(scene)
             except ValueError as error:
@@ -716,7 +745,7 @@ class ColorSort:
             if config.get("table"):
                 scene, _ = preview(
                     self.capture_front(config), config, self.state["color"], self.state["board"],
-                    stone=self.state["scene"]["stone"],
+                    stone=self.state["scene"]["stone"], segmenter=self.segmenter,
                 )
                 check_scene(scene, self.state["scene"])
                 check_neighbors(self.state["scene"], scene)
@@ -776,8 +805,17 @@ class ColorSort:
                 raise ValueError("定点抓放标定或 B 点已变化，请核对落点后重新确认。")
             if (req.color is None) == (req.colors is None):
                 raise ValueError("请选择单个颜色或提交本轮颜色列表。")
-            batch = SortRound(cfg, req.colors) if req.colors is not None else None
-            color = batch.items[0]["color"] if batch else req.color
+            if req.seg_model_id and req.seg_model_id != self._seg_model():
+                raise ValueError("分拣识别版本已变化，请重新确认本轮操作。")
+            if req.resume_id:
+                if (not self.round or self.round.id != req.resume_id or self.state["phase"] != "completed"
+                        or not req.confirmed_empty or self.state["possible_load"] or self.load_marker.exists()
+                        or not req.colors or self.stamp != self.signature()):
+                    raise ValueError("请核对本轮记录、空爪、待命位与工位配置后再继续。")
+                batch = self.round.resume(req.colors)
+            else:
+                batch = SortRound(cfg, req.colors) if req.colors is not None else None
+            color = next(i["color"] for i in batch.items if i["state"] == "pending") if batch else req.color
             for_color(cfg, color)
             self.source = self.bus.sort_source()
             self.stamp = self.signature()
@@ -835,12 +873,32 @@ class ColorSort:
             # a startup frame as the actual wrist or overhead observation.
             self.cancel.wait(min(0.05, remaining))
 
+    def _round_view(self, front, color):
+        cfg = for_color(self.state["config"], color)
+        scene, _ = observe_at_rest(
+            lambda: preview(fresh_front(front, cfg, self._guard_auto), cfg, color, segmenter=self.segmenter),
+            self.cancel, self._guard_auto,
+        )
+        return scene
+
+    def _check_resume(self, front) -> None:
+        self._guard_auto()
+        home = qt.load_sorting_config(self.bus.config_path)["poses"].get("home")
+        actual = self.bus.sort_read()
+        if (not isinstance(home, list) or len(home) != 6 or any(type(i) is not int for i in home)
+                or any(abs(actual[j] - home[j]) > 20 for j in range(5))):
+            raise ValueError("请在控制页复核已示教的待命位，确认空爪后再继续。")
+        scene = self._round_view(front, self.state["color"])
+        self.round.verify_delivered(scene["slots"], self.state["config"]["table"]["uncertainty_mm"])
+        self._guard_auto()
+
     def _prepare_auto(self, front, cfg: dict) -> None:
         """Reobserve before each acquisition. Never defer faults after writes begin."""
         self._guard_auto()
         color = self.state["color"]
         scene, view = observe_at_rest(
-            lambda: preview(fresh_front(front, cfg, self._guard_auto), cfg, color), self.cancel, self._guard_auto,
+            lambda: preview(fresh_front(front, cfg, self._guard_auto), cfg, color, segmenter=self.segmenter),
+            self.cancel, self._guard_auto,
         )
         if self.round:
             # Include prior deliveries even when a different camera crop or
@@ -908,6 +966,7 @@ class ColorSort:
             calibration_id=self.state.get("calibration_id", ""),
             round_info=round_info,
         )
+        cycle.segmenter = self.segmenter
         cycle.run(self.start_ticks)
         self.publish(possible_load=False)
         if item:
@@ -930,8 +989,16 @@ class ColorSort:
                     if table.get("fixed_drop"):
                         self._wait_for_first_frames(front, wrist)
                 if self.round:
+                    if self.round.resuming:
+                        self._check_resume(front)
+                    choose = None
+                    if self.round.r1 and self.segmenter and self.segmenter.active() != "opencv":
+                        def choose(pending):
+                            return self.round.prefer(pending, self._round_view(front, pending[0]["color"]))
+
                     message = self.round.run(
                         lambda item: self._perform(front, wrist, item), self._guard_auto, self.publish,
+                        choose=choose,
                     )
                 else:
                     self._perform(front, wrist)

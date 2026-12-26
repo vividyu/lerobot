@@ -23,6 +23,7 @@ import {
 import VisionWorkspace from './components/VisionWorkspace.vue'
 import CameraStream from './components/CameraStream.vue'
 import GraspWorkspace from './components/GraspWorkspace.vue'
+import JadeWorkspace from './components/jade/JadeWorkspace.vue'
 import MechanicalWorkspace from './components/MechanicalWorkspace.vue'
 import ColorSortWorkspace from './components/ColorSortWorkspace.vue'
 import type { TableConfig } from './services/colorSort'
@@ -120,6 +121,8 @@ const datasets = ref<LocalDataset[]>([])
 const sidebar = ref<InstanceType<typeof ControlSidebar>>()
 const openTable = shallowRef<TableConfig|null>(null)
 const sortingTools = ref(false)
+const trainingMode = ref<'policy' | 'jade'>('policy')
+const jadeBusy = ref(false)
 const pickBusy = ref(false)
 const sortBusy = ref(false)
 function rememberDataset(dataset: LocalDataset) {
@@ -128,6 +131,11 @@ function rememberDataset(dataset: LocalDataset) {
 function configureTraining(dataset: LocalDataset) {
   rememberDataset(dataset)
   sidebar.value?.selectPickDataset(dataset)
+  trainingMode.value = 'policy'
+  navigate('training')
+}
+function openJade() {
+  trainingMode.value = 'jade'
   navigate('training')
 }
 const jobStatus = ref<JobStatus>({ running: false, kind: '', pid: null })
@@ -627,6 +635,19 @@ const workspace = ref<Workspace>('control')
 const mechanical = ref(false)
 const measuring = computed(() => mechanical.value && workspace.value === 'calibration' && !presenting.value)
 const sorting = computed(() => workspace.value === 'sorting' && !presenting.value)
+const training = computed(() => workspace.value === 'training' && !presenting.value)
+const jade = computed(() => training.value && trainingMode.value === 'jade')
+const trainingBlock = computed(() => {
+  if (sortBusy.value) return '分拣中，请先结束本轮抓放。'
+  if (pickBusy.value) return '请先结束抓取示教。'
+  if (jobStatus.value.running) return '请先结束当前任务。'
+  if (telemetry.value.estop || !['IDLE_MONITOR', 'DISCONNECTED'].includes(telemetry.value.state) ||
+      (firmware.value && !['idle', 'pc'].includes(firmware.value.mode)) ||
+      busy.value || probing.value || stopPending.value || pairingBusy.value || telemetry.value.handover_pending) {
+    return '请等待设备空闲后再操作。'
+  }
+  return ''
+})
 const current = computed(() => modules.find((m) => m.id === workspace.value)!)
 const bins = ref<SortingBin[]>([])
 const backendUrl = ref('')
@@ -816,6 +837,7 @@ watch(fresh, (value) => {
 })
 const jobNames: Record<string, string> = {
   train: '训练',
+  yolo_train: '玉石识别训练',
   jade_sorting: '视觉演练',
   check_backend: '后端检查',
   classify_once: '单次识别',
@@ -1086,7 +1108,25 @@ onBeforeUnmount(() => {
           <component :is="m.icon" />{{ m.label }}
         </button>
       </nav>
-      <div class="stage" :class="{ measuring, sorting }">
+      <div class="stage" :class="{ measuring, sorting, training, jade }">
+        <div v-if="training" class="training-bar">
+          <h2><Cpu />模型训练</h2>
+          <div class="segmented" role="group" aria-label="训练类型">
+            <button data-testid="training-policy" :aria-pressed="!jade" :class="{ active: !jade }" @click="trainingMode = 'policy'">抓取策略 · LeRobot</button>
+            <button data-testid="training-jade" :aria-pressed="jade" :class="{ active: jade }" @click="trainingMode = 'jade'"><Gem />玉石识别 · YOLO</button>
+          </div>
+          <small v-if="jade" class="ml-auto">R1　/　全景取料区　·　实例分割</small>
+        </div>
+        <JadeWorkspace
+          :active="jade"
+          :blocked="trainingBlock"
+          :job="jobStatus"
+          :logs="logs"
+          :confirm-control="confirmControl"
+          @job="jobStatus = $event"
+          @busy="jadeBusy = $event"
+          @notify="notify"
+        />
         <ColorSortWorkspace
           :active="sorting"
           :calibration="calibration"
@@ -1096,7 +1136,7 @@ onBeforeUnmount(() => {
           :telemetry="telemetry"
           :can-operate="canOperate && !pulseError"
           :disabled-reason="poseDisabledReason"
-          :locked="jobStatus.running || busy || pickBusy || stopPending || probing || !!telemetry.handover_pending"
+          :locked="jobStatus.running || jadeBusy || busy || pickBusy || stopPending || probing || !!telemetry.handover_pending"
           :yaml="yamlConfig"
           :confirm-control="confirmControl"
           @busy="sortBusy = $event"
@@ -1104,6 +1144,7 @@ onBeforeUnmount(() => {
           @tools="sortingTools=$event"
           @show-panel="panel = true"
           @show-sorting="presenting = false; navigate('sorting')"
+          @train-jade="openJade"
           @notify="notify"
         />
         <MechanicalWorkspace
@@ -1180,8 +1221,9 @@ onBeforeUnmount(() => {
             @show-panel="panel = true"
           />
         </VisionWorkspace>
-        <div v-if="jobStatus.running" class="task-line">
+        <div v-if="jobStatus.running && !jade" class="task-line">
           <Cpu />{{ jobNames[jobStatus.kind] || jobStatus.kind }} · PID {{ jobStatus.pid }}
+          <button v-if="jobStatus.kind === 'yolo_train'" @click="openJade">查看进度</button>
           <button @click="runAction(() => studioApi.stopJob(), '已发送停止信号')"><Square />停止任务</button>
         </div>
         <template v-if="presenting">
@@ -1206,7 +1248,7 @@ onBeforeUnmount(() => {
           </div>
         </template>
       </div>
-      <aside v-show="panel && !presenting" class="properties">
+      <aside v-show="panel && !presenting && !jade" class="properties">
         <div class="panel-heading">
           <h2>{{ current.title }}</h2>
           <small v-if="workspace === 'control'">5 轴 + 夹爪</small>
@@ -1311,7 +1353,7 @@ onBeforeUnmount(() => {
             :datasets="datasets"
             :job-status="jobStatus"
             :lightbox-config="lightboxConfig"
-            :busy="busy || pickBusy || sortBusy || probing || stopPending || !!question || pairingBusy || !!telemetry.handover_pending"
+            :busy="busy || pickBusy || sortBusy || jadeBusy || probing || stopPending || !!question || pairingBusy || !!telemetry.handover_pending"
             :can-operate="canOperate"
             @plan-return="planReturn"
             @save-pose="(pose) => canOperate && runAction(() => studioApi.savePose(pose), `已保存当前实测位置为 ${pose}`)"
@@ -1340,6 +1382,7 @@ onBeforeUnmount(() => {
       </aside>
     </main>
     <BottomAnalyticsDrawer
+      :compact="jade"
       :telemetry="telemetry"
       :logs="logs"
       :fresh="fresh"
@@ -1350,7 +1393,7 @@ onBeforeUnmount(() => {
       :presenting="presenting"
       @clear-logs="logs = []"
     />
-    <button v-if="toast" role="status" class="notice" :class="[toast.kind,{sorting}]" @click="toast = null">
+    <button v-if="toast" role="status" class="notice" :class="[toast.kind,{sorting,jade}]" @click="toast = null">
       {{ toast.text }}<X />
     </button>
     <div v-if="question" class="control-confirm" @click.self="answerControl(false)">
@@ -1371,6 +1414,27 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .notice.sorting { top: auto; bottom: 46px; }
+.notice.jade { top: auto; bottom: 36px; max-width: 40vw; }
+.training-bar, .training-bar h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.training-bar {
+  height: 52px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  padding: 0 18px;
+  gap: 22px;
+  overflow: auto;
+  white-space: nowrap;
+}
+.training-bar h2 { font-size: 16px; font-weight: 600; }
+.training-bar .segmented { flex: none; }
+.training-bar .segmented button { padding: 0 14px; }
+.stage.training :deep(.vision-stage) { top: 52px; }
+.stage.training .task-line { top: 64px; }
+.stage.jade :deep(.vision-stage),
 .stage.sorting :deep(.vision-stage),
 .stage.measuring :deep(.vision-stage),
 .panel-scroll.measuring > :deep(.tool-forms) {

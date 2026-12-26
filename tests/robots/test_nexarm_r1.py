@@ -147,6 +147,7 @@ def test_r1_simulated_pick_with_real_print(api, color, scenario):
     body = {"config": cfg, "color": color, "scenario": scenario}
     state = api.post("simulate", json=body).json()
     assert state["phase"] == "completed", state.get("message")
+    assert state["possible_load"] is False
     assert state["board"]["max_error_mm"] < cfg["table"]["board_tol_mm"]
     sim = state["simulation"]
     assert sim["release_count"] == 1

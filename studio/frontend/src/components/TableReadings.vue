@@ -1,19 +1,43 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { contexts, colors, type TableCheck, type Quality, type Color } from '../services/colorSort'
+import { contexts, colors, qualityReadings, type TableCheck, type Quality, type Color } from '../services/colorSort'
+import { modelLabel } from '../services/segmentation'
 const props = defineProps<{ report:TableCheck; wrist?:Quality; compact?:boolean; fixed?:boolean }>()
 const list = computed<Quality[]>(() => {
-  const q = props.report.quality
-  const all = !q ? [] : 'context' in q ? [q] : Object.values(q)
+  const all = qualityReadings(props.report.quality)
   if (props.wrist) all.push(props.wrist)
-  return all.filter(Boolean)
+  return all
 })
+const front = computed(() => {
+  const quality = props.report.quality
+  return quality && !('context' in quality) ? quality : undefined
+})
+const seg = computed(() => front.value?.segmentation)
+const light = computed(() => front.value?.seg_light)
+const zoneName = (id: string) => id === 'pick' ? '取料区' : id.replace('drop_', '') + ' 号落点'
 const fmt = (n?:number|null) => Number.isFinite(n) ? n!.toFixed(2) : '—'
 const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ') || '—'
 </script>
 
 <template>
   <div class="metrics">
+    <section v-if="seg" data-testid="sort-segmentation">
+      <strong>全景实例分割 <small :title="seg.model_id">{{ modelLabel(seg.model_id) }}</small></strong>
+      <div>稳定帧 / 耗时 <b>{{ seg.stable_frames }} 帧 · {{ seg.elapsed_ms }} ms</b></div>
+      <div>检测实例 <b>{{ seg.instances }} 块</b></div>
+      <div :class="{warn:seg.unknown>0}">未确认轮廓 <b>{{ seg.unknown }} 个</b></div>
+    </section>
+    <section v-if="light" data-testid="sort-seg-light">
+      <strong>分区校色 <small :class="light.ok?'ok':'warn'">{{ light.ok?'正常':'需复核' }}</small></strong>
+      <details v-for="(zone,id) of light.zones" :key="id">
+        <summary>{{ zoneName(id) }} · {{ zone.ok ? '查看增益' : '未校正' }}</summary>
+        <p v-if="zone.reason" class="warn">{{ zone.reason }}</p>
+        <div v-if="zone.ok">增益 B / G / R <b>{{ zone.gain_bgr.map(n=>n.toFixed(3)).join(' / ') }}</b></div>
+        <div v-if="zone.coverage_pct!=null">中性覆盖率 <b>{{ fmt(zone.coverage_pct) }}%</b></div>
+        <div v-if="zone.patches!=null">有效分块 <b>{{ zone.patches }} / 9</b></div>
+        <div v-if="zone.clip_pct!=null">过曝占比 <b>{{ fmt(zone.clip_pct) }}%</b></div>
+      </details>
+    </section>
     <section v-if="report.board">
       <strong>底板复核 <small>ArUco {{ report.board.ids.length }}/9</small></strong>
       <div v-if="report.board.samples">有效帧 <b>{{ report.board.samples.used }}/{{ report.board.samples.total }}</b></div>

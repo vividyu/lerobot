@@ -32,6 +32,7 @@ const emit = defineEmits<{
   tools: [active:boolean]
   table: [config:TableConfig|null]
   'show-sorting': []
+  'train-jade': []
   notify: [message: string, kind: 'ok' | 'warn' | 'err']
 }>()
 
@@ -46,6 +47,7 @@ const selected = ref<Color>('green')
 const phase = computed(() => state.value?.phase ?? 'idle')
 const scene = computed(() => state.value?.scene)
 const color = computed(() => state.value?.color || selected.value)
+const useSegmentation = computed(() => !!state.value?.seg_model_id && state.value.seg_model_id !== 'opencv')
 const setup = ref(false)
 const pending = ref('')
 const uncertain = ref(false)
@@ -76,6 +78,11 @@ const slots=computed(()=>state.value?.config?.table?.destinations??[])
 const contest=computed(()=>!!fixed.value&&slots.value.length>0)
 const checked=ref<Color[]>([])
 const chosen=computed(()=>slots.value.filter(d=>checked.value.includes(d.color)))
+const resumable = computed(() => {
+  const batch = state.value?.batch
+  return phase.value === 'completed' && !state.value?.possible_load && batch?.can_resume && batch.id &&
+    batch.items.some(item => item.state === 'skipped') ? batch : undefined
+})
 const editing=ref(false)
 const riskPreview=shallowRef<SortRisk>()
 const slotResult=(id:number)=>state.value?.batch?.items.find(d=>d.number===id)
@@ -563,26 +570,37 @@ async function autoPick() {
   invalidate()
   await send('auto', () => colorSort.auto(chosen, calibrationId, check.empty))
 }
-async function runBatch(){
+async function runBatch(resume = false){
   const id=state.value?.calibration_id
-  if(!id||!contest.value||!props.active||!live.value||locked.value||!!autoReason.value||!saved.value)return
+  const model=state.value?.seg_model_id
+  const previous = resume ? resumable.value : undefined
+  const blocked = () => resume ? scanReason.value || controlReason.value || !resumable.value : autoReason.value
+  if(!id||!contest.value||!props.active||!live.value||locked.value||blocked()||!saved.value)return
   const source=session.value
   const devices=cameras.value
-  const selection=chosen.value.map(d=>d.color)
-  const summary=chosen.value.map(d=>colors[d.color].name+' → '+d.id+' 号').join('、')
+  const selection = previous ? previous.items.map(item => item.color) : chosen.value.map(d=>d.color)
+  const skipped = previous?.items.filter(item => item.state === 'skipped')
+    .map(item => colors[item.color].name + ' → ' + item.number + ' 号').join('、')
+  const summary = previous
+    ? '继续上轮，重新识别跳过项（' + skipped + '），保留已完成项。请确认玉石已人工分开、夹爪空置、从臂待命、待处理落点空置'
+    : chosen.value.map(d=>colors[d.color].name+' → '+d.id+' 号').join('、')
+  const order = useSegmentation.value ? '先尝试周围空间较大的玉石' : '按编号连续运动'
   const check=await confirmGrab(
-    summary+'。从臂将按编号连续运动，每色最多一块，跳过的目标最后复查一次。'+unfoldNotice(saved.value.table)+
-    '松爪后由夹爪摄像头复核落点。请确认夹爪和所选落点空置、底板与底座未移动、人员已离开运动范围，并准备随时急停。',
-    '确认并开始','开始本轮抓放？')
+    summary+'。从臂将'+order+'，每色最多一块，跳过的目标最后复查一次。'+unfoldNotice(saved.value.table)+
+    '松爪后由夹爪摄像头复核落点。请确认' + (previous ? '' : '夹爪和所选落点空置、') +
+    '底板与底座未移动、人员已离开运动范围，并准备随时急停。',
+    previous ? '已核对，继续本轮' : '确认并开始', previous ? '继续本轮抓放？' : '开始本轮抓放？')
   if(!check)return
-  if(!props.active||!live.value||locked.value||autoReason.value||source!==session.value||
+  if(!props.active||!live.value||locked.value||blocked()||source!==session.value||
      devices!==cameras.value||id!==state.value?.calibration_id||
-     selection.join()!==chosen.value.map(d=>d.color).join()){
+     model!==state.value?.seg_model_id ||
+     (previous ? previous.id!==resumable.value?.id || JSON.stringify(previous.items)!==JSON.stringify(resumable.value?.items)
+       : selection.join()!==chosen.value.map(d=>d.color).join())){
     problem.value='勾选项、工位或控制状态已变化，请重新确认。'
     return
   }
   invalidate()
-  await send('auto',()=>colorSort.batch(selection,id,check.empty))
+  await send('auto',()=>colorSort.batch(selection,id,previous ? true : check.empty,previous?.id,model))
 }
 async function start() {
   if (!live.value || locked.value || reason.value || !approved.value || phase.value !== 'ready') return
@@ -720,7 +738,7 @@ function stop() {
             <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide">开始三步设置<ChevronRight/></button>
           </section>
           <section v-if="contest" data-testid="contest">
-            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small>{{ activeTask?'按编号执行':'每种颜色只抓一块' }}</small></h3>
+            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small :title="state?.seg_model_id">{{ useSegmentation?'YOLO · '+state?.seg_model_id?.slice(0,8):activeTask?'按编号执行':'每种颜色只抓一块' }}</small></h3>
             <label class="choice" v-for="d in slots" :key="d.id" :class="{picked:checked.includes(d.color),running:slotResult(d.id)?.state==='running'}">
               <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked" :data-testid="'check-'+d.color"/>
               <i :style="{background:colors[d.color].swatch}"/>
@@ -729,8 +747,12 @@ function stop() {
               <p v-if="slotResult(d.id)?.reason">{{slotResult(d.id)?.reason}}</p>
             </label>
             <template v-if="!activeTask">
-              <button class="btn-industrial primary" data-testid="start-batch" :disabled="locked||!!autoReason||!saved" @click="runBatch"><Play/>开始抓放 · {{chosen.length}} 项</button>
-              <p class="meta" data-testid="batch-reason">{{autoReason||'确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'}}</p>
+              <template v-if="resumable">
+                <p class="warn">请在安全状态下分开贴靠的玉石。继续本轮将保留已放好项，只复查本轮跳过的颜色。</p>
+                <button class="btn-industrial primary" data-testid="resume-batch" :disabled="locked||!!scanReason||!!controlReason||!saved" @click="runBatch(true)"><Play/>已分开，继续本轮</button>
+              </template>
+              <button class="btn-industrial" :class="{primary:!resumable}" data-testid="start-batch" :disabled="locked||!!autoReason||!saved" @click="runBatch()"><Play/>{{resumable?'开始新一轮':'开始抓放'}} · {{chosen.length}} 项</button>
+              <p class="meta" data-testid="batch-reason">{{autoReason||(useSegmentation?'优先尝试周围空间较大的玉石。落点未确认空闲时暂缓抓取。':'确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。')}}</p>
               <button v-if="unsavedFixed&&!needsReview" class="btn-industrial" data-testid="restore-saved" :disabled="toolsLocked" @click="restoreSaved">放弃草稿，恢复已保存设置</button>
               <button v-else-if="controlReason&&!scanReason" class="btn-industrial" @click="emit('control')">前往控制页<ChevronRight/></button>
               <button class="btn-industrial" :disabled="locked||!!scanReason||!chosen.length" data-testid="only-scan" @click="selected=chosen[0].color;scan()"><Camera/>仅识别{{chosen[0]?colors[chosen[0].color].name:''}} · 不移动</button>
@@ -741,6 +763,9 @@ function stop() {
             </template>
           </section>
           <section v-if="!simple||(editing&&!activeTask)">
+            <button v-if="!activeTask && useTable" class="btn-industrial" data-testid="sort-jade" @click="emit('train-jade')">
+              玉石识别 · YOLO 训练与部署<ChevronRight/>
+            </button>
             <button v-if="!activeTask&&!contest" class="btn-industrial" data-testid="fixed-setup" :disabled="toolsLocked" @click="openMode('table',true)">
               <MapPin />{{ needsReview?'复核定点标定':fixed?'调整 B 点':draftFixed?'继续设置定点抓放':'定点抓放 A → B' }}
             </button>
