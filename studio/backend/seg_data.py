@@ -374,6 +374,28 @@ class SegData:
                 raise ValueError("这张照片已存在，未重复采集。")
             return sample
 
+    def check_training_session(self, session: str) -> None:
+        """Catch a split conflict in preferences. The insert rechecks it atomically."""
+        if not self._path("catalog.sqlite3").exists():
+            return
+        with self._database() as db:
+            entry = db.execute("SELECT split FROM sessions WHERE session=?", (_session(session),)).fetchone()
+            if entry and entry["split"] != "train":
+                raise ValueError("该场次不属于训练集，请更换场次或关闭全景图加入 YOLO 待标注。")
+
+    def add_pending(self, image: np.ndarray, session: str, name: str, meta: dict) -> dict | None:
+        """Append a sorting frame for manual review, or skip an exact pixel duplicate."""
+        group = _Group(session=session, split="train")
+        info = {
+            k: v for k, v in meta.items() if k not in {"reviewed", "polygons", "empty", "revision", "split"}
+        }
+        info["source"] = "auto_sort"
+        raw = _png(image)
+        with self._database(write=True) as db:
+            # _insert enforces the session split inside this transaction. A
+            # session moved to val/test cannot receive new background captures.
+            return self._insert(db, raw, group, name, info)
+
     def original(self, sample_id: str) -> tuple[bytes, str]:
         """Return exact uploaded bytes, including the camera metadata."""
         with self._database() as db:

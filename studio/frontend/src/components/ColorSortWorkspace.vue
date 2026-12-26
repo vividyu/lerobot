@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { Camera, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert, ChartNoAxesColumn } from 'lucide-vue-next'
+import { Camera, Database, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert, ChartNoAxesColumn } from 'lucide-vue-next'
 import { colorSort, colors, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
 import { describeDrop, fixedDraft, graspProblem, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
@@ -10,6 +10,7 @@ import { LINK_LABELS } from '../utils/lightboxGeometry'
 import TableSetup from './TableSetup.vue'
 import TableReach from './TableReach.vue'
 import SortStress from './SortStress.vue'
+import SortAutoCapture from './SortAutoCapture.vue'
 import SortObservation from './SortObservation.vue'
 import TableBoard from './TableBoard.vue'
 import ColorCalibration from './ColorCalibration.vue'
@@ -34,6 +35,7 @@ const emit = defineEmits<{
   table: [config:TableConfig|null]
   'show-sorting': []
   'train-jade': []
+  'annotate-auto': []
   notify: [message: string, kind: 'ok' | 'warn' | 'err']
 }>()
 
@@ -272,6 +274,9 @@ const simBusy=ref(false)
 const offlineBusy=computed(()=>fetching.value||inspecting.value||simBusy.value||stressBusy.value)
 const toolsLocked=computed(()=>offlineBusy.value||activeTask.value||!!pending.value)
 const live=computed(()=>mode.value==='live'&&!calibrating.value)
+const captureAvailable=computed(()=>props.active&&live.value&&(firstRun.value||isR1(state.value?.config?.table)))
+const captureOpen=ref(false)
+watch(captureAvailable,available=>{if(!available)captureOpen.value=false})
 const titles={guide:'比赛工位设置',live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定',stress:'压力测试'}
 const title=computed(()=>calibrating.value?'灯箱双摄标定':live.value&&simple.value?'比赛分拣':live.value&&fixed.value?'定点抓放 A → B':titles[mode.value])
 const stage=ref<HTMLElement>()
@@ -293,7 +298,7 @@ watch([scenario,simColor,draft],()=>{
 },{deep:true})
 watch(()=>JSON.stringify(state.value?.config),invalidate)
 watch(activeTask,running=>{
-  if(running) { mode.value='live'; setup.value=false }
+  if(running) { mode.value='live'; setup.value=false; captureOpen.value=false }
 })
 
 // Reuse an existing survey in its own frame. Only an empty open station
@@ -698,6 +703,14 @@ function stop() {
         {{ statusError || uncertain ? '状态待确认' : stale ? '待重新识别' : labels[phase] }}
       </span>
       <span v-else-if="mode==='map'||mode==='simulate'||mode==='stress'" class="ok">仅模拟 · 不连接设备</span>
+      <button v-if="captureAvailable" data-testid="sort-auto-capture" :aria-expanded="captureOpen"
+              :class="{active:captureOpen}" @click="captureOpen=!captureOpen">
+        <Database/>{{captureOpen?'返回画面':'自动采集'}}
+        <span v-if="!captureOpen && state?.auto_capture && state.auto_capture!=='off'"
+              :class="state.auto_capture==='on'?'ok':'warn'" data-testid="capture-indicator">
+          {{state.auto_capture==='on'?'已开':state.auto_capture==='paused'?'暂停':'异常'}}
+        </span>
+      </button>
       <button v-if="activeTask" class="stop-sort ml-auto" data-testid="sort-stop" :disabled="pending === 'stop'" @click="stop">
         <Square />{{ pending === 'stop' ? '停止中…' : '停止分拣' }}
       </button>
@@ -785,6 +798,8 @@ function stop() {
         <button v-if="reviewRisk.ticks?.length===6&&!riskPreview" class="ml-auto" data-testid="inspect-risk" @click="riskPreview=reviewRisk">查看位置</button>
       </section>
       <SortRiskPreview v-if="riskPreview&&state?.config?.table" :risk="riskPreview" :table="state.config.table" :calibration="calibration" :telemetry="telemetry" @close="riskPreview=undefined"/>
+      <SortAutoCapture v-else-if="captureAvailable&&captureOpen" :readonly="locked" :running="activeTask"
+                       @annotate="emit('annotate-auto')"/>
       <SortObservation v-else :state="state" :compact="contest&&!editing" :first-run="firstRun" :yaml="yaml" :stale="stale" :active-task="activeTask" :locked="locked"
                        :open-table="useTable" @setup="useTable ? openGuide() : openSetup()"/>
       <Teleport defer to="#sorting-tools">

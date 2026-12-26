@@ -132,6 +132,23 @@ const tray = { kind:'tray', color:'green', uv:[480,200], xy:[186,139], radius_mm
 const items = [stone, {...stone, color:'red', uv:[90,95], box:[73,78,34,34]}, {...stone, color:'white', uv:[228,356], box:[211,339,34,34]}, tray,
   {...tray, color:'blue', uv:[410,88], box:[366,44,88,88]}, {...tray, color:'yellow', uv:[522,354], box:[467,299,110,110]}]
 let image, wrist, holdPlan = false
+const captureState={
+  settings:{enabled:true,round_start:true,before_pick:true,after_pick:true,wrist:true,
+    failure:true,deduplicate:true,to_yolo:true,session:''},
+  root:'C:/offline/auto_capture',day:'2026-12-26',active_session:'auto-20261226',
+  today:{front:38,wrist:17,duplicates:13,pending:26,dropped:0,failures:2},
+  queued:0,paused:false,last_error:'',
+}
+const capturedSample=(n,meta={},revision=0,reviewed=false)=>({
+  id:n.toString().padStart(32,'0'),width:640,height:480,name:'R1-'+n+'.png',split:'train',
+  session:'比赛 A-01',meta:{source:'auto_sort',camera:'front',event:'before_pick',step:'取料确认',...meta},
+  revision,reviewed,polygons:[],
+})
+const captureSamples=[
+  capturedSample(1,{source:'import'}),capturedSample(2,{},1,true),capturedSample(3,{},1),
+  capturedSample(4,{camera:'wrist'}),capturedSample(5,{event:'failure',reason:'目标贴靠'}),
+]
+let sampleReads=0
 const pickDraft = {points: [[348.16,99.27,347,48],[445.9,134.91,349,-170],[404.94,181.45,190,-165],
   [305.5,133.81,192,40],[379.09,133.58,280,-65]], error_mm:5.248}
 async function mock(route) {
@@ -151,6 +168,14 @@ async function mock(route) {
   if (url === '/api/follower/pairing') return json({mac:''})
   if (url === '/api/follower/pulse') return json({ok:true})
   if (url === '/api/pick/status') return json({phase:'idle'})
+  if(request.method()==='GET'&&url===root+'/auto-capture')return json(captureState)
+  if(url==='/api/seg/status')return json({available:true,weights:[],devices:[],active:'opencv',previous:'opencv',models:[],runs:[]})
+  if(url==='/api/seg/samples'&&request.method()==='GET'){
+    sampleReads++
+    return json({samples:captureSamples,versions:[]})
+  }
+  if(url.startsWith('/api/seg/samples/')&&url.endsWith('/image'))
+    return route.fulfill({body:Buffer.from(image.split(',')[1],'base64'),contentType:'image/png'})
   if (url === root + '/template') {
     const query=new URL(request.url()).searchParams
     const shaped=query.get('layout')==='corner'
@@ -184,7 +209,7 @@ async function mock(route) {
     if (state.phase === 'planning' && !state.auto_run && !holdPlan) Object.assign(state, {
       phase:'ready', plan_id:'b'.repeat(32), expires_in_ms:state.config?.table?1300:60000, message:'预检通过。'
     })
-    return json(state)
+    return json({...state, auto_capture:captureState.paused?'paused':captureState.settings.enabled?'on':'off'})
   }
   if (request.method() !== 'POST' || !url.startsWith(root)) {
     if (url !== '/favicon.ico') errors.push('Unexpected request ' + url)
@@ -193,6 +218,12 @@ async function mock(route) {
   const body = request.postDataJSON()
   const action = url.slice(root.length + 1)
   writes.push({action, body, headers:request.headers()})
+  if(action==='auto-capture'){
+    if(body.session==='验证场')return route.fulfill({status:409,json:{detail:'该场次不属于训练集'}})
+    Object.assign(captureState,{settings:body,active_session:body.session||'auto-20261226'})
+    return json(captureState)
+  }
+  if(action==='auto-capture/open')return json(captureState)
   if(action==='stress'){
     stress=mockStress(body)
     stress.config=structuredClone(body.config)
@@ -1448,6 +1479,87 @@ async function run() {
     await page.waitForFunction(()=>!document.querySelector('[data-testid=stress-start]')?.disabled)
     assert.equal(await id('stress-resumed').count(),0)
     assert.deepEqual(writes.slice(beforeStress).map(w=>w.action),['stress','stress','stress','stress','stress/'+stress.initial.id+'/stop'])
+    assert.deepEqual(state.config,previousSurvey)
+    // Capture controls do not borrow a camera, move the arm or change the saved R1 survey.
+    await id('table-back').click()
+    if(await id('sort-advanced').getAttribute('aria-expanded')==='true')await id('sort-advanced').click()
+    const beforeCapture=writes.length
+    await click('全屏模式')
+    await btn('退出全屏').waitFor()
+    await page.keyboard.press('Escape')
+    await btn('全屏模式').waitFor()
+    await id('capture-indicator').filter({hasText:'已开'}).waitFor()
+    await id('sort-auto-capture').click()
+    await id('capture-status').filter({hasText:'已开启'}).waitFor()
+    assert.equal(writes.length,beforeCapture)
+    const defaults=structuredClone(captureState.settings)
+    await id('capture-enabled').click()
+    await id('capture-status').filter({hasText:'已关闭'}).waitFor()
+    assert.deepEqual(writes.at(-1).body,{...defaults,enabled:false})
+    await id('capture-enabled').click()
+    await id('capture-status').filter({hasText:'已开启'}).waitFor()
+    assert.deepEqual(writes.at(-1).body,{...defaults,enabled:true})
+    for(const field of ['round_start','before_pick','after_pick','wrist','failure','deduplicate','to_yolo']){
+      const toggle=id('capture-'+field)
+      await toggle.click()
+      await page.locator('[data-testid="capture-'+field+'"][aria-checked=false]').waitFor()
+      assert.equal(captureState.settings[field],false)
+      await toggle.click()
+      await page.locator('[data-testid="capture-'+field+'"][aria-checked=true]').waitFor()
+    }
+    await id('capture-session').fill('../场次')
+    assert.ok(await id('capture-session-save').isDisabled())
+    await id('capture-session').fill('验证场')
+    await id('capture-session-save').click()
+    await page.getByText('该场次不属于训练集').waitFor()
+    await id('capture-session').fill('比赛 A-01')
+    await id('capture-session-save').click()
+    await page.getByText('当前 · 比赛 A-01').waitFor()
+    assert.deepEqual(captureState.settings,{...defaults,enabled:true,session:'比赛 A-01'})
+    const counts=await id('capture-counts').innerText()
+    for(const text of ['38','17','13','26','已去重','异常留样','归档丢弃'])assert.ok(counts.includes(text),text)
+    await shot('r1-auto-capture')
+    Object.assign(captureState,{paused:true,last_error:'归档空间不足'})
+    Object.assign(state,{phase:'running',auto_run:true,step:'下降抓取'})
+    await id('sort-stop').waitFor()
+    await id('capture-indicator').filter({hasText:'暂停'}).waitFor()
+    await id('sort-auto-capture').click()
+    await id('capture-status').filter({hasText:'归档暂停'}).waitFor()
+    await page.getByText('归档空间不足').waitFor()
+    for(const key of ['enabled','session','before_pick','to_yolo'])assert.ok(await id('capture-'+key).isDisabled())
+    await id('capture-folder').click()
+    await page.waitForFunction(()=>!document.querySelector('[data-testid=capture-folder]').disabled)
+    assert.equal(writes.at(-1).action,'auto-capture/open')
+    assert.deepEqual(writes.at(-1).body,{})
+    Object.assign(captureState,{paused:false,last_error:''})
+    Object.assign(state,{phase:'completed',auto_run:false,step:''})
+    await id('sort-stop').waitFor({state:'hidden'})
+    await id('capture-enabled').click()
+    await id('capture-status').filter({hasText:'已关闭'}).waitFor()
+    await id('capture-annotate').click()
+    await id('jade-auto-meta').filter({hasText:'目标贴靠'}).waitFor()
+    assert.equal(await id('jade-annotate').getAttribute('aria-pressed'),'true')
+    assert.equal(await id('jade-origin').inputValue(),'pending')
+    const thumbnails=page.locator('[data-testid^="jade-sample-"]')
+    assert.equal(await thumbnails.count(),1)
+    assert.match(await id('jade-sample-0').innerText(),/R1-5\.png/)
+    await shot('r1-auto-yolo')
+    await id('jade-origin').selectOption('auto')
+    assert.equal(await thumbnails.count(),3)
+    await id('jade-origin').selectOption('all')
+    assert.equal(await thumbnails.count(),5)
+    await id('jade-origin').selectOption('pending')
+    await id('jade-empty').check()
+    const oldReads=sampleReads
+    captureSamples.unshift(capturedSample(6))
+    await id('nav-sorting').click()
+    await id('sort-auto-capture').click()
+    await id('capture-annotate').click()
+    await id('jade-sample-0').filter({hasText:'R1-6.png'}).waitFor()
+    assert.ok(sampleReads>oldReads)
+    await id('jade-sample-1').click()
+    assert.ok(await id('jade-empty').isChecked())
+    assert.ok(writes.slice(beforeCapture).every(w=>['auto-capture','auto-capture/open'].includes(w.action)))
     assert.deepEqual(state.config,previousSurvey)
     assert.deepEqual(errors,[])
     console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')

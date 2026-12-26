@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
 from . import color_vision as vision, fixed_vision, seg_perception, table_unfold, table_vision
+from .auto_capture import AutoCapture, CaptureRun, CaptureSettings
 from .bus_manager import (
     STUDIO_ROOT,
     URDF_CALIBRATION_PATH,
@@ -297,6 +298,7 @@ class ColorSort:
         self.segmenter = None
         self.record_feedback = record_feedback
         self.samples = samples if samples is not None else VisionSampleStore(folder / "vision_samples")
+        self.auto_capture = AutoCapture(folder)
         self.load_marker = folder / "color_sort_pending_load.flag"
         self.lock = threading.RLock()
         self.cancel = threading.Event()
@@ -359,6 +361,9 @@ class ColorSort:
         self.router = router = APIRouter(prefix=PREFIX)
         router.get("/status")(self.status)
         router.get("/template")(template)
+        router.get("/auto-capture")(self.auto_capture.status)
+        router.post("/auto-capture")(self.configure_capture)
+        router.post("/auto-capture/open")(self.open_capture)
         router.get("/saved-layout")(self.saved_layout)
         router.post("/board/check")(self.board_check)
         router.post("/lighting/check")(self.lighting_check)
@@ -375,6 +380,25 @@ class ColorSort:
         router.post("/draft/{plane}")(self.save_draft)
         for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "auto", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
+
+    def configure_capture(self, settings: CaptureSettings) -> dict:
+        """Change capture preferences only between operations."""
+        with self.lock:
+            if self.busy():
+                raise HTTPException(409, "请等待本轮结束后再更改采集设置。")
+            try:
+                return self.auto_capture.configure(settings)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except OSError as exc:
+                raise HTTPException(500, "无法保存自动采集设置，请检查目录权限与磁盘空间。") from exc
+
+    def open_capture(self) -> dict:
+        """Open the local archive even during a read-only inspection."""
+        try:
+            return self.auto_capture.open_folder()
+        except OSError as exc:
+            raise HTTPException(500, "无法打开采集目录，请按面板中的路径手动访问。") from exc
 
     def saved_layout(self, layout: Literal["corner", "rect", "r1"], fixed: bool) -> dict:
         """Recover only a draft. Never adopt a saved survey or issue approval IDs on read."""
@@ -552,7 +576,7 @@ class ColorSort:
             remaining = (
                 max(0, int((self.expires - time.monotonic()) * 1000)) if self.state["phase"] == "ready" else 0
             )
-            status = dict(self.state, expires_in_ms=remaining)
+            status = dict(self.state, expires_in_ms=remaining, auto_capture=self.auto_capture.indicator())
             if ((self.state.get("config") or {}).get("table") or {}).get("board_model") == "u_r1":
                 try:
                     status["seg_model_id"] = self._seg_model()
@@ -780,12 +804,22 @@ class ColorSort:
         with self.cameras.acquire(int(device)) as camera:
             return device, fresh(camera)
 
-    def capture_front(self, cfg):
+    def _capture_run(self, cfg: dict) -> CaptureRun | None:
+        try:
+            capture = self.auto_capture.begin(cfg, self.state["calibration_id"])
+            if capture:
+                capture.context["color"] = self.state["color"]
+            return capture
+        except Exception as exc:
+            self.auto_capture.error(f"本轮采集已跳过 · {exc}")
+            return None
+
+    def capture_front(self, cfg, capture=None):
         """Apply table camera controls before sampling the overhead view."""
         with self.cameras.acquire(self.indices()["front"]) as camera:
             if cfg.get("table"):
                 table_vision.configure_camera(camera, cfg["table"], "front")
-            return fresh_front(camera, cfg)
+            return fresh_front(camera, cfg, on_frame=capture.remember if capture else None)
 
     def scan(self, req: Scan) -> dict:
         """Revoke previous approvals and identify a unique matching pair."""
@@ -797,11 +831,22 @@ class ColorSort:
             self.require_saved(cfg)
             self.stamp = self.signature()
             cfg = for_color(cfg, req.color)
-            scene, view = preview(self.capture_front(cfg), cfg, req.color, segmenter=self.segmenter)
+            capture = self._capture_run(cfg)
+            try:
+                frame = self.capture_front(cfg, capture)
+                scene, view = preview(frame, cfg, req.color, segmenter=self.segmenter)
+                if capture:
+                    capture.observe(table_vision.raw_frame(frame), view.get("board"))
+            except Exception as exc:
+                if capture:
+                    capture.reject(exc)
+                raise
             try:
                 check_scene(scene, cfg=cfg)
             except ValueError as error:
                 scene["reason"] = str(error)
+                if capture:
+                    capture.reject(error)
             self.publish(
                 phase="scanned",
                 scan_id="" if scene["reason"] else uuid4().hex,
@@ -843,13 +888,19 @@ class ColorSort:
             return dict(self.state)
 
     def _plan(self) -> None:
+        capture = None
         try:
             config = for_color(self.state["config"], self.state["color"])
             if config.get("table"):
-                scene, _ = preview(
-                    self.capture_front(config), config, self.state["color"], self.state["board"],
+                capture = self._capture_run(config)
+                frame = self.capture_front(config, capture)
+                scene, view = preview(
+                    frame, config, self.state["color"], self.state["board"],
                     stone=self.state["scene"]["stone"], segmenter=self.segmenter,
                 )
+                if capture:
+                    capture.remember(table_vision.raw_frame(frame))
+                    capture.board = view.get("board")
                 check_scene(scene, self.state["scene"], cfg=config)
                 check_neighbors(self.state["scene"], scene, config)
                 self.validate()
@@ -874,6 +925,8 @@ class ColorSort:
                     message=("将先从左侧展开。" if departure else "") + "轨迹预检通过。请核对场景并在 60 秒内确认。",
                 )
         except Exception as exc:
+            if capture:
+                capture.reject(exc)
             self._failed(exc)
 
     def _failed(self, exc: Exception) -> None:
@@ -976,31 +1029,45 @@ class ColorSort:
             # a startup frame as the actual wrist or overhead observation.
             self.cancel.wait(min(0.05, remaining))
 
-    def _round_view(self, front, color):
+    def _auto_view(self, front, cfg, color, capture):
+        frame = fresh_front(front, cfg, self._guard_auto, on_frame=capture.remember if capture else None)
+        scene, view = preview(frame, cfg, color, segmenter=self.segmenter)
+        if capture:
+            capture.observe(table_vision.raw_frame(frame), view.get("board"))
+        return scene, view
+
+    def _round_view(self, front, color, capture):
         cfg = for_color(self.state["config"], color)
-        scene, _ = observe_at_rest(
-            lambda: preview(fresh_front(front, cfg, self._guard_auto), cfg, color, segmenter=self.segmenter),
-            self.cancel, self._guard_auto,
-        )
+        if capture:
+            capture.latest = None
+        try:
+            scene, _ = observe_at_rest(
+                lambda: self._auto_view(front, cfg, color, capture),
+                self.cancel, self._guard_auto,
+            )
+        except Exception as exc:
+            if capture:
+                capture.reject(exc)
+            raise
         return scene
 
-    def _check_resume(self, front) -> None:
+    def _check_resume(self, front, capture) -> None:
         self._guard_auto()
         home = qt.load_sorting_config(self.bus.config_path)["poses"].get("home")
         actual = self.bus.sort_read()
         if (not isinstance(home, list) or len(home) != 6 or any(type(i) is not int for i in home)
                 or any(abs(actual[j] - home[j]) > 20 for j in range(5))):
             raise ValueError("请在控制页复核已示教的待命位，确认空爪后再继续。")
-        scene = self._round_view(front, self.state["color"])
+        scene = self._round_view(front, self.state["color"], capture)
         self.round.verify_delivered(scene["slots"], self.state["config"]["table"]["uncertainty_mm"])
         self._guard_auto()
 
-    def _prepare_auto(self, front, cfg: dict) -> None:
+    def _prepare_auto(self, front, cfg: dict, capture) -> None:
         """Reobserve before each acquisition. Never defer faults after writes begin."""
         self._guard_auto()
         color = self.state["color"]
         scene, view = observe_at_rest(
-            lambda: preview(fresh_front(front, cfg, self._guard_auto), cfg, color, segmenter=self.segmenter),
+            lambda: self._auto_view(front, cfg, color, capture),
             self.cancel, self._guard_auto,
         )
         if self.round:
@@ -1047,7 +1114,7 @@ class ColorSort:
             return
         raise Unavailable(reason or "未找到可行的抓放路径。")
 
-    def _perform(self, front, wrist, item=None) -> None:
+    def _perform(self, front, wrist, capture, item=None) -> None:
         color = self.state["color"]
         cfg = for_color(self.state["config"], color)
         if item:
@@ -1057,8 +1124,17 @@ class ColorSort:
                 recovery_message="", drop_corrections=[], corrections=[], motion_feedback=None,
                 steps=_steps(cfg), wrist_image="", message=f"正在核对 {item['number']} 号落点。",
             )
+        if capture:
+            capture.context.update(color=color, number=item["number"] if item else None,
+                                   rechecks=item["rechecks"] if item else 0)
+            capture.latest = None
         if self.state["auto_run"]:
-            self._prepare_auto(front, cfg)
+            try:
+                self._prepare_auto(front, cfg, capture)
+            except Exception as exc:
+                if capture:
+                    capture.reject(exc)
+                raise
         if self.planner.grasp_plan:
             # The approved roll and its wrist ROI travel together for this cycle only.
             cfg = self.planner.cfg
@@ -1072,7 +1148,7 @@ class ColorSort:
         cycle = ColorCycle(
             self.bus, self.planner, cfg, deepcopy(self.state["scene"]), color, self.cancel,
             self.publish, self.validate, front, wrist, self.state.get("board"),
-            samples=self.samples,
+            samples=self.samples, capture=capture,
             calibration_id=self.state.get("calibration_id", ""),
             round_info=round_info,
         )
@@ -1087,6 +1163,7 @@ class ColorSort:
 
     def _run(self) -> None:
         try:
+            capture = self._capture_run(self.state["config"])
             indices = self.indices()
             with (
                 self.cameras.acquire(indices["front"]) as front,
@@ -1100,14 +1177,14 @@ class ColorSort:
                         self._wait_for_first_frames(front, wrist)
                 if self.round:
                     if self.round.resuming:
-                        self._check_resume(front)
+                        self._check_resume(front, capture)
                     choose = None
                     cfg = self.state["config"]
                     if self.round.r1 and (
                         cfg.get("adaptive_pick") or (self.segmenter and self.segmenter.active() != "opencv")
                     ):
                         def choose(pending):
-                            scene = self._round_view(front, pending[0]["color"])
+                            scene = self._round_view(front, pending[0]["color"], capture)
                             arm = self._planner(cfg)
                             self._guard_auto()
                             xy = arm.tcp(self.bus.sort_read())[:2]
@@ -1116,11 +1193,11 @@ class ColorSort:
                             return next(item for item in pending if item["number"] == suggestion["order"][0])
 
                     message = self.round.run(
-                        lambda item: self._perform(front, wrist, item), self._guard_auto, self.publish,
+                        lambda item: self._perform(front, wrist, capture, item), self._guard_auto, self.publish,
                         choose=choose,
                     )
                 else:
-                    self._perform(front, wrist)
+                    self._perform(front, wrist, capture)
                     message = "已确认脱爪和落盘，请核对画面。" if table else "已完成单次抓放，检测到盘内变化，请核对画面。"
                     if table and table.get("fixed_drop"):
                         message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"

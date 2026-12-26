@@ -30,6 +30,26 @@ python .\nexarm.py --check-vision
 
 连续照片、同一摆位与增强副本留在同一场次。调参使用验证集。拿某次留出图修正训练后，再采一批独立场次做最终评估。建议在实际比赛电脑上重测时延。
 
+## 在 R1 分拣时为 YOLO 留样
+
+首次使用默认开启自动采集、近重复过滤和全景图加入 YOLO 待标注。分拣页显示「自动采集 已开」时，照常进行 R1 识别和抓放即可。若曾在本机手动关闭，重启后会保持关闭，可在「分拣 → 自动采集」点「开启自动采集」恢复。打开工控台本身不会拍照。
+
+场次留空时按本地日期生成 `auto-YYYYMMDD`，也可以填「教室A-上午」再点「应用场次」。换机位或换一批独立验证条件时，请另起场次。任务中仍能查看统计和打开保存目录，修改选项需要等本轮结束。
+
+| 选项 | 使用的画面 |
+| --- | --- |
+| 每轮开始 | 仅识别时的全景，或连续抓放首次定位时的全景 |
+| 抓取前 | 抓前复核通过的全景，重新定位再抓时也可留样 |
+| 抓取后 | 成功后优先取松爪后的缓存全景。若缺少新帧，复用最近的全景并在 `step` 标明采样阶段，例如「松爪前复核」。这类图片不能用作落点证明 |
+| 夹爪相机 | 首次对位时的夹爪原图，单独归档。关闭后也不保存异常夹爪帧 |
+| 异常留样 | 识别、预检或抓放失败时已经取得的原图和原因。相机没有返回画面时不会补拍 |
+
+「打开保存目录」进入 `studio/data/auto_capture`。按日期查看 `front` 和 `wrist`，每张 PNG 旁有同名 JSON。去重按场次和相机分别比较最近 128 张留样，重启后仍有效。轻微曝光波动和噪声通常会合并，位置、颜色或阴影明显变化的样本会保留。异常帧与已有图片相似时，记录在原图旁的 `last_failure` 字段，去重数增加。关闭近重复过滤后，YOLO 库仍会跳过像素完全相同的图。
+
+开启「全景图加入 YOLO 待标注」后，只向训练集追加未审核的全景原图。点「前往 YOLO 标注」查看「自动采集 · 待标注」。存过草稿的图片可切换到自动采集的全部图片继续处理。审核通过后才能冻结进训练版本。今日「加入待标注」累计新入库数，审核或存草稿不会扣减。已划为验证集或留出集的场次禁止追加。
+
+采集复用抓放读到的图像，不另开摄像头。后台队列最多等待 12 帧，写入跟不上时跳过新帧。归档预算为 5 GiB，磁盘预留 512 MiB。遇到容量暂停，移走旧日期目录或清理磁盘，再关闭并重新开启采集。样本库写入失败时，全景 PNG 仍在归档目录，可从「训练 → 玉石识别 · YOLO → 采集」手动导入。离线演练和压力测试不会向实拍库写图。
+
 ## 实际抓放边界
 
 1. 将从臂置于已示教的待命位。固定三块实物在取料区落稳后开始。先确认目标落点空闲。模型只用于 R1 编号落点的取料区，其他工位继续沿用原有流程。
@@ -63,6 +83,7 @@ python -m pytest -q tests/robots/test_nexarm_seg_joint.py
 | `studio/frontend/src/components/jade/` | 五步工作区、SVG 多边形、训练曲线和验证图层 |
 | `studio/frontend/src/services/segmentation.ts` | 样本、模型及部署请求 |
 | `studio/backend/seg_data.py` | 原图、标注修订、场次、数据冻结和导入导出 |
+| `studio/backend/auto_capture.py`、`sample_similarity.py` | 后台留样、去重及待标注入库。分拣页通过 `GET/POST /api/color-sort/auto-capture` 读取状态和保存配置，通过 `POST /api/color-sort/auto-capture/open` 打开本机归档目录 |
 | `studio/backend/seg_train.py` | 训练子进程、留出集评估、ONNX 核验、模型包和版本切换 |
 | `studio/backend/seg_runtime.py` | 共享相机抓拍、ONNX 推理、反投影和同图对照 |
 | `studio/backend/seg_light.py`、`seg_perception.py` | 分区中性色取样、连续帧核对与颜色复核 |
@@ -70,4 +91,4 @@ python -m pytest -q tests/robots/test_nexarm_seg_joint.py
 
 网关沿用 `/api/jobs/start`、`/api/jobs/status` 和 `/api/jobs/stop`，视觉训练任务类型是 `yolo_train`。视觉资源统一位于 `/api/seg`。本机样本及修订存入 `studio/data/seg/catalog.sqlite3`。冻结数据、初始权重、运行记录、候选模型分别位于其同级的 `versions`、`weights`、`runs`、`models`，当前和前一版本记录在 `selection.json`。
 
-开启留样时，R1 腕部事件目录还会保存最近一次已定位的全景原图 `raw_front.png`。可在 `studio/data/vision_samples` 根据日期和 `meta.json` 中的轮次、步骤、标定和识别记录排查失败，再将原图导回采集页。两张照片的采样时刻可能不同。设置 `NEXARM_VISION_SAMPLES=0` 可关闭这类归档。
+原有腕部诊断留样独立运行。可在 `studio/data/vision_samples` 根据日期和 `meta.json` 中的轮次、步骤、标定和识别记录排查失败。目录中的 `raw_front.png` 与腕部图片可能来自不同时刻。设置 `NEXARM_VISION_SAMPLES=0` 只关闭诊断留样，不影响分拣页的训练数据自动采集。

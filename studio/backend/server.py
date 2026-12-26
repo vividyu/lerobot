@@ -520,6 +520,7 @@ def create_app(
     photos = PhotoService(bus, log_hub, sorting)
     seg_root = seg_root or sorting.path.parent / "seg"
     data = seg_data.SegData(seg_root)
+    sorting.auto_capture.bind(data)
     training = seg_train.SegTrain(seg_root, launcher_core.vision_training_python(),
                                   version_sha256=data.version_sha256)
     sorting.segmenter = seg_runtime.Segmenter(training)
@@ -595,6 +596,7 @@ def create_app(
             bus.shutdown()
             pool.release()
             await asyncio.to_thread(pick.shutdown, 5.0)
+            await asyncio.to_thread(sorting.auto_capture.close)
 
     app = FastAPI(title=TITLE, version="1.0.0", lifespan=lifespan)
     # A previous window may still be retrying its WebSockets on this same port.
@@ -640,6 +642,9 @@ def create_app(
         if shutdown_flag.is_set():
             return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
         if path in ("/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop", SORT_PREFIX + "/stop"):
+            return await call_next(request)
+        if path in (SORT_PREFIX + "/auto-capture", SORT_PREFIX + "/auto-capture/open"):
+            # Local preferences and the fixed archive folder never acquire a device lease.
             return await call_next(request)
         if path.startswith(SORT_PREFIX + "/stress/") and path.endswith("/stop"):
             return await call_next(request)

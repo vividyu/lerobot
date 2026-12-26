@@ -8,10 +8,12 @@ import {
   fileData, modelLabel, segmentation, shades, splits, type Confirm, type Model, type Sample, type Split, type Task,
 } from '../../services/segmentation'
 import { useAnnotations } from './useAnnotations'
+import { autoCaptureEvents } from '../../services/colorSort'
 import MaskCanvas from './MaskCanvas.vue'
 
 const props = defineProps<{
   samples: Sample[]
+  autoRequest: number
   models: Model[]
   active: boolean
   annotating: boolean
@@ -26,6 +28,7 @@ const emit = defineEmits<{ saved: [sample: Sample]; step: [step: 'collect' | 'an
 const session = ref('')
 const split = ref<Split>('train')
 const filter = ref('')
+const origin = ref<'all'|'auto'|'pending'>('all')
 const selected = ref('')
 const source = ref('opencv')
 const imported = ref('')
@@ -49,13 +52,38 @@ const invalidSession = computed(() => {
   if (name.length > 64 || /[\\/:*?"<>|]/.test(name)) return '场次名称最多 64 个字符，不能含路径。'
   return ''
 })
-const subset = computed(() => props.samples.filter(s => !filter.value || s.session === filter.value))
+function automatic(s: Sample){
+  return s.meta?.source==='auto_sort' && s.meta.camera==='front'
+}
+watch(()=>props.autoRequest, request=>{
+  if(!request)return
+  origin.value='pending'
+  filter.value=''
+  selected.value=''
+},{immediate:true})
+// The server orders samples newest first. Keep per-image local drafts when changing filters.
+const subset = computed(() => props.samples.filter(s =>
+  (!filter.value || s.session === filter.value) &&
+  (origin.value==='all'||(automatic(s)&&(origin.value==='auto'||(!s.reviewed&&!s.revision))))))
 const current = computed(() => subset.value.find(s => s.id === selected.value) ?? subset.value[0])
+const provenance=computed(()=>{
+  const s=current.value
+  if(!s||!automatic(s))return ''
+  const event=autoCaptureEvents[s.meta.event as keyof typeof autoCaptureEvents]||s.meta.event
+  return ['分拣自动采集',event,s.meta.step,s.meta.reason].filter(Boolean).join(' · ')
+})
 const index = computed(() => current.value ? subset.value.indexOf(current.value) : -1)
 const {
   draft, color, warning, dirty, changed, conflict, inProgress, toggle, setColor, undo, cancel, close,
   point, edit, removeMask, reset, save, suggest,
-} = useAnnotations(current, props.task, sample => emit('saved', sample))
+} = useAnnotations(current, props.task, sample => {
+  // Keep a newly saved draft on screen for review after it leaves the pending list.
+  if(origin.value==='pending'&&!sample.reviewed){
+    origin.value='auto'
+    selected.value=sample.id
+  }
+  emit('saved',sample)
+})
 watch(() => props.samples.some(s => dirty(s.id)), hasDraft => emit('dirty', hasDraft))
 const hint = computed(() => {
   const d = draft.value
@@ -78,6 +106,7 @@ onMounted(() => window.addEventListener('keydown', key))
 onBeforeUnmount(() => window.removeEventListener('keydown', key))
 
 function showSample(id: string) {
+  origin.value = 'all'
   filter.value = ''
   selected.value = id
 }
@@ -150,12 +179,17 @@ async function discard() {
       <div class="jade-row between">
         <h3>样本库</h3><small>{{ subset.length }} 张</small>
       </div>
+      <select v-model="origin" aria-label="筛选样本来源" data-testid="jade-origin" :disabled="pending" @change="selected=''">
+        <option value="all">全部来源</option>
+        <option value="auto">分拣自动采集</option>
+        <option value="pending">自动采集 · 待标注</option>
+      </select>
       <select v-model="filter" aria-label="筛选场次" :disabled="pending" @change="selected = ''">
         <option value="">全部场次</option>
         <option v-for="[name, group] in sessions" :key="name" :value="name">{{ name }} · {{ group.count }}</option>
       </select>
       <div class="thumbnails">
-        <p v-if="!subset.length" class="muted">尚无图片</p>
+        <p v-if="!subset.length" class="muted">{{origin==='pending'?'没有待标注的自动采集图片':'尚无图片'}}</p>
         <button v-for="(s,i) in subset" :key="s.id" :data-testid="'jade-sample-'+i" :disabled="pending"
                 :title="s.session+' / '+s.name" :class="{active: current?.id === s.id}" @click="selected = s.id">
           <img :src="segmentation.image(s.id)" loading="lazy" alt=""/>
@@ -178,7 +212,8 @@ async function discard() {
       </div>
       <div v-if="!current || !draft" class="jade-empty">
         <ScanLine/>
-        <h3>{{ annotating ? '先添加一张全景图' : '等待全景原图' }}</h3>
+        <h3>{{ origin!=='all'?'暂无符合筛选条件的样本':annotating ? '先添加一张全景图' : '等待全景原图' }}</h3>
+        <button v-if="origin!=='all'" class="jade-action" @click="showSample('')">查看全部样本</button>
         <p>按布场或光照条件建立场次，保留取料区原始画面。</p>
         <button v-if="annotating" class="jade-action" @click="emit('step','collect')">前往采集<ChevronRight/></button>
       </div>
@@ -236,7 +271,7 @@ async function discard() {
           <h3>按场次划分 <small>已审核 / 总数</small></h3>
           <p v-if="!sessions.size" class="muted">准备独立的训练、验证和留出场次。</p>
           <div v-for="[name,group] of sessions" :key="name" class="jade-row assign">
-            <button class="jade-truncate" :title="name" @click="session=name; filter=name; selected=''">{{ name }}</button>
+            <button class="jade-truncate" :title="name" @click="session=name; filter=name; origin='all'; selected=''">{{ name }}</button>
             <small>{{ group.reviewed }}/{{ group.count }}</small>
             <select :aria-label="name+' 数据划分'" :value="group.split" :disabled="locked || pending" @change="assign(name,$event)">
               <option v-for="(caption,key) in splits" :key="key" :value="key">{{ caption }}</option>
@@ -254,6 +289,7 @@ async function discard() {
             </select>
             <button data-testid="jade-suggest" class="jade-action" :disabled="locked || pending || inProgress" @click="suggest(source)"><WandSparkles/>预标注</button>
           </div>
+          <small v-if="provenance" class="blue" data-testid="jade-auto-meta">{{provenance}}</small>
           <small>预标注会替换本页轮廓，可撤销。请核对贴靠边界并排除投影。</small>
           <div class="jade-row between">
             <b>{{ draft.tool==='draw'?'新轮廓颜色':draft.selected>=0?'第 '+(draft.selected+1)+' 块':'选择颜色' }}</b>

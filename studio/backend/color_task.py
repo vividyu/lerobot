@@ -7,6 +7,7 @@ import math
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from copy import deepcopy
 from typing import Any
 
@@ -126,10 +127,19 @@ def fresh(camera: Any) -> np.ndarray:
 
 def fresh_front(
     camera: Any, cfg: dict, guard: Callable[[], None] | None = None, *, allow_card: bool = False,
+    on_frame: Callable[[np.ndarray], None] | None = None,
 ) -> np.ndarray | table_vision.FrontSample:
     """Start a new burst after each stop, never using frames from the preceding movement."""
+    def remember(frame: np.ndarray) -> np.ndarray:
+        if on_frame is not None:
+            # Keep only a reference. Even an unsuccessful autofocus burst
+            # can provide a useful example without another camera request.
+            with suppress(Exception):
+                on_frame(frame)
+        return frame
+
     if not cfg.get("table"):
-        return fresh(camera)
+        return remember(fresh(camera))
 
     def read() -> np.ndarray:
         if guard:
@@ -137,7 +147,7 @@ def fresh_front(
         frame = fresh(camera)
         if guard:
             guard()
-        return frame
+        return remember(frame)
 
     return table_vision.sample_front(read, cfg["table"], allow_card=allow_card)
 
@@ -313,6 +323,7 @@ class ColorCycle:
         samples: Any = None,
         calibration_id: str = "",
         round_info: dict | None = None,
+        capture: Callable | None = None,
     ):
         """Keep the reviewed scene separate from later observed poses."""
         self.bus, self.planner, self.cfg = bus, planner, cfg
@@ -336,6 +347,49 @@ class ColorCycle:
         self.latest_wrist_raw: np.ndarray | None = None
         self.latest_wrist_quality: dict | None = None
         self.front_context: dict | None = None
+        self.capture = capture
+        self._capture_step = "抓取前复核"
+        self._last_camera = "front"
+        self._front_raw: np.ndarray | None = None
+        self._front_board: dict | None = None
+        self._front_step = ""
+        self._released_at: float | None = None
+
+    def _remember_front(self, raw: np.ndarray, board: dict | None = None) -> None:
+        # Keep failed registration independent of latest_raw/latest_board,
+        # which are reserved for successfully registered motion evidence.
+        self._last_camera = "front"
+        self._front_raw, self._front_board, self._front_step = raw, board, self._capture_step
+
+    def _capture(self, event: str, camera: str, reason: str = "") -> None:
+        """Offer one raw exposure to a nonblocking queue, never request another frame."""
+        if self.capture is None:
+            return
+        with suppress(Exception):
+            step = self._capture_step
+            raw, board = self.latest_wrist_raw, None
+            if camera == "front":
+                raw, board = self._front_raw, self._front_board
+                if event == "after_pick":
+                    # Fixed B verification uses the wrist alone. Prefer a newer
+                    # buffered exposure, without applying an older registration.
+                    step = self._front_step
+                    if self._released_at is not None and hasattr(self.front, "latest_before"):
+                        with suppress(Exception):
+                            now = time.perf_counter()
+                            cached = self.front.latest_before(now, raise_on_stop=False)
+                            if (
+                                cached is not None and self._released_at <= cached[0] <= now
+                                and cached[1] is not raw and cached[1].shape == (480, 640, 3)
+                            ):
+                                raw, board, step = cached[1], None, self._capture_step
+            if raw is not None:
+                # The sink must not be able to change the images or board
+                # retained by the verifier, even if it rejects this sample.
+                meta = {"step": step, "reason": reason}
+                if board is not None:
+                    meta["board"] = deepcopy(board)
+                self.capture(event, camera, raw.copy(), **meta)
 
     def _record_wrist(
         self,
@@ -414,13 +468,21 @@ class ColorCycle:
 
     def front_frame(self, *, lifted_at: list | None = None, before_pick: bool = False):
         """Register the latest overhead image and check stationary neighbours."""
+        self._last_camera = "front"
         if not self.table:
             raw = fresh(self.front)
+            if self.capture is not None:
+                self._remember_front(raw)
             return raw, vision.scan(raw, self.cfg, self.color)
 
         def observe():
-            sample = fresh_front(self.front, self.cfg, self.guard)
+            sample = fresh_front(
+                self.front, self.cfg, self.guard,
+                on_frame=self._remember_front if self.capture is not None else None,
+            )
             prepared = table_vision.prepare_front(sample, self.cfg, self.board)
+            if self.capture is not None:
+                self._remember_front(table_vision.raw_frame(sample), prepared[2])
             # Neighbour comparisons must use the same detector on both exposures.
             seg_perception.apply(self.segmenter, sample, *prepared)
             return table_vision.raw_frame(sample), *prepared
@@ -466,6 +528,7 @@ class ColorCycle:
 
     def wrist_frame(self, context="wrist_pick", *, released=False):
         """Sample the wrist using the profile for the current phase."""
+        self._last_camera = "wrist"
         if not self.table:
             raw = fresh(self.wrist)
             self.latest_wrist_raw = raw
@@ -501,6 +564,7 @@ class ColorCycle:
 
     def report(self, step: str, **data) -> None:
         """Publish a step only while the cycle still owns the arm."""
+        self._capture_step = step
         self.guard()
         self.publish(step=step, message=step, **data)
 
@@ -723,6 +787,8 @@ class ColorCycle:
                 )
                 raise
             first_raw, first_quality = self.latest_wrist_raw, self.latest_wrist_quality
+            if iteration == 1:
+                self._capture("wrist", "wrist")
             self.report(name, wrist_image=encode(image))
             try:
                 obs, report = vision.correction_report(
@@ -1272,6 +1338,7 @@ class ColorCycle:
             "重新观察 A 点", corrections=[], recovery_count=1,
             recovery_message="已复核空爪、新 A 点和 B 点，重新规划后仅重抓一次。",
         )
+        self._capture("before_pick", "front")
 
     def proof_lift(self, closed: list[int]) -> list[int]:
         """Check the loaded clearance and new XY before committing to a long transfer."""
@@ -1386,11 +1453,28 @@ class ColorCycle:
 
     def run(self, start: list) -> None:
         """Revalidate the reviewed scene and verify the visible result after retreat."""
+        try:
+            self._run(start)
+        except Exception as exc:
+            if self.capture is not None:
+                other = "wrist" if self._last_camera == "front" else "front"
+                for camera in (self._last_camera, other):
+                    self._capture("failure", camera, str(exc))
+            raise
+        self._capture("after_pick", "front")
+
+    def _run(self, start: list) -> None:
         if self.fixed:
             self.wrist_frame()
+        elif self.capture is not None:
+            self.latest_wrist_raw = fresh(self.wrist)
+            self._last_camera = "wrist"
         else:
             fresh(self.wrist)
-        fresh(self.front)
+        if self.capture is not None:
+            self._remember_front(fresh(self.front))
+        else:
+            fresh(self.front)
         for _ in range(2):
             self.guard()
             self._review_target()
@@ -1408,6 +1492,7 @@ class ColorCycle:
                 departure = self._review_path(latest, self.latest_board)
         self.guard()
         self.validate()
+        self._capture("before_pick", "front")
         self.publish(phase="running")
         if departure:
             self.unfold(departure)
@@ -1444,6 +1529,8 @@ class ColorCycle:
         if offset + original["radius_mm"] + 5 >= tray["radius_mm"]:
             raise RuntimeError("已偏离 B 点，禁止松爪。" if self.fixed else "落点偏离盘内安全区，已停止松爪。")
         self.move("松爪")
+        if self.capture is not None:
+            self._released_at = time.perf_counter()
         if self.table:
             try:
                 if self.fixed:

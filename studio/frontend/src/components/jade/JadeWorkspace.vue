@@ -11,6 +11,7 @@ import './jade.css'
 
 const props = defineProps<{
   active: boolean
+  autoRequest: number
   blocked: string
   job: JobStatus
   logs: LogEntry[]
@@ -99,9 +100,13 @@ function refresh() {
   void refreshStatus()
   void task('正在加载样本', async () => { await reload() })
 }
-watch(() => props.active, value => {
+let lastAutoRequest=0
+watch([() => props.active, () => props.autoRequest], ([value, request]) => {
   if (value) {
-    if (!opened.value || training.value) step.value = training.value ? 'train' : 'collect'
+    if(request!==lastAutoRequest){
+      step.value='annotate'
+      lastAutoRequest=request
+    }else if (!opened.value || training.value) step.value = training.value ? 'train' : 'collect'
     opened.value = true
     refresh()
   } else window.clearTimeout(timer)
@@ -152,6 +157,7 @@ async function stop() {
       <button v-if="problem" class="ml-auto" title="收起错误提示" @click="problem=''"><X/></button>
     </div>
     <SamplePanel v-show="editing" :active="active && editing" :annotating="step==='annotate'" :samples="samples" :models="status?.models ?? []"
+                 :auto-request="autoRequest"
                  :pending="pending" :blocked="blocked" :locked="job.running" :task="task" :reload="reload" :confirm-control="confirmControl"
                  @saved="saved" @step="step=$event" @dirty="dirty=$event"/>
     <TrainPanel v-show="step==='train'" :samples="samples" :versions="versions" :status="status" :logs="logs"

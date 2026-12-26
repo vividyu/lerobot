@@ -124,6 +124,7 @@ const openTable = shallowRef<TableConfig|null>(null)
 const sortingTools = ref(false)
 const trainingMode = ref<'policy' | 'jade'>('policy')
 const jadeBusy = ref(false)
+const autoAnnotationRequest = ref(0)
 const pickBusy = ref(false)
 const sortBusy = ref(false)
 function rememberDataset(dataset: LocalDataset) {
@@ -1103,7 +1104,7 @@ onBeforeUnmount(() => {
           @click="planReturn('home')"
         ><Home /><span>回待命位</span></button>
         <button :class="{ active: presenting }" @click="presenting = !presenting">
-          <MonitorPlay />{{ presenting ? '退出演示' : '演示模式' }}
+          <MonitorPlay />{{ presenting ? '退出全屏' : '全屏模式' }}
         </button>
         <button v-if="telemetry.estop && !telemetry.follower_connected" class="reset" :disabled="busy || jobStatus.running" @click="handleEstopToggle"><RotateCw />允许重新连接</button>
         <button v-else class="stop" data-testid="estop" @click="handleEstopToggle"><AlertOctagon />{{ firmware?.mode === 'unknown' || (stopPending && firmware) ? '重发急停' : '急停' }}</button>
@@ -1135,6 +1136,7 @@ onBeforeUnmount(() => {
         </div>
         <JadeWorkspace
           :active="jade"
+          :auto-request="autoAnnotationRequest"
           :blocked="trainingBlock"
           :job="jobStatus"
           :logs="logs"
@@ -1161,6 +1163,7 @@ onBeforeUnmount(() => {
           @show-panel="panel = true"
           @show-sorting="presenting = false; navigate('sorting')"
           @train-jade="openJade"
+          @annotate-auto="autoAnnotationRequest++; openJade()"
           @notify="notify"
         />
         <MechanicalWorkspace

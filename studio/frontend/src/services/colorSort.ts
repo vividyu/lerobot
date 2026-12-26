@@ -204,6 +204,7 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
 }
 
 export interface SortState extends TableCheck {
+  auto_capture?: 'off'|'on'|'warning'|'paused'
   grasp_plan?: GraspPlan | null
   order_plan?: {order:number[];reason:string} | null
   seg_model_id?: string
@@ -248,6 +249,27 @@ export interface SortState extends TableCheck {
   steps: string[]
   corrections: number[][]
   step: string
+}
+
+export const autoCaptureEvents = {
+  round_start:'每轮开始', before_pick:'抓取前', after_pick:'抓取后',
+  wrist:'夹爪相机', failure:'异常留样',
+} as const
+export interface AutoCaptureSettings extends Record<keyof typeof autoCaptureEvents,boolean> {
+  enabled:boolean
+  deduplicate:boolean
+  to_yolo:boolean
+  session:string
+}
+export interface AutoCaptureStatus {
+  settings:AutoCaptureSettings
+  root:string
+  day:string
+  active_session:string
+  today:{front:number;wrist:number;duplicates:number;pending:number;dropped:number;failures:number}
+  queued:number
+  paused:boolean
+  last_error:string
 }
 
 export const stressScenes = {
@@ -313,6 +335,9 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
 }
 
 export const colorSort = {
+  autoCapture: () => requestJson<AutoCaptureStatus>(root+'/auto-capture',{cache:'no-store',signal:AbortSignal.timeout(5000)}),
+  setAutoCapture: (settings:AutoCaptureSettings) => post<AutoCaptureStatus>('/auto-capture',settings),
+  openAutoCapture: () => post<AutoCaptureStatus>('/auto-capture/open',{}),
   r1Template: () => requestJson<OpenConfig>(root+'/template?layout=r1&fixed=true',
     {cache:'no-store',signal:AbortSignal.timeout(5000)}),
   r1SavedLayout: () => requestJson<{config:OpenConfig|null;needs_review?:boolean}>(
