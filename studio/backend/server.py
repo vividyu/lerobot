@@ -511,13 +511,13 @@ def create_app(
         bus._log_cb = log_hub.emit
     shutdown_flag = threading.Event()
     pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
-    photos = PhotoService(bus, log_hub)
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
     sorting = ColorSort(
         bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub,
         default_scene=read_default_scene(log_hub),
         record_feedback=lambda data: _record_audit(SORT_PREFIX, "motion_feedback", data, visible=False),
     )
+    photos = PhotoService(bus, log_hub, sorting)
     seg_root = seg_root or sorting.path.parent / "seg"
     data = seg_data.SegData(seg_root)
     training = seg_train.SegTrain(seg_root, launcher_core.vision_training_python(),

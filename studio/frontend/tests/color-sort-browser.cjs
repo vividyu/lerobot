@@ -99,6 +99,11 @@ const fixedSteps = ['张开夹爪','接近玉石','移至预抓高度','夹爪�
   '下降抓取','合爪前预检','合爪','试提核验','提起核验','搬运至 B 点','释放前缓降','下降至释放高度',
   '松爪前复核','松爪','夹爪复核落点','垂直撤离','确认脱爪','移出落点','复核落点']
 const contact = {target:1891, actual:1781, hold:1891}
+const graspPlan = {roll_tick:2220,angle_deg:15.1,width_mm:22.7,clearance_mm:6.8,candidates:[
+  {roll_tick:2048,width_mm:45.8,reason:'夹取宽度超限'},
+  {roll_tick:2220,width_mm:22.7,clearance_mm:6.8,neighbor_mm:16.45,reason:'已选用'},
+  {roll_tick:1880,reason:'相机罩净距不足'},
+]}
 const retry = {recovery_count:1, recovery_message:'首次空抓，复核通过后重新夹取。'}
 function fixedScene(table) {
   const destination={kind:'fixed',uv:[125,192],xy:table.fixed_drop.xy,radius_mm:45,outer_radius_mm:45,box:[89,156,72,72]}
@@ -183,6 +188,7 @@ async function mock(route) {
       const ok=!failure
       const steps=body.scenario==='unfold'?['展开 · 抬肘','展开 · 抬肩','展开 · 对正底座','展开 · 转入板内','展开 · 预定位',...fixedSteps]:fixedSteps
       return json({...state,config:body.config,simulated:true,phase:ok?'completed':'error',steps,
+        grasp_plan:body.scenario==='angle'?graspPlan:null,
         scene,initial:{scene,image},image,raw_image:image,mask_image:image,wrist_image:wrist,
         contact:ok?contact:null,...(['miss_once','empty'].includes(body.scenario)?retry:{}),
         simulation:{destination_xy:scene.destination.xy,tray_xy:null,writes:body.scenario==='occupied'?0:100,release_count:ok?1:0,release_error_mm:ok?1:null},
@@ -214,6 +220,7 @@ async function mock(route) {
       stone:valid ? stone : null, tray:valid ? tray : null, items, reason:valid ? '' : '未找到同色盘子',
     }})
   } else if (action === 'plan') Object.assign(state, {phase:'planning',message:'正在预检'})
+  else if (action === 'confirm-empty') Object.assign(state, {possible_load:false, load_id:''})
   else if (action === 'auto') {
     if(state.possible_load&&body.confirmed_empty!==true) return route.fulfill({status:409,json:{detail:'上轮中断，核对夹爪后再试。'}})
     state.possible_load=false
@@ -681,6 +688,7 @@ async function run() {
     assert.equal(await id('sort-start').count(),0)
     assert.equal(await id('sort-auto').count(),0)
     assert.equal(await page.getByLabel('合成场景').locator('option[value="miss_once"]').count(),0)
+    assert.equal(await page.getByLabel('合成场景').locator('option[value="angle"]').count(),0)
     for (const value of ['normal','random','shift','dark','occluded','slip','loaded','sticky','outside','rim','covered']) {
       await page.getByLabel('合成场景').selectOption(value)
       await id('sim-run').click()
@@ -1165,6 +1173,18 @@ async function run() {
     assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,resume_id:'roundA',calibration_id:state.calibration_id})
     await id('sort-stop').click()
     await id('start-batch').waitFor()
+    // Manual unloading can be acknowledged without sending another motion.
+    const interruptedAt = writes.length
+    const loadId = '8'.repeat(32)
+    Object.assign(state,{possible_load:true,load_id:loadId})
+    await id('confirm-empty').click()
+    await id('cancel-action').click()
+    assert.equal(writes.length,interruptedAt)
+    await id('confirm-empty').click()
+    await btn('确认夹爪已空').click()
+    await id('possible-load').waitFor({state:'hidden'})
+    assert.deepEqual(writes.slice(interruptedAt).map(w=>w.action),['confirm-empty'])
+    assert.deepEqual(writes.at(-1).body,{load_id:loadId,confirmed_empty:true})
     // Verify wrist alignment abort reason is shown verbatim and never masked by overhead scene.reason.
     await id('sort-advanced').click()
     await id('sort-jade').waitFor()
@@ -1225,6 +1245,66 @@ async function run() {
     const checked=writes.at(-1).body.config.table
     assert.deepEqual(checked.destinations.map(d=>d.xy),r1.table.destinations.map(d=>d.xy))
     assert.deepEqual(checked.destinations.map(d=>d.color),['red','green','brown'])
+    // The angle demo uses virtual angles only. It neither changes the survey nor authorizes a servo.
+    const beforeAngle=writes.length
+    await page.reload()
+    await id('nav-sorting').click()
+    await id('sort-advanced').click()
+    await id('table-sim').click()
+    await page.getByLabel('合成场景').selectOption('angle')
+    await id('sim-run').click()
+    await id('grasp-plan').filter({hasText:'模拟选角'}).waitFor()
+    assert.match(await id('grasp-plan').innerText(),/2220 ticks/)
+    const picked=await id('grasp-plan').locator('..').innerText()
+    for(const text of ['+15.1°','22.70 mm','6.80 mm','16.45 mm','夹取宽度超限','相机罩净距不足'])assert.ok(picked.includes(text),text)
+    assert.equal(writes.at(-1).body.scenario,'angle')
+    assert.ok(!('grasp_profiles' in writes.at(-1).body.config))
+    await id('table-setup').click()
+    await click('抓取参数')
+    assert.equal(await id('grasp-profile').count(),0)
+    await id('grasp-add').click()
+    await id('grasp-error').filter({hasText:'重复'}).waitFor()
+    const row=id('grasp-profile').first()
+    const verified=row.getByRole('checkbox')
+    await row.getByLabel('J5 ticks').fill('2220')
+    assert.ok(await verified.isDisabled())
+    await click('实拍核对')
+    await page.getByLabel(/已实测底板/).check()
+    assert.ok(await id('table-save').isDisabled())
+    await verified.check()
+    await row.getByLabel('左 U px').fill('639')
+    assert.ok(!await verified.isChecked() && await verified.isDisabled())
+    await row.getByLabel('左 U px').fill('168')
+    await verified.check()
+    await page.getByLabel('参考 J1 °').fill('9')
+    assert.ok(!await verified.isChecked())
+    await verified.check()
+    for(let i=0;i<3;i++)await id('grasp-add').click()
+    assert.ok(await id('grasp-add').isDisabled())
+    assert.equal(await id('grasp-profile').count(),4)
+    for(let i=4;i>0;i--)await page.getByLabel('删除备用 J5 第 '+i+' 档').click()
+    await click('完整草稿')
+    const rawProfile=page.getByLabel('完整标定 JSON')
+    const imported=JSON.parse(await rawProfile.inputValue())
+    assert.ok(!('grasp_profiles' in imported))
+    imported.grasp_profiles=[{roll_tick:2220,hold_box:[168,242,307,215],verified:true}]
+    await rawProfile.fill(JSON.stringify(imported))
+    await click('应用到草稿')
+    await id('r1-dimensions').waitFor()
+    await click('抓取参数')
+    assert.ok(!await verified.isChecked())
+    await click('实拍核对')
+    await verified.check()
+    await page.getByLabel(/已实测底板/).check()
+    await id('table-save').click()
+    await id('confirm-action').click()
+    await id('contest').waitFor()
+    assert.deepEqual(writes.slice(beforeAngle).map(w=>w.action),['simulate','calibrate'])
+    assert.deepEqual(writes.at(-1).body.config.grasp_profiles,imported.grasp_profiles)
+    Object.assign(state,{phase:'completed',grasp_plan:graspPlan})
+    await id('grasp-plan').filter({hasText:'抓取选角'}).waitFor()
+    await id('grasp-options').locator('summary').click()
+    assert.match(await id('grasp-options').innerText(),/相机罩净距不足/)
     assert.deepEqual(errors,[])
     console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {

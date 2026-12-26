@@ -7,7 +7,7 @@ import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
 import BoardMeasure from './BoardMeasure.vue'
 import GrayProjection from './GrayProjection.vue'
-import { dimensions, fixedHeights, isR1, layoutProblem, onBoard, onRobot, r1 as slot, resizeBoard, restoreSurvey } from '../utils/tableLayout'
+import { dimensions, fixedHeights, graspProblem, isR1, layoutProblem, onBoard, onRobot, r1 as slot, resizeBoard, restoreSurvey } from '../utils/tableLayout'
 import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
 const config=defineModel<OpenConfig>({required:true})
@@ -49,6 +49,20 @@ const confirmed=ref(false)
 const report=shallowRef<TableCheck>()
 const pending=ref(false)
 const locked=computed(()=>pending.value||props.disabled)
+const profileError=computed(()=>graspProblem(config.value))
+const profileShapeError=computed(()=>graspProblem(config.value,false))
+function addProfile(){
+  if(locked.value||!r1.value)return
+  const profiles=config.value.grasp_profiles??=[]
+  if(profiles.length>=4)return
+  profiles.push({roll_tick:config.value.roll_tick,hold_box:config.value.wrist.hold_box.slice(),verified:false})
+}
+function removeProfile(index:number){
+  const profiles=config.value.grasp_profiles
+  if(!profiles||locked.value)return
+  profiles.splice(index,1)
+  if(!profiles.length)delete config.value.grasp_profiles
+}
 const file=ref<HTMLInputElement>()
 const json=ref('')
 const problem=ref('')
@@ -168,6 +182,8 @@ function checkShape(next:OpenConfig) {
   if(t.destinations && (!Array.isArray(t.destinations) || !t.fixed_drop ||
     !t.destinations.every(item=>item&&Number.isInteger(item.id)&&Object.hasOwn(colors,item.color)&&numeric(item.xy,2))))
     throw new Error('请核对编号、对应颜色及落点坐标。')
+  const invalidProfile=graspProblem(next,false)
+  if(invalidProfile)throw new Error(invalidProfile)
   if(!isR1(t)&&t.corner?.width_mm===slot.right&&t.corner.depth_mm===slot.depth&&
     dimensions(t).left===164&&t.destinations?.length===3)
     throw new Error('这份草稿缺少 R1 板型标识。请在「底板与区域」选择「R1 实体板」，再核对相机和现场参数。')
@@ -192,6 +208,7 @@ async function applyDraft(text:string){
   if(locked.value) return
   try {
     const next=JSON.parse(text) as OpenConfig
+    if(Array.isArray(next?.grasp_profiles)&&!next.grasp_profiles.length)delete next.grasp_profiles
     checkShape(next)
     if(isR1(next.table)){
       pending.value=true
@@ -199,6 +216,8 @@ async function applyDraft(text:string){
       try { await checkPrint(next) }
       finally { pending.value=false; emit('checking',false) }
       delete next.table.unfold
+      // A file can supply settings, never a physical check on this station.
+      next.grasp_profiles?.forEach(p=>{p.verified=false})
     }
     next.table.surveyed=false
     config.value=next
@@ -215,7 +234,7 @@ async function upload(){
   applyDraft(await f.text())
 }
 function save(){
-  if(!confirmed.value||simulation.value||locked.value||step.value===5)return
+  if(!confirmed.value||simulation.value||locked.value||step.value===5||profileError.value)return
   try {
     checkShape(config.value)
     const next=JSON.parse(JSON.stringify(config.value)) as OpenConfig
@@ -232,6 +251,7 @@ function save(){
     </div>
     <p class="warn" v-if="problem" role="alert">{{ problem }}</p>
     <p v-if="geometryError" class="warn" role="alert" data-testid="table-geometry-error">{{ geometryError }}</p>
+    <p v-if="profileError" class="warn" data-testid="grasp-error">{{profileError}}</p>
     <p v-if="message" class="ok">{{ message }}</p>
     <div class="cols">
       <section class="sample">
@@ -450,6 +470,27 @@ function save(){
           <div class="fields four"><label v-for="(k,i) in ['左 U','顶 V','宽度','高度']" :key="k">{{ k }}
             <input type="number" v-model.number="config.wrist.hold_box[i]">
           </label></div>
+          <template v-if="r1">
+            <div class="spread">
+              <h3>备用 J5 档位 · {{config.grasp_profiles?.length??0}} / 4</h3>
+              <button data-testid="grasp-add" :disabled="(config.grasp_profiles?.length??0)>=4" @click="addProfile"><Plus/>添加档位</button>
+            </div>
+            <p>默认只用原档。夹爪旋转时相机固定，每档都需实测相机罩与夹爪外壳的全程净距，并单独核对持料框。</p>
+            <div class="grasp-row" v-for="(item,i) in config.grasp_profiles" :key="i" data-testid="grasp-profile">
+              <div class="spread">
+                <strong>备用 {{i+1}}</strong>
+                <button :aria-label="'删除备用 J5 第 '+(i+1)+' 档'" @click="removeProfile(i)"><Trash2/>删除</button>
+              </div>
+              <div class="fields" @input="item.verified=false">
+                <label>J5 ticks<input type="number" min="1" max="4094" v-model.number="item.roll_tick"></label>
+                <label v-for="(k,j) in ['左 U','顶 V','宽度','高度']" :key="k">{{k}} px
+                  <input type="number" v-model.number="item.hold_box[j]">
+                </label>
+              </div>
+              <label class="check"><input type="checkbox" v-model="item.verified" :disabled="simulation||!!profileShapeError">
+                已实测本档净距，夹爪视觉纠偏、持料和释放复核均有效</label>
+            </div>
+          </template>
           <h3>预抓平面像素换算</h3>
           <label>参考 J1 ° <input type="number" step="any" v-model.number="config.wrist.yaw_deg"></label>
         </template>
@@ -508,7 +549,7 @@ function save(){
           </div>
           <p v-if="simulation" class="meta">仅用合成图像，测试不会打开设备或改写实机标定。</p>
           <p v-else class="warn">实拍会使用所选相机和当前设置。请核对设备、取样框和标记位置。</p>
-          <button v-if="step<=2" class="btn-industrial primary" data-testid="table-check" :disabled="locked||!!geometryError" @click="inspect">
+          <button v-if="step<=2" class="btn-industrial primary" data-testid="table-check" :disabled="locked||!!geometryError||!!profileError" @click="inspect">
             <Camera/>{{ pending?'检查中…':step===2?'检查'+(drop&&context==='front_place'?'全景落点':contexts[context])+'照明':'复核全景底板' }}
           </button>
           <p v-else class="meta">底板、相机和照明检查在前三项。可达图和离线演练使用当前草稿。</p>
@@ -527,7 +568,7 @@ function save(){
           <h3>更新实机标定</h3>
           <label class="check"><input type="checkbox" :disabled="locked||step===5" v-model="confirmed">
             已实测底板、双摄、障碍物、物料尺寸和{{ r1?'指垫中心、抓放高度及三个印刷落点':drop?'指垫中心、抓放高度及 B 点':'带载参数' }}，确认更新分拣标定</label>
-          <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||step===5||!!geometryError" @click="save"><Save/>保存开放桌面标定</button>
+          <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||step===5||!!geometryError||!!profileError" @click="save"><Save/>保存开放桌面标定</button>
         </section>
       </div>
     </Teleport>
@@ -556,6 +597,9 @@ fieldset > .tabs.layout { margin-top:0; }
 .r1-sheet dd { text-align:right; font-variant-numeric:tabular-nums; margin:0; }
 .destination .spread { margin-top:6px; font-variant-numeric:tabular-nums; }
 .spread { display:flex; justify-content:space-between; align-items:center; gap:6px; }
+.grasp-row { border-left:2px solid #438bff; padding-left:10px; margin-top:12px; }
+.grasp-row .fields { grid-template-columns:repeat(5,minmax(0,1fr)); }
+.grasp-row .check { margin-top:8px; line-height:1.45; }
 .fields, .row, .marker { display:grid; gap:6px; align-items:end; margin-top:8px; grid-template-columns:repeat(3,minmax(0,1fr)); }
 .four { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .two { grid-template-columns:repeat(2,minmax(0,1fr)); }

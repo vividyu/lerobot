@@ -8,8 +8,8 @@ import pytest
 
 from studio.backend import color_vision as vision, fixed_vision, table_evidence, table_vision
 from studio.backend.color_planner import ColorPlanner
-from studio.backend.color_task import ColorCycle
-from studio.backend.table_config import fixed_template, validate_open
+from studio.backend.color_task import ColorCycle, check_scene
+from studio.backend.table_config import fixed_template, r1_template, validate_open
 from studio.backend.table_sim import PAINT, TableSimulation
 
 pytestmark = pytest.mark.base
@@ -40,6 +40,112 @@ def observe(cfg, stones):
     return table_vision.prepare_front(sim.render_front(), cfg)[:2]
 
 
+@pytest.mark.parametrize("segmented", [False, True])
+def test_r1_outline_projects_the_current_accepted_mask_only(segmented):
+    image, runtime = observe(r1_template(), [STONES[1]])
+    mask = vision.pick_pixels(image, "red", runtime).astype(np.uint8) * 255
+    if segmented:
+        # Distinguish the accepted segmentation from the colour mask by one pixel.
+        mask = cv2.erode(mask, vision._KERNEL)
+        unknown = np.int32([[[278, 110]], [[290, 110]], [[290, 120]], [[278, 120]]])
+        runtime.update(_seg_masks={"red": mask}, _seg_unknown=[unknown])
+    contour = max(cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], key=cv2.contourArea)
+    transform = vision.check_plane(runtime["pick"], "pick")[1]
+    expected = cv2.perspectiveTransform(contour.astype(np.float32), transform)[:, 0, :]
+    reference = {"xy": STONES[1][1], "color": "red", "outline_mm": [[float("nan"), 1.0]]}
+    scene = vision.scan(image, runtime, "red", reference=reference)
+    check_scene(scene)
+    if segmented:
+        obstacle = next(item for item in scene["items"] if item.get("unverified"))
+        assert "outline_mm" not in obstacle
+    # A candidate passed by a caller can identify a fresh item but never supply its geometry.
+    vision.select_candidate(scene, {**scene["stone"], "outline_mm": [[123, 456]]})
+    outline = scene["stone"]["outline_mm"]
+    assert isinstance(outline, list) and 3 <= len(outline) <= 128 and np.isfinite(outline).all()
+    np.testing.assert_array_equal(outline, expected)
+    held = vision.scan(image, runtime, "red", held_projection=(scene["stone"]["xy"], 1.2))
+    assert held["stone"] and all("outline_mm" not in item for item in held["items"])
+
+
+def test_r1_dense_outline_preserves_every_directional_extreme_or_abstains(monkeypatch):
+    frame = np.full((480, 640, 3), 128, np.uint8)
+    cv2.ellipse(frame, (320, 240), (96, 61), 31, 0, 360, PAINT["red"], -1)
+    mask = vision.target_pixels(frame, "red").astype(np.uint8)
+    contour = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0][0]
+    transform = np.diag([0.2, 0.2, 1.0])
+
+    def measure():
+        return vision._item(frame, contour, None, transform, "stone", "red", fixed_pick=True, include_outline=True)
+
+    points = np.asarray(measure()["outline_mm"])
+    assert 3 <= len(points) <= vision.MAX_OUTLINE_POINTS < len(contour)
+    raw = cv2.perspectiveTransform(contour.astype(np.float32), transform)[:, 0, :]
+    angles = np.deg2rad(np.arange(360))
+    axes = np.stack([np.cos(angles), np.sin(angles)])
+    np.testing.assert_allclose((points @ axes).max(axis=0), (raw @ axes).max(axis=0), atol=1e-5)
+    monkeypatch.setattr(vision, "MAX_OUTLINE_POINTS", 3)
+    assert "outline_mm" not in measure()
+    transform[0, 0] = np.nan
+    with pytest.raises(ValueError, match="轮廓投影异常"):
+        measure()
+
+
+def test_r1_opencv_rejected_green_outline_blocks_touching_red_but_not_free_brown():
+    """Reproduce a red core that survives inside a malformed merged green silhouette."""
+    coords = [
+        ("green", [231.0455084662548, -82.94890958125059]),
+        ("red", [185.12644772370476, -80.22129880953126]),
+        ("brown", [231.59346944725115, -177.83372068662797]),
+    ]
+    view, runtime = observe(r1_template(), coords)
+    for color in ("green", "red", "brown"):
+        scene = vision.scan(view, runtime, color)
+        obstacle = next(item for item in scene["items"] if item.get("unverified"))
+        assert obstacle["color"] == "green" and not obstacle.get("selected")
+        assert "outline_mm" not in obstacle
+        assert obstacle not in scene["candidates"]
+        with pytest.raises(ValueError, match="未核实轮廓"):
+            vision.select_candidate(scene, obstacle)
+        if color == "brown":
+            check_scene(scene)
+            assert scene["stone"]["xy"] == pytest.approx(coords[2][1], abs=1.5)
+        else:
+            assert not scene["candidates"] and not scene.get("stone_missing")
+            with pytest.raises(ValueError, match="轮廓"):
+                check_scene(scene)
+
+
+@pytest.mark.parametrize("neighbor", ["green", "white"])
+def test_r1_opencv_clipped_neighbor_cannot_disappear_with_a_different_requested_color(neighbor):
+    cfg = r1_template()
+    target = [231, -82]
+    image, runtime = observe(cfg, [("red", target)])
+    reference = vision.scan(image, runtime, "red")["stone"]
+    assert reference
+    edge = tuple(np.rint(table_vision.preview_xy(cfg["table"], np.array([[271, -82]]))[0]).astype(int))
+    cv2.circle(image, edge, 9, PAINT[neighbor], -1)
+    scene = vision.scan(image, runtime, "red")
+    assert any(obj.get("unverified") and obj["color"] == neighbor for obj in scene["items"])
+    assert scene["stone"] is None and not scene["candidates"]
+    with pytest.raises(ValueError, match="未核实轮廓"):
+        check_scene(scene)
+    # A partially seen neighbour could obscure the source, even when the red core is gone.
+    cv2.circle(image, tuple(np.rint(reference["uv"]).astype(int)), 24, (128, 128, 128), -1)
+    after = vision.scan(image, runtime, "red", reference=reference)
+    assert not after.get("stone_missing") and "未核实轮廓" in after["reason"]
+
+
+def test_r1_opencv_full_white_background_is_not_a_clipped_neighbor():
+    image, runtime = observe(r1_template(), STONES)
+    image[cv2.cvtColor(image, cv2.COLOR_BGR2HSV)[:, :, 1] < 12] = 201
+    for color, _ in STONES:
+        scene = vision.scan(image, runtime, color)
+        check_scene(scene)
+        assert len(scene["items"]) == 3 and not any(obj.get("unverified") for obj in scene["items"])
+    runtime["table"]["destinations"][0]["color"] = "white"
+    assert vision.scan(image, runtime, "red")["stone"] is None
+
+
 def test_numbered_selection_and_landed_evidence_do_not_retarget_same_colour():
     cfg = numbered_layout(fixed_template())
     top = [144, -90]
@@ -49,6 +155,7 @@ def test_numbered_selection_and_landed_evidence_do_not_retarget_same_colour():
     before, rt = observe(cfg, [("green", top), peer, nearby])
     scene = vision.scan(before, rt, "green")
     assert not scene["reason"] and len(scene["candidates"]) == 2
+    assert all("outline_mm" not in item for item in scene["items"])
     original = deepcopy(scene["stone"])
     assert original["xy"] == pytest.approx(top, abs=1)
     assert len(scene["items"]) == 3

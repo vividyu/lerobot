@@ -79,9 +79,9 @@ def _upper_arm_groups(vertices: np.ndarray) -> list[np.ndarray]:
     return [np.flatnonzero(section == k) for k in np.unique(section)]
 
 
-@lru_cache(maxsize=1)
-def robot_xml() -> tuple[str, dict[str, bytes]]:
-    """Build the joint tree and collision meshes from the supplied URDF."""
+@lru_cache(maxsize=2)
+def robot_xml(*, wrist_travel_m: float | None = None) -> tuple[str, dict[str, bytes]]:
+    """Build the full URDF, or the local J5 tree with both jaw sweeps enclosed."""
     # Split long parts into conservative convex pieces. Assign complete triangles
     # to each piece so no surface can be lost across the split.
     urdf = ET.parse(URDF_DIR / "nexarm.urdf")
@@ -89,10 +89,15 @@ def robot_xml() -> tuple[str, dict[str, bytes]]:
     ET.SubElement(root, "compiler", angle="radian", inertiafromgeom="false")
     asset = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
-    bodies = {"base_link": ET.SubElement(world, "body", name="base_link")}
+    wrist = wrist_travel_m is not None
+    base = "link4" if wrist else "base_link"
+    bodies = {base: ET.SubElement(world, "body", name=base)}
     for joint in urdf.findall("joint"):
         name = joint.find("child").attrib["link"]
-        parent = bodies[joint.find("parent").attrib["link"]]
+        parent_name = joint.find("parent").attrib["link"]
+        if wrist and parent_name not in bodies:
+            continue
+        parent = bodies[parent_name]
         origin = joint.find("origin").attrib
         body = ET.SubElement(parent, "body", name=name, pos=origin["xyz"], euler=origin["rpy"])
         bodies[name] = body
@@ -109,12 +114,25 @@ def robot_xml() -> tuple[str, dict[str, bytes]]:
     files = {}
     for link in urdf.findall("link"):
         name = link.get("name")
+        if wrist and (name not in bodies or name in ("link4", "link5")):
+            continue
         path = URDF_DIR / link.find("collision/geometry/mesh").attrib["filename"]
         data = path.read_bytes()
         records = np.frombuffer(
             data, dtype=[("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")], offset=84
         )
-        if name == "link2":
+        if wrist and name in ("camera_link", "gripper_link"):
+            groups = np.array_split(np.argsort(records["v"].mean(1)[:, 0]), 8)
+        elif wrist and name in ("left_jaw_link", "right_jaw_link"):
+            # Every point on a prismatic jaw travels on the straight line
+            # between its two endpoints. One hull contains the entire sweep.
+            axis = np.fromstring(bodies[name].find("joint").get("axis"), sep=" ")
+            closed = records.copy()
+            travel = -wrist_travel_m if name == "left_jaw_link" else wrist_travel_m
+            closed["v"] += axis * (travel / np.linalg.norm(axis))
+            records = np.concatenate((records, closed))
+            groups = [np.arange(len(records))]
+        elif name == "link2":
             groups = _upper_arm_groups(records["v"])
         else:
             n = 4 if name == "link3" else 2 if name in ("link4", "gripper_link", "camera_link") else 1

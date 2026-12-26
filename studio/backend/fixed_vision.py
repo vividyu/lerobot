@@ -66,6 +66,20 @@ def observed_slots(image: np.ndarray, runtime_cfg: dict) -> list[dict]:
     return _inspect_slots(image, runtime_cfg, pre_pick=True)
 
 
+def target_issue(table: dict, slots: list[dict]) -> str:
+    """R1 must positively identify its active numbered destination as vacant."""
+    target = table["fixed_drop"]["xy"]
+    rows = [row for row in slots if row.get("xy") == target]
+    if any(row.get("state") == "occupied" for row in rows):
+        return "落点已被占用" if table.get("destinations") else "B 点已被占用，请先清空落点。"
+    if table.get("board_model") == "u_r1":
+        expected = next((s["id"] for s in table.get("destinations") or [] if s["xy"] == target), None)
+        row = rows[0] if len(rows) == 1 else {}
+        if expected is None or row.get("id") != expected or row.get("state") != "empty":
+            return "目标落点尚未确认空闲，请检查遮挡或阴影。"
+    return ""
+
+
 def _isolated_objects(
     image: np.ndarray, area: np.ndarray, transform: np.ndarray, cfg: dict, color: str | None,
 ) -> list[dict]:

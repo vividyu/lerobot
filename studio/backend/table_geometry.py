@@ -344,7 +344,7 @@ class TableWorld(physics.CollisionWorld):
 
     def __init__(
         self, cal: dict, cfg: dict, shape: tuple, reserve: float, *,
-        grasp_z: float | None = None, unfolding: bool = False,
+        grasp_z: float | None = None, unfolding: bool = False, returning: bool = False,
     ):
         """Keep the standard robot geometry and add board, payload, stand and item pairs."""
         super().__init__(cal)
@@ -392,6 +392,27 @@ class TableWorld(physics.CollisionWorld):
                 box(panels[2], [x0, bottom, underside, x0 + R1_WING_MM, y1, surface])
         for i, bounds in enumerate(table["obstacles"]):
             box(f"固定障碍物 {i + 1}", bounds)
+        if returning:
+            # No pickup or release exemptions on an empty-arm return. A previous
+            # camera observation may be stale or omit the stone under the tool.
+            def reserve_area(name: str, rect: list, radius: float, height: float) -> None:
+                x0, y0, x1, y1 = rect
+                pad = radius + uncertainty
+                box(name, [x0 - pad, y0 - pad, surface, x1 + pad, y1 + pad, surface + height + uncertainty])
+
+            height = table["stone_height_mm"]
+            reserve_area("取料区", table["pick_bounds"], stone_radius, height)
+            if table.get("fixed_drop"):
+                for slot in table.get("destinations") or [table["fixed_drop"]]:
+                    x, y = slot["xy"]
+                    h = height + uncertainty
+                    ET.SubElement(
+                        world, "geom", name=f"落点 {slot.get('id', 'B')}", type="cylinder",
+                        size=physics.vec([(DROP_RADIUS_MM + uncertainty) / 1000, h / 2000]),
+                        pos=physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, (surface + h / 2) / 1000]),
+                    )
+            else:
+                reserve_area("放置区", table["place_bounds"], tray_radius, height + table["rim_height_mm"])
         for i, (x, y, radius, height) in enumerate(extras):
             ET.SubElement(
                 world,
@@ -403,7 +424,7 @@ class TableWorld(physics.CollisionWorld):
             )
         # The full plate is the forbidden volume up to the surveyed rim height.
         # Use a mocap body to share compiled geometry across goal positions without model mutation.
-        if not table.get("fixed_drop"):
+        if not returning and not table.get("fixed_drop"):
             body = ET.SubElement(world, "body", name="放置盘", mocap="true")
             half = table["rim_height_mm"] / 2000
             ET.SubElement(

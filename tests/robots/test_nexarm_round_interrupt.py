@@ -1,19 +1,21 @@
 """Interrupt a numbered round at critical boundaries on the OEM simulator only."""
 
+import os
 import struct
+from pathlib import Path
 
+import cv2
 import pytest
 
+from lerobot.motors.nexarm.nexarm import CMD_READ_POS, CMD_WRITE_POS
 from tests.robots import test_nexarm_v1 as v1
 from tests.robots.test_nexarm_color_joint import PREFIX
 from tests.robots.test_nexarm_contest_joint import STONES, _approve, _wait, fixed, rig  # noqa: F401
 
-from lerobot.motors.nexarm.nexarm import CMD_READ_POS, CMD_WRITE_POS
-
 pytestmark = pytest.mark.base
 
 
-def _interrupted(rig, scene, step, writes, *, recheck=False):
+def _interrupted(rig, scene, step, writes, *, recheck=False):  # noqa: F811
     """Check the worker has actually exited before examining final packet counts."""
     worker = rig.mgr._motion_thread
     worker.join(5)
@@ -130,7 +132,10 @@ def test_stale_second_wrist_exposure_blocks_first_release_and_remaining_colours(
     assert "过期" in result["message"]
 
 
-def test_last_prewrite_occupancy_enters_recheck_without_moving(rig, fixed, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize(
+    "fixed, state, reason", [("corner", "occupied", "占用"), ("r1", "unknown", "空闲")], indirect=["fixed"]
+)
+def test_last_prewrite_occupancy_enters_recheck_without_moving(rig, fixed, monkeypatch, state, reason):  # noqa: F811
     from backend import color_task
 
     original = color_task.ColorCycle._review_target
@@ -142,17 +147,78 @@ def test_last_prewrite_occupancy_enters_recheck_without_moving(rig, fixed, monke
             return original(cycle)
         with monkeypatch.context() as patch:
             def busy(image, cfg):
-                return [{"id": 1, "state": "occupied", "xy": cfg["table"]["fixed_drop"]["xy"]}]
+                return [{"id": 1, "state": state, "xy": cfg["table"]["fixed_drop"]["xy"]}]
 
             patch.setattr(color_task.fixed_vision, "observed_slots", busy)
             return original(cycle)
 
     monkeypatch.setattr(color_task.ColorCycle, "_review_target", occupy)
-    _approve(rig, fixed, STONES, colors=["green"])
+    stones = [("green", [140.3, -80])] if fixed.table.get("board_model") == "u_r1" else STONES
+    _approve(rig, fixed, stones, colors=["green"])
     result = _wait(rig)
     assert len(checks) == 6
     assert result["phase"] == "completed"
     item, = result["batch"]["items"]
     assert (item["state"], item["rechecks"]) == ("skipped", 1)
-    assert "占用" in item["reason"]
+    assert reason in item["reason"]
     assert CMD_WRITE_POS not in rig.sim.history
+
+
+def test_r1_requires_one_matching_number_and_position():
+    from studio.backend import fixed_vision
+    from studio.backend.table_config import fixed_template
+
+    table = fixed_template("r1")["table"]
+    active, other, _ = table["destinations"]
+    table["fixed_drop"]["xy"] = active["xy"]
+    empty = {**active, "state": "empty"}
+    assert not fixed_vision.target_issue(table, [empty, {**other, "state": "unknown"}])
+    for slots in ([], [empty, empty], [{**empty, "id": other["id"]}], [{**empty, "xy": other["xy"]}]):
+        assert "空闲" in fixed_vision.target_issue(table, slots)
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("phase", ["scan", "scan_yolo", "lift", "over_drop"])
+def test_r1_requires_a_clear_target_until_transfer(rig, fixed, monkeypatch, phase):  # noqa: F811
+    """A new obstruction at B while still over A must prevent any transfer."""
+    from backend import fixed_vision, table_vision
+
+    if phase == "scan_yolo":
+        if not os.getenv("NEXARM_TEST_SEG_PACKAGE"):
+            pytest.skip("Requires a synthetic R1 ONNX test package")
+        models = rig.task.segmenter.models
+        model = models.import_model(Path(os.environ["NEXARM_TEST_SEG_PACKAGE"]).read_bytes())
+        models.activate(model["id"])
+
+    prepare = table_vision.prepare_front
+    covered = []
+
+    def obscure(*args, **kwargs):
+        image, cfg, board, quality = prepare(*args, **kwargs)
+        step = rig.task.state["step"]
+        if (
+            phase in ("scan", "scan_yolo")
+            or phase == "lift" and step == "提起核验" and fixed.grasped
+            or phase == "over_drop" and step in ("搬运至 B 点", "释放前缓降", "下降至释放高度", "松爪前复核")
+        ):
+            x, y = map(round, cfg["place"][4][:2])
+            cv2.rectangle(image, (x - 9, y - 43), (x + 9, y + 8), (30, 30, 30), -1)
+            assert fixed_vision.observed_slots(image, cfg)[0]["state"] == "unknown"
+            covered.append(rig.sim.history.count(CMD_WRITE_POS))
+        return image, cfg, board, quality
+
+    monkeypatch.setattr(table_vision, "prepare_front", obscure)
+    _approve(rig, fixed, [("green", [140.3, -80])], colors=["green"])
+    result = _wait(rig)
+    assert covered, result["message"]
+    item, = result["batch"]["items"]
+    if phase == "over_drop":
+        assert item["state"] == "completed", result["message"]
+        assert fixed.release_count == 1 and result["verification"]["cleared"]
+    elif phase == "lift":
+        assert result["phase"] == "error" and result["possible_load"]
+        assert "空闲" in result["message"] and item["state"] == "interrupted"
+        assert not fixed.release_count and rig.sim.history.count(CMD_WRITE_POS) == covered[0]
+    else:
+        assert (item["state"], item["rechecks"]) == ("skipped", 1)
+        assert "空闲" in item["reason"] and CMD_WRITE_POS not in rig.sim.history

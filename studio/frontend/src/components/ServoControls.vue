@@ -72,6 +72,9 @@ const emit = defineEmits<{
               {{ Math.round(telemetry.motion_progress * 100) }}%
             </span>
           </div>
+          <div v-if="returnPlan.return_scene" class="text-slate-300">
+            {{ returnPlan.return_scene }} · 空爪返程，取料区和落点按有料避让
+          </div>
           <div v-if="returnPlan.trajectory" class="text-[11px] text-slate-400 font-mono">
             {{ returnPlan.kind === 'direct' ? '直达' : '绕行' }} · {{ returnPlan.length_mm }} mm ·
             {{ returnPlan.duration_s?.toFixed(2) }} s · 净距 ≥ {{ returnPlan.min_clearance_mm }} mm

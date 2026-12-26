@@ -28,6 +28,9 @@ const fixed=computed(()=>!!props.state?.config?.table?.fixed_drop||!!dest.value)
 const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scene?.stone:null),dest.value??tray.value])
 const alignment=computed(()=>props.state?.alignment)
 const contact=computed(()=>props.state?.contact)
+const grasp=computed(()=>props.state?.grasp_plan)
+const neighborGap=computed(()=>grasp.value?.candidates.find(c=>c.roll_tick===grasp.value?.roll_tick)?.neighbor_mm)
+const otherAngles=computed(()=>grasp.value?.candidates.filter(c=>c.roll_tick!==grasp.value?.roll_tick)??[])
 const segmentation = computed(() => {
   const quality = props.state?.quality
   return quality && !('context' in quality) ? quality.segmentation : undefined
@@ -117,7 +120,26 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <div v-else class="empty"><Camera />接近玉石后更新画面</div>
             </div>
           </section>
-          <section v-if="compact" class="readings">
+          <section class="readings">
+            <template v-if="grasp">
+              <h3 data-testid="grasp-plan">{{state?.simulated?'模拟选角':'抓取选角'}} · J5
+                <small>{{grasp.roll_tick}} ticks</small>
+              </h3>
+              <div><span>相对原档</span><b>{{grasp.angle_deg>0?'+':''}}{{grasp.angle_deg.toFixed(1)}}°</b></div>
+              <div><span>预计夹取宽度</span><b>{{result(grasp.width_mm)}}</b></div>
+              <div><span>预检路径最小净距</span><b>{{result(grasp.clearance_mm)}}</b></div>
+              <div v-if="neighborGap!=null"><span>下爪时邻物净距</span><b>{{result(neighborGap)}}</b></div>
+              <details v-if="otherAngles.length" class="alternatives" :open="state?.simulated" data-testid="grasp-options">
+                <summary>未选档位 · {{otherAngles.length}}</summary>
+                <p v-for="c in otherAngles" :key="c.roll_tick">
+                  <b>{{c.roll_tick}} ticks</b> · {{c.reason||'未选用'}}
+                  <span v-if="c.width_mm!=null"> · 宽 {{result(c.width_mm)}}</span>
+                  <span v-if="c.clearance_mm!=null"> · 净距 {{result(c.clearance_mm)}}</span>
+                  <span v-if="c.neighbor_mm!=null"> · 邻物 {{result(c.neighbor_mm)}}</span>
+                </p>
+              </details>
+            </template>
+            <template v-if="compact">
             <h3>{{activeTask?'当前任务':state?.review_reason?'请复核工位':state?.batch?'本轮结果':'比赛工位'}}</h3>
             <div v-if="segmentation" :title="segmentation.model_id" data-testid="sort-seg-summary">
               <span>YOLO · {{ segmentation.stable_frames }} 帧稳定</span>
@@ -134,8 +156,8 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             <p v-if="state?.review_reason" class="warn">请打开「设置向导」复核并保存工位。</p>
             <p v-else-if="state?.batch&&!activeTask" class="meta">各颜色的结果见右侧清单。</p>
             <p v-else-if="!activeTask" class="meta">核对勾选项后，点击「开始抓放」自动识别并规划。</p>
-          </section>
-          <section v-else class="readings">
+            </template>
+            <template v-else>
             <template v-if="verification">
               <h3 data-testid="release-check">{{ wristCheck?'夹爪摄像头复核':'松爪后复核' }}
                 <small>{{ verification.cleared?'已移出':'尚未移出' }}{{ fixed?'落点':'盘面' }}</small>
@@ -178,6 +200,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
             <p v-if="!state?.corrections?.length" class="meta">暂无纠偏记录</p>
             <TableReadings v-if="state" :report="state" :wrist="state.wrist_quality" :fixed="fixed" compact />
+            </template>
           </section>
         </div>
       </div>
@@ -231,6 +254,9 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .readings h3 { padding: 5px 0; }
 .readings > div { justify-content: space-between; font-size: 13px; padding: 3px 0; }
 .readings b { font: 14px var(--mono); color: #9dc8ff; }
+.alternatives { color:var(--muted); border-bottom:1px solid var(--line); padding:4px 0 8px; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+.alternatives summary { cursor:pointer; color:#a9ceff; }
+.alternatives p { margin-top:6px; }
 .progress { display: grid; gap: 6px; font-size: 13px; line-height: 1.5; }
 .progress > div { display: flex; flex-wrap: wrap; gap: 4px 6px; }
 .progress span { font-size: 12px; color: #b4bfcc; padding: 3px 6px; background: var(--panel); border-radius: 4px; }

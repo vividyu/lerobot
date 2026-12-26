@@ -1679,7 +1679,7 @@ class NexArmBusManager:
     def launch_photo_motion(
         self, source: tuple[int, Any], frames: list[list[int]], fps: int,
         cancelled: threading.Event, validate: Callable[[], None], finish: Callable[[str], None],
-        *, destination: str = "拍照位",
+        *, destination: str = "拍照位", feedback: Callable[..., None] | None = None,
     ) -> None:
         generation, device = source
         gen = generation + 1
@@ -1710,7 +1710,8 @@ class NexArmBusManager:
                 if exec_frames[-1] != frames[-1]:
                     exec_frames.append(frames[-1])
                 step_dt = stride / fps
-                read_every = 6  # 每 ~0.3s 回读一次刷新 3D 数字孪生，隐藏在 50ms 周期内不卡顿
+                # Match the sorting feedback cadence for surveyed table returns.
+                read_every = 3 if feedback else 6
 
                 total_steps = max(1, len(exec_frames) - 1)
                 for i, target in enumerate(exec_frames[1:], 1):
@@ -1731,6 +1732,8 @@ class NexArmBusManager:
                         with self._lock:
                             self._snapshot.ts = time.time()
                             self._refresh_kinematics_unlocked(actual)
+                        if feedback:
+                            feedback(target, actual)
                     wait_until(tick + step_dt)
 
                 guard()
@@ -1738,12 +1741,19 @@ class NexArmBusManager:
                 guard()
                 with self._serial_lock:
                     settled = qt.read_verified_pose(device, warmup_discard=False)
+                guard()
                 diffs = [settled[j] - frames[-1][j] for j in range(JOINT_COUNT)]
+                error = ""
+                if feedback:
+                    try:
+                        feedback(frames[-1], settled, final=True)
+                    except Exception as exc:
+                        error = str(exc) or "返程到位复核失败"
                 report = {
-                    "ok": True,
-                    "outcome": "passed",
+                    "ok": not error,
+                    "outcome": "failed" if error else "passed",
                     "responded": True,
-                    "precision_ok": True,
+                    "precision_ok": not error,
                     "label": label,
                     "port": self._snapshot.follower_port,
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1752,13 +1762,15 @@ class NexArmBusManager:
                     "actual": list(settled),
                     "diffs": diffs,
                     "moved_axes": list(range(JOINT_COUNT)),
-                    "failed_axes": [],
+                    "failed_axes": [i for i, diff in enumerate(diffs) if error and abs(diff) > 20],
                     "feedback_samples": [],
-                    "reason": "OK",
+                    "reason": error or "OK",
                 }
                 with self._lock:
                     self._refresh_kinematics_unlocked(settled)
                     self._snapshot.last_motion_report = report
+                if error:
+                    raise RuntimeError(error)
                 self._emit_log(
                     f"✓ {label}完成 ({self._snapshot.follower_port}): 实测 {settled}（偏差 {diffs} ticks）",
                     "ok",

@@ -126,6 +126,7 @@ class ColorPlanner:
         self.lamp = None if self.table else lamp
         self.limits = np.asarray(limits)
         self.roll = cfg["roll_tick"]
+        self.grasp_plan: dict | None = None
         self.closed = cfg["close_tick"]
         self.contact: dict[str, int] | None = None
         self.zeros = np.asarray(cal["zero_ticks"][:5])
@@ -467,6 +468,12 @@ class ColorPlanner:
             if target.shape != (3,) or not np.isfinite(target).all():
                 raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
             goal = self._ik(target, down, self.roll, grip, angles[0])
+            if self.cfg.get("grasp_profiles") and abs(start[4] - self.roll) > 20:
+                # Only turn the empty wrist on the high approach. Re-check at
+                # the actual starting height, including a retreat after a retry.
+                if (carrying or vertical or self.step != "接近玉石"
+                        or min(source[2], target[2]) < self.cfg["transit_z"] - 1):
+                    raise ValueError("备用 J5 档位只能在空爪高位接近时切换。")
             # Once poised, maintain a Cartesian line through visual corrections,
             # descent, lifting and transfer. Do not rotate a tilted gripper near the work.
             linear = max(abs(pitch - down), abs(start[4] - self.roll) * TICKS_TO_RAD) < math.radians(15)
@@ -519,6 +526,10 @@ class ColorPlanner:
             count = math.ceil(count * largest * FPS / speed)
         else:
             raise ValueError("逆解不连续或路径过长，请调整起姿或目标。")
+        if self.cfg.get("grasp_profiles") and abs(start[4] - goal[4]) > 20:
+            hover_z = self.cfg["pick_z"] + self.cfg["hover_mm"]
+            if any(self.tcp(q)[2] < hover_z - 1 for q in frames):
+                raise ValueError("J5 转动途中低于预抓高度。")
         swept = np.asarray(frames, dtype=float)
         jaw_radius = 0.0
         if carrying:

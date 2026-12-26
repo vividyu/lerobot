@@ -16,6 +16,7 @@ import numpy as np
 from . import color_vision as vision, fixed_vision, seg_perception, table_vision
 from .bus_manager import default_urdf_calibration, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
+from .grasp_angles import choose, closing_axis
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
 from .table_geometry import R1_BOUNDS, R1_CUT, R1_RELIEF_MM, R1_WING_MM, TIP_ABOVE_TCP_MM
 
@@ -143,6 +144,17 @@ class TableSimulation:
 
     def __init__(self, cfg, color="green", scenario="normal", seed=None):
         """Create a private virtual arm, camera frames and placement scenario."""
+        requested = cfg
+        if scenario == "angle":
+            if cfg["table"].get("board_model") != "u_r1":
+                raise ValueError("长条玉石选角演练仅适用于 R1 实体板。")
+            # These virtual angles never belong to the gateway's active survey.
+            cfg = deepcopy(cfg)
+            cfg["grasp_profiles"] = [
+                {"roll_tick": cfg["roll_tick"] + delta, "hold_box": [164, 242, 307, 215], "verified": True}
+                for delta in (-683, -341, 341, 683)
+                if 1 <= cfg["roll_tick"] + delta <= 4094
+            ]
         if scenario == "unfold":
             cfg = deepcopy(cfg)
             if not (cfg["table"].get("fixed_drop") and cfg["table"].get("corner")):
@@ -161,6 +173,9 @@ class TableSimulation:
         self.cal = default_urdf_calibration()
         # The fingers stop on the stone. Commanded ticks and feedback then diverge.
         self.width_mm = min(35.0, 2 * self.table["stone_radius_mm"])
+        self.long_axis_deg = 62.0 if scenario == "angle" else 0.0
+        if scenario == "angle":
+            self.width_mm = min(30.0, self.width_mm)
         gap = self.cal["jaw_max_travel_m"] * 2000
         span = self.cal["gripper_closed_ticks"] - self.cal["gripper_open_ticks"]
         self.contact_tick = round(self.cal["gripper_closed_ticks"] - self.width_mm / gap * span)
@@ -197,7 +212,7 @@ class TableSimulation:
             "steps": FIXED_STEPS if self.fixed else OPEN_STEPS,
             "scan_id": "",
             "plan_id": "",
-            "config": cfg,
+            "config": requested if scenario == "angle" else cfg,
             "color": color,
             "corrections": [],
             "drop_corrections": [],
@@ -277,7 +292,7 @@ class TableSimulation:
             center = _point(project(xy, z))
             if self.fixed and (color == self.paint or self.stones):
                 axes = _point(np.array([rad, self.width_mm / 2]) * scale)
-                cv2.ellipse(frame, center, axes, 0, 0, 360, color, -1)
+                cv2.ellipse(frame, center, axes, -self.long_axis_deg, 0, 360, color, -1)
             else:
                 cv2.circle(frame, center, round(rad * scale), color, -1)
 
@@ -318,6 +333,11 @@ class TableSimulation:
             cv2.rectangle(frame, (x, 185), (x + 24, 295), (35, 35, 35), -1)
             for y in range(192, 294, 12):
                 cv2.line(frame, (x + 4, y), (x + 20, y), (145, 145, 145), 2)
+        if self.cfg.get("grasp_profiles"):
+            # Only the jaw assembly turns with J5. The camera is fixed on link4.
+            roll = math.degrees(ticks_to_urdf_joints(self.q, self.cal)["joint5"])
+            frame = cv2.warpAffine(frame, cv2.getRotationMatrix2D((320, 240), -roll, 1), (640, 480),
+                                   borderMode=cv2.BORDER_REPLICATE)
         if self.scenario == "slip" and step == "松爪前复核":
             cv2.line(frame, (10, 320), (630, 320), (20, 20, 20), 5)
             return frame
@@ -369,7 +389,11 @@ class TableSimulation:
                     # The R1 draft views the lifted stone below the aiming crosshair.
                     # Keep this independent of the operator's hold_box under test.
                     pos = np.array([318, 350])
-            cv2.circle(frame, _point(pos), radius, self.paint, -1)
+            if self.scenario == "angle" and not self.grasped and hasattr(self, "planner"):
+                axes = (radius, round(self.width_mm / (2 * scale)))
+                cv2.ellipse(frame, _point(pos), axes, -self.long_axis_deg - math.degrees(yaw), 0, 360, self.paint, -1)
+            else:
+                cv2.circle(frame, _point(pos), radius, self.paint, -1)
         return frame
 
     def sag(self):
@@ -410,6 +434,16 @@ class TableSimulation:
         self.q = list(goal)
         if step == "合爪" and self._last_step != step:
             self.grasp_attempts += 1
+            if self.cfg.get("grasp_profiles"):
+                # Use the physical ellipse and measured pose, independent of the
+                # detected contour and the width predicted by the selector.
+                axis = closing_axis(self.planner, self.q)
+                theta = math.atan2(axis[1], axis[0]) - math.radians(self.long_axis_deg)
+                width = math.hypot(2 * self.table["stone_radius_mm"] * math.cos(theta),
+                                   self.width_mm * math.sin(theta))
+                span = self.cal["gripper_closed_ticks"] - self.cal["gripper_open_ticks"]
+                self.contact_tick = round(self.cal["gripper_closed_ticks"] -
+                                          width / (self.cal["jaw_max_travel_m"] * 2000) * span)
             if self.scenario == "miss_once" and self.grasp_attempts == 1:
                 # The first pinch pushes the stone away. Both cameras now see its new centre.
                 self.pick += [8.0, 0.0]
@@ -488,17 +522,18 @@ class TableSimulation:
                 mask_image=encode(vision.pick_pixels(img, self.color, rt).astype(np.uint8) * 255),
             )
             result["initial"] = {"image": result["image"], "scene": scene}
-            check_scene(scene)
-            if self.fixed:
-                if any(s["xy"] == self.fixed["xy"] and s["state"] == "occupied"
-                       for s in fixed_vision.observed_slots(img, rt)):
-                    raise ValueError("B 点已被占用，请先清空落点。")
+            check_scene(scene, cfg=self.cfg)
+            if self.fixed and (
+                issue := fixed_vision.target_issue(self.table, fixed_vision.observed_slots(img, rt))
+            ):
+                raise ValueError(issue)
             self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg)
-            preflight(self.planner, self.cfg, self.q.copy(), scene, lambda: None, board=board)
+            self.planner, _ = choose(self.planner, self.q.copy(), scene, lambda: None, board, preflight)
+            result["grasp_plan"] = self.planner.grasp_plan
             cycle = ColorCycle(
                 self,
                 self.planner,
-                self.cfg,
+                self.planner.cfg,
                 deepcopy(scene),
                 self.color,
                 self.cancel,

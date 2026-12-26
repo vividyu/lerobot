@@ -23,6 +23,7 @@ from .bus_manager import (
     v1_joint_limits,
 )
 from .color_planner import ColorPlanner
+from .grasp_angles import choose, enabled
 from .color_task import (
     FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, fresh_front,
     observe_at_rest, preflight,
@@ -64,6 +65,14 @@ class WristCalibration(StrictModel):
     hold_box: list[float]
 
 
+class GraspProfile(StrictModel):
+    """A discrete wrist setting with its own field-verified hold region."""
+
+    roll_tick: int = Field(ge=1, le=4094)
+    hold_box: list[int] = Field(min_length=4, max_length=4)
+    verified: bool
+
+
 class SortConfig(StrictModel):
     """Keep legacy planar points and optional surveyed table settings distinct."""
 
@@ -76,6 +85,7 @@ class SortConfig(StrictModel):
     hover_mm: float = Field(ge=10, le=150)
     transit_z: float = Field(ge=30, le=400)
     roll_tick: int = Field(ge=1, le=4094)
+    grasp_profiles: list[GraspProfile] | None = Field(default=None, min_length=1, max_length=4)
     open_tick: int = Field(ge=qt.GRIPPER_MIN, le=qt.GRIPPER_MAX)
     close_tick: int = Field(ge=qt.GRIPPER_MIN, le=qt.GRIPPER_MAX)
 
@@ -91,6 +101,13 @@ class Scan(StrictModel):
     """Select one colour for a single cycle."""
 
     color: SortColor
+
+
+class EmptyCheck(StrictModel):
+    """Bind manual recovery to one specific interruption, without starting a task."""
+
+    load_id: Id
+    confirmed_empty: bool
 
 
 class Automatic(StrictModel):
@@ -142,6 +159,15 @@ def validate_config(data: SortConfig) -> dict:
         raise ValueError("请核对夹爪开合方向和行程，合爪值应比张开值至少大 60 ticks。")
     if data.transit_z < max(data.pick_z + data.hover_mm, data.place_z + 10):
         raise ValueError("搬运高度须覆盖预抓高度，并高于释放位置至少 10 mm。")
+    if data.grasp_profiles:
+        if not data.table or data.table.board_model != "u_r1" or not data.table.destinations:
+            raise ValueError("多角度抓取仅适用于 R1 实体板。")
+        used = {data.roll_tick}
+        for profile in data.grasp_profiles:
+            if not profile.verified or profile.roll_tick in used:
+                raise ValueError("备用 J5 档位须逐一实测核验，不能重复或与原档位相同。")
+            used.add(profile.roll_tick)
+            vision._wrist({"wrist": {**cfg["wrist"], "hold_box": profile.hold_box}})
     return cfg
 
 
@@ -170,7 +196,7 @@ class Simulation(Scan):
     config: SortConfig
     scenario: Literal[
         "normal", "shift", "dark", "occluded", "slip", "random",
-        "loaded", "sticky", "outside", "rim", "covered", "occupied", "miss_once", "empty", "blocked", "unfold",
+        "loaded", "sticky", "outside", "rim", "covered", "occupied", "miss_once", "empty", "blocked", "unfold", "angle",
     ] = "normal"
     seed: int | None = Field(default=None, ge=0, le=4294967295)
 
@@ -228,10 +254,8 @@ def preview(frame, cfg, color, reference=None, *, stone=None, segmenter=None):
             scene["occupied_slots"] = [
                 slot for slot in slots if slot["state"] == "occupied" and slot["xy"] != target
             ]
-        if any(slot["xy"] == target and slot["state"] == "occupied" for slot in slots):
-            scene["reason"] = "落点已被占用" if cfg["table"].get("destinations") else "B 点已被占用"
-        if "_seg_masks" in runtime and not any(s["xy"] == target and s["state"] == "empty" for s in slots):
-            scene["reason"] = scene["reason"] or "目标落点尚未确认空闲，请检查遮挡或阴影。"
+        if issue := fixed_vision.target_issue(cfg["table"], slots):
+            scene["reason"] = issue
     return scene, {
         "board": board,
         "quality": quality,
@@ -263,6 +287,7 @@ class ColorSort:
         self.expires = 0.0
         self.round: SortRound | None = None
         self.reach = ReachJob()
+        pending_load = self.load_marker.exists()
         self.state = {
             "phase": "idle",
             "scene_type": default_scene or "lightbox",
@@ -279,10 +304,12 @@ class ColorSort:
             "steps": OPEN_STEPS if default_scene == "open_table" else STEPS,
             "corrections": [],
             "auto_run": False,
-            "possible_load": self.load_marker.exists(),
+            "possible_load": pending_load,
+            "load_id": uuid4().hex if pending_load else "",
             "batch": None,
             "risk": None,
             "contact": None,
+            "grasp_plan": None,
             "recovery_count": 0,
             "recovery_message": "",
             "step": "",
@@ -319,6 +346,7 @@ class ColorSort:
         router.post("/board/check")(self.board_check)
         router.post("/lighting/check")(self.lighting_check)
         router.post("/simulate")(self.simulate)
+        router.post("/confirm-empty")(self.confirm_empty)
         router.post("/reachability/build")(self.map_build)
         router.get("/reachability/{job_id}")(self.map_status)
         router.post("/reachability/{job_id}/cancel")(self.map_cancel)
@@ -450,6 +478,29 @@ class ColorSort:
                 "scene_preview": template("r1")["table"] if scene == "open_table" and table is None else None,
             }
 
+    def return_scene(self, *, verify: bool) -> tuple[dict | None, tuple]:
+        """Snapshot the active survey for empty-arm returns, never the preview or a draft."""
+        with self.lock:
+            if self.state["possible_load"] or self.load_marker.exists():
+                raise ValueError("分拣后夹爪可能持物，请先在分拣页核实空爪。")
+            if self.busy():
+                raise ValueError("分拣任务进行中，无法返程。")
+            scene = self.state["scene_type"]
+            cfg = self.state["config"]
+            modified = self.path.stat().st_mtime_ns if self.path.exists() else None
+            stamp = (scene, self.state["calibration_id"], modified)
+            if scene != "open_table":
+                if (cfg or {}).get("table") or (modified is not None and not cfg):
+                    raise ValueError("当前场景与已保存的工位不一致，请先核对分拣标定。")
+                return None, stamp
+            if not (cfg or {}).get("table") or self.state["needs_review"] or not cfg["table"]["surveyed"]:
+                raise ValueError("请先在分拣页复核并保存开放桌面实测标定，不能用示例底板返程。")
+            if verify:
+                self.require_saved(cfg)
+            # Motion guards only need the identity, without opening cameras or
+            # re-reading YAML on every serial write.
+            return (deepcopy(cfg) if verify else None), (*stamp, fingerprint(cfg))
+
     def busy(self) -> bool:
         """Return whether a plan or execution owns the sorting workspace."""
         with self.lock:
@@ -487,6 +538,7 @@ class ColorSort:
                     self.load_marker.touch()
                 else:
                     self.load_marker.unlink(missing_ok=True)
+                values["load_id"] = uuid4().hex if values["possible_load"] else ""
             self.state.update(values)
             if self.record_feedback and values.get("motion_feedback"):
                 self.record_feedback({
@@ -496,6 +548,18 @@ class ColorSort:
                     "possible_load": self.state["possible_load"],
                     **values["motion_feedback"][-1],
                 })
+
+    def confirm_empty(self, req: EmptyCheck) -> dict:
+        """Acknowledge an unloaded gripper after manual recovery. Never move the arm."""
+        with checked(), self.lock:
+            if self.busy() or self.bus.get_snapshot()["state"] not in ("IDLE_MONITOR", "DISCONNECTED", "ESTOP"):
+                raise ValueError("请等待机械臂停止并核实夹爪状态。")
+            if not self.state["possible_load"] or self.state["load_id"] != req.load_id:
+                raise ValueError("夹持状态已变化，请刷新后重新核实。")
+            self._confirm_empty(req.confirmed_empty)
+            if self.state["phase"] in ("ready", "scanned"):
+                self.clear_observation("已人工确认空爪，请重新识别。")
+            return self.status()
 
     def _confirm_empty(self, confirmed: bool) -> None:
         if self.state["possible_load"]:
@@ -528,6 +592,7 @@ class ColorSort:
             corrections=[],
             auto_run=False,
             contact=None,
+            grasp_plan=None,
             recovery_count=0,
             recovery_message="",
             step="",
@@ -696,7 +761,7 @@ class ColorSort:
             cfg = for_color(cfg, req.color)
             scene, view = preview(self.capture_front(cfg), cfg, req.color, segmenter=self.segmenter)
             try:
-                check_scene(scene)
+                check_scene(scene, cfg=cfg)
             except ValueError as error:
                 scene["reason"] = str(error)
             self.publish(
@@ -747,7 +812,7 @@ class ColorSort:
                     self.capture_front(config), config, self.state["color"], self.state["board"],
                     stone=self.state["scene"]["stone"], segmenter=self.segmenter,
                 )
-                check_scene(scene, self.state["scene"])
+                check_scene(scene, self.state["scene"], cfg=config)
                 check_neighbors(self.state["scene"], scene)
                 self.validate()
             self.start_ticks = self.bus.read_position()["follower_ticks"]
@@ -757,9 +822,8 @@ class ColorSort:
                 if self.cancel.is_set() or self.bus.sort_source() != self.source:
                     raise RuntimeError("预检已取消，或控制权已改变。")
 
-            departure = preflight(
-                self.planner, config, self.start_ticks, self.state["scene"], guard,
-                board=self.state.get("board"),
+            self.planner, departure = choose(
+                self.planner, self.start_ticks, self.state["scene"], guard, self.state.get("board"), preflight,
             )
             self.validate()
             with self.lock:
@@ -767,6 +831,7 @@ class ColorSort:
                 self.expires = time.monotonic() + 60
                 self.state.update(
                     phase="ready", plan_id=uuid4().hex,
+                    grasp_plan=self.planner.grasp_plan,
                     steps=[*table_unfold.STEPS, *FIXED_STEPS] if departure else _steps(config),
                     message=("将先从左侧展开。" if departure else "") + "轨迹预检通过。请核对场景并在 60 秒内确认。",
                 )
@@ -912,11 +977,15 @@ class ColorSort:
         self.start_ticks = self.bus.sort_read()
         self._guard_auto()
         if not self.round:
-            check_scene(scene)
+            check_scene(scene, cfg=cfg)
             self.planner = self._planner(cfg)
+            if enabled(cfg):
+                self.planner, _ = choose(
+                    self.planner, self.start_ticks, scene, self._guard_auto, view["board"], preflight,
+                )
         else:
             self._select_feasible(cfg, scene, view["board"])
-        self.publish(message="正在复核双摄、抓取、带载搬运和撤离路径。")
+        self.publish(message="正在复核双摄、抓取、带载搬运和撤离路径。", grasp_plan=self.planner.grasp_plan)
 
     def _select_feasible(self, cfg, scene, board) -> None:
         """Only target-local failures here may enter the one-pass recheck queue."""
@@ -928,8 +997,8 @@ class ColorSort:
             vision.select_candidate(scene, candidate)
             planner = self._planner(cfg)
             try:
-                check_scene(scene)
-                preflight(planner, cfg, self.start_ticks, scene, self._guard_auto, board=board)
+                check_scene(scene, cfg=cfg)
+                planner, _ = choose(planner, self.start_ticks, scene, self._guard_auto, board, preflight)
             except table_unfold.UnsafeStart:
                 raise
             except ValueError as problem:
@@ -946,12 +1015,15 @@ class ColorSort:
         if item:
             self.publish(
                 phase="planning", step="轮末复查" if item["rechecks"] else "识别玉石与落点",
-                risk=None, scene=None, contact=None, verification=None, recovery_count=0,
+                risk=None, scene=None, contact=None, verification=None, recovery_count=0, grasp_plan=None,
                 recovery_message="", drop_corrections=[], corrections=[], motion_feedback=None,
                 steps=_steps(cfg), wrist_image="", message=f"正在核对 {item['number']} 号落点。",
             )
         if self.state["auto_run"]:
             self._prepare_auto(front, cfg)
+        if self.planner.grasp_plan:
+            # The approved roll and its wrist ROI travel together for this cycle only.
+            cfg = self.planner.cfg
         self._guard_auto()
         self.publish(phase="running")
         round_info = (

@@ -23,6 +23,17 @@ const telemetry = {
 }
 const health = {
   job: telemetry.job, telemetry, yaml: {}, sorting_config: {}, policies: [], datasets: [],
+  scene_type: 'open_table',
+  sort_table: {
+    surveyed: true, board_model: 'u_r1', board_bounds: [-219.7, -540, 580.3, 60],
+    corner: {width_mm: 248, depth_mm: 120, surface_z_mm: 0}, obstacles: [],
+    pick_bounds: [130.3, -185, 240.3, -70], place_bounds: [-72.7, -287, 49.3, -169],
+    marker_size_mm: 46, fixed_drop: {xy: [46.3, -234]},
+    destinations: [
+      {id: 1, color: 'green', xy: [46.3, -234]}, {id: 2, color: 'red', xy: [-63.7, -172]},
+      {id: 3, color: 'brown', xy: [-69.7, -284]},
+    ],
+  },
   calibration: {
     zero_ticks: Array(6).fill(2048), sign: Array(6).fill(1), offset_deg: Array(6).fill(0),
     gripper_open_ticks: 1195, gripper_closed_ticks: 2833, jaw_max_travel_m: 0.025,
@@ -48,6 +59,7 @@ async function mock(route) {
     returns.push(request.postDataJSON())
     return json({
       plan_id: 'test-home', destination: 'home', destination_label: '待命位',
+      return_scene: 'R1 实体板',
       state: 'ready', reasons: ['模拟预演'], executable: false,
     })
   }
@@ -127,6 +139,8 @@ async function run() {
     await page.getByTitle('收起面板').click()
     await home.click()
     await page.getByText('返程目标 · 待命位').waitFor()
+    await page.getByText(/R1 实体板 · 空爪返程/).first().waitFor()
+    await page.getByText(/开放桌面 · R1 U 型卡口 · 已标定/).waitFor()
     assert.deepEqual(returns, [{ destination: 'home' }])
     assert.equal(await btn('执行返程 · 待命位').isDisabled(), true)
     assert.equal(await id('preview-mode').getAttribute('aria-pressed'), 'true')

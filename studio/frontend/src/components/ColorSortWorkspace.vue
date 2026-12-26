@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { Camera, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert } from 'lucide-vue-next'
 import { colorSort, colors, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
-import { describeDrop, fixedDraft, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
+import { describeDrop, fixedDraft, graspProblem, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
 import SortGuide from './SortGuide.vue'
 import SortRiskPreview from './SortRiskPreview.vue'
 import { LINK_LABELS } from '../utils/lightboxGeometry'
@@ -48,6 +48,11 @@ const phase = computed(() => state.value?.phase ?? 'idle')
 const scene = computed(() => state.value?.scene)
 const color = computed(() => state.value?.color || selected.value)
 const useSegmentation = computed(() => !!state.value?.seg_model_id && state.value.seg_model_id !== 'opencv')
+const batchHint = computed(() => {
+  if (!isR1(state.value?.config?.table)) return '确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'
+  const order = useSegmentation.value ? '优先尝试周围空间较大的玉石。' : '按编号抓放。'
+  return order + '落点被占用或看不清时先跳过，最后复查一次。'
+})
 const setup = ref(false)
 const pending = ref('')
 const uncertain = ref(false)
@@ -191,7 +196,21 @@ type Layout='rect'|'corner'|'r1'
 const layoutOf=(table:TableConfig):Layout=>isR1(table)?'r1':table.corner?'corner':'rect'
 const keyFor=(layout:Layout,fixed:boolean)=>[layout,fixed].join('/')
 const draftFixed=computed(()=>!!draft.value?.table.fixed_drop)
-const draftError=computed(()=>draft.value?layoutProblem(draft.value.table,draft.value.pick_z):'')
+// Approvals belong to the measured wrist optics, jaw configuration and tool heights.
+watch(()=> {
+  const cfg=draft.value
+  if(!cfg?.grasp_profiles?.length)return
+  const t=cfg.table
+  return [cfg,JSON.stringify([cfg.wrist,cfg.roll_tick,cfg.open_tick,cfg.close_tick,cfg.pick_z,cfg.hover_mm,
+    cfg.place_z,cfg.transit_z,t.camera_controls.wrist,t.profiles.wrist_pick,t.profiles.wrist_place,
+    t.stone_height_mm,t.stone_radius_mm,t.corner?.surface_z_mm])] as const
+}, (next,previous)=>{
+  if(next&&previous&&next[0]===previous[0]&&next[1]!==previous[1])
+    next[0].grasp_profiles?.forEach(p=>{p.verified=false})
+})
+watch([cameras,()=>JSON.stringify(props.calibration)],()=>{
+  for(const cfg of [draft.value,...drafts.values()])cfg?.grasp_profiles?.forEach(p=>{p.verified=false})
+})
 const saved=computed(()=>!needsReview.value&&state.value?.config?.table?.surveyed ? state.value.config as OpenConfig : undefined)
 const unsavedFixed=computed(()=>{
   if(!draft.value||!state.value?.config||(!fixed.value&&!draftFixed.value))return false
@@ -202,6 +221,10 @@ const unsavedFixed=computed(()=>{
 const fetching=ref(false)
 const inspecting=ref(false)
 const scenario=ref<Scenario>('normal')
+const simulationError=computed(()=>{
+  const cfg=draft.value
+  return cfg?layoutProblem(cfg.table,cfg.pick_z)||(scenario.value==='angle'?'':graspProblem(cfg)):''
+})
 const expectations:Partial<Record<Scenario,string>>={
   loaded:'预抓和提起时，夹爪与玉石暂时挡住原位。移开后应确认原位已空，再继续放置。',
   sticky:'松爪后玉石仍粘在夹爪上。空爪确认应失败，不能报落盘成功。',
@@ -214,8 +237,13 @@ const fixedScenarios:Partial<Record<Scenario,string>>={
   miss_once:'首次空抓', empty:'连续空抓', blocked:'合爪过早受阻',
 }
 delete fixedScenarios.rim
-const availableScenarios=computed<Partial<Record<Scenario,string>>>(()=>
-  !draftFixed.value?scenarios:draft.value?.table.corner?{...fixedScenarios,unfold:'折叠起姿'}:fixedScenarios)
+const availableScenarios=computed<Partial<Record<Scenario,string>>>(()=>{
+  if(!draftFixed.value)return scenarios
+  const options={...fixedScenarios}
+  if(draft.value?.table.corner)options.unfold='折叠起姿'
+  if(isR1(draft.value?.table))options.angle='长条玉石 · J5 自动选角'
+  return options
+})
 const fixedExpectations:Partial<Record<Scenario,string>>={
   loaded:expectations.loaded,
   sticky:'松爪后仍粘在夹爪上，空爪确认应失败。',
@@ -224,6 +252,7 @@ const fixedExpectations:Partial<Record<Scenario,string>>={
   empty:'重抓一次后仍为空爪，应停止，不向 B 点搬运。',
   blocked:'夹爪刚开始闭合就受阻，应停止，不能视为夹住玉石。',
   unfold:'模拟先抬肘、再抬肩，检查展开和抓放路径。演练不会让机械臂动作。',
+  angle:'用虚拟档位比较长条玉石的夹取宽度和全路径净距，无需录入备用档位。结果仅供演练。',
   outside:'玉石偏离指定位置，应提示核对 B 点。',
   covered:'松爪后全局画面中的 B 点被挡住。夹爪摄像头确认玉石落在 B 点并已脱爪后，抓放应正常完成。',
 }
@@ -269,7 +298,13 @@ async function r1Draft(reset=false){
   const saved=reset?null:await colorSort.r1SavedLayout()
   const cfg=saved?.config??await colorSort.r1Template()
   if(!isR1(cfg.table))throw new Error('网关未返回 R1 实体板，请检查工控台版本。')
-  if(!saved?.config)delete cfg.table.unfold
+  if(!saved?.config){
+    delete cfg.table.unfold
+    delete cfg.grasp_profiles
+  }else{
+    // An archived layout is a draft, not a current hardware approval.
+    cfg.grasp_profiles?.forEach(p=>{p.verified=false})
+  }
   return {cfg,review:!!saved?.needs_review}
 }
 
@@ -379,12 +414,14 @@ async function changeLayout(layout:Layout, reset=false, fixed=draftFixed.value) 
 
 async function simulate(){
   if(!draft.value||mode.value!=='simulate'||toolsLocked.value)return
-  if(draftError.value||!availableScenarios.value[scenario.value])return
+  if(simulationError.value||!availableScenarios.value[scenario.value])return
   problem.value=''
   simulated.value=undefined
   simBusy.value=true
   try {
-    const response=await colorSort.simulate(draft.value,simColor.value,scenario.value)
+    const request={...draft.value}
+    if(scenario.value==='angle')delete request.grasp_profiles
+    const response=await colorSort.simulate(request,simColor.value,scenario.value)
     if(!response.simulated)throw new Error('网关未返回演练数据，请检查版本。')
     simulated.value=response
   } catch(e){ problem.value=(e as Error).message }
@@ -503,6 +540,11 @@ function unfoldNotice(table?:TableConfig){
 async function save(config: SortConfig) {
   if (locked.value) return
   if (config.table ? !['table','guide'].includes(mode.value)||!config.table.surveyed : !calibrating.value)return
+  if(config.table){
+    const issue=graspProblem(config as OpenConfig)
+    if(issue){problem.value=issue;return}
+    if(!config.grasp_profiles?.length)delete config.grasp_profiles
+  }
   const source = cameras.value
   const text=config.table?.destinations?.length
     ? '保存 '+config.table.destinations.map(d=>colors[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
@@ -527,12 +569,25 @@ function preview() {
   void send('plan', () => colorSort.plan(scan))
 }
 const fixedReview = '夹爪分步合拢，接触后保持。确认空抓后重新观察，通过检查后最多重抓一次。松爪后由夹爪摄像头复核落点和脱爪情况。'
+async function acknowledgeEmpty() {
+  const id = state.value?.load_id
+  if (!id || !state.value?.possible_load || !props.active || !live.value || locked.value) return
+  const confirmed = await props.confirmControl(
+    '请确认机械臂已停止、玉石已人工取下、夹爪确实空置。此操作只解除本次持物提示，不发运动指令。',
+    '确认夹爪已空', '核实中断后的夹爪状态')
+  await nextTick()
+  if (!confirmed || !props.active || !live.value || locked.value || state.value?.load_id !== id) return
+  invalidate()
+  await send('confirm-empty', () => colorSort.confirmEmpty(id))
+  if (!state.value?.possible_load && !problem.value) emit('notify', '已人工确认空爪，未启动运动。', 'ok')
+}
 // The acknowledgement belongs only to the pending operation, never to the device or page.
 async function confirmGrab(text:string, label:string, title:string) {
   const previousRound=state.value?.batch?.id
+  const loadId=state.value?.load_id
   const load=!!state.value?.possible_load
   const current=()=>props.active&&live.value&&!locked.value&&
-    previousRound===state.value?.batch?.id&&load===!!state.value?.possible_load
+    previousRound===state.value?.batch?.id&&load===!!state.value?.possible_load&&loadId===state.value?.load_id
   if(load) {
     const resolved=await props.confirmControl(
       '上轮中断时夹爪可能仍夹有玉石。请确认已人工处理，夹爪确实空置，人员已离开运动范围。未确认请取消。',
@@ -670,7 +725,7 @@ function stop() {
           <h2>{{ simBusy?'正在模拟抓放…':availableScenarios[scenario] }}</h2>
           <p v-if="simSlot">{{colors[simSlot.color].name}} → {{simSlot.id}} 号落点 · 从板左上角向右 / 向下 {{onBoard(draft.table,simSlot.xy).join(' / ')}} mm</p>
           <p v-else-if="draftFixed">定点抓放 · B 点{{ describeDrop(draft.table) }}。按指垫中心定位，接触后停爪保持。</p>
-          <p v-if="draftError" class="warn">{{ draftError }}</p>
+          <p v-if="simulationError" class="warn">{{ simulationError }}</p>
           <p>用合成的底板和双摄图像验证识别、抓取与带载放置。查看每步是否通过，异常时检查停止原因。</p>
           <p>模拟使用本次草稿。实机分拣另用已保存的标定和现场预检结果。</p>
         </section>
@@ -691,7 +746,7 @@ function stop() {
                 <i :style="{background:option.swatch}"></i>{{ option.name }}
               </button>
             </div>
-            <button class="btn-industrial primary" data-testid="sim-run" :disabled="toolsLocked||!!draftError" @click="simulate">
+            <button class="btn-industrial primary" data-testid="sim-run" :disabled="toolsLocked||!!simulationError" @click="simulate">
               <Play/>{{ simBusy?'演练中…':'开始离线演练' }}
             </button>
             <p class="meta">不调用相机、串口或实机执行接口。模拟结果不用于实机授权。</p>
@@ -728,6 +783,10 @@ function stop() {
       <Teleport defer to="#sorting-tools">
         <div class="tool-forms sort-controls">
           <p v-if="state?.possible_load&&!activeTask" class="warn" data-testid="possible-load" role="alert">上轮中断，夹爪可能仍夹有玉石。开始前请确认已人工处理。</p>
+          <button v-if="state?.possible_load && state.load_id && !activeTask" data-testid="confirm-empty"
+                  class="btn-industrial" :disabled="locked || !live" @click="acknowledgeEmpty">
+            人工确认空爪 · 不移动
+          </button>
           <button v-if="!activeTask&&state?.config?.table&&!isR1(state.config.table)" data-testid="open-r1"
                   class="btn-industrial" :disabled="toolsLocked" @click="openR1">
             <MapPin/>当前为{{state.config.table.corner?' L 形板':'矩形板'}} · {{isR1(draft?.table)?'继续设置':'载入'}} R1 实体板草稿
@@ -752,7 +811,7 @@ function stop() {
                 <button class="btn-industrial primary" data-testid="resume-batch" :disabled="locked||!!scanReason||!!controlReason||!saved" @click="runBatch(true)"><Play/>已分开，继续本轮</button>
               </template>
               <button class="btn-industrial" :class="{primary:!resumable}" data-testid="start-batch" :disabled="locked||!!autoReason||!saved" @click="runBatch()"><Play/>{{resumable?'开始新一轮':'开始抓放'}} · {{chosen.length}} 项</button>
-              <p class="meta" data-testid="batch-reason">{{autoReason||(useSegmentation?'优先尝试周围空间较大的玉石。落点未确认空闲时暂缓抓取。':'确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。')}}</p>
+              <p class="meta" data-testid="batch-reason">{{autoReason || batchHint}}</p>
               <button v-if="unsavedFixed&&!needsReview" class="btn-industrial" data-testid="restore-saved" :disabled="toolsLocked" @click="restoreSaved">放弃草稿，恢复已保存设置</button>
               <button v-else-if="controlReason&&!scanReason" class="btn-industrial" @click="emit('control')">前往控制页<ChevronRight/></button>
               <button class="btn-industrial" :disabled="locked||!!scanReason||!chosen.length" data-testid="only-scan" @click="selected=chosen[0].color;scan()"><Camera/>仅识别{{chosen[0]?colors[chosen[0].color].name:''}} · 不移动</button>

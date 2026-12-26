@@ -568,6 +568,174 @@ def set_home(bus, ticks):
     qt.save_sorting_config(cfg, bus.config_path)
 
 
+@pytest.fixture
+def desktop(arm):
+    """Use the gateway's real survey, model and serial worker, with no physical devices."""
+    from backend.color_sort import ColorSort
+
+    _, bus, dev = arm
+    sorting = ColorSort(bus, object(), lambda: SimpleNamespace(front_cam=1, wrist_cam=2), LOG,
+                        default_scene="open_table")
+    service = PhotoService(bus, LOG, sorting)
+    app = FastAPI()
+    app.include_router(sorting.router)
+    app.include_router(service.router)
+    set_home(bus, [*DEMO_GOAL[:5], 2600])
+    dev.actual[3] += 60
+    with TestClient(app) as api:
+        yield api, bus, dev, sorting
+    service.close()
+
+
+def survey_r1(api, obstacles=()):
+    from backend.table_config import template
+
+    cfg = template("r1")
+    cfg["table"].update(surveyed=True, obstacles=list(obstacles))
+    response = api.post("/api/color-sort/calibrate", json={"config": cfg, "confirmed": True})
+    assert response.status_code == 200, response.text
+
+
+def plan_return(api, bus, destination="home"):
+    bus._snapshot.ts = time.time()
+    response = api.post(RETURN, json={"destination": destination})
+    assert response.status_code == 200, response.text
+    return wait(api, response.json()["plan_id"])
+
+
+@engine
+def test_desktop_return_requires_reviewed_empty_workspace(desktop):
+    api, _, dev, sorting = desktop
+    request = {"destination": "home"}
+    assert api.post(RETURN, json=request).status_code == 409
+    survey_r1(api)
+    sorting.state["needs_review"] = True
+    assert api.post(RETURN, json=request).status_code == 409
+    sorting.state["needs_review"] = False
+    sorting.state["possible_load"] = True
+    assert api.post(RETURN, json=request).status_code == 409
+    assert not dev.writes
+
+
+@engine
+def test_confirm_unloaded_only_resolves_the_matching_interruption(desktop):
+    api, bus, dev, sorting = desktop
+    survey_r1(api)
+    path = "/api/color-sort/confirm-empty"
+    sorting.publish(possible_load=True)
+    old = sorting.status()["load_id"]
+    sorting.publish(possible_load=False)
+    sorting.publish(possible_load=True)
+    load = sorting.status()["load_id"]
+    assert old != load
+    assert api.post(path, json={"load_id": old, "confirmed_empty": True}).status_code == 409
+    assert api.post(path, json={"load_id": load, "confirmed_empty": False}).status_code == 409
+    ack = {"load_id": load, "confirmed_empty": True}
+    sorting.publish(phase="running")
+    assert api.post(path, json=ack).status_code == 409
+    assert sorting.load_marker.exists()
+    sorting.publish(phase="stopped")
+    result = api.post(path, json=ack)
+    assert result.status_code == 200 and not result.json()["possible_load"]
+    assert not sorting.load_marker.exists() and not dev.writes
+    assert api.post(path, json=ack).status_code == 409
+    assert plan_return(api, bus)["executable"] and not dev.writes
+
+
+@engine
+@pytest.mark.parametrize("case", ["survey", "load", "joint", "jaw", "success", "end_bias", "during"])
+def test_r1_return_guard_and_confirmed_execution(desktop, case):
+    api, bus, dev, sorting = desktop
+    survey_r1(api)
+    plan = plan_return(api, bus)
+    assert plan["return_scene"] == "R1 实体板" and plan["executable"], plan
+    assert plan["fps"] == 20 and plan["target_ticks"] == DEMO_GOAL
+    assert not dev.writes
+    if case == "survey":
+        survey_r1(api, [[122, -38, 0, 165, -12, 110]])
+    elif case == "load":
+        sorting.load_marker.touch()
+    elif case in ("joint", "jaw"):
+        dev.actual[0 if case == "joint" else 5] += 25
+    elif case == "end_bias":
+        dev.fault = "tracking"
+    elif case == "during":
+        write = dev.write_positions
+
+        def change_after_first(q):
+            write(q)
+            sorting.load_marker.touch()
+
+        dev.write_positions = change_after_first
+    bus._snapshot.ts = time.time()
+    pid = plan["plan_id"]
+    response = api.post("/api/photo-pose/execute", json={"plan_id": pid})
+    if case in ("survey", "load", "joint", "jaw"):
+        assert response.status_code == 409 and not dev.writes
+        assert wait(api, pid)["state"] == "failed"
+        return
+    assert response.status_code == 200, response.text
+    result = wait(api, pid)
+    if case == "during":
+        assert result["state"] == "failed" and len(dev.writes) == 1
+    elif case == "end_bias":
+        assert result["state"] == "failed" and "20 ticks" in result["message"]
+        assert not bus.get_snapshot()["last_motion_report"]["precision_ok"]
+    else:
+        assert result["state"] == "completed", result
+        assert dev.writes == plan["trajectory"]["sampled_ticks"][1:]
+
+
+@engine
+@pytest.mark.parametrize("target, obstacle", [
+    ([1100, 1620, 1241, 1511, 2048, 1790], "取料区"),
+    ([2100, 1620, 1241, 1511, 2048, 1790], "落点 2"),
+    (DEMO_GOAL, "固定障碍物 1"),
+    (HOME_TICKS, "净距不足"),
+])
+def test_r1_rejects_blocked_home_without_substituting_a_nearby_pose(desktop, target, obstacle):
+    api, bus, dev, _ = desktop
+    survey_r1(api, [[122, -38, 0, 165, -12, 110]] if target == DEMO_GOAL else [])
+    if target != HOME_TICKS:
+        assert physics.CollisionWorld(bus.get_calibration()).clearance(target)[0] > 0.005
+    set_home(bus, target)
+    plan = plan_return(api, bus)
+    assert plan["target_ticks"][:5] == target[:5]
+    assert plan["state"] == "failed" and obstacle in plan["message"], plan
+    assert not plan["executable"] and not dev.writes
+
+
+@engine
+@pytest.mark.parametrize("released", [
+    [1485, 1733, 1980, 2698, 2048, 1195],
+    [1656, 1890, 1665, 2539, 2048, 1195],
+    [1814, 1769, 1905, 2658, 2048, 1195],
+])
+def test_r1_return_from_each_simulated_drop(desktop, released):
+    """Reproduce the three normal TableSimulation withdrawal poses on the printed R1."""
+    api, bus, dev, _ = desktop
+    survey_r1(api)
+    home = [968, 3045, 1071, 2073, 2050, 2599]
+    set_home(bus, home)
+    dev.actual = released.copy()
+    plan = plan_return(api, bus)
+    assert plan["executable"] and plan["min_clearance_mm"] >= 5
+    assert plan["trajectory"]["sampled_ticks"][0] == released
+    assert plan["target_ticks"] == home[:5] + [released[5]]
+    assert not dev.writes
+
+
+@engine
+def test_r1_high_home_checks_start_against_the_same_workcell(desktop):
+    api, bus, dev, _ = desktop
+    survey_r1(api)
+    assert plan_return(api, bus, "high_home")["executable"]
+    dev.actual = [1100, 1620, 1241, 1511, 2048, 1790]
+    plan = plan_return(api, bus, "high_home")
+    assert plan["state"] == "failed" and "取料区" in plan["message"]
+    assert not dev.writes
+
+
 @engine
 def test_return_both_destinations_from_photo(arm):
     """Saved folded home autonomously adjusts to nearest safe nearby pose; high_home lifts J3 +160."""

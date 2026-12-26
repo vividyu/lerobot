@@ -2,7 +2,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Camera, Check, Crosshair, Save, Settings2 } from 'lucide-vue-next'
 import { colorSort, colors, type Color, type NumberedDrop, type OpenConfig, type TableCheck } from '../services/colorSort'
-import { dimensions, isR1, layoutProblem, onBoard, onRobot, r1 as slot } from '../utils/tableLayout'
+import { dimensions, graspProblem, isR1, layoutProblem, onBoard, onRobot, r1 as slot } from '../utils/tableLayout'
 import { dropProblem, initialColors, initialDrops, withDrops } from '../utils/contestLayout'
 import TableBoard from './TableBoard.vue'
 import BoardMeasure from './BoardMeasure.vue'
@@ -24,7 +24,7 @@ const active=ref(ids[0])
 const point=computed(()=>entries.value.find(d=>d.id===active.value))
 const candidate=computed(()=>withDrops(table.value,entries.value))
 const xy=computed(()=>point.value?onBoard(table.value,point.value.xy):[])
-const problem=computed(()=>dropProblem(candidate.value,entries.value)||layoutProblem(candidate.value,props.config.pick_z))
+const problem=computed(()=>dropProblem(candidate.value,entries.value)||layoutProblem(candidate.value,props.config.pick_z)||graspProblem(props.config))
 const checked=ref(false)
 const confirmed=ref(false)
 const waiting=ref(false)

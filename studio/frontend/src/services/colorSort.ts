@@ -25,7 +25,7 @@ export const scenarios = {
   normal: '正常抓放', random: '随机摆放', shift: '全景偏移', dark: '光照不足', occluded: '标记遮挡', slip: '带载滑移',
   loaded: '提起时遮住原位', sticky: '松爪后粘连', outside: '玉石落在盘外', rim: '玉石压住盘沿', covered: '盘面被遮挡',
 } as const
-export type Scenario = keyof typeof scenarios | 'occupied' | 'miss_once' | 'empty' | 'blocked' | 'unfold'
+export type Scenario = keyof typeof scenarios | 'occupied' | 'miss_once' | 'empty' | 'blocked' | 'unfold' | 'angle'
 export type Context = keyof typeof contexts
 export type Optics = { center: number[]; matrix: number[][] }
 export interface LightingProfile {
@@ -157,6 +157,19 @@ export interface Reach {
   message: string
 }
 
+export interface GraspProfile {
+  roll_tick: number
+  hold_box: number[]
+  verified: boolean
+}
+export interface GraspPlan {
+  roll_tick: number
+  angle_deg: number
+  width_mm: number
+  clearance_mm: number
+  candidates: { roll_tick: number; reason: string; width_mm?: number; clearance_mm?: number; neighbor_mm?: number }[]
+}
+
 export interface SortConfig {
   table?: TableConfig
   pick: number[][]
@@ -169,6 +182,7 @@ export interface SortConfig {
   open_tick: number
   close_tick: number
   roll_tick: number
+  grasp_profiles?: GraspProfile[]
 }
 export type OpenConfig = SortConfig & { table:TableConfig }
 
@@ -187,11 +201,13 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
 }
 
 export interface SortState extends TableCheck {
+  grasp_plan?: GraspPlan | null
   seg_model_id?: string
   scene_type?: SceneType
   needs_review?: boolean
   review_reason?: string
   possible_load?: boolean
+  load_id?: string
   phase: 'idle' | 'scanned' | 'planning' | 'ready' | 'running' | 'completed' | 'stopped' | 'error'
   auto_run?: boolean
   batch?: {id: string; items: BatchItem[]; current: number | null; can_resume?: boolean} | null
@@ -259,6 +275,7 @@ export const colorSort = {
   savePlane: (plane: Plane, points: number[][]) => post<PlaneDraft>('/draft/' + plane, { points }),
   snapshot: (camera: CameraName) => post<{ image: string }>('/snapshot', { camera }),
   calibrate: (config: SortConfig) => post('/calibrate', { config, confirmed: true }),
+  confirmEmpty: (load_id: string) => post('/confirm-empty', { load_id, confirmed_empty: true }),
   scan: (color: Color) => post('/scan', { color }),
   plan: (scan_id: string) => post('/plan', { scan_id }, 30000),
   start: (plan_id: string, confirmed_empty?: true) => post('/start', { plan_id, confirmed: true, confirmed_empty }),

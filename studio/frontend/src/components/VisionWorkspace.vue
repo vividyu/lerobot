@@ -270,9 +270,12 @@ function cancel() {
 async function execute() {
   if (active.value) zoom.value = 1
   const planId = plan.value?.plan_id
+  const modelNote = plan.value?.return_scene
+    ? `${plan.value.return_scene}已按取料区和落点有料规划。未实时扫描，请排查散落、堆叠的原石和临时物品。`
+    : '规划未包含原石或临时物品。'
   if (
     !executable.value ||
-    !await props.confirmControl(`规划未包含原石或临时物品。确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至${destination.value}。`) ||
+    !await props.confirmControl(`${modelNote}确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至${destination.value}。`) ||
     !executable.value || planId !== plan.value?.plan_id
   )
     return
@@ -467,6 +470,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
           <small v-if="info && !info.available" class="warn">请补装引擎 · python nexarm.py --setup-planner</small>
           <template v-else-if="plan">
             <strong>{{ plan.state === 'planning' ? '正在规划' : '目标' }} · {{ destination }}</strong>
+            <small v-if="plan.return_scene">{{ plan.return_scene }} · 空爪返程，取料区和落点按有料避让</small>
             <small v-if="returning">J1–J6 · {{ plan.target_ticks.join(' / ') }}</small>
             <div class="stats" v-if="plan.trajectory">
               {{ plan.kind === 'direct' ? '直达' : '绕行' }} · {{ plan.length_mm }} mm ·

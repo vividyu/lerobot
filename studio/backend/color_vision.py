@@ -18,6 +18,7 @@ _NAMES = {"stone": "玉石", "tray": "盘子"}
 PICK_CHECK_MM = 6.0
 PLACE_CHECK_MM = 3.0
 DROP_RADIUS_MM = 45.0
+MAX_OUTLINE_POINTS = 128
 
 
 def _array(data: Any, shape: tuple[int, ...], name: str) -> np.ndarray:
@@ -321,6 +322,13 @@ def _centroid(contour: np.ndarray) -> tuple[float, float]:
     return moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]
 
 
+def _project_contour(contour: np.ndarray, transform: np.ndarray) -> np.ndarray:
+    shape = cv2.perspectiveTransform(contour.astype(np.float32), transform)
+    if not np.isfinite(shape).all():
+        raise ValueError("轮廓投影异常，请重新观察并检查标定")
+    return shape
+
+
 def _item(
     frame: np.ndarray,
     contour: np.ndarray,
@@ -332,8 +340,9 @@ def _item(
     fixed_pick: bool = False,
     shadow_corrected: bool = False,
     held_projection: tuple[np.ndarray, float] | None = None,
+    include_outline: bool = False,
 ) -> dict:
-    shape = cv2.perspectiveTransform(contour.astype(np.float32), transform)
+    shape = _project_contour(contour, transform)
     if not _compact(shape):
         raise ValueError("轮廓形状异常，请检查遮挡或相邻物体粘连")
     # The two-pixel reconstruction shifts the colour edge relative to the
@@ -370,7 +379,7 @@ def _item(
         if radius < 12:
             raise ValueError("盘子内部空间不足")
     uv = cv2.perspectiveTransform(np.float32([[center]]), np.linalg.inv(transform))[0, 0]
-    return {
+    item = {
         "kind": kind,
         "color": color,
         "uv": uv.tolist(),
@@ -379,6 +388,13 @@ def _item(
         "outer_radius_mm": float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max()),
         "box": list(cv2.boundingRect(contour)),
     }
+    if include_outline and kind == "stone" and held_projection is None:
+        # Preserve every jaw-axis extremum. Never shrink the outline by
+        # decimating vertices or rounding millimetres to the nearest pixel.
+        outline = shape if len(shape) <= MAX_OUTLINE_POINTS else cv2.convexHull(shape)
+        if 3 <= len(outline) <= MAX_OUTLINE_POINTS:
+            item["outline_mm"] = outline[:, 0, :].tolist()
+    return item
 
 
 def _destination(cfg: dict, plane: tuple[np.ndarray, np.ndarray]) -> dict:
@@ -406,6 +422,8 @@ def select_candidate(scene: dict, candidate: dict) -> None:
     """Bind one stone by location, keeping every other stone as a stationary obstacle."""
     stones = [obj for obj in scene["items"] if obj["kind"] == "stone"]
     selected = next(obj for obj in stones if obj["uv"] == candidate["uv"] and obj["color"] == candidate["color"])
+    if selected.get("unverified"):
+        raise ValueError("未核实轮廓不能作为抓取目标")
     for obj in stones:
         obj.pop("selected", None)
         obj.pop("neighbors", None)
@@ -417,8 +435,8 @@ def select_candidate(scene: dict, candidate: dict) -> None:
 
 
 def _unverified_stone(contour, transform, color, table, *, clipped):
-    """Keep an ungraspable same-colour silhouette in the physical obstacle list."""
-    shape = cv2.perspectiveTransform(contour.astype(np.float32), transform)
+    """Keep an ungraspable silhouette in the physical obstacle list."""
+    shape = _project_contour(contour, transform)
     center, radius = cv2.minEnclosingCircle(shape)
     uv = cv2.perspectiveTransform(np.float32([[center]]), np.linalg.inv(transform))[0, 0]
     # A partial silhouette can extend by up to one stone diameter beyond
@@ -486,6 +504,10 @@ def scan(
         objects = []
         unverified = []
         segmented = kind == "stone" and contest and "_seg_masks" in cfg
+        # A merged green silhouette can span both stones while the red mask
+        # still looks compact. Changing the requested colour must not erase it.
+        r1 = contest and table.get("board_model") == "u_r1"
+        protect_all = segmented or r1
         layers = masks
         if segmented:
             layers = {hue: (mask, None) for hue, mask in cfg["_seg_masks"].items()}
@@ -500,11 +522,21 @@ def scan(
                 if tree[0, idx, 3] != -1 or cv2.contourArea(contour) < (40 if kind == "stone" else 240):
                     continue
                 if np.any(edge[contour[:, 0, 1], contour[:, 0, 0]]):
-                    if hue == color or segmented:
-                        if hue == color:
-                            problem = "目标贴边、超出标定区或背景同色"
-                        if contest:
-                            unverified.append(_unverified_stone(contour, transform, hue, table, clipped=True))
+                    # A bright board may itself be the white component around
+                    # all four corners. Never exempt a local clipped neighbour,
+                    # an enabled white target or a model-provided obstacle.
+                    if (
+                        protect_all and not segmented and hue == "white" and hue != color
+                        and not any(slot["color"] == hue for slot in table["destinations"])
+                        and cv2.countNonZero(region & mask) > cv2.countNonZero(region) / 2
+                        # A one-pixel opening can round off an otherwise white corner.
+                        and all(cv2.pointPolygonTest(contour, point, True) >= -1 for point in np.rint(pixels).tolist())
+                    ):
+                        continue
+                    if hue == color:
+                        problem = "目标贴边、超出标定区或背景同色"
+                    if contest and (hue == color or protect_all):
+                        unverified.append(_unverified_stone(contour, transform, hue, table, clipped=True))
                     continue
                 # Account for a colored rim surrounding an uncolored plate interior.
                 child = tree[0, idx, 2]
@@ -522,16 +554,16 @@ def scan(
                         frame, contour, hole, transform, kind, hue, fixed_pick=fixed and kind == "stone",
                         shadow_corrected=trimmed,
                         held_projection=held_projection if fixed and hue == color else None,
+                        include_outline=r1 and held_projection is None,
                     )
                     if kind == "stone" and not mask[round(item["uv"][1]), round(item["uv"][0])]:
                         raise ValueError("玉石中心不可见")
                     objects.append((item, contour))
                 except ValueError as exc:
-                    if hue == color or segmented:
-                        if hue == color:
-                            problem = str(exc)
-                        if contest:
-                            unverified.append(_unverified_stone(contour, transform, hue, table, clipped=False))
+                    if hue == color:
+                        problem = str(exc)
+                    if contest and (hue == color or protect_all):
+                        unverified.append(_unverified_stone(contour, transform, hue, table, clipped=False))
         # A contrasting plate interior (e.g. white inside a green rim) is not a
         # second plate. Suppress enclosed colors independently of hue order.
         for obj, _ in objects:
@@ -554,7 +586,9 @@ def scan(
                         for obstacle in unverified
                     )
 
-                eligible = [item for item in eligible if clear(item["xy"], item["radius_mm"])]
+                clear_candidates = [item for item in eligible if clear(item["xy"], item["radius_mm"])]
+                obstructed = bool(eligible and not clear_candidates)
+                eligible = clear_candidates
                 # Scope a contour error to its own vicinity. During a lift,
                 # the actual tool projection also has to be free of ambiguity.
                 if reference is not None:
@@ -563,11 +597,14 @@ def scan(
                         held_projection is None or clear(held_projection[0], radius * held_projection[1])
                     ):
                         problem = ""
+                    elif protect_all and not eligible:
+                        problem = problem or "原抓点存在未核实轮廓，无法确认目标是否离开"
                 elif eligible:
                     problem = ""
+                if obstructed:
+                    problem = problem or "周围存在未核实轮廓，请检查贴靠和阴影"
             if reference is None and not eligible and candidates:
-                problem = problem or ("周围存在未核实轮廓，请检查贴靠和阴影" if segmented and unverified
-                                      else "玉石中心在取料区外")
+                problem = problem or "玉石中心在取料区外"
             if segmented and not eligible and not problem and unverified:
                 problem = "存在未核实轮廓，无法确认目标颜色或位置"
             result["candidates"] = candidates = eligible

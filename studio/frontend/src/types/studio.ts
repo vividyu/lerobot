@@ -393,6 +393,7 @@ export interface LocalDataset {
 export type ReturnDestination = 'home' | 'high_home'
 
 export interface PhotoPlan {
+  return_scene?: string
   destination: 'photo' | ReturnDestination
   destination_label: string
   target_ticks: number[]

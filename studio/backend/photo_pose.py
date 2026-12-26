@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -17,6 +17,10 @@ from pydantic import BaseModel, ConfigDict
 
 from . import photo_planner as physics
 from .bus_manager import NexArmBusManager, compute_tcp_pose, qt, ticks_to_urdf_joints, v1_joint_limits
+
+if TYPE_CHECKING:
+    from .color_sort import ColorSort
+    from .table_return import TableReturn
 
 # These examples have no hardware authority, including after reconnect.
 DEMO_START = [1024, 2400, 1200, 2048, 2048, 1790]
@@ -66,9 +70,11 @@ def store(path: Path, data: dict) -> None:
 class PhotoService:
     """Coordinate one planning or execution task per arm."""
 
-    def __init__(self, bus: NexArmBusManager, logs: Any) -> None:
+    def __init__(self, bus: NexArmBusManager, logs: Any, sorting: ColorSort | None = None) -> None:
         """Bind local state, routes and the hardware gateway."""
         self.bus, self.logs = bus, logs
+        self.sorting = sorting
+        self.return_motion: TableReturn | None = None
         self.pose_path = bus.config_path.with_name("photo_pose.json")
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
@@ -123,12 +129,22 @@ class PhotoService:
             tuple(p.stat().st_mtime_ns if p.exists() else None for p in paths),
         )
 
+    def _validate_plan(self, *, verify: bool = False) -> None:
+        """Bind return permission to the active workcell, including the pending load flag."""
+        if self.sorting and self.plan["destination"] != "photo":
+            _, stamp = self.sorting.return_scene(verify=verify)
+            if stamp != self.scene_stamp:
+                raise RuntimeError("分拣工位已改变，请重新规划返程。")
+        if self.signature() != self.stamp:
+            raise RuntimeError("标定或配置已改变，请重新规划")
+
     def invalidate(self) -> None:
         """Discard only inactive plans."""
         if self.plan.get("state") in ("planning", "executing"):
             raise HTTPException(409, "请先取消当前规划或运动")
         self.plan = {}
         self.frames = []
+        self.return_motion = None
 
     def save(self) -> dict:
         """Teach an independent target from stable hardware feedback."""
@@ -232,7 +248,7 @@ class PhotoService:
             raised = compute_tcp_pose(ticks_to_urdf_joints(target, env["cal"]))
             if raised["z_mm"] <= original["z_mm"]:
                 raise HTTPException(409, "当前待命位不适用抬高方案，请重新示教")
-        elif destination == "home":
+        elif destination == "home" and not env.get("survey"):
             adjusted = self._resolve_nearby_home(target, env)
             if adjusted != target:
                 delta = [adjusted[i] - target[i] for i in range(6)]
@@ -248,6 +264,11 @@ class PhotoService:
             self.invalidate()
             self.stamp = self.signature()
             env, info = self.environment(), self.info()
+            if destination != "photo" and self.sorting:
+                try:
+                    env["survey"], self.scene_stamp = self.sorting.return_scene(verify=True)
+                except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+                    raise HTTPException(409, f"无法核对返程工位：{exc}") from exc
             pose = info["pose"]
             reasons = []
             self.source = None
@@ -282,6 +303,9 @@ class PhotoService:
                 "example_start": self.source is None,
                 "target": ticks_to_urdf_joints(target, env["cal"]),
             }
+            if env.get("survey"):
+                table = env["survey"]["table"]
+                self.plan["return_scene"] = "R1 实体板" if table.get("board_model") == "u_r1" else "开放桌面"
             threading.Thread(
                 target=self.compute, args=(env, start, target), daemon=True, name="photo-plan"
             ).start()
@@ -291,9 +315,16 @@ class PhotoService:
         """Validate the path and publish a decimated copy for visualization."""
         begin = time.monotonic()
         try:
-            world = physics.CollisionWorld(env["cal"], env["lamp"])
-            settings = MOTION_LIMITS if self.source is not None else DEMO_PROFILE
-            result = physics.plan_motion(world, start, target, env["limits"], settings, self.cancelled)
+            if env.get("survey"):
+                # Table geometry uses the shared motion limits defined in this module.
+                from .table_return import TableReturn
+
+                self.return_motion = TableReturn(env, env["survey"])
+                result = self.return_motion.plan(start, target, self.cancelled)
+            else:
+                world = physics.CollisionWorld(env["cal"], env["lamp"])
+                settings = MOTION_LIMITS if self.source is not None else DEMO_PROFILE
+                result = physics.plan_motion(world, start, target, env["limits"], settings, self.cancelled)
             frames = result.pop("frames")
             count = len(frames)
             samples = min(241, count)
@@ -313,8 +344,7 @@ class PhotoService:
             with self.lock:
                 if self.cancelled.is_set():
                     raise InterruptedError("已取消")
-                if self.signature() != self.stamp:
-                    raise RuntimeError("配置已更新，请重新规划")
+                self._validate_plan(verify=True)
                 self.frames = frames
                 self.deadline = time.monotonic() + max(120, result["duration_s"] + 60)
                 self.plan.update(
@@ -358,12 +388,13 @@ class PhotoService:
         with self.lock:
             if plan_id != self.plan.get("plan_id"):
                 raise HTTPException(404, "规划已失效")
-            if (
-                self.plan["state"] == "ready"
-                and self.plan["executable"]
-                and (time.monotonic() > self.deadline or self.signature() != self.stamp)
-            ):
-                self.finish("规划已超时或配置改变，请重新计算")
+            if self.plan["state"] == "ready" and self.plan["executable"]:
+                try:
+                    if time.monotonic() > self.deadline:
+                        raise RuntimeError("规划已超时，请重新计算")
+                    self._validate_plan()
+                except Exception as exc:
+                    self.finish(str(exc) or "配置改变，请重新计算")
             return dict(self.plan)
 
     def execute(self, request: PlanId) -> dict:
@@ -373,24 +404,23 @@ class PhotoService:
             if plan["state"] != "ready" or not plan["executable"] or not self.source:
                 raise HTTPException(409, "此规划不可执行")
 
-            def validate() -> None:
-                if self.signature() != self.stamp:
-                    raise RuntimeError("标定或配置已改变，请重新规划")
-
             try:
-                validate()
+                self._validate_plan(verify=True)
                 if time.monotonic() > self.deadline:
                     raise RuntimeError("规划超时，请重新规划")
-                self.bus.read_photo_pose(self.source)
+                actual = self.bus.read_photo_pose(self.source)
+                if self.return_motion:
+                    self.return_motion.confirm(actual, self.frames)
                 self.plan.update(state="executing", executable=False)
                 self.bus.launch_photo_motion(
                     self.source,
                     self.frames,
                     plan["fps"],
                     self.cancelled,
-                    validate,
+                    self._validate_plan,
                     self.finish,
                     destination=plan["destination_label"],
+                    feedback=self.return_motion.feedback if self.return_motion else None,
                 )
             except Exception as exc:
                 self.finish(str(exc))

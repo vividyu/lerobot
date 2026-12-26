@@ -8,6 +8,31 @@ const mm=(v:number)=>Number(v.toFixed(6))
 
 export const isR1 = (table?: TableConfig|null) => table?.board_model === 'u_r1'
 
+export function graspProblem(config: OpenConfig, requireVerified=true): string {
+  const profiles=config.grasp_profiles
+  if(profiles===undefined)return ''
+  if(!isR1(config.table)||!Array.isArray(profiles)||profiles.length>4)
+    return '仅 R1 实体板支持备用 J5 档位，最多添加 4 档。'
+  const used=new Set([config.roll_tick])
+  for(const [i,profile] of profiles.entries()){
+    const label='备用 J5 第 '+(i+1)+' 档'
+    if(!profile||!Number.isInteger(profile.roll_tick)||profile.roll_tick<1||profile.roll_tick>4094)
+      return label+'请填写 1–4094 之间的整数 ticks。'
+    if(used.has(profile.roll_tick))return label+'与已有档位重复，请填写不同的 J5 位置。'
+    used.add(profile.roll_tick)
+    const box=profile.hold_box
+    if(!Array.isArray(box)||box.length!==4||!box.every(Number.isInteger))
+      return label+'持料复核框需填写四个整数。'
+    const [x,y,w,h]=box
+    if(x<0||y<0||w<12||h<12||x+w>640||y+h>480||w*h>640*480/2)
+      return label+'复核框应在 640 × 480 画面内，宽高至少 12 px，面积不超过画面的一半。'
+    if(typeof profile.verified!=='boolean')return label+'缺少实测确认。'
+  }
+  if(requireVerified&&profiles.some(p=>!p.verified))
+    return '请在「抓取参数」切换到实拍核对，逐档确认已实测，或删除未核实的备用 J5 档位。'
+  return ''
+}
+
 // R1 cutting sheet, page 2. The slot's right and bottom edges are datums.
 // Its 1 mm of clearance is entirely on the left of the fixed mounting plate.
 export const r1 = {

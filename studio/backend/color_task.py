@@ -13,7 +13,8 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import color_vision as vision, fixed_recovery, fixed_vision, seg_perception, table_evidence, table_unfold, table_vision
+from . import color_vision as vision
+from . import fixed_recovery, fixed_vision, grasp_angles, seg_perception, table_evidence, table_unfold, table_vision
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
 from .grip_contact import EmptyGrip, close_until_contact
@@ -21,6 +22,7 @@ from .motion_feedback import MotionFeedback
 from .sort_round import Unavailable
 from .table_geometry import DROP_RADIUS_MM, destination
 from .table_release import measure_release
+from .wrist_clearance import check_roll_sweep
 
 STEPS = [
     "张开夹爪",
@@ -140,7 +142,7 @@ def observe_at_rest(observe: Callable, cancel: threading.Event, guard: Callable)
             guard()
 
 
-def check_scene(scene: dict, reference: dict | None = None) -> None:
+def check_scene(scene: dict, reference: dict | None = None, *, cfg: dict | None = None) -> None:
     """Check target uniqueness, physical room and agreement with a previous scan."""
     stone, tray = scene["stone"], destination(scene)
     fixed = scene.get("destination") is not None
@@ -155,6 +157,7 @@ def check_scene(scene: dict, reference: dict | None = None) -> None:
             item["kind"] == "stone"
             and item["uv"] != stone["uv"]
             and math.dist(item["xy"], stone["xy"]) < 45 + item["radius_mm"]
+            and not grasp_angles.can_check_close_pair(cfg, stone, item)
         ):
             raise ValueError("玉石间距不足，请分开摆放，给两指留出空间。")
     if reference:
@@ -227,6 +230,8 @@ def preflight(
     allow_departure: bool = True,
 ) -> table_unfold.Departure | None:
     """Check the entire remaining route before committing to a new pick or drop point."""
+    if cfg.get("grasp_profiles") and first == "张开夹爪":
+        check_roll_sweep(planner.cal, start[4], planner.roll)
     pick, tray = scene["stone"]["xy"], destination(scene)
     if cfg.get("table"):
         planner.set_scene(scene)
@@ -375,10 +380,6 @@ class ColorCycle:
             return
         observations = fixed_vision.observed_slots(image, self.runtime_cfg)
         result["slots"] = observations
-        if "_seg_masks" in self.runtime_cfg and not any(
-            row["xy"] == self.fixed["xy"] and row["state"] == "empty" for row in observations
-        ):
-            raise ValueError("当前落点空闲状态无法复核，请检查遮挡。")
         if not self.table.get("destinations"):
             return
         known = {slot["id"]: slot for slot in self.scene.get("occupied_slots", [])}
@@ -502,12 +503,21 @@ class ColorCycle:
     ) -> list[int]:
         """Validate measured poses and the intervening sweep independently of setpoint error."""
         previous = frames[0]
+        adaptive = self.planner.grasp_plan is not None
+        if adaptive:
+            rolls = [q[4] for q in frames]
+            check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
         monitor = MotionFeedback(step, previous) if self.table else None
 
         def measured(target: list[int], actual: list[int], *, final: bool = False) -> None:
             nonlocal previous
             self.guard()
             self.feedback(target, actual)
+            if adaptive:
+                if final and abs(target[4] - actual[4]) > 20:
+                    raise RuntimeError("J5 实测未到达核验档位，已停止。")
+                if actual[4] != previous[4]:
+                    check_roll_sweep(self.planner.cal, previous[4], actual[4])
             if monitor:
                 if unfolding and abs(target[5] - actual[5]) > 20:
                     raise RuntimeError("展开时夹爪开度已变化，已停止。")
@@ -547,6 +557,10 @@ class ColorCycle:
         def stationary(target, actual):
             nonlocal previous
             self.feedback(target, actual)
+            if self.planner.grasp_plan:
+                if abs(actual[4] - self.planner.roll) > 20:
+                    raise RuntimeError("合爪时 J5 偏离选定档位，已停止。")
+                check_roll_sweep(self.planner.cal, previous[4], actual[4])
             if previous != actual:
                 self.planner._sweep(np.asarray(previous), np.asarray(actual))
                 previous = list(actual)
@@ -602,12 +616,17 @@ class ColorCycle:
             xyz, grip, straight = route(self.cfg, p, t)[step]
         start = self.bus.sort_read()
         self.check_grip(start)
+        if self.planner.grasp_plan and step not in ("张开夹爪", "接近玉石") and abs(start[4] - self.planner.roll) > 20:
+            raise RuntimeError("当前 J5 已偏离选定档位，已停止。")
+        if self.planner.grasp_plan and step in ("下降至观察高度", "近距复核", "下降抓取", "合爪"):
+            grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=p, actual=start)
         if self.table and step == "合爪":
             # Decide whether the actual pickup can be lifted before taking the load.
             measured = self.planner.measured_pick(start, self.scene)
             preflight(self.planner, self.cfg, start, measured, self.guard, "合爪", board=self.latest_board)
             now = self.settled_read(start)
             if now != start:
+                grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=p, actual=now)
                 measured = self.planner.measured_pick(now, self.scene)
                 preflight(self.planner, self.cfg, now, measured, self.guard, "合爪", board=self.latest_board)
             self.scene = measured
@@ -664,6 +683,7 @@ class ColorCycle:
         origin = pick.copy()
         last = math.inf
         pick_align = bool(self.fixed)
+        r1 = pick_align and self.table.get("board_model") == "u_r1"
         while True:
             self.report(name)
             iteration = len(self.corrections) + 1
@@ -808,16 +828,27 @@ class ColorCycle:
                     wrist_quality=confirm_quality,
                     extra={"first_delta_mm": delta},
                 )
+                if r1:
+                    # Fuse only observations of this same stationary hover. The worse
+                    # reading controls acceptance and limits, never the average.
+                    error = max(error, math.hypot(*residual))
+                    delta = [(a + b) / 2 for a, b in zip(delta, residual, strict=True)]
             if error <= 2.0 and (not self.table or math.hypot(*residual) <= 2.0):
                 if math.hypot(*residual) > 2.0:
                     raise RuntimeError("连续两帧未对准玉石，已停止下降。")
                 self.report(name, wrist_image=encode(confirm))
                 return
-            d = [round(v * min(0.85, 8 / max(error, 1e-9)), 2) for v in delta]
+            gain = min(0.85, 8 / max(error, 1e-9))
+            # Round towards zero on R1 so a diagonal step cannot exceed 8 mm.
+            d = [math.trunc(v * gain * 100) / 100 if r1 else round(v * gain, 2) for v in delta]
             base = self.planner.tcp(actual)[:2] if self.table else pick
             candidate = [x + dx for x, dx in zip(base, d, strict=True)]
-            if error > 18 or len(self.corrections) >= 4 or error > last + 1 or math.dist(candidate, origin) > 18:
-                if self.table:
+            if (
+                error > 18 or len(self.corrections) >= 4 or error > last + 1
+                or math.dist(candidate, origin) > 18
+                or (r1 and sum(math.hypot(*step) for step in self.corrections) + math.hypot(*d) > 18)
+            ):
+                if self.table and not r1:
                     # Exhausting a correction budget is not a failed grasp. Both
                     # observations must fit inside the measured open jaws and
                     # leave the pad centre over the selected object.
@@ -835,7 +866,8 @@ class ColorCycle:
             goal = destination(self.scene)
             self.planner.validate_scene(candidate, goal["xy"], goal["outer_radius_mm"])
             pick[:] = candidate
-            check_scene(self.scene)
+            check_scene(self.scene, cfg=self.cfg)
+            grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=candidate)
             if self.fixed:
                 preflight(
                     self.planner, self.cfg, self.bus.sort_read(), self.scene, self.guard,
@@ -857,9 +889,9 @@ class ColorCycle:
                 raise RuntimeError("夹爪画面未确认夹住目标，已停止。请检查夹持情况。")
 
     def check_occupancy(self, scene: dict) -> None:
-        """Before pickup reject a positively observed load, never infer one from occlusion."""
-        if any(s["xy"] == self.fixed["xy"] and s["state"] == "occupied" for s in scene["slots"]):
-            raise ValueError("B 点已被占用，请先清空落点。")
+        """The initial review can defer the target. Later failures stop the cycle."""
+        if issue := fixed_vision.target_issue(self.table, scene["slots"]):
+            raise ValueError(issue)
 
     def fixed_frame(self, frame, scene, *, update, over_pick):
         """Keep registration and pickup checks independent of the overhead view of B."""
@@ -873,7 +905,8 @@ class ColorCycle:
             if occluded:
                 self.publish(scene={**scene, "reason": "", "occlusion_note": "全局视角受夹爪遮挡，已转夹爪复核"})
             elif not update and scene["stone"] is not None:
-                check_scene(scene, self.reviewed)
+                check_scene(scene, self.reviewed, cfg=self.cfg)
+                grasp_angles.recheck(self.planner, scene["stone"])
         elif not scene.get("stone_missing") or not vision.source_empty(
             frame, self.runtime_cfg, self.color, original
         ):
@@ -883,6 +916,12 @@ class ColorCycle:
     def tray_frame(self, *, update: bool = False, over_pick: list | None = None) -> np.ndarray:
         """Require a matching plate within the permitted drift."""
         frame, scene = self.front_frame(lifted_at=over_pick if update else None)
+        # R1 can still inspect B over A, including the last exposure before
+        # transfer. Once above B the gripper itself covers the footprint.
+        # No vacancy inference there: rely on the existing wrist and TCP checks.
+        if self.fixed and over_pick is not None and self.table.get("board_model") == "u_r1":
+            scene["slots"] = fixed_vision.observed_slots(frame, self.runtime_cfg)
+            self.check_occupancy(scene)
         self.publish(image=encode(frame), scene=scene)
         if self.fixed:
             return self.fixed_frame(frame, scene, update=update, over_pick=over_pick)
@@ -1191,7 +1230,8 @@ class ColorCycle:
             self.validate()
             table_evidence.require_empty_jaws(self.wrist_frame("wrist_place"), self.cfg, self.color)
             frame, scene = self.front_frame(before_pick=True)
-            check_scene(scene, previous)
+            check_scene(scene, previous, cfg=self.cfg)
+            grasp_angles.recheck(self.planner, scene["stone"])
             self.check_occupancy(scene)
             stone = scene["stone"]
             if (math.dist(stone["xy"], old["xy"]) > 18
@@ -1309,7 +1349,8 @@ class ColorCycle:
             raise Unavailable(str(exc)) from exc
         self.publish(image=encode(frame), scene=scene)
         try:
-            check_scene(scene, self.reviewed)
+            check_scene(scene, self.reviewed, cfg=self.cfg)
+            grasp_angles.recheck(self.planner, scene["stone"])
             if self.fixed:
                 self.check_occupancy(scene)
         except ValueError as exc:
