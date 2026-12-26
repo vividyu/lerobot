@@ -6,6 +6,7 @@ import {
   Cpu,
   Focus,
   Gem,
+  Home,
   Laptop,
   MonitorPlay,
   PanelRightClose,
@@ -887,7 +888,11 @@ function previewMeasurement(ticks: number[]) {
   notify('已载入测量基准，仅更新 3D 预演。请先核对路径和周围空间。', 'ok')
 }
 function planReturn(destination: 'home' | 'high_home') {
-  if (!canOperate.value) return
+  if (!canReturn.value) return
+  if (!inControl.value) {
+    presenting.value = false
+    navigate('control')
+  }
   ghostMode.value = 'preview'
   if (scrollPanel.value) scrollPanel.value.scrollTop = 0
   visionRef.value?.calculate(destination)
@@ -913,6 +918,9 @@ const canRead = computed(() =>
   ['IDLE_MONITOR', 'ESTOP'].includes(telemetry.value.state),
 )
 const canOperate = computed(() => canRead.value && canMove.value && telemetry.value.state === 'IDLE_MONITOR')
+const canReturn = computed(() =>
+  canOperate.value && !pulseError.value && !switching.value && !pairingBusy.value && !probing.value && !jadeBusy.value,
+)
 const canPower = computed(() =>
   !!firmware.value && canRead.value && fresh.value && !telemetry.value.estop && !firmware.value.authorized &&
   ['pc', 'idle'].includes(firmware.value.mode) && telemetry.value.pulse_owner !== false && !!telemetry.value.pulse_token,
@@ -1086,6 +1094,14 @@ onBeforeUnmount(() => {
           @click="handleConnect()"
         ><Laptop /> {{ connection?.follower_port ? '连接从臂' : '等待识别' }}</button>
         <span v-else-if="telemetry.follower_connected" class="warn">未识别从臂</span>
+        <button
+          class="home-shortcut"
+          data-testid="header-home"
+          aria-label="回待命位"
+          :disabled="!canReturn"
+          :title="canReturn ? '保持夹爪开度，先预演返程，确认后移动' : poseDisabledReason"
+          @click="planReturn('home')"
+        ><Home /><span>回待命位</span></button>
         <button :class="{ active: presenting }" @click="presenting = !presenting">
           <MonitorPlay />{{ presenting ? '退出演示' : '演示模式' }}
         </button>
@@ -1290,7 +1306,7 @@ onBeforeUnmount(() => {
             :telemetry="telemetry"
             :fresh="fresh"
             :can-read="canRead"
-            :can-operate="canOperate"
+            :can-operate="canReturn"
             :can-power="canPower"
             :can-release="canRelease"
             @read="handleReadPosition"
@@ -1304,32 +1320,6 @@ onBeforeUnmount(() => {
             :return-message="returnMessage"
             @execute-return="visionRef?.execute()"
             @cancel-return="visionRef?.cancel()"
-          />
-          <TelemetryDock
-            :workspace="workspace"
-            :fresh="fresh"
-            :has-last-real-pose="hasLastRealPose"
-            :frozen-ticks="displayTicks"
-            :pose-disabled-reason="poseDisabledReason"
-            :can-jog="canJog"
-            :selected="selection"
-            :visible="panel && !presenting"
-            @select="selection = $event"
-            :telemetry="telemetry"
-            :calibration="calibration"
-            :ghost-ticks="ghostTicks"
-            :ghost-mode="ghostMode"
-            :ghost-dirty="ghostDirty"
-            @update:ghost-ticks="handleGhostTicksChange"
-            @update:ghost-mode="setMode"
-            @apply-ghost-to-robot="handleApplyGhostToRobot"
-            @live-jog="handleLiveJog"
-            @save-calibration="handleSaveCalibration"
-            @preview-calibration="
-              (c) => {
-                calibration = c
-              }
-            "
           />
           <ControlSidebar ref="sidebar" v-show="!(sorting && sortingTools)"
             :paired-mac="pairedMac"
@@ -1377,7 +1367,34 @@ onBeforeUnmount(() => {
             @save-hardware="saveHardware"
             @save-lightbox="handleSaveLightbox"
             @start-job="(p) => runAction(() => studioApi.startJob(p), `已启动${jobNames[p.kind]}`)"
-          />
+          >
+            <TelemetryDock
+              :workspace="workspace"
+              :fresh="fresh"
+              :has-last-real-pose="hasLastRealPose"
+              :frozen-ticks="displayTicks"
+              :pose-disabled-reason="poseDisabledReason"
+              :can-jog="canJog"
+              :selected="selection"
+              :visible="panel && !presenting"
+              @select="selection = $event"
+              :telemetry="telemetry"
+              :calibration="calibration"
+              :ghost-ticks="ghostTicks"
+              :ghost-mode="ghostMode"
+              :ghost-dirty="ghostDirty"
+              @update:ghost-ticks="handleGhostTicksChange"
+              @update:ghost-mode="setMode"
+              @apply-ghost-to-robot="handleApplyGhostToRobot"
+              @live-jog="handleLiveJog"
+              @save-calibration="handleSaveCalibration"
+              @preview-calibration="
+                (c) => {
+                  calibration = c
+                }
+              "
+            />
+          </ControlSidebar>
         </div>
       </aside>
     </main>

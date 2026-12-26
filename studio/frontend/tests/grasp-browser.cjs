@@ -403,6 +403,7 @@ async function run() {
     await id('pick-save').waitFor()
     await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
     await id('pick-record-badge').filter({ hasText: '录制中 · 第 1 段' }).waitFor()
+    await expectDisabled('header-home', true)
     await page.locator('.pick-metrics').getByText('65.4 s').waitFor()
     await id('pick-control-rate').filter({ hasText: '控制 59.7 Hz' }).waitFor()
     await id('pick-pair-rate').filter({ hasText: '配对 10.0 / 10 Hz' }).waitFor()

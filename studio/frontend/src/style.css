@@ -197,6 +197,15 @@ svg.lucide {
 .top-actions .force {
   background: transparent;
 }
+.top-actions .home-shortcut:enabled {
+  color: #a9caff;
+  background: #21334b;
+  border-color: #3a587d;
+}
+.top-actions .home-shortcut:enabled:hover {
+  background: #2a4464;
+  color: white;
+}
 .top-actions .stop {
   background: #cf343b;
   border-color: #fa676c;
@@ -951,7 +960,8 @@ svg.lucide {
 @media (max-width: 890px) {
   .links span:first-child,
   .brand strong,
-  .top-actions button:first-child:not(.active),
+  .top-actions button:first-child:not(.active, .home-shortcut),
+  .top-actions .home-shortcut span,
   .readout:not(.frozen),
   .readout.frozen > span {
     display: none;

@@ -7,6 +7,7 @@ const dist = path.resolve(process.argv[2] || 'dist')
 const out = process.argv[3]
 const root = '/api/calibration/mechanical'
 const errors = [], writes = [], runs = []
+const returns = []
 const ticks = [900, 1800, 1601, 2066, 2100, 2400]
 const telemetry = {
   ts: 1, state: 'IDLE_MONITOR', sync_mode: 'pc', estop: false,
@@ -43,6 +44,13 @@ async function mock(route) {
   if (url === '/urdf/nexarm.urdf') return route.fulfill({ contentType: 'text/xml', body: '<robot name="sim"><link name="base_link"/></robot>' })
   if (url === '/api/health') return json(health)
   if (url === '/api/photo-pose') return json({ available: false })
+  if (url === '/api/photo-pose/plan-return') {
+    returns.push(request.postDataJSON())
+    return json({
+      plan_id: 'test-home', destination: 'home', destination_label: '待命位',
+      state: 'ready', reasons: ['模拟预演'], executable: false,
+    })
+  }
   if (url === '/api/follower/pairing') return json({ mac: '' })
   if (url === '/api/follower/pulse') return json({ ok: true })
   if (url === '/api/pick/status') return json({ phase: 'idle' })
@@ -106,6 +114,27 @@ async function run() {
     const input = async (field, value) => page.getByLabel('实测 ' + field, { exact: true }).fill(value)
     const ready = () => page.locator('button:enabled').filter({ hasText: '采集关节回读' }).waitFor()
     await page.goto('https://studio.invalid/')
+    const home = id('header-home')
+    await page.locator('[data-testid="header-home"]:enabled').waitFor()
+    assert.equal(await page.locator('.joint-editor .axis').count(), 6)
+    const order = await page.locator('.panel-scroll .control-choice, .panel-scroll [data-testid="read-position"], .panel-scroll details.quick, .panel-scroll .joint-editor')
+      .evaluateAll(items => items.map(el => el.dataset.testid || el.classList[0]))
+    assert.deepEqual(order, ['control-choice', 'read-position', 'quick', 'joint-editor'])
+    await shot('control-shortcuts')
+    await id('joint-6').scrollIntoViewIfNeeded()
+    await shot('control-joints')
+    await id('nav-calibration').click()
+    await page.getByTitle('收起面板').click()
+    await home.click()
+    await page.getByText('返程目标 · 待命位').waitFor()
+    assert.deepEqual(returns, [{ destination: 'home' }])
+    assert.equal(await btn('执行返程 · 待命位').isDisabled(), true)
+    assert.equal(await id('preview-mode').getAttribute('aria-pressed'), 'true')
+    await shot('home-preview')
+    telemetry.telemetry_stale = true
+    await page.locator('[data-testid="header-home"]:disabled').waitFor()
+    telemetry.telemetry_stale = false
+    await page.locator('[data-testid="header-home"]:enabled').waitFor()
     await id('nav-calibration').click()
     const old = page.getByText('URDF 零位校准', { exact: true })
     await old.waitFor()

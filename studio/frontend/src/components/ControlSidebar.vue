@@ -242,8 +242,8 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
 </script>
 
 <template>
-  <div class="tool-forms">
-    <details v-if="workspace === 'control'" class="quick" :class="{ 'pose-section-disabled': !fresh }" open>
+  <div :class="{ 'tool-forms': workspace !== 'control' }">
+    <details v-if="workspace === 'control'" class="quick tool-forms" :class="{ 'pose-section-disabled': !fresh }" open>
       <summary>快捷姿态与夹爪</summary>
       <section>
         <div v-if="!fresh || !canDriveFollower(telemetry)" class="pose-disabled-banner">{{ poseDisabledReason }}</div>
@@ -325,6 +325,7 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
         </button>
       </section>
     </details>
+    <slot />
     <datalist id="datasets">
       <option v-for="d in datasets" :key="d.root" :value="d.repo_id">{{ d.root }}</option>
     </datalist>
