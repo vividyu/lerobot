@@ -56,7 +56,7 @@ class NeighborChanged(ValueError):
     """The observation is valid but the object layout needs a fresh plan."""
 
 
-def check_neighbors(reference: dict, measured: dict) -> None:
+def check_neighbors(reference: dict, measured: dict, cfg: dict | None = None) -> None:
     """A path checked with one set of stationary obstacles cannot be replayed with another."""
 
     def others(scene):
@@ -69,6 +69,18 @@ def check_neighbors(reference: dict, measured: dict) -> None:
             if target and item.get("uv") is not None and item["uv"] == target.get("uv"):
                 continue
             yield item
+
+    def same_envelope(before, after):
+        # An elongated neighbour may rotate into a jaw with no change in
+        # centroid or enclosing radius. Keep its measured shape inside the
+        # previously budgeted envelope throughout approach and carrying.
+        if not cfg or not cfg.get("adaptive_pick") or not before.get("outline_mm"):
+            return True
+        if not after.get("outline_mm") or after.get("unverified"):
+            return False
+        hull = cv2.convexHull(np.float32(before["outline_mm"]))
+        return all(cv2.pointPolygonTest(hull, tuple(p), True) >= -cfg["table"]["uncertainty_mm"]
+                   for p in after["outline_mm"])
 
     unmatched = list(others(measured))
     for before in others(reference):
@@ -84,6 +96,7 @@ def check_neighbors(reference: dict, measured: dict) -> None:
                 ))
                 and math.dist(obj["xy"], before["xy"]) <= 2
                 and abs(obj["outer_radius_mm"] - before["outer_radius_mm"]) <= 2
+                and same_envelope(before, obj)
             ),
             None,
         )
@@ -230,7 +243,7 @@ def preflight(
     allow_departure: bool = True,
 ) -> table_unfold.Departure | None:
     """Check the entire remaining route before committing to a new pick or drop point."""
-    if cfg.get("grasp_profiles") and first == "张开夹爪":
+    if grasp_angles.enabled(cfg) and first == "张开夹爪":
         check_roll_sweep(planner.cal, start[4], planner.roll)
     pick, tray = scene["stone"]["xy"], destination(scene)
     if cfg.get("table"):
@@ -303,7 +316,7 @@ class ColorCycle:
     ):
         """Keep the reviewed scene separate from later observed poses."""
         self.bus, self.planner, self.cfg = bus, planner, cfg
-        self.scene, self.color = scene, color
+        self.scene, self.color = grasp_angles.planned_scene(scene, planner.grasp_plan), color
         self.cancel, self.publish, self.validate = cancel, publish, validate
         self.front, self.wrist = front, wrist
         self.corrections: list[list[float]] = []
@@ -448,7 +461,7 @@ class ColorCycle:
             scene=result,
             mask_image=encode(mask.astype("uint8") * 255),
         )
-        check_neighbors(self.reviewed, neighbors)
+        check_neighbors(self.reviewed, neighbors, self.cfg)
         return image, result
 
     def wrist_frame(self, context="wrist_pick", *, released=False):
@@ -681,6 +694,12 @@ class ColorCycle:
         name = "夹爪视觉纠偏"
         pick = self.scene["stone"]["xy"]
         origin = pick.copy()
+        offset = self.scene["stone"].get("pick_offset_mm", [0.0, 0.0])
+
+        def aim(delta):
+            # The wrist observes the centroid. Keep the approved displacement
+            # in base coordinates so alignment does not undo the chosen grasp.
+            return [d + shift for d, shift in zip(delta, offset, strict=True)]
         last = math.inf
         pick_align = bool(self.fixed)
         r1 = pick_align and self.table.get("board_model") == "u_r1"
@@ -724,7 +743,7 @@ class ColorCycle:
                     wrist_quality=first_quality,
                 )
                 raise
-            delta = obs["delta"]
+            delta = aim(obs["delta"])
             error = math.hypot(*delta)
             if not math.isfinite(error):
                 self._record_wrist(
@@ -793,7 +812,7 @@ class ColorCycle:
                         extra={"first_delta_mm": delta},
                     )
                     raise
-                residual = obs2["delta"]
+                residual = aim(obs2["delta"])
                 if self.table and (not math.isfinite(math.hypot(*residual)) or math.dist(residual, delta) > 2):
                     self._record_wrist(
                         step=name,
@@ -1242,10 +1261,11 @@ class ColorCycle:
             self.planner.check(actual)
             fixed_recovery.require_view(self.planner.tcp(actual), self.latest_board, self.table, scene)
             previous = scene
+        planned = grasp_angles.planned_scene(scene, self.planner.grasp_plan)
         preflight(
-            self.planner, self.cfg, actual, scene, self.guard, board=self.latest_board, allow_departure=False,
+            self.planner, self.cfg, actual, planned, self.guard, board=self.latest_board, allow_departure=False,
         )
-        self.reviewed, self.scene = deepcopy(scene), deepcopy(scene)
+        self.reviewed, self.scene = deepcopy(scene), deepcopy(planned)
         self.corrections.clear()
         self.recovered = True
         self.report(

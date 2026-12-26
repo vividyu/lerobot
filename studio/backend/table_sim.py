@@ -243,6 +243,8 @@ class TableSimulation:
         self.color = stone["color"]
         self.pick = stone["xy"]
         self.paint = stone["paint"]
+        self.long_axis_deg = stone.get("angle_deg", self.long_axis_deg)
+        self.width_mm = stone.get("width_mm", self.width_mm)
         self.drop = None
 
     def render_front(self):
@@ -287,12 +289,14 @@ class TableSimulation:
         if not printed:
             _tags(frame, self.table, project, self.scenario == "occluded")
 
-        def draw(xy, z, rad, color):
+        def draw(xy, z, rad, color, shape=None):
             scale = focal / (height - z)
             center = _point(project(xy, z))
             if self.fixed and (color == self.paint or self.stones):
-                axes = _point(np.array([rad, self.width_mm / 2]) * scale)
-                cv2.ellipse(frame, center, axes, -self.long_axis_deg, 0, 360, color, -1)
+                width = (shape or {}).get("width_mm", self.width_mm)
+                angle = (shape or {}).get("angle_deg", self.long_axis_deg)
+                axes = _point(np.array([rad, width / 2]) * scale)
+                cv2.ellipse(frame, center, axes, -angle, 0, 360, color, -1)
             else:
                 cv2.circle(frame, center, round(rad * scale), color, -1)
 
@@ -305,7 +309,7 @@ class TableSimulation:
         step = self.result["step"]
         for stone in self.stones:
             if stone is not self.active:
-                draw(stone["xy"], h, self.table["stone_radius_mm"], stone["paint"])
+                draw(stone["xy"], h, self.table["stone_radius_mm"], stone["paint"], stone)
         if not self.grasped and self.drop is None:
             draw(self.pick, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
             if self.scenario == "loaded" and step == "移至预抓高度":
@@ -389,7 +393,7 @@ class TableSimulation:
                     # The R1 draft views the lifted stone below the aiming crosshair.
                     # Keep this independent of the operator's hold_box under test.
                     pos = np.array([318, 350])
-            if self.scenario == "angle" and not self.grasped and hasattr(self, "planner"):
+            if self.scenario in ("angle", "stress") and not self.grasped and hasattr(self, "planner"):
                 axes = (radius, round(self.width_mm / (2 * scale)))
                 cv2.ellipse(frame, _point(pos), axes, -self.long_axis_deg - math.degrees(yaw), 0, 360, self.paint, -1)
             else:
@@ -434,7 +438,7 @@ class TableSimulation:
         self.q = list(goal)
         if step == "合爪" and self._last_step != step:
             self.grasp_attempts += 1
-            if self.cfg.get("grasp_profiles"):
+            if self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick"):
                 # Use the physical ellipse and measured pose, independent of the
                 # detected contour and the width predicted by the selector.
                 axis = closing_axis(self.planner, self.q)

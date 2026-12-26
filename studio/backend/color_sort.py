@@ -29,7 +29,8 @@ from .color_task import (
     observe_at_rest, preflight,
 )
 from .photo_pose import StrictModel, fingerprint, read, store
-from .sort_round import SortRound, Unavailable, for_color
+from .sort_round import SortRound, Unavailable, for_color, plan_order
+from .sort_stress import StressJob
 from .table_config import (
     OpenTable, SortColor, legacy_fixed_vision, legacy_r1, restore_fixed_vision, restore_r1, template, validate_open,
 )
@@ -85,6 +86,7 @@ class SortConfig(StrictModel):
     hover_mm: float = Field(ge=10, le=150)
     transit_z: float = Field(ge=30, le=400)
     roll_tick: int = Field(ge=1, le=4094)
+    adaptive_pick: bool | None = None
     grasp_profiles: list[GraspProfile] | None = Field(default=None, min_length=1, max_length=4)
     open_tick: int = Field(ge=qt.GRIPPER_MIN, le=qt.GRIPPER_MAX)
     close_tick: int = Field(ge=qt.GRIPPER_MIN, le=qt.GRIPPER_MAX)
@@ -159,6 +161,10 @@ def validate_config(data: SortConfig) -> dict:
         raise ValueError("请核对夹爪开合方向和行程，合爪值应比张开值至少大 60 ticks。")
     if data.transit_z < max(data.pick_z + data.hover_mm, data.place_z + 10):
         raise ValueError("搬运高度须覆盖预抓高度，并高于释放位置至少 10 mm。")
+    if data.adaptive_pick and not (
+        data.table and data.table.board_model == "u_r1" and data.table.destinations and data.table.fixed_drop
+    ):
+        raise ValueError("多抓点优化仅适用于已配置三色落点的 R1 工位。")
     if data.grasp_profiles:
         if not data.table or data.table.board_model != "u_r1" or not data.table.destinations:
             raise ValueError("多角度抓取仅适用于 R1 实体板。")
@@ -188,6 +194,16 @@ class MapRequest(Inspection):
     """Use zero for a coarse grid or a positive spacing in millimetres."""
 
     step_mm: int = Field(ge=0, le=50)
+
+
+class StressRequest(StrictModel):
+    """A private virtual board. No real actuator, camera or model selectors."""
+
+    config: SortConfig
+    scenario: Literal["normal", "shadow", "shift", "near", "combined", "mixed"]
+    mode: Literal["screen", "full"]
+    rounds: int = Field(ge=1, le=1000)
+    seed: int = Field(ge=0, le=2147483647)
 
 
 class Simulation(Scan):
@@ -287,6 +303,7 @@ class ColorSort:
         self.expires = 0.0
         self.round: SortRound | None = None
         self.reach = ReachJob()
+        self.stress = StressJob()
         pending_load = self.load_marker.exists()
         self.state = {
             "phase": "idle",
@@ -346,6 +363,10 @@ class ColorSort:
         router.post("/board/check")(self.board_check)
         router.post("/lighting/check")(self.lighting_check)
         router.post("/simulate")(self.simulate)
+        router.get("/stress")(self.stress.current)
+        router.post("/stress")(self.start_stress)
+        router.get("/stress/{job_id}")(self.stress_status)
+        router.post("/stress/{job_id}/stop")(self.stop_stress)
         router.post("/confirm-empty")(self.confirm_empty)
         router.post("/reachability/build")(self.map_build)
         router.get("/reachability/{job_id}")(self.map_status)
@@ -434,6 +455,23 @@ class ColorSort:
             trial = TableSimulation(for_color(cfg, req.color), req.color, req.scenario, req.seed)
             trial.segmenter = self.segmenter
             return trial.run()
+
+    def start_stress(self, req: StressRequest) -> dict:
+        """Create isolated simulated instances. Never attach the active bus or camera pool."""
+        with checked():
+            cfg = open_config(req.config)
+            if (cfg["table"].get("board_model") != "u_r1" or not cfg["table"].get("fixed_drop")
+                    or len(cfg["table"].get("destinations", [])) != 3):
+                raise ValueError("压力测试需要 R1 三色落点工位。")
+            return self.stress.start(cfg, req.mode, req.scenario, req.seed, req.rounds)
+
+    def stress_status(self, job_id: Id) -> dict:
+        """Read progress for this exact batch."""
+        return self.stress.get(job_id)
+
+    def stop_stress(self, job_id: Id) -> dict:
+        """Request a stop for this exact batch."""
+        return self.stress.get(job_id, stop=True)
 
     def _map_environment(self) -> dict:
         return {
@@ -570,7 +608,7 @@ class ColorSort:
     def clear_observation(self, message: str, **updates: Any) -> None:
         """Forget camera-dependent images and approvals, keeping the saved survey."""
         self.round = None
-        updates.update(batch=None, risk=None, motion_feedback=None)
+        updates.update(batch=None, risk=None, motion_feedback=None, order_plan=None)
         if self.state.get("config"):
             updates.setdefault("steps", _steps(self.state["config"]))
         self.publish(
@@ -813,7 +851,7 @@ class ColorSort:
                     stone=self.state["scene"]["stone"], segmenter=self.segmenter,
                 )
                 check_scene(scene, self.state["scene"], cfg=config)
-                check_neighbors(self.state["scene"], scene)
+                check_neighbors(self.state["scene"], scene, config)
                 self.validate()
             self.start_ticks = self.bus.read_position()["follower_ticks"]
             self.planner = self._planner(config)
@@ -1064,9 +1102,18 @@ class ColorSort:
                     if self.round.resuming:
                         self._check_resume(front)
                     choose = None
-                    if self.round.r1 and self.segmenter and self.segmenter.active() != "opencv":
+                    cfg = self.state["config"]
+                    if self.round.r1 and (
+                        cfg.get("adaptive_pick") or (self.segmenter and self.segmenter.active() != "opencv")
+                    ):
                         def choose(pending):
-                            return self.round.prefer(pending, self._round_view(front, pending[0]["color"]))
+                            scene = self._round_view(front, pending[0]["color"])
+                            arm = self._planner(cfg)
+                            self._guard_auto()
+                            xy = arm.tcp(self.bus.sort_read())[:2]
+                            suggestion = plan_order(pending, scene, cfg, start_xy=xy, planner=arm)
+                            self.publish(order_plan=suggestion)
+                            return next(item for item in pending if item["number"] == suggestion["order"][0])
 
                     message = self.round.run(
                         lambda item: self._perform(front, wrist, item), self._guard_auto, self.publish,

@@ -7,6 +7,8 @@ from collections.abc import Callable
 from copy import deepcopy
 from uuid import uuid4
 
+from .round_order import plan_order as plan_order
+
 
 class Unavailable(ValueError):
     """Only raised before a target has caused any motion writes."""

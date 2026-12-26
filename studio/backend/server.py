@@ -589,6 +589,7 @@ def create_app(
             photos.close()
             sorting.stop()
             sorting.reach.stop()
+            sorting.stress.stop()
             bus.prepare_shutdown()
             jobs.stop()
             bus.shutdown()
@@ -640,6 +641,12 @@ def create_app(
             return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
         if path in ("/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop", SORT_PREFIX + "/stop"):
             return await call_next(request)
+        if path.startswith(SORT_PREFIX + "/stress/") and path.endswith("/stop"):
+            return await call_next(request)
+        if sorting.stress.running() and path in session_paths | {
+            "/api/jobs/start", "/api/photo-pose/plan", SORT_PREFIX + "/stress", SORT_PREFIX + "/reachability/build",
+        }:
+            return JSONResponse({"detail": "请先结束分拣压力测试。"}, status_code=409)
         if path.startswith(SORT_PREFIX + "/reachability/") and path.endswith("/cancel"):
             return await call_next(request)
         sort_request = path.startswith((SORT_PREFIX + "/", "/api/seg/"))
@@ -672,7 +679,7 @@ def create_app(
                 return JSONResponse({"detail": "正在切换控制方式，请等待完成或取消切换"}, status_code=409)
             if board and board["authorized"] and not bus.owns_control(request.headers.get("X-NexArm-Page")):
                 return JSONResponse({"detail": "请在本次申请上电的页面操作"}, status_code=409)
-        if path in ("/api/jobs/start", "/api/seg/activate", "/api/seg/capture") and (
+        if path in ("/api/jobs/start", "/api/seg/activate", "/api/seg/capture", SORT_PREFIX + "/stress") and (
             snapshot["state"] not in ("IDLE_MONITOR", "DISCONNECTED")
             or (board and board["mode"] not in ("pc", "idle"))
         ):
@@ -899,6 +906,7 @@ def create_app(
     def api_estop() -> dict[str, Any]:
         snap = bus.estop()
         sorting.stop()
+        sorting.stress.stop()
         jobs.stop()
         _record_audit("/api/motion/estop", "accepted", {}, snap["motion_label"])
         return snap

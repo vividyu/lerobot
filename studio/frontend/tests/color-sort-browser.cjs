@@ -99,12 +99,30 @@ const fixedSteps = ['张开夹爪','接近玉石','移至预抓高度','夹爪�
   '下降抓取','合爪前预检','合爪','试提核验','提起核验','搬运至 B 点','释放前缓降','下降至释放高度',
   '松爪前复核','松爪','夹爪复核落点','垂直撤离','确认脱爪','移出落点','复核落点']
 const contact = {target:1891, actual:1781, hold:1891}
-const graspPlan = {roll_tick:2220,angle_deg:15.1,width_mm:22.7,clearance_mm:6.8,candidates:[
+const graspPlan = {roll_tick:2220,angle_deg:15.1,width_mm:22.7,clearance_mm:6.8,offset_mm:[1.2,-0.9],point_count:5,candidates:[
   {roll_tick:2048,width_mm:45.8,reason:'夹取宽度超限'},
   {roll_tick:2220,width_mm:22.7,clearance_mm:6.8,neighbor_mm:16.45,reason:'已选用'},
   {roll_tick:1880,reason:'相机罩净距不足'},
 ]}
 const retry = {recovery_count:1, recovery_message:'首次空抓，复核通过后重新夹取。'}
+let stress,holdStress=false,stressLookupError=false
+function mockStress({mode,scenario,seed,rounds}) {
+  const success={rounds:1,passed:1,first_ok:3,attempts:3,retries:0,unavailable:0,assistance:0,recognized:3,stones:3,mean_ms:45}
+  const failure={rounds:1,passed:0,first_ok:0,attempts:1,retries:1,unavailable:1,assistance:1,recognized:2,stones:3,mean_ms:85}
+  const combined={rounds:2,passed:1,first_ok:3,attempts:4,retries:1,unavailable:1,assistance:1,recognized:5,stones:6,mean_ms:65}
+  const ok={seed,scenario:'normal',passed:true,recognized:3,completed:3,attempts:3,first_ok:3,retries:0,unavailable:false,
+    ms:45,reason:'',order:[3,1,2],stones:[{color:'green',xy:[156,-111],angle_deg:12.3,width_mm:30},
+      {color:'red',xy:[194,-132],angle_deg:97,width_mm:35},{color:'brown',xy:[220,-172],angle_deg:40,width_mm:32}]}
+  const failed={...ok,seed:seed+rounds-1,scenario:'combined',passed:false,recognized:2,completed:0,attempts:1,
+    first_ok:0,retries:1,unavailable:true,ms:85,reason:'相邻玉石没有足够夹取空间',order:[1,3],
+    shift_px:[-8,3],shadow_strength:0.38}
+  const data={id:'f'.repeat(32),phase:'running',message:'筛查中',simulated:true,mode,scenario,seed,
+    total:rounds,done:1,elapsed_ms:45,stats:success,groups:{normal:success},results:[ok]}
+  const final={...data,phase:'completed',message:'测试完成',done:rounds,elapsed_ms:rounds===1?85:130,
+    groups:rounds===1?{combined:failure}:{normal:success,combined:failure},
+    stats:rounds===1?failure:combined,results:rounds===1?[failed]:[ok,failed]}
+  return {initial:rounds===1?final:data,final}
+}
 function fixedScene(table) {
   const destination={kind:'fixed',uv:[125,192],xy:table.fixed_drop.xy,radius_mm:45,outer_radius_mm:45,box:[89,156,72,72]}
   const a={...stone,xy:[184,-128],uv:[260,150],box:[243,133,34,34]}
@@ -156,6 +174,12 @@ async function mock(route) {
   if (url === root + '/draft/pick' && request.method() === 'GET') return json(pickDraft)
   if (url === root + '/draft/place' && request.method() === 'GET')
     return route.fulfill({status:409, json:{detail:'还没有这个平面的草稿。'}})
+  if(request.method()==='GET'&&url===root+'/stress'){
+    if(stressLookupError)return route.fulfill({status:503,json:{detail:'暂时无法获取离线任务'}})
+    return json(holdStress&&stress?{job:stress.initial,config:stress.config}:{job:null})
+  }
+  if (stress && request.method()==='GET' && url===root+'/stress/'+stress.initial.id)
+    return json(holdStress?stress.initial:stress.final)
   if (url === root + '/status') {
     if (state.phase === 'planning' && !state.auto_run && !holdPlan) Object.assign(state, {
       phase:'ready', plan_id:'b'.repeat(32), expires_in_ms:state.config?.table?1300:60000, message:'预检通过。'
@@ -169,6 +193,15 @@ async function mock(route) {
   const body = request.postDataJSON()
   const action = url.slice(root.length + 1)
   writes.push({action, body, headers:request.headers()})
+  if(action==='stress'){
+    stress=mockStress(body)
+    stress.config=structuredClone(body.config)
+    return json(stress.initial)
+  }
+  if(stress&&action==='stress/'+stress.initial.id+'/stop'){
+    holdStress=false
+    return json({...stress.initial,phase:'stopped',message:'已停止测试'})
+  }
   if (action === 'board/check') {
     const t=body.config.table
     const [left,,,top]=t.board_bounds
@@ -689,6 +722,7 @@ async function run() {
     assert.equal(await id('sort-auto').count(),0)
     assert.equal(await page.getByLabel('合成场景').locator('option[value="miss_once"]').count(),0)
     assert.equal(await page.getByLabel('合成场景').locator('option[value="angle"]').count(),0)
+    assert.equal(await id('table-stress').count(),0)
     for (const value of ['normal','random','shift','dark','occluded','slip','loaded','sticky','outside','rim','covered']) {
       await page.getByLabel('合成场景').selectOption(value)
       await id('sim-run').click()
@@ -1262,6 +1296,9 @@ async function run() {
     await id('table-setup').click()
     await click('抓取参数')
     assert.equal(await id('grasp-profile').count(),0)
+    assert.ok(!await id('adaptive-pick').isChecked())
+    await id('adaptive-pick').check()
+    await id('adaptive-pick').uncheck()
     await id('grasp-add').click()
     await id('grasp-error').filter({hasText:'重复'}).waitFor()
     const row=id('grasp-profile').first()
@@ -1287,12 +1324,14 @@ async function run() {
     const rawProfile=page.getByLabel('完整标定 JSON')
     const imported=JSON.parse(await rawProfile.inputValue())
     assert.ok(!('grasp_profiles' in imported))
+    assert.ok(!('adaptive_pick' in imported))
     imported.grasp_profiles=[{roll_tick:2220,hold_box:[168,242,307,215],verified:true}]
     await rawProfile.fill(JSON.stringify(imported))
     await click('应用到草稿')
     await id('r1-dimensions').waitFor()
     await click('抓取参数')
     assert.ok(!await verified.isChecked())
+    await id('adaptive-pick').check()
     await click('实拍核对')
     await verified.check()
     await page.getByLabel(/已实测底板/).check()
@@ -1301,10 +1340,115 @@ async function run() {
     await id('contest').waitFor()
     assert.deepEqual(writes.slice(beforeAngle).map(w=>w.action),['simulate','calibrate'])
     assert.deepEqual(writes.at(-1).body.config.grasp_profiles,imported.grasp_profiles)
-    Object.assign(state,{phase:'completed',grasp_plan:graspPlan})
+    assert.equal(writes.at(-1).body.config.adaptive_pick,true)
+    Object.assign(state,{phase:'completed',grasp_plan:graspPlan,order_plan:{order:[3,1,2],reason:'优先释放近邻抓取空间'}})
     await id('grasp-plan').filter({hasText:'抓取选角'}).waitFor()
+    assert.match(await id('sort-order').innerText(),/3 → 1 → 2/)
+    assert.match(await id('sort-order').innerText(),/优先释放近邻抓取空间/)
+    const chosenPoint=await id('grasp-plan').locator('..').innerText()
+    assert.match(chosenPoint,/1\.2 \/ -0\.9 mm/)
+    assert.match(chosenPoint,/5 个/)
     await id('grasp-options').locator('summary').click()
     assert.match(await id('grasp-options').innerText(),/相机罩净距不足/)
+    // An offline pressure test owns its own job. No camera, arm or calibration request.
+    const beforeStress=writes.length
+    const previousSurvey=structuredClone(state.config)
+    await page.setViewportSize({width:1366,height:768})
+    if(await id('sort-advanced').getAttribute('aria-expanded')==='false')await id('sort-advanced').click()
+    await id('table-stress').click()
+    await id('stress-workspace').waitFor()
+    assert.deepEqual(await page.getByLabel('压力测试场景').locator('option').evaluateAll(items=>items.map(i=>i.value)),
+      ['mixed','normal','shadow','shift','near','combined'])
+    const roundInput=page.getByLabel('测试轮数')
+    const seedInput=page.getByLabel('随机种子')
+    await roundInput.fill('1001')
+    assert.ok(await id('stress-start').isDisabled())
+    await roundInput.fill('2')
+    await seedInput.fill('-1')
+    assert.ok(await id('stress-start').isDisabled())
+    await seedInput.fill('0')
+    await id('stress-start').click()
+    await id('stress-progress').filter({hasText:'已完成 2 / 2'}).waitFor()
+    assert.equal(writes.at(-1).body.mode,'screen')
+    assert.match(await id('stress-stats').innerText(),/三石筛查通过率/)
+    assert.doesNotMatch(await id('stress-workspace').innerText(),/首抓|重试|分拣成功率/)
+    await id('stress-full').click()
+    await seedInput.fill('77')
+    await id('stress-start').click()
+    await id('stress-progress').filter({hasText:'测试中 1 / 2'}).waitFor()
+    assert.ok(await id('table-back').isDisabled())
+    await id('stress-progress').filter({hasText:'已完成 2 / 2'}).waitFor()
+    assert.match(await id('stress-groups').innerText(),/叠加/)
+    await shot('r1-stress-groups')
+    const scores=await id('stress-stats').innerText()
+    for(const text of ['三石分拣成功率','50.0%','首抓成功率','75.0%','83.3%','重试次数','无可行方案','需人工处理','65 ms'])
+      assert.ok(scores.includes(text),text)
+    const exportReady=page.waitForEvent('download')
+    await id('stress-download').click()
+    const exported=await exportReady
+    assert.equal(exported.suggestedFilename(),'nexarm-r1-full-mixed-77-2.json')
+    const chunks=[]
+    for await(const chunk of await exported.createReadStream())chunks.push(chunk)
+    const report=JSON.parse(Buffer.concat(chunks).toString())
+    assert.deepEqual(report.config,writes.at(-1).body.config)
+    assert.equal(report.results[1].seed,78)
+    await id('stress-failures').click()
+    assert.match(await id('stress-sample').innerText(),/相邻玉石没有足够夹取空间/)
+    assert.match(await id('stress-sample').innerText(),/-8 \/ 3 px/)
+    assert.match(await id('stress-sample').innerText(),/38\.0%/)
+    const plot=id('stress-layout')
+    await plot.waitFor()
+    assert.deepEqual(await plot.locator('rect').evaluate(r=>[r.x,r.y,r.width,r.height].map(v=>v.baseVal.value.toFixed(1))),
+      ['130.3','70.0','110.0','115.0'])
+    const ellipses=await plot.locator('ellipse').evaluateAll(items=>items.map(el=>{
+      const m=el.getCTM()
+      return {rx:el.rx.baseVal.value,ry:el.ry.baseVal.value,x:m.e,y:m.f,angle:Math.atan2(m.b,m.a)*180/Math.PI}
+    }))
+    assert.deepEqual(ellipses.map(e=>[e.rx,e.ry]),[[23,15],[23,17.5],[23,16]])
+    assert.ok(ellipses[0].x<ellipses[1].x&&ellipses[0].y<ellipses[1].y)
+    assert.deepEqual(ellipses.map(e=>Number(e.angle.toFixed(1))),[-12.3,-97,-40])
+    await shot('r1-stress-failure')
+    await id('stress-replay').click()
+    await id('stress-replayed').filter({hasText:'复现未通过'}).waitFor()
+    assert.deepEqual(writes.at(-1).body,{config:report.config,mode:'full',scenario:'combined',seed:78,rounds:1})
+    await id('stress-return').click()
+    assert.match(await id('stress-sample').innerText(),/种子 78/)
+    holdStress=true
+    await id('stress-start').click()
+    await id('stress-progress').filter({hasText:'测试中 1 / 2'}).waitFor()
+    await id('nav-control').click()
+    await id('stress-stop').waitFor({state:'hidden'})
+    await id('nav-sorting').click()
+    await id('stress-stop').waitFor()
+    // Reload into a fresh browser state. The gateway still owns the same batch.
+    const beforeReload=writes.length
+    stress.config.table.camera.fx=293
+    await page.reload()
+    await Promise.all([page.waitForResponse('**/api/color-sort/status'), id('nav-sorting').click()])
+    await id('sort-advanced').click()
+    await id('table-stress').click()
+    await id('stress-resumed').waitFor()
+    assert.equal(await id('stress-full').getAttribute('aria-pressed'),'true')
+    assert.equal(await seedInput.inputValue(),'77')
+    assert.equal(await roundInput.inputValue(),'2')
+    assert.equal(writes.length,beforeReload)
+    await id('stress-stop').click()
+    await id('stress-progress').filter({hasText:'已停止 1 / 2'}).waitFor()
+    assert.ok(await id('table-back').isEnabled())
+    const restoredDownload=page.waitForEvent('download')
+    await id('stress-download').click()
+    const data=[]
+    for await(const chunk of await (await restoredDownload).createReadStream())data.push(chunk)
+    assert.equal(JSON.parse(Buffer.concat(data).toString()).config.table.camera.fx,293)
+    // Discovery failure must not permanently lock the controls or trigger a new run.
+    stressLookupError=true
+    await id('table-sim').click()
+    await id('table-stress').click()
+    await id('stress-start').waitFor()
+    await page.waitForFunction(()=>!document.querySelector('[data-testid=stress-start]')?.disabled)
+    assert.equal(await id('stress-resumed').count(),0)
+    assert.deepEqual(writes.slice(beforeStress).map(w=>w.action),['stress','stress','stress','stress','stress/'+stress.initial.id+'/stop'])
+    assert.deepEqual(state.config,previousSurvey)
     assert.deepEqual(errors,[])
     console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {

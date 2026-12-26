@@ -121,11 +121,17 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
           </section>
           <section class="readings">
+            <div v-if="state?.order_plan?.order.length" data-testid="sort-order">
+              <span>建议顺序</span><b>{{state.order_plan.order.join(' → ')}}</b>
+              <p class="meta order-reason">{{state.order_plan.reason}}</p>
+            </div>
             <template v-if="grasp">
               <h3 data-testid="grasp-plan">{{state?.simulated?'模拟选角':'抓取选角'}} · J5
                 <small>{{grasp.roll_tick}} ticks</small>
               </h3>
               <div><span>相对原档</span><b>{{grasp.angle_deg>0?'+':''}}{{grasp.angle_deg.toFixed(1)}}°</b></div>
+              <div v-if="grasp.point_count!=null"><span>候选抓点</span><b>{{grasp.point_count}} 个</b></div>
+              <div v-if="grasp.offset_mm"><span>相对质心 X / Y</span><b>{{xy(grasp.offset_mm)}} mm</b></div>
               <div><span>预计夹取宽度</span><b>{{result(grasp.width_mm)}}</b></div>
               <div><span>预检路径最小净距</span><b>{{result(grasp.clearance_mm)}}</b></div>
               <div v-if="neighborGap!=null"><span>下爪时邻物净距</span><b>{{result(neighborGap)}}</b></div>
@@ -254,6 +260,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .readings h3 { padding: 5px 0; }
 .readings > div { justify-content: space-between; font-size: 13px; padding: 3px 0; }
 .readings b { font: 14px var(--mono); color: #9dc8ff; }
+.order-reason { width:100%; line-height:1.5; overflow-wrap:anywhere; }
 .alternatives { color:var(--muted); border-bottom:1px solid var(--line); padding:4px 0 8px; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
 .alternatives summary { cursor:pointer; color:#a9ceff; }
 .alternatives p { margin-top:6px; }

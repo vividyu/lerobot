@@ -167,6 +167,8 @@ export interface GraspPlan {
   angle_deg: number
   width_mm: number
   clearance_mm: number
+  offset_mm?: number[]
+  point_count?: number
   candidates: { roll_tick: number; reason: string; width_mm?: number; clearance_mm?: number; neighbor_mm?: number }[]
 }
 
@@ -183,6 +185,7 @@ export interface SortConfig {
   close_tick: number
   roll_tick: number
   grasp_profiles?: GraspProfile[]
+  adaptive_pick?: boolean
 }
 export type OpenConfig = SortConfig & { table:TableConfig }
 
@@ -202,6 +205,7 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
 
 export interface SortState extends TableCheck {
   grasp_plan?: GraspPlan | null
+  order_plan?: {order:number[];reason:string} | null
   seg_model_id?: string
   scene_type?: SceneType
   needs_review?: boolean
@@ -246,6 +250,63 @@ export interface SortState extends TableCheck {
   step: string
 }
 
+export const stressScenes = {
+  mixed:'混合场景', normal:'正常', shadow:'阴影', shift:'机位偏移', near:'近邻', combined:'叠加',
+} as const
+export type StressScene = keyof typeof stressScenes
+export type StressMode = 'screen'|'full'
+export interface StressRequest {
+  config: OpenConfig
+  mode: StressMode
+  scenario: StressScene
+  seed: number
+  rounds: number
+}
+export interface StressStats {
+  rounds: number
+  passed: number
+  first_ok: number
+  attempts: number
+  retries: number
+  unavailable: number
+  assistance: number
+  recognized: number
+  stones: number
+  mean_ms: number
+}
+export interface StressRow {
+  seed: number
+  scenario: Exclude<StressScene,'mixed'>
+  passed: boolean
+  recognized: number
+  completed: number
+  attempts: number
+  first_ok: number
+  retries: number
+  unavailable: boolean
+  ms: number
+  reason: string
+  order: number[]
+  shift_px?: number[]
+  shadow_strength?: number
+  stones: {color: string;xy: number[];angle_deg: number;width_mm?: number}[]
+}
+export interface StressReport {
+  id: string
+  phase: 'running'|'completed'|'stopped'|'error'
+  message: string
+  simulated: true
+  mode: StressMode
+  scenario: StressScene
+  seed: number
+  total: number
+  done: number
+  elapsed_ms: number
+  stats: StressStats
+  groups: Partial<Record<StressRow['scenario'],StressStats>>
+  results: StressRow[]
+}
+
 const root = '/api/color-sort'
 function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T> {
   return requestJson<T>(root + path, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(ms) })
@@ -267,6 +328,11 @@ export const colorSort = {
   board: (config:OpenConfig, simulate:boolean) => post<TableCheck>('/board/check', {config,simulate}),
   light: (config:OpenConfig, simulate:boolean, context:Context) => post<TableCheck>('/lighting/check',{config,simulate,context}),
   simulate: (config:OpenConfig, color:Color, scenario:Scenario) => post<SortState>('/simulate',{config,color,scenario},30000),
+  stress: (payload:StressRequest) => post<StressReport>('/stress',payload,30000),
+  currentStress: () => requestJson<{job:StressReport|null;config?:OpenConfig}>(root+'/stress',
+    {cache:'no-store',signal:AbortSignal.timeout(3000)}),
+  stressStatus: (id:string) => requestJson<StressReport>(root+'/stress/'+encodeURIComponent(id), {cache:'no-store',signal:AbortSignal.timeout(8000)}),
+  stressStop: (id:string) => post<StressReport>('/stress/'+encodeURIComponent(id)+'/stop',{}),
   reach: (config:OpenConfig, step_mm:number, simulate:boolean) => post<Reach>('/reachability/build',{config,step_mm,simulate}),
   reachStatus: (id:string) => requestJson<Reach>(root+'/reachability/'+encodeURIComponent(id), {cache:'no-store',signal:AbortSignal.timeout(8000)}),
   reachCancel: (id:string) => post<Reach>('/reachability/'+encodeURIComponent(id)+'/cancel',{}),

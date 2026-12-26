@@ -33,7 +33,7 @@ class TableReturn:
         result = photo_planner.plan_motion(
             self.world, start, target, self.planner.limits, {**MOTION_LIMITS, "fps": FPS}, cancel,
         )
-        if self.planner.cfg.get("grasp_profiles"):
+        if self.planner.cfg.get("grasp_profiles") or self.planner.cfg.get("adaptive_pick"):
             rolls = [frame[4] for frame in result["frames"]]
             gap = check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
             result["min_clearance_mm"] = min(result["min_clearance_mm"], int(gap * 10) / 10)
@@ -44,7 +44,7 @@ class TableReturn:
         if any(abs(a - b) > 3 for a, b in zip(actual, frames[0], strict=True)):
             raise RuntimeError("返程起姿或夹爪开度已改变，请重新规划。")
         self.planner.check(actual)
-        if self.planner.cfg.get("grasp_profiles"):
+        if self.planner.cfg.get("grasp_profiles") or self.planner.cfg.get("adaptive_pick"):
             check_roll_sweep(self.planner.cal, actual[4], frames[1][4])
         self.planner._sweep(np.asarray(actual), np.asarray(frames[1]))
         self.previous = list(actual)
@@ -56,7 +56,7 @@ class TableReturn:
         if abs(actual[5] - target[5]) > 20:
             raise RuntimeError("返程时夹爪开度已改变，已停止。")
         self.planner.check(actual)
-        if self.planner.cfg.get("grasp_profiles"):
+        if self.planner.cfg.get("grasp_profiles") or self.planner.cfg.get("adaptive_pick"):
             check_roll_sweep(self.planner.cal, self.previous[4], actual[4])
         self.planner._sweep(np.asarray(self.previous), np.asarray(actual))
         self.previous = list(actual)

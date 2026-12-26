@@ -150,7 +150,7 @@ class ColorPlanner:
     def set_scene(self, scene: dict) -> None:
         """Bind only the observed scene. Corrected destinations remain separate."""
         if self.table:
-            geometry = scene_geometry(self.table, scene)
+            geometry = scene_geometry(self.table, scene, use_outlines=bool(self.cfg.get("adaptive_pick")))
             grasp_z = scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
             if self.world is None or self.world.shape != geometry or self.world.grasp_z != grasp_z:
                 self.world = TableWorld(self.cal, self.cfg, geometry, self.reserve, grasp_z=grasp_z)
@@ -191,7 +191,7 @@ class ColorPlanner:
                 raise ValueError(f"合爪前实测高度 {z:.1f} mm，{exc}") from exc
         measured = deepcopy(scene)
         measured["stone"].update(xy=[x, y], grasp_z_mm=z)
-        scene_geometry(self.table, measured)
+        scene_geometry(self.table, measured, use_outlines=bool(self.cfg.get("adaptive_pick")))
         return measured
 
     def check_release_target(self, xy: list[float], scene: dict) -> None:
@@ -216,7 +216,7 @@ class ColorPlanner:
         # The pickup bounds constrain acquisition, not the lifted payload.
         # Keep the source point for further scene/occupancy checks.
         measured["stone"].setdefault("source_xy", list(stone["xy"]))
-        scene_geometry(self.table, measured)
+        scene_geometry(self.table, measured, use_outlines=bool(self.cfg.get("adaptive_pick")))
         return measured
 
     def validate_scene(self, pick_xy: list[float], tray_xy: list[float], radius_mm: float) -> None:
@@ -468,7 +468,7 @@ class ColorPlanner:
             if target.shape != (3,) or not np.isfinite(target).all():
                 raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
             goal = self._ik(target, down, self.roll, grip, angles[0])
-            if self.cfg.get("grasp_profiles") and abs(start[4] - self.roll) > 20:
+            if (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick")) and abs(start[4] - self.roll) > 20:
                 # Only turn the empty wrist on the high approach. Re-check at
                 # the actual starting height, including a retreat after a retry.
                 if (carrying or vertical or self.step != "接近玉石"
@@ -526,7 +526,7 @@ class ColorPlanner:
             count = math.ceil(count * largest * FPS / speed)
         else:
             raise ValueError("逆解不连续或路径过长，请调整起姿或目标。")
-        if self.cfg.get("grasp_profiles") and abs(start[4] - goal[4]) > 20:
+        if (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick")) and abs(start[4] - goal[4]) > 20:
             hover_z = self.cfg["pick_z"] + self.cfg["hover_mm"]
             if any(self.tcp(q)[2] < hover_z - 1 for q in frames):
                 raise ValueError("J5 转动途中低于预抓高度。")

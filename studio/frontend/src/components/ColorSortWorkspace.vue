@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { Camera, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert } from 'lucide-vue-next'
+import { Camera, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert, ChartNoAxesColumn } from 'lucide-vue-next'
 import { colorSort, colors, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
 import { describeDrop, fixedDraft, graspProblem, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
@@ -9,6 +9,7 @@ import SortRiskPreview from './SortRiskPreview.vue'
 import { LINK_LABELS } from '../utils/lightboxGeometry'
 import TableSetup from './TableSetup.vue'
 import TableReach from './TableReach.vue'
+import SortStress from './SortStress.vue'
 import SortObservation from './SortObservation.vue'
 import TableBoard from './TableBoard.vue'
 import ColorCalibration from './ColorCalibration.vue'
@@ -48,9 +49,10 @@ const phase = computed(() => state.value?.phase ?? 'idle')
 const scene = computed(() => state.value?.scene)
 const color = computed(() => state.value?.color || selected.value)
 const useSegmentation = computed(() => !!state.value?.seg_model_id && state.value.seg_model_id !== 'opencv')
+const rankBatch = computed(() => isR1(state.value?.config?.table) && (state.value?.config?.adaptive_pick||useSegmentation.value))
 const batchHint = computed(() => {
   if (!isR1(state.value?.config?.table)) return '确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'
-  const order = useSegmentation.value ? '优先尝试周围空间较大的玉石。' : '按编号抓放。'
+  const order = rankBatch.value ? '优先评估整轮抓放顺序。' : '按编号抓放。'
   return order + '落点被占用或看不清时先跳过，最后复查一次。'
 })
 const setup = ref(false)
@@ -178,9 +180,11 @@ watch([session, cameras], () => { invalidate(); setup.value = false })
 watch(selected, invalidate, { flush: 'sync' })
 watch(activeTask, value => emit('busy', value))
 
-type Mode='live'|'map'|'table'|'simulate'|'guide'
+type Mode='live'|'map'|'table'|'simulate'|'guide'|'stress'
 const mode=ref<Mode>('live')
 const draft=ref<OpenConfig>()
+const stressAvailable=computed(()=>draft.value?isR1(draft.value.table):firstRun.value||isR1(state.value?.config?.table))
+const stressBusy=ref(false)
 // Mode and board changes never write a survey or overwrite another mode's draft.
 const drafts=new Map<string,OpenConfig>()
 // Track only untouched template optics and marks. Board resize, B and obstacle edits
@@ -265,10 +269,10 @@ watch(simSlots,slots=>{
 },{deep:true})
 const simulated=shallowRef<SortState>()
 const simBusy=ref(false)
-const offlineBusy=computed(()=>fetching.value||inspecting.value||simBusy.value)
+const offlineBusy=computed(()=>fetching.value||inspecting.value||simBusy.value||stressBusy.value)
 const toolsLocked=computed(()=>offlineBusy.value||activeTask.value||!!pending.value)
 const live=computed(()=>mode.value==='live'&&!calibrating.value)
-const titles={guide:'比赛工位设置',live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定'}
+const titles={guide:'比赛工位设置',live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定',stress:'压力测试'}
 const title=computed(()=>calibrating.value?'灯箱双摄标定':live.value&&simple.value?'比赛分拣':live.value&&fixed.value?'定点抓放 A → B':titles[mode.value])
 const stage=ref<HTMLElement>()
 
@@ -301,6 +305,7 @@ async function r1Draft(reset=false){
   if(!saved?.config){
     delete cfg.table.unfold
     delete cfg.grasp_profiles
+    delete cfg.adaptive_pick
   }else{
     // An archived layout is a draft, not a current hardware approval.
     cfg.grasp_profiles?.forEach(p=>{p.verified=false})
@@ -309,7 +314,7 @@ async function r1Draft(reset=false){
 }
 
 async function openMode(next:Mode,chooseFixed=false) {
-  if(toolsLocked.value)return
+  if(toolsLocked.value||(next==='stress'&&!stressAvailable.value))return
   problem.value=''
   invalidate()
   emit('show-panel')
@@ -686,13 +691,13 @@ function stop() {
 </script>
 
 <template>
-  <div v-if="active" ref="stage" class="sort" data-testid="color-sort">
+  <div v-if="active||mode==='stress'" v-show="active" ref="stage" class="sort" data-testid="color-sort">
     <header>
       <h2>{{ title }}</h2>
       <span v-if="live" role="status" :class="{ok:phase==='completed',warn:phase==='error'||statusError}">
         {{ statusError || uncertain ? '状态待确认' : stale ? '待重新识别' : labels[phase] }}
       </span>
-      <span v-else-if="mode==='map'||mode==='simulate'" class="ok">仅模拟 · 不连接设备</span>
+      <span v-else-if="mode==='map'||mode==='simulate'||mode==='stress'" class="ok">仅模拟 · 不连接设备</span>
       <button v-if="activeTask" class="stop-sort ml-auto" data-testid="sort-stop" :disabled="pending === 'stop'" @click="stop">
         <Square />{{ pending === 'stop' ? '停止中…' : '停止分拣' }}
       </button>
@@ -703,6 +708,7 @@ function stop() {
         <button data-testid="table-setup" class="ml-auto" :class="{active:mode==='table'}" :disabled="toolsLocked" @click="openMode('table')"><Focus/>开放标定</button>
         <button data-testid="table-reach" :class="{active:mode==='map'}" :disabled="toolsLocked" @click="openMode('map')"><MapPin/>可达图</button>
         <button data-testid="table-sim" :class="{active:mode==='simulate'}" :disabled="toolsLocked" @click="openMode('simulate')"><FlaskConical/>离线演练</button>
+        <button v-if="stressAvailable" data-testid="table-stress" :class="{active:mode==='stress'}" :disabled="toolsLocked" @click="openMode('stress')"><ChartNoAxesColumn/>压力测试</button>
         <button v-if="live" data-testid="sort-setup" :disabled="locked||toolsLocked" @click="openSetup">灯箱标定</button>
         </template>
         <button v-if="!live" data-testid="table-back" :disabled="toolsLocked" @click="openMode('live')">返回分拣</button>
@@ -717,6 +723,7 @@ function stop() {
     <TableSetup v-else-if="mode==='table'&&draft" v-model="draft" :disabled="locked||fetching" :needs-review="draftNeedsReview"
                 @checking="inspecting=$event" @save="save" @layout="changeLayout" @task="changeTask"/>
     <TableReach v-else-if="mode==='map'&&draft" :draft="draft" :saved="saved"/>
+    <SortStress v-else-if="mode==='stress'&&draft" :draft="draft" :active="active" :locked="locked" @busy="stressBusy=$event"/>
     <template v-else-if="mode==='simulate'&&draft">
       <SortObservation v-if="simulated" :state="simulated" locked />
       <div v-else class="sim">
@@ -797,7 +804,7 @@ function stop() {
             <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide">开始三步设置<ChevronRight/></button>
           </section>
           <section v-if="contest" data-testid="contest">
-            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small :title="state?.seg_model_id">{{ useSegmentation?'YOLO · '+state?.seg_model_id?.slice(0,8):activeTask?'按编号执行':'每种颜色只抓一块' }}</small></h3>
+            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small :title="state?.seg_model_id">{{ useSegmentation?'YOLO · '+state?.seg_model_id?.slice(0,8):rankBatch?'整轮顺序评估':activeTask?'按编号执行':'每种颜色只抓一块' }}</small></h3>
             <label class="choice" v-for="d in slots" :key="d.id" :class="{picked:checked.includes(d.color),running:slotResult(d.id)?.state==='running'}">
               <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked" :data-testid="'check-'+d.color"/>
               <i :style="{background:colors[d.color].swatch}"/>

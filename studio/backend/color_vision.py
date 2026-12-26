@@ -554,7 +554,7 @@ def scan(
                         frame, contour, hole, transform, kind, hue, fixed_pick=fixed and kind == "stone",
                         shadow_corrected=trimmed,
                         held_projection=held_projection if fixed and hue == color else None,
-                        include_outline=r1 and held_projection is None,
+                        include_outline=r1 and (held_projection is None or (cfg.get("adaptive_pick") and hue != color)),
                     )
                     if kind == "stone" and not mask[round(item["uv"][1]), round(item["uv"][0])]:
                         raise ValueError("玉石中心不可见")

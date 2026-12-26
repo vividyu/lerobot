@@ -17,6 +17,13 @@ const pages=['底板与区域','标记与相机','照明校色','抓取参数','
 const step=ref(0)
 const table=computed(()=>config.value.table)
 const r1=computed(()=>isR1(table.value))
+const adaptivePick=computed({
+  get:()=>config.value.adaptive_pick===true,
+  set:(enabled:boolean)=>{
+    if(enabled&&r1.value)config.value.adaptive_pick=true
+    else delete config.value.adaptive_pick
+  },
+})
 const showTrial=ref(false)
 const drop=computed(()=>table.value.fixed_drop)
 const dropPosition=computed(()=>drop.value?onBoard(table.value,drop.value.xy):[])
@@ -209,7 +216,10 @@ async function applyDraft(text:string){
   try {
     const next=JSON.parse(text) as OpenConfig
     if(Array.isArray(next?.grasp_profiles)&&!next.grasp_profiles.length)delete next.grasp_profiles
+    if(next?.adaptive_pick===false)delete next.adaptive_pick
     checkShape(next)
+    if(next.adaptive_pick!==undefined&&(!isR1(next.table)||next.adaptive_pick!==true))
+      throw new Error('多抓点与顺序优化仅适用于 R1 实体板。')
     if(isR1(next.table)){
       pending.value=true
       emit('checking',true)
@@ -471,6 +481,9 @@ function save(){
             <input type="number" v-model.number="config.wrist.hold_box[i]">
           </label></div>
           <template v-if="r1">
+            <label class="check adaptive"><input type="checkbox" v-model="adaptivePick" data-testid="adaptive-pick">
+              多抓点与顺序优化</label>
+            <p>仅限 R1。保持已标定的 J5 档位，根据轮廓生成中心与偏移抓点，重新评估整轮顺序并预检路径。保存标定后生效。</p>
             <div class="spread">
               <h3>备用 J5 档位 · {{config.grasp_profiles?.length??0}} / 4</h3>
               <button data-testid="grasp-add" :disabled="(config.grasp_profiles?.length??0)>=4" @click="addProfile"><Plus/>添加档位</button>
@@ -600,6 +613,7 @@ fieldset > .tabs.layout { margin-top:0; }
 .grasp-row { border-left:2px solid #438bff; padding-left:10px; margin-top:12px; }
 .grasp-row .fields { grid-template-columns:repeat(5,minmax(0,1fr)); }
 .grasp-row .check { margin-top:8px; line-height:1.45; }
+.adaptive { margin-top:16px; color:#b7d6ff; font-size:14px; font-weight:600; }
 .fields, .row, .marker { display:grid; gap:6px; align-items:end; margin-top:8px; grid-template-columns:repeat(3,minmax(0,1fr)); }
 .four { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .two { grid-template-columns:repeat(2,minmax(0,1fr)); }

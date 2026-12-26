@@ -6,6 +6,7 @@ import math
 import xml.etree.ElementTree as ET
 from typing import Any
 
+import cv2
 import numpy as np
 
 from . import photo_planner as physics
@@ -16,7 +17,7 @@ from .bus_manager import (
     MOUNT_HALF_Y_MM,
     MOUNT_THICKNESS_MM,
 )
-from .color_vision import DROP_RADIUS_MM
+from .color_vision import COLORS, DROP_RADIUS_MM, MAX_OUTLINE_POINTS
 from .photo_pose import MOTION_LIMITS
 
 _MARGIN = MOTION_LIMITS["margin_mm"]
@@ -265,13 +266,75 @@ def validate_targets(table: dict, pick: list, tray: list, stone_radius: float, t
         raise ValueError("原石和落点间距不足。" if fixed else "原石和盘子间距不足。")
 
 
+def _payload_radius(table: dict, stone: dict) -> float:
+    # The held volume rotates about the commanded grasp point, which can
+    # differ from the observed centre. Never spend release margin on that shift.
+    offset = _vector(stone.get("pick_offset_mm", [0, 0]), 2, "抓点偏移")
+    return max(_radius(stone["radius_mm"]), table["stone_radius_mm"]) + math.hypot(*offset)
+
+
+def _outline_hull(table: dict, item: dict, *, target: bool = False) -> np.ndarray | None:
+    """Enclose the observed footprint plus a full uncertainty disk in Studio mm."""
+    points = item.get("outline_mm")
+    if (
+        table.get("board_model") != "u_r1" or not table.get("fixed_drop") or not table.get("destinations")
+        or item.get("kind") != "stone" or item.get("color") not in COLORS or item.get("unverified")
+        or not isinstance(points, (list, tuple)) or not 3 <= len(points) <= MAX_OUTLINE_POINTS
+    ):
+        return None
+    try:
+        xy = _vector(item["xy"], 2, "物体中心")
+        center = _vector(item.get("observed_xy", xy), 2, "观测中心")
+        if not target and center != xy:
+            return None
+        vertices = np.float32([_vector(point, 2, "轮廓") for point in points])
+        radius = float(np.linalg.norm(vertices - center, axis=1).max())
+        hull = cv2.convexHull(vertices)
+        if (
+            not 4 <= radius <= 27.51
+            or abs(_radius(item["outer_radius_mm"]) - radius) > 0.05
+            or abs(_radius(item["radius_mm"]) - radius) > 0.05
+            or cv2.pointPolygonTest(hull, center, True) < radius * 0.35
+            or cv2.contourArea(vertices) < 0.82 * cv2.contourArea(hull)
+        ):
+            return None
+        padding = _radius(table["uncertainty_mm"]) + max(0.0, _radius(table["stone_radius_mm"]) - radius)
+    except (KeyError, ValueError, TypeError, OverflowError, cv2.error):
+        return None
+    # Minkowski sum with a circumscribed 24-gon. Padding by an additional
+    # micron covers float32 conversion of board coordinates and mesh vertices.
+    angles = np.arange(24) * (2 * math.pi / 24)
+    disk = np.column_stack((np.cos(angles), np.sin(angles))) * ((padding + 0.001) / math.cos(math.pi / 24))
+    expanded = np.float32((hull + disk).reshape(-1, 2))
+    return cv2.convexHull(expanded)[:, 0]
+
+
+def can_check_pair(table: dict, stone: dict, other: dict) -> bool:
+    """Screen separated R1 neighbours for a subsequent, mandatory full 3-D sweep."""
+    source = _outline_hull(table, stone, target=True)
+    neighbor = _outline_hull(table, other)
+    if source is None or neighbor is None:
+        return False
+    # The signed distance to the Minkowski difference also covers intersecting
+    # edges, containment and diagonal gaps without sampling any contact normals.
+    difference = cv2.convexHull((source[:, None] - neighbor).reshape(-1, 2))
+    if cv2.pointPolygonTest(difference, (0, 0), True) >= -_MARGIN:
+        return False
+    try:
+        carried = _payload_radius(table, stone) + table["uncertainty_mm"]
+    except (ValueError, TypeError, OverflowError):
+        return False
+    # Recheck the actual, possibly corrected TCP as well as the observed shape.
+    return cv2.pointPolygonTest(neighbor, tuple(stone["xy"]), True) < -(carried + _MARGIN)
+
+
 def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0) -> None:
     """The actual tray remains a measurement. A correction only shifts the tool target."""
     x, y = _vector(xy, 2, "释放位置")
     tray, stone = destination(scene), scene["stone"]
     fixed = table.get("fixed_drop")
     inner = DROP_RADIUS_MM if fixed else min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
-    radius = max(_radius(stone["radius_mm"]), table["stone_radius_mm"])
+    radius = _payload_radius(table, stone)
     if fixed or table.get("corner") is not None:
         check_footprint(xy, radius + reserve, table, "带载释放点")
     dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
@@ -281,12 +344,12 @@ def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0
         raise ValueError("B 点释放余量不足。" if fixed else "带载预计落点与盘沿之间的余量不足。")
 
 
-def scene_geometry(table: dict, scene: dict) -> tuple:
-    """Resolve all other visible objects into conservative stationary cylinders."""
+def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> tuple:
+    """Resolve stationary obstacles, preserving hashable geometry for reuse across plans."""
     stone, tray = scene["stone"], destination(scene)
     if bool(table.get("fixed_drop")) != (tray.get("kind") == "fixed"):
         raise ValueError("落点类型与当前任务不一致。")
-    sr = max(_radius(stone["radius_mm"]), table["stone_radius_mm"])
+    sr = _payload_radius(table, stone)
     tr = (
         DROP_RADIUS_MM
         if table.get("fixed_drop")
@@ -329,13 +392,22 @@ def scene_geometry(table: dict, scene: dict) -> tuple:
         radius = max(radius, table["tray_radius_mm"] if is_tray else table["stone_radius_mm"])
         xy = item["xy"]
         check_footprint(xy, radius, table, "邻近物体")
+        outline = _outline_hull(table, item) if use_outlines else None
         # Two neighbours may be touching each other without blocking this target.
-        for center, r in (peers[:2] if competition else peers):
-            if math.dist(center, xy) <= radius + r + _MARGIN:
+        for index, (center, r) in enumerate(peers[:2] if competition else peers):
+            gap = math.dist(center, xy) - radius - r
+            if index == 0 and outline is not None and gap <= _MARGIN + 2 * table["uncertainty_mm"]:
+                if not can_check_pair(table, stone, item):
+                    raise ValueError("桌面物体间距不足。")
+            elif gap <= _MARGIN:
                 raise ValueError("桌面物体间距不足。")
         peers.append((xy, radius))
         height = table["rim_height_mm"] if is_tray else table["stone_height_mm"]
-        extras.append((*xy, radius, height))
+        if outline is None:
+            extras.append((*xy, radius, height))
+        else:
+            polygon = tuple(map(tuple, outline.tolist()))
+            extras.append((*xy, radius, height + table["uncertainty_mm"], polygon))
     return sr, tr, tuple(extras)
 
 
@@ -413,14 +485,25 @@ class TableWorld(physics.CollisionWorld):
                     )
             else:
                 reserve_area("放置区", table["place_bounds"], tray_radius, height + table["rim_height_mm"])
-        for i, (x, y, radius, height) in enumerate(extras):
+        for i, (x, y, radius, height, *outline) in enumerate(extras):
+            position = physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, (surface + height / 2) / 1000])
+            if outline:
+                # Mesh assets carry local coordinates. MuJoCo takes the convex
+                # hull of both rings, including every extreme along the sides.
+                key = f"neighbor_{i}"
+                polygon = np.asarray(outline[0]) - [x, y]
+                vertices = np.vstack([np.column_stack((polygon, np.full(len(polygon), z)))
+                                      for z in (-height / 2, height / 2)])
+                ET.SubElement(root.find("asset"), "mesh", name=key, vertex=physics.vec(vertices.ravel() / 1000))
+                ET.SubElement(world, "geom", name=f"邻近物体 {i + 1}", type="mesh", mesh=key, pos=position)
+                continue
             ET.SubElement(
                 world,
                 "geom",
                 name=f"邻近物体 {i + 1}",
                 type="cylinder",
                 size=physics.vec([(radius + uncertainty) / 1000, height / 2000]),
-                pos=physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, (surface + height / 2) / 1000]),
+                pos=position,
             )
         # The full plate is the forbidden volume up to the surveyed rim height.
         # Use a mocap body to share compiled geometry across goal positions without model mutation.
