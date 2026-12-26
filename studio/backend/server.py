@@ -1086,7 +1086,7 @@ def create_app(
 
     @app.get("/api/pick/status")
     def api_pick_status() -> dict[str, Any]:
-        return pick.snapshot()
+        return {**pick.snapshot(), "streams": pool.stream_status()}
 
     @app.get("/api/pick/recordings")
     def api_pick_recordings() -> dict[str, Any]:

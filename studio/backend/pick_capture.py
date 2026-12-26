@@ -44,7 +44,7 @@ from .pick_recording import (
     recover_recordings,
     recordings_root,
 )
-from .vision import CameraPool, Capture
+from .vision import CameraPool, Capture, camera_fps
 
 SHAPE = SOURCE_SHAPE
 FPS_CHOICES = (5, 10, 15, 20, 25, 30)
@@ -53,6 +53,7 @@ FOLLOW_BUSY = {"preparing", "recording", "stopping"}
 BUSY = FOLLOW_BUSY
 SAMPLE_QUEUE_MAX = 256
 MAX_SEGMENT_HISTORY = 30
+CONTROL_RATE_WINDOW_S = 2.0
 _DIAG_KEYS = (
     "no_new_frame",
     "duplicate_frame",
@@ -60,6 +61,8 @@ _DIAG_KEYS = (
     "future_or_order",
     "camera_stopped",
     "bad_shape",
+    "no_control_sample",
+    "control_latency",
     "queue_overflow",
     "disk_error",
     "sampler_error",
@@ -161,6 +164,7 @@ class CausalSampler:
         self.last_img_times = [0.0, 0.0]
         self.last_emitted_state_time = 0.0
         self.last_emitted_action_time = 0.0
+        self._control_history: deque[tuple[int, float]] = deque(maxlen=128)
 
         # Per-segment state.
         self.started = 0.0
@@ -176,6 +180,8 @@ class CausalSampler:
             "wrist": {"ok": wrist is not None, "age_ms": None, "reason": "" if wrist is not None else "follow_only"},
         }
         self._active_gap: dict[str, Any] | None = None
+        self.gap_camera = ""
+        self.gap_reason = ""
 
     def reset_for_next_segment(self, writer: SegmentWriter | None) -> None:
         """Start a fresh segment cleanly while keeping cross-segment timestamp monotonicity."""
@@ -188,6 +194,34 @@ class CausalSampler:
         self.candidate = None
         self.slot_degraded = None
         self._active_gap = None
+        self.gap_camera = ""
+        self.gap_reason = ""
+
+    def live_metrics(self) -> dict[str, Any]:
+        """Snapshot rates and loss on the capture thread without flushing an open gap."""
+        control_fps = None
+        if len(self._control_history) > 1:
+            first_seq, first_time = self._control_history[0]
+            last_seq, last_time = self._control_history[-1]
+            if last_time > first_time and last_seq > first_seq:
+                # Sequence numbers include samples dropped from a full recording queue.
+                control_fps = round((last_seq - first_seq) / (last_time - first_time), 1)
+        health = {
+            role: {**self.camera_health[role], "fps": camera_fps(cam, self.last_state_time)}
+            for role, cam in zip(("front", "wrist"), self.cameras, strict=True)
+        }
+        # The writer only counts a gap on recovery or seal. Include it once while still open.
+        writer = self.writer
+        active = self._active_gap if writer is not None else None
+        return {
+            "control_fps": control_fps,
+            "camera_health": health,
+            "gaps": (writer.gap_count if writer is not None else 0) + int(active is not None),
+            "missing_frames": (writer.missing_frames if writer is not None else 0)
+            + (active["missing_slots"] if active else 0),
+            "gap_camera": self.gap_camera if writer is not None else "",
+            "gap_reason": self.gap_reason if writer is not None else "",
+        }
 
     def _pick_camera(
         self, index: int, rec: ControlRecord
@@ -232,16 +266,18 @@ class CausalSampler:
         if not isinstance(img, np.ndarray) or img.shape != SOURCE_SHAPE or img.dtype != np.uint8:
             self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": "bad_shape"}
             return None, "bad_shape"
+        # A frozen camera continually returns the last emitted image. Once it is
+        # too old, it is no longer a healthy duplicate between two control ticks.
+        if rec.action_time - ts > self.max_image_age:
+            reason = "camera_stopped" if stopped else "stale_frame"
+            self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": err or reason}
+            return None, reason
         if ts < self.ready_at:
             self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": "no_new_frame"}
             return None, "no_new_frame"
         if ts <= self.last_img_times[index]:
             reason = "camera_stopped" if stopped else "duplicate_frame"
             self.camera_health[role] = {"ok": not stopped, "age_ms": age_ms, "reason": err or reason}
-            return None, reason
-        if rec.action_time - ts > self.max_image_age:
-            reason = "camera_stopped" if stopped else "stale_frame"
-            self.camera_health[role] = {"ok": False, "age_ms": age_ms, "reason": err or reason}
             return None, reason
 
         self.camera_health[role] = {"ok": True, "age_ms": age_ms, "reason": ""}
@@ -289,12 +325,13 @@ class CausalSampler:
         if missing_slots <= 0:
             return
         rec = None
-        reason = "no_new_frame"
-        camera = "both"
+        reason = "no_control_sample"
+        camera = "control"
         front_opt = wrist_opt = None
         if self.slot_degraded is not None:
             rec, reason, camera, front_opt, wrist_opt = self.slot_degraded
             self.slot_degraded = None
+        self.gap_camera, self.gap_reason = camera, reason
         self.diag[reason] = self.diag.get(reason, 0) + missing_slots
         if rec is not None and self.writer is not None:
             self.writer.append_degraded(
@@ -334,6 +371,7 @@ class CausalSampler:
 
     def note_queue_overflow(self, dropped: int, seq: int, now: float) -> None:
         self.diag["queue_overflow"] += dropped
+        self.gap_camera, self.gap_reason = "control", "queue_overflow"
         if self.writer is not None:
             self.writer.record_gap(
                 {
@@ -355,6 +393,10 @@ class CausalSampler:
             self.started = rec.state_time
             self.slot_index = 0
         self.last_state_time = max(self.last_state_time, rec.state_time)
+        self._control_history.append((rec.seq, rec.state_time))
+        cutoff = rec.state_time - CONTROL_RATE_WINDOW_S
+        while len(self._control_history) > 2 and self._control_history[1][1] <= cutoff:
+            self._control_history.popleft()
         elapsed = max(0.0, rec.state_time - self.started)
 
         # 1. Flush an already-captured candidate as soon as its nominal bin ends.
@@ -391,9 +433,13 @@ class CausalSampler:
             if elapsed >= (self.slot_index + 1) * self.period:
                 self._emit_candidate()
         else:
-            if f_err and w_err:
+            if rec.action_time - rec.state_time > self.max_image_age:
+                # Even an image arriving exactly at readback would be too old.
+                cam_role = "control"
+                reason = "control_latency"
+            elif f_err and w_err:
                 cam_role = "both"
-                reason = f_err if f_err == w_err else f_err
+                reason = f_err
             elif f_err:
                 cam_role = "front"
                 reason = f_err
@@ -449,18 +495,21 @@ def _idle() -> dict[str, Any]:
         "record_shape": list(RECORD_SHAPE),
         "frames": 0,
         "actual_fps": 0.0,
+        "control_fps": None,
         "elapsed_s": 0.0,
         "max_skew_ms": 0.0,
         "gaps": 0,
         "missing_frames": 0,
+        "gap_camera": "",
+        "gap_reason": "",
         "dropped_samples": 0,
         "queue_depth": 0,
         "queue_capacity": SAMPLE_QUEUE_MAX,
         "storage_ok": True,
         "storage_error": "",
         "camera_health": {
-            "front": {"ok": True, "age_ms": None, "reason": ""},
-            "wrist": {"ok": True, "age_ms": None, "reason": ""},
+            "front": {"ok": True, "age_ms": None, "reason": "", "fps": None},
+            "wrist": {"ok": True, "age_ms": None, "reason": "", "fps": None},
         },
         "diagnostics": _empty_diag(),
         "sealed_count": 0,
@@ -791,6 +840,8 @@ class PickRecorder:
                 max_skew_ms=0.0,
                 gaps=0,
                 missing_frames=0,
+                gap_camera="",
+                gap_reason="",
                 message=f"第 {old_index} 段正在保存 · 已自动开始第 {new_index} 段",
             )
             self._cmd_queue.put(
@@ -892,14 +943,34 @@ class PickRecorder:
             message=detail,
         )
 
-    def _precheck_camera(self, cap: Capture, label: str, cancel: threading.Event) -> None:
-        """Verify camera opens and delivers at least one valid 640x480 frame before moving the arm."""
+    def _precheck_camera(
+        self, cap: Capture, label: str, cancel: threading.Event, target_fps: int = 0
+    ) -> None:
+        """Open both cameras first, then measure fresh frames while both share the USB bus."""
         stamp = time.perf_counter()
-        if cancel.is_set() or not self.bus.pick_valid(cancel):
-            return
-        _, img = cap.next_frame(stamp)
-        if img.shape != SOURCE_SHAPE or img.dtype != np.uint8:
-            raise RuntimeError(f"{label}需要 640×480 彩色图像")
+        start = stamp
+        # Allow normal jitter and sub-target cameras, but refuse a severely
+        # starved source before releasing the leader or aligning the follower.
+        intervals = 5 if target_fps else 0
+        for step in range(intervals + 1):
+            if cancel.is_set() or not self.bus.pick_valid(cancel):
+                return
+            try:
+                previous = stamp
+                stamp, img = cap.next_frame(previous, cancel=cancel)
+            except HTTPException as exc:
+                raise RuntimeError(f"{label}未就绪 · {exc.detail}") from exc
+            if img.shape != SOURCE_SHAPE or img.dtype != np.uint8:
+                raise RuntimeError(f"{label}需要 640×480 彩色图像")
+            if stamp <= previous:
+                raise RuntimeError(f"{label}未收到新帧")
+            if step == 0:
+                start = stamp
+            elif stamp - start > intervals / (0.6 * target_fps):
+                raise RuntimeError(
+                    f"{label}实测仅 {step / (stamp - start):.1f} Hz，目标 {target_fps} Hz。"
+                    "请检查双路预览，尝试将两台相机分接到不同 USB 控制器后重试"
+                )
 
     def _new_writer(
         self, req: PickStart, session_id: str, seg_id: str, seg_index: int, target_shape: tuple[int, int, int]
@@ -980,6 +1051,16 @@ class PickRecorder:
             same_session = self._active_session_id == session_id
             still_following = self.status["follow_state"] == "following"
             if same_session and not still_following and is_final_stop:
+                # Sealing may account for trailing losses or roll back an uncommitted chunk.
+                elapsed = summary["elapsed_s"]
+                self.status.update(
+                    gaps=summary["gap_count"],
+                    missing_frames=summary["missing_frames"],
+                    elapsed_s=elapsed,
+                    frames=summary["frames"],
+                    actual_fps=round(summary["frames"] / max(elapsed, 1.0 / summary["fps"]), 1),
+                    max_skew_ms=summary["max_skew_ms"],
+                )
                 if seg_status == "failed":
                     self.status.update(
                         phase="error",
@@ -1167,6 +1248,7 @@ class PickRecorder:
                 return sampler.observe(rec)
             except Exception as exc:
                 sampler.diag["sampler_error"] = sampler.diag.get("sampler_error", 0) + 1
+                sampler.gap_camera, sampler.gap_reason = "sampler", "sampler_error"
                 if writer is not None:
                     writer.record_gap(
                         {
@@ -1216,6 +1298,7 @@ class PickRecorder:
                 return
             last_ui_push = now
             rate = sampler.frames / max(elapsed, sampler.period) if sampler.frames else 0.0
+            metrics = sampler.live_metrics()
             storage_ok = not (writer is not None and writer.degraded_storage)
             storage_err = writer.storage_error if writer is not None else ""
             if req.follow_only:
@@ -1223,7 +1306,7 @@ class PickRecorder:
             elif not storage_ok:
                 rec_state = "storage_error"
             elif (
-                (writer is not None and (writer.gap_count > 0 or writer.missing_frames > 0))
+                metrics["gaps"] > 0 or metrics["missing_frames"] > 0
                 or not sampler.camera_health["front"]["ok"]
                 or not sampler.camera_health["wrist"]["ok"]
             ):
@@ -1239,14 +1322,12 @@ class PickRecorder:
                     actual_fps=round(rate, 1),
                     elapsed_s=round(elapsed, 2),
                     max_skew_ms=round(sampler.skew * 1000.0, 1),
-                    gaps=writer.gap_count if writer is not None else 0,
-                    missing_frames=writer.missing_frames if writer is not None else 0,
                     dropped_samples=self._dropped_samples,
                     queue_depth=sample_q.qsize() + len(buffered),
                     storage_ok=storage_ok,
                     storage_error=storage_err,
-                    camera_health={k: dict(v) for k, v in sampler.camera_health.items()},
                     diagnostics=dict(sampler.diag),
+                    **metrics,
                 )
 
         pending_cmds: deque[BoundaryCommand] = deque()
@@ -1286,6 +1367,7 @@ class PickRecorder:
             if cmd.kind == "stop_save":
                 drain_up_to(cmd.cutoff_seq)
                 elapsed = sampler.finalize_segment(cmd.cutoff_time, max_seq=cmd.cutoff_seq)
+                publish_live(elapsed, force=True)
                 if writer is not None:
                     self._submit_seal(
                         writer,
@@ -1321,6 +1403,7 @@ class PickRecorder:
             if cmd.kind == "abort":
                 drain_up_to(cmd.cutoff_seq)
                 elapsed = sampler.finalize_segment(cmd.cutoff_time, max_seq=cmd.cutoff_seq)
+                publish_live(elapsed, force=True)
                 if writer is not None:
                     if writer.pair_count > 0 or writer.degraded_count > 0 or writer.chunks_committed:
                         self._submit_seal(
@@ -1425,13 +1508,15 @@ class PickRecorder:
                     try:
                         front, wrist = (stack.enter_context(self.pool.acquire(i)) for i in indices)
                         with ThreadPoolExecutor(max_workers=2) as probe:
-                            checks = [
-                                probe.submit(self._precheck_camera, cap, label, cancel)
-                                for cap, label in ((front, "全局摄像头"), (wrist, "夹爪摄像头"))
-                            ]
-                            for check in checks:
-                                check.result()
+                            for target in (0, req.fps):
+                                checks = [
+                                    probe.submit(self._precheck_camera, cap, label, cancel, target)
+                                    for cap, label in ((front, "全局摄像头"), (wrist, "夹爪摄像头"))
+                                ]
+                                for check in checks:
+                                    check.result()
                     except Exception as exc:
+                        stack.close()
                         if cancel.is_set() and not self._active_save_on_stop and self.bus.pick_valid(cancel):
                             self.update(
                                 phase="discarded",
@@ -1447,6 +1532,7 @@ class PickRecorder:
                         return
 
                 if cancel.is_set() or not self.bus.pick_valid(cancel):
+                    stack.close()
                     if cancel.is_set() and self.bus.pick_valid(cancel):
                         self.update(
                             phase="discarded",

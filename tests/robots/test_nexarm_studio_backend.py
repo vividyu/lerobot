@@ -685,14 +685,22 @@ def test_camera_settings_switch_live_mjpeg_after_save(camera_settings, monkeypat
         def set(self, *args):
             pass
 
-        def read(self):
-            return True, str(self.index).encode()
+        def get(self, *_):
+            return 0.0
+
+        def grab(self):
+            return True
+
+        def retrieve(self):
+            import numpy as np
+
+            return True, np.full((1, 1, 3), self.index, dtype=np.uint8)
 
         def release(self):
             released.append(self.index)
 
     monkeypatch.setattr("backend.vision.cv2.VideoCapture", Device)
-    monkeypatch.setattr("backend.vision.jade.encode_jpeg_bgr", lambda frame, quality: frame)
+    monkeypatch.setattr("backend.vision.jade.encode_jpeg_bgr", lambda frame, quality: str(frame[0, 0, 0]).encode())
     router = vision_router(pool, lambda: launcher.read_nexarm_yaml(paths[0]), sort.bus, sort.logs)
     stream = next(route.endpoint for route in router.routes if route.name == "stream")
     response = stream("front")

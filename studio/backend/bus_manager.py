@@ -62,6 +62,32 @@ qt = _load_quick_test_module()
 TICKS_TO_RAD = (2.0 * math.pi) / 4096.0
 
 
+def _feedback_failure_reason(sample: list[int] | None, cause: Exception | None) -> str:
+    """Describe a failed CMD 96 read without assuming why the link or servo failed."""
+    if isinstance(cause, TimeoutError):
+        return "等待有效位置回复超时"
+    if cause is not None:
+        detail = str(cause)
+        if detail == "NexArm v1 position read busy":
+            return "从臂忙碌，未完成读位"
+        if detail == "Invalid NexArm v1 position length":
+            return "位置回复长度异常"
+        if detail == "NexArm v1 position out of range":
+            return "位置回复超出编码范围"
+        if detail.startswith("NexArm v1 position read failed: result "):
+            code = detail.rsplit(" ", 1)[-1]
+            if code.isdecimal() and len(code) <= 3 and int(code) < len(REASONS):
+                return f"从臂报告{REASONS[int(code)]}（状态码 {code}）"
+        return f"串口读写异常 · {device_error(cause) or type(cause).__name__}"
+    if sample is None:
+        return "未收到位置数据"
+    if len(sample) != JOINT_COUNT:
+        return f"收到 {len(sample)} 个关节位置，预期 {JOINT_COUNT} 个"
+    # Report the axes rejected by quick_test.is_pose_sane, never substitute another pose.
+    spikes = [f"J{i}={v}" for i, v in enumerate(sample, 1) if v <= 5 or v >= 4090]
+    return f"关节读数异常（{'，'.join(spikes)}）"
+
+
 # ============================================================================
 # URDF 校准与正运动学（严格对应 studio/assets/urdf/nexarm.urdf）
 # ============================================================================
@@ -1048,6 +1074,9 @@ class NexArmBusManager:
 
     def _v1_fail(self, exc: Exception, context: str = "从臂操作失败") -> None:
         self.estop()
+        self._report_v1_failure(exc, context)
+
+    def _report_v1_failure(self, exc: Exception, context: str) -> None:
         with self._lock:
             self._snapshot.error = f"{context} · {device_error(exc)}"
         self._emit_log(self._snapshot.error, "err")
@@ -1553,13 +1582,23 @@ class NexArmBusManager:
             bus.write_positions(wp)
             return True
 
-    def _require_v1_feedback(self, sample: list[int] | None) -> None:
+    def _require_v1_feedback(
+        self, sample: list[int] | None, *, read_started: float | None = None, cause: Exception | None = None
+    ) -> None:
         if self._v1 is not None and not self._estop_requested.is_set() and (
             sample is None or not qt.is_pose_sane(sample)
         ):
-            error = RuntimeError("运动中失去从臂位置反馈，已停止写入")
-            self._v1_fail(error)
-            raise error
+            # Stop before formatting diagnostics. Exclude the stop exchange from read latency.
+            failed_at = time.perf_counter()
+            self.estop()
+            message = "运动中失去从臂位置反馈，已停止写入"
+            if read_started is not None:
+                elapsed_ms = (failed_at - read_started) * 1000
+                reason = _feedback_failure_reason(sample, cause)
+                message += f" · 从臂 {self._snapshot.follower_port} CMD 96 · {elapsed_ms:.1f} ms · {reason}"
+            error = RuntimeError(message)
+            self._report_v1_failure(error, "从臂操作失败")
+            raise error from cause
 
     def _launch_motion(
         self,
@@ -2671,16 +2710,18 @@ class NexArmBusManager:
                     if not self._can_write_motion(gen, cancel):
                         return
                     pending = io.submit(leader.read_positions, 1)
+                    read_started = None
                     try:
                         with self._serial_lock:
                             if not self._can_write_motion(gen, cancel):
                                 return
+                            read_started = time.perf_counter()
                             actual = follower.read_positions(retries=1)
                             measured_at = time.perf_counter()
                     except Exception as exc:
-                        self._require_v1_feedback(None)
+                        self._require_v1_feedback(None, read_started=read_started, cause=exc)
                         raise RuntimeError("从臂位置读取失败") from exc
-                    self._require_v1_feedback(actual)
+                    self._require_v1_feedback(actual, read_started=read_started)
                     try:
                         raw = pending.result(timeout=0.15)
                         if not qt.is_pose_sane(raw):

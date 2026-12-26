@@ -26,6 +26,54 @@ from examples.nexarm import jade_sorting as jade
 
 Camera = Literal["wrist", "front"]
 
+# DirectShow shares its device manager between instances. Only serialize camera
+# negotiation, never frame delivery (a timeout on one USB device can take 1 s).
+_OPEN_LOCK = threading.Lock()
+_DSHOW = os.name == "nt"
+_PREVIEW_STALE_S = 0.5
+
+
+def _open_camera(index: int, *, fallback: bool) -> tuple[cv2.VideoCapture, str]:
+    """Try compressed USB transport first, without changing device enumeration."""
+    with _OPEN_LOCK:
+        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW if _DSHOW else cv2.CAP_ANY)
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"相机 {index} 不可用或已被占用")
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            if not _DSHOW:
+                return cap, ""
+            # DSHOW may reopen the device in its default format on an FPS
+            # change. Select FOURCC last. A driver can ignore either request.
+            cap.set(cv2.CAP_PROP_FPS, 15 if fallback else 30)
+            if not fallback:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            code = cap.get(cv2.CAP_PROP_FOURCC)
+            if math.isfinite(code) and 0 < code < 2**32:
+                raw = int(code).to_bytes(4, "little")
+                if all(32 <= b <= 126 for b in raw):
+                    return cap, raw.decode("ascii").strip()
+            return cap, ""
+        except Exception:
+            cap.release()
+            raise
+
+
+def _grab_frame(cap: cv2.VideoCapture) -> np.ndarray | None:
+    """Never expose the allocated but unwritten buffer on a DSHOW timeout.
+
+    OpenCV VideoCapture.read() can report success based on !image.empty()
+    even when retrieveFrame() failed after allocating the output matrix.
+    """
+    if not cap.grab():
+        return None
+    ok, frame = cap.retrieve()
+    if not ok or frame is None or not frame.size:
+        return None
+    return frame
+
+
 _PROPERTIES = {
     "exposure": (cv2.CAP_PROP_EXPOSURE, cv2.CAP_PROP_AUTO_EXPOSURE),
     "white_balance": (cv2.CAP_PROP_WB_TEMPERATURE, cv2.CAP_PROP_AUTO_WB),
@@ -84,6 +132,7 @@ class Capture:
         self.stopped = threading.Event()
         self.users = 0
         self.error = ""
+        self.format = ""
         self._requested: tuple[dict[str, float], Future[dict[str, float]]] | None = None
         self.frame: np.ndarray | None = None
         self.timestamp = 0.0
@@ -96,11 +145,16 @@ class Capture:
     def _read(self) -> None:
         cap = None
         try:
-            cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
-            if not cap.isOpened():
-                raise RuntimeError(f"相机 {self.index} 不可用或已被占用")
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            fallback = False
+            try:
+                cap, self.format = _open_camera(self.index, fallback=False)
+            except cv2.error:
+                if not _DSHOW or self.stopped.is_set():
+                    raise
+                fallback = True
+                cap, self.format = _open_camera(self.index, fallback=True)
+            started = time.perf_counter()
+            established = False
             settling = 0
             while not self.stopped.is_set():
                 # VideoCapture is used exclusively from this thread, even if
@@ -109,6 +163,8 @@ class Capture:
                     request = self._requested
                 if request is not None:
                     settings, reply = request
+                    # Never reopen and silently lose manual calibration settings.
+                    established = True
                     if reply.set_running_or_notify_cancel():
                         try:
                             reply.set_result(_manual_settings(cap, settings))
@@ -121,19 +177,38 @@ class Capture:
                         self.frame = None
                         self.timestamp = 0.0
                         self.cv.notify_all()
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    self.stopped.wait(0.05)
+                before = time.perf_counter()
+                frame = _grab_frame(cap)
+                stamp = time.perf_counter()
+                if self.stopped.is_set():
+                    break
+                if frame is None:
+                    duration = stamp - before
+                    failure = f"取帧超时（{duration * 1000:.0f} ms）" if duration >= 0.9 else "取帧失败"
+                    self.error = f"相机 {self.index} {failure}，请检查 USB 连接和设备占用"
+                    if _DSHOW and not established and not fallback and stamp - started >= 0.9:
+                        # Some drivers accept MJPG without ever delivering a
+                        # sample. Retry once *before* publishing the first frame.
+                        fallback = True
+                        cap.release()
+                        cap = None
+                        cap, self.format = _open_camera(self.index, fallback=True)
+                        continue
+                    self.stopped.wait(0.02)
                     continue
+                established = True
                 if settling:
                     settling -= 1
                     continue
                 with self.cv:
+                    self.error = ""
                     self.frame = frame
-                    self.timestamp = time.perf_counter()
+                    self.timestamp = stamp
                     self.recent.append((self.timestamp, frame))
                     self.cv.notify_all()
-                self.stopped.wait(0.01)
+                # Prevent a busy loop for non-blocking drivers without adding
+                # a fixed delay to every real, blocking camera read.
+                self.stopped.wait(max(0.0, 0.008 - (stamp - before)))
         except Exception as exc:
             self.error = str(exc)
         finally:
@@ -162,11 +237,20 @@ class Capture:
                 raise RuntimeError(self.error or "相机已关闭")
             return reply.result()
 
-    def next_frame(self, after: float) -> tuple[float, np.ndarray]:
-        """Wait for a frame captured after the requested time."""
+    def next_frame(
+        self, after: float, *, cancel: threading.Event | None = None
+    ) -> tuple[float, np.ndarray]:
+        """Wait for a fresh image. Allow cancelling a teaching probe during USB initialization."""
         with self.cv:
-            ready = self.cv.wait_for(lambda: self.timestamp > after or self.stopped.is_set(), timeout=4)
-            if not ready or self.stopped.is_set() or self.frame is None:
+            deadline = time.perf_counter() + (8 if _DSHOW and not self.timestamp else 4)
+            while self.timestamp <= after and not self.stopped.is_set():
+                if cancel is not None and cancel.is_set():
+                    raise HTTPException(409, "已取消相机检查")
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    break
+                self.cv.wait(min(0.1, remaining) if cancel is not None else remaining)
+            if self.timestamp <= after or self.stopped.is_set() or self.frame is None:
                 raise HTTPException(503, self.error or "相机已释放或获取新画面超时")
             return self.timestamp, self.frame
 
@@ -219,6 +303,26 @@ class CameraPool:
         """Tell subscribers to leave their old reader without stopping other users."""
         with self.lock:
             self.preview_revision[camera] += 1
+
+    def stream_status(self) -> dict[str, dict[str, Any]]:
+        """Report only already-open readers. Inspecting status never opens a camera."""
+        with self.lock:
+            readers = [cap for cap in self.devices.values() if cap.users]
+        result = {}
+        now = time.perf_counter()
+        for cap in readers:
+            with cap.cv:
+                age = max(0.0, now - cap.timestamp) if cap.timestamp else None
+                error = cap.error
+                if not error and age is not None and age >= _PREVIEW_STALE_S:
+                    error = "画面已停滞，等待新帧"
+                result[str(cap.index)] = {
+                    "fps": camera_fps(cap, now),
+                    "format": cap.format,
+                    "error": error,
+                    "age_ms": round(age * 1000) if age is not None else None,
+                }
+        return result
 
     @contextmanager
     def acquire(self, index: int) -> Iterator[Capture]:
@@ -401,3 +505,33 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
         }
 
     return router
+
+
+def camera_fps(camera: Capture | None, now: float) -> float | None:
+    """Measure actual camera deliveries, including images between control samples."""
+    if camera is None:
+        return None
+    try:
+        recent, _, _, _ = camera.snapshot_recent()
+    except Exception:
+        # Health reporting must never stop the capture thread.
+        return None
+    if not recent:
+        return None
+    window_s = 2.0
+    latest = recent[-1][0]
+    if now - latest >= window_s:
+        return 0.0
+    # Keep one sample just outside the window to measure slow cameras near 1 Hz.
+    start = 0
+    while start + 1 < len(recent) and recent[start + 1][0] <= max(now, latest) - window_s:
+        start += 1
+    first = recent[start][0]
+    if latest <= first:
+        return None
+    intervals = len(recent) - start - 1
+    # Decay during a stall, without charging for the next frame before it is due.
+    rate = intervals / (latest - first)
+    if now > latest:
+        rate = min(rate, (intervals + 1) / (now - first))
+    return round(rate, 1)

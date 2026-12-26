@@ -314,10 +314,17 @@ export interface PickSegmentSummary {
 
 export interface PickCameraHealth {
   ok: boolean
-  fps?: number
+  fps?: number | null
   age_ms: number | null
   reason?: string
   error?: string
+}
+
+export interface PickCameraStream {
+  fps: number | null
+  format: string
+  error: string
+  age_ms: number | null
 }
 
 export interface PickExportReceipt {
@@ -340,6 +347,7 @@ export interface PickStatus extends PickConfig {
   segment_index?: number
   frames: number
   actual_fps: number
+  control_fps?: number | null
   episodes: number
   existing_episodes?: number
   session_exported_episodes?: number
@@ -356,6 +364,8 @@ export interface PickStatus extends PickConfig {
   source_shape?: [number, number, number]
   suggested_repo_id?: string
   gaps?: number
+  gap_reason?: string
+  gap_camera?: string
   missing_frames?: number
   queue_depth?: number
   queue_capacity?: number
@@ -368,6 +378,7 @@ export interface PickStatus extends PickConfig {
   total_segments_count?: number
   exporting?: boolean
   camera_health?: Record<CameraName, PickCameraHealth>
+  streams?: Record<string, PickCameraStream>
   segments?: PickSegmentSummary[]
 }
 

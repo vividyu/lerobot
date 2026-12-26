@@ -108,7 +108,7 @@ async function mock(route) {
       record_state: body.follow_only ? 'follow_only' : 'recording',
       follow_only: !!body.follow_only, can_follow_only: false,
       recording_id: recId, segment_id: recId + '-seg1', segment_index: 1,
-      frames: 0, elapsed_s: 0, gaps: 0, missing_frames: 0,
+      frames: 0, elapsed_s: 0, gaps: 0, missing_frames: 0, gap_reason: '', gap_camera: '', control_fps: null,
       storage_ok: true, storage_error: '', error: '', message: '准备中',
       saving_segments: 0, sealed_count: 0, pending_export_count: 0, total_segments_count: 0,
       segments: [], episodes: body.repo_id === 'local/existing_100ep' ? 100 : 0,
@@ -316,11 +316,31 @@ async function run() {
     assert.equal(await id('pick-fps').inputValue(), '10')
     await id('pick-resolution').filter({ hasText: '录制 320 × 240' }).waitFor()
 
-    // Preview keeps 640x480 source resolution
+    // Idle preview reports live source rates by device. An interrupted feed is masked until recovery,
+    // without reopening the MJPEG request or covering the healthy sibling.
     assert.deepEqual(cameras, [])
+    const streams = {
+      '1': { fps: 29.8, format: 'MJPG', age_ms: 12, error: '' },
+      '2': { fps: 15, format: 'YUY2', age_ms: 34, error: '' },
+    }
+    Object.assign(status, { phase: 'idle', streams })
     await click('pick-preview')
     await page.getByText('640 × 480').nth(1).waitFor()
     assert.deepEqual(cameras.map(stream => stream.pathname).sort(), ['/api/cameras/front/stream', '/api/cameras/wrist/stream'])
+    await id('pick-cam-rate-front').filter({ hasText: '源 29.8 Hz · MJPG' }).waitFor()
+    await id('pick-cam-rate-wrist').filter({ hasText: '源 15.0 Hz · YUY2' }).waitFor()
+    const wristPreview = page.locator('.pick-feed').getByAltText('夹爪摄像头')
+    status.streams = { ...streams, '2': { fps: 0, format: 'YUY2', age_ms: 956, error: '取帧超时' } }
+    await id('pick-cam-health-wrist').filter({ hasText: /取帧超时.*956 ms/ }).waitFor()
+    assert.equal(await wristPreview.count(), 1)
+    assert.equal(await wristPreview.isVisible(), false)
+    assert.equal(await page.locator('.pick-feed').getByAltText('全局摄像头').isVisible(), true)
+    status.streams = { '1': streams['1'] }
+    await id('pick-cam-health-wrist').filter({ hasText: '预览已中断' }).waitFor()
+    assert.equal(await wristPreview.isVisible(), false)
+    status.streams = streams
+    await wristPreview.waitFor()
+    assert.equal(cameras.length, 2)
     await page.locator('.pick-joints').getByText('1612').waitFor()
     await page.locator('.pick-joints').getByText('1601').waitFor()
     await shot('setup')
@@ -377,13 +397,15 @@ async function run() {
     await id('pick-discard').waitFor()
     Object.assign(status, {
       phase: 'recording', follow_state: 'following', record_state: 'recording',
-      frames: 654, actual_fps: 10.0, max_skew_ms: 17, elapsed_s: 65.4,
+      frames: 654, actual_fps: 10.0, control_fps: 59.7, max_skew_ms: 17, elapsed_s: 65.4,
     })
     await id('pick-segment').waitFor()
     await id('pick-save').waitFor()
     await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
     await id('pick-record-badge').filter({ hasText: '录制中 · 第 1 段' }).waitFor()
     await page.locator('.pick-metrics').getByText('65.4 s').waitFor()
+    await id('pick-control-rate').filter({ hasText: '控制 59.7 Hz' }).waitFor()
+    await id('pick-pair-rate').filter({ hasText: '配对 10.0 / 10 Hz' }).waitFor()
     // Ensure NO 60s countdown or discard warning exists anywhere
     assert.equal(await page.locator('.pick-panel').getByText(/60\s*秒内保存|达到\s*60\s*秒/).count(), 0)
     await shot('recording-over-60s')
@@ -410,6 +432,7 @@ async function run() {
     // Switch page (nav-control) & verify floating banner has consistent Save-and-Continue + End-and-Save
     Object.assign(status, { frames: 85, elapsed_s: 8.5 })
     await click('nav-control')
+    delete status.streams
     await page.locator('.pick-task').getByText('保存本段并继续').click()
     assert.equal(segmentsReq.length, 3)
     assert.equal(segmentsReq[2].body.segment_id, 'test-2-seg2')
@@ -470,18 +493,22 @@ async function run() {
     Object.assign(status, {
       phase: 'recording', follow_state: 'following', record_state: 'degraded',
       gaps: 2, missing_frames: 5, elapsed_s: 71.2, frames: 707,
+      gap_reason: 'stale_frame', gap_camera: 'wrist',
       queue_depth: 12, queue_capacity: 256,
       camera_health: {
-        front: { ok: true, age_ms: 14, reason: '' },
-        wrist: { ok: false, age_ms: 210.5, reason: 'camera_stopped' },
+        front: { ok: true, fps: 29.4, age_ms: 14, reason: '' },
+        wrist: { ok: false, fps: 0, age_ms: 210.5, reason: 'camera_stopped' },
       },
     })
     await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
     await id('pick-record-badge').filter({ hasText: '跟随中 · 录制不完整' }).waitFor()
-    await id('pick-cam-health-wrist').filter({ hasText: /camera_stopped.*210\.5 ms/ }).waitFor()
+    await id('pick-cam-health-wrist').filter({ hasText: /相机已停止.*210\.5 ms/ }).waitFor()
+    await id('pick-cam-rate-front').filter({ hasText: '源 29.4 Hz' }).waitFor()
+    await id('pick-gap-reason').filter({ hasText: '夹爪摄像头 · 画面已过期' }).waitFor()
     await id('pick-queue').filter({ hasText: '12 / 256' }).waitFor()
     Object.assign(status, {
       record_state: 'storage_error', storage_ok: false,
+      gap_reason: 'control_latency', gap_camera: 'control',
       storage_error: '磁盘剩余空间不足，已降级为仅跟随，已写分片保留',
     })
     await id('pick-record-badge').filter({ hasText: '仅跟随 · 未写入' }).waitFor()
@@ -491,6 +518,7 @@ async function run() {
     await click('pick-save')
     // Must report failure, NEVER fake "本段已保存" or show pick-train
     await id('pick-segments').getByText('保存失败').waitFor()
+    await id('pick-gap-reason').filter({ hasText: '控制指令延迟过高' }).waitFor()
     assert.equal(await id('pick-train').count(), 0)
 
     // Explicit "仅跟随开始" offered when backend reports can_follow_only
@@ -506,6 +534,7 @@ async function run() {
     Object.assign(status, { phase: 'recording', follow_state: 'following', record_state: 'follow_only', follow_only: true })
     await id('pick-record-badge').filter({ hasText: '仅跟随 · 未写入' }).waitFor()
     assert.equal(await id('pick-segment').count(), 0)
+    assert.equal(await id('pick-pair-rate').count(), 0)
     await click('pick-discard')
 
     // Offline follower still allows stopping/discarding
@@ -563,8 +592,11 @@ async function run() {
     assert.equal(cameras.at(-1).searchParams.get('device'), '1')
     await click('nav-pick')
     const beforePick = cameras.length
+    status.streams = streams
     await click('pick-preview')
     await page.locator('.pick-cameras').getByText('640 × 480').nth(1).waitFor()
+    await id('pick-cam-rate-front').filter({ hasText: '源 15.0 Hz · YUY2' }).waitFor()
+    await id('pick-cam-rate-wrist').filter({ hasText: '源 29.8 Hz · MJPG' }).waitFor()
     assert.deepEqual(
       cameras.slice(beforePick).map(s => [s.pathname, s.searchParams.get('device')]).sort(),
       [['/api/cameras/front/stream', '2'], ['/api/cameras/wrist/stream', '1']],

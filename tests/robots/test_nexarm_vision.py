@@ -37,7 +37,13 @@ class Camera:
     def isOpened(self) -> bool:
         return True
 
-    def read(self) -> tuple:
+    def get(self, *_: Any) -> float:
+        return 0.0
+
+    def grab(self) -> bool:
+        return True
+
+    def retrieve(self) -> tuple:
         return True, np.zeros((32, 32, 3), np.uint8)
 
     def set(self, *args: Any) -> None:
@@ -63,6 +69,127 @@ def cameras(monkeypatch):
     )
     yield TestClient(app), pool
     pool.release()
+
+
+def test_failed_retrieve_never_publishes_an_allocated_buffer(monkeypatch):
+    """DSHOW may allocate an image, time out, and leave unrelated bytes in it."""
+    timeout = threading.Event()
+    resume = threading.Event()
+    stale = np.full((480, 640, 3), 180, dtype=np.uint8)
+    good = np.full_like(stale, 12)
+
+    class TimeoutCamera(Camera):
+        count = 0
+
+        def retrieve(self) -> tuple:
+            self.count += 1
+            if self.count == 1:
+                return True, good
+            if self.count == 2:
+                return False, stale
+            timeout.set()
+            resume.wait(3)
+            return True, good
+
+    monkeypatch.setattr(vision.cv2, "VideoCapture", TimeoutCamera)
+    pool = vision.CameraPool(lambda: False)
+    with pool.acquire(2) as cap:
+        try:
+            assert timeout.wait(2)
+            recent, stopped, err, ts = cap.snapshot_recent()
+            assert not stopped and err and len(recent) == 1
+            assert cap.frame is good and recent[0][0] == ts and recent[0][1] is good
+            assert pool.stream_status()["2"]["error"]
+            assert cap.latest_before(time.perf_counter())[1] is good
+        finally:
+            resume.set()
+        after, frame = cap.next_frame(ts)
+        assert after > ts and frame is good and not pool.stream_status()["2"]["error"]
+        assert all(f is good for _, f in cap.snapshot_recent()[0])
+    assert not pool.stream_status()
+
+
+def test_grab_failure_skips_retrieve_and_empty_matrix_is_rejected():
+    failed = SimpleNamespace(grab=lambda: False, retrieve=lambda: pytest.fail("retrieve after failed grab"))
+    assert vision._grab_frame(failed) is None
+    empty = SimpleNamespace(grab=lambda: True, retrieve=lambda: (True, np.empty((0, 0, 3), np.uint8)))
+    assert vision._grab_frame(empty) is None
+
+
+def test_stalled_preview_is_hidden_and_probe_cancels_without_a_new_frame(monkeypatch):
+    waiting, resume = threading.Event(), threading.Event()
+
+    class Stalled(Camera):
+        def retrieve(self):
+            if not waiting.is_set():
+                waiting.set()
+                return super().retrieve()
+            resume.wait(3)
+            return super().retrieve()
+
+    monkeypatch.setattr(vision.cv2, "VideoCapture", Stalled)
+    pool = vision.CameraPool(lambda: False)
+    with pool.acquire(7) as cap:
+        try:
+            assert waiting.wait(1)
+            first, _ = cap.next_frame(0)
+            time.sleep(0.55)
+            health = pool.stream_status()["7"]
+            assert "停滞" in health["error"] and health["age_ms"] >= 500
+            cancel = threading.Event()
+            cancel.set()
+            with pytest.raises(vision.HTTPException) as info:
+                cap.next_frame(first, cancel=cancel)
+            assert info.value.status_code == 409
+        finally:
+            resume.set()
+        assert cap.next_frame(first)[0] > first and not pool.stream_status()["7"]["error"]
+
+
+def test_dshow_reopens_only_unstarted_reader_with_same_index(monkeypatch):
+    cv = vision.cv2
+    attempts = []
+
+    class Device(Camera):
+        def __init__(self, index, backend):
+            self.index = index
+            self.props = {}
+            self.released = False
+            assert backend == cv.CAP_DSHOW
+            attempts.append(self)
+
+        def set(self, key, value):
+            self.props[key] = value
+            return True
+
+        def get(self, key):
+            return self.props.get(key, cv.VideoWriter_fourcc(*"YUY2"))
+
+        def retrieve(self):
+            if cv.CAP_PROP_FOURCC in self.props:
+                time.sleep(1)
+                return False, np.empty((480, 640, 3), dtype=np.uint8)
+            return True, np.full((480, 640, 3), 88, np.uint8)
+
+        def release(self):
+            self.released = True
+
+    monkeypatch.setattr(vision, "_DSHOW", True)
+    monkeypatch.setattr(cv, "VideoCapture", Device)
+    pool = vision.CameraPool(lambda: False)
+    with pool.acquire(4) as cap:
+        stamp, frame = cap.next_frame(time.perf_counter())
+        assert (frame == 88).all() and [device.index for device in attempts] == [4, 4]
+        first, second = attempts
+        assert first.released and not second.released
+        assert first.props[cv.CAP_PROP_FPS] == 30 and second.props[cv.CAP_PROP_FPS] == 15
+        assert list(first.props)[-1] == cv.CAP_PROP_FOURCC
+        assert first.props[cv.CAP_PROP_FOURCC] == cv.VideoWriter_fourcc(*"MJPG")
+        assert cv.CAP_PROP_FOURCC not in second.props
+        cap.next_frame(stamp)
+        report = pool.stream_status()["4"]
+        assert report["format"] == "YUY2" and not report["error"] and report["fps"] > 0
+    assert second.released
 
 
 @pytest.mark.parametrize(

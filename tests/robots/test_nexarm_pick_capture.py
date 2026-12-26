@@ -107,7 +107,13 @@ class SyntheticCamera:
     def set(self, *_):
         return True
 
-    def read(self):
+    def get(self, *_):
+        return 0.0
+
+    def grab(self):
+        return not self.released
+
+    def retrieve(self):
         time.sleep(self.interval_s)
         self.count += 1
         if self.stalled:
@@ -320,6 +326,17 @@ def test_camera_unavailable_precedes_leader_release_and_slow_camera_degrades_not
     assert p.leader.releases == 1
     assert p.stop(False).status_code == 200
     p.wait("discarded")
+
+
+def test_camera_at_one_hz_blocks_teaching_before_leader_release(pair):
+    p = pair
+    assert p.api.get(STATUS).json()["streams"] == {}
+    assert not p.cameras
+    p.cam_config[1] = {"interval_s": 1.0}
+    assert p.start(fps=10).status_code == 200
+    st = p.wait("error")
+    assert st["can_follow_only"] and "全局摄像头实测仅" in st["error"]
+    assert p.leader.releases == 0 and not p.cmd97_events and not p.root.exists()
 
 
 def test_cancel_during_alignment_never_resumes(pair, monkeypatch):
@@ -697,6 +714,49 @@ def test_j6_explicit_stop_save_discard_stale_stop_and_restart_reconfirm(pair):
     assert p.api.get(STATUS).json()["follow_state"] == "following"
     assert p.stop(True, rid=rid2).status_code == 200
     p.wait("saved", timeout=40)
+
+
+@pytest.mark.parametrize(
+    "reply,reason",
+    [
+        (b"", "等待有效位置回复超时"),
+        (OSError("simulated I/O failure"), "串口读写异常 · simulated I/O failure"),
+        (v1.build_frame(0xFF, 0xE0, bytes([1, 2, 9]) + bytes(7)), "从臂忙碌"),
+        (v1.build_frame(0xFF, 0xE0, bytes([1, 2, 6]) + bytes(7)), "数据异常（状态码 6）"),
+        (v1.build_frame(0xFF, 96, bytes(10)), "位置回复长度异常"),
+        (v1.build_frame(0xFF, 96, bytes(12)), "位置回复超出编码范围"),
+        (v1.build_frame(0xFF, 96, struct.pack("<6h", 978, 5, 1180, 4090, 2120, 1989)), "J2=5，J4=4090"),
+    ],
+)
+def test_pick_feedback_failure_stops_without_retry_and_reports_read(
+    pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, reply: bytes | OSError, reason: str
+) -> None:
+    """Inject a bad wire response into a live simulated pick, after alignment."""
+    p = pair
+    assert p.start().status_code == 200
+    p.wait("recording", minimum=1)
+    write = p.sim.write
+    failed_reads: list[int] = []
+
+    def fail_position_read(data: bytes) -> int:
+        written = write(data)
+        if data[4] == 96:
+            failed_reads.append(len(p.sim.history) - 1)
+            if isinstance(reply, OSError):
+                raise reply
+            p.sim.rx[:] = reply
+        return written
+
+    monkeypatch.setattr(p.sim, "write", fail_position_read)
+    status = p.wait("error", timeout=4)
+    assert len(failed_reads) == 1
+    after_failure = p.sim.history[failed_reads[0] + 1 :]
+    assert 0xE1 in after_failure and 97 not in after_failure
+    snapshot = p.mgr.get_snapshot()
+    assert snapshot["estop"] and not p.root.exists()
+    for detail in (snapshot["error"], status["error"]):
+        assert "运动中失去从臂位置反馈，已停止写入" in detail
+        assert "从臂 SIM CMD 96" in detail and " ms" in detail and reason in detail
 
 
 @pytest.mark.parametrize("fault", ["cancel", "discard", "estop", "leader", "feedback", "lease", "short"])

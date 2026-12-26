@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -37,6 +38,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "studio")]
 
 from backend import pick_capture, pick_dataset, pick_recording  # noqa: E402
 from backend.pick_capture import (  # noqa: E402
+    BoundaryCommand,
     CausalSampler,
     ControlRecord,
     PickExport,
@@ -237,6 +239,53 @@ def test_o1_section_2_2_replay_jitter_and_sub_target_camera(tmp_path: Path) -> N
     )
     assert m_slow["status"] == "partial" and m_slow["frames"] >= 50
     assert m_slow["gap_count"] >= 1 and all(g["camera"] in ("wrist", "both") for g in g_slow)
+
+
+def test_pick_live_metrics_slow_camera_includes_open_gap(tmp_path: Path) -> None:
+    """A 1 Hz wrist must be distinguishable from a slow control loop during a 10 Hz recording."""
+    front = FakeCapture("front")
+    wrist = FakeCapture("wrist")
+    writer = SegmentWriter(
+        tmp_path / "slow", session_id="session", segment_id="slow", segment_index=1,
+        repo_id="local/slow", task=TASK, fps=10, record_shape=RECORD_SHAPE, min_free_bytes=0,
+    )
+    t0 = 100.0
+    sampler = CausalSampler(front, wrist, 10, writer, ready_at=t0)
+    next_front = t0 + 0.005
+    next_wrist = t0 + 0.9357
+    try:
+        assert sampler.live_metrics()["control_fps"] is None
+        for n in range(391):
+            st = t0 + n / 60
+            while next_front <= st:
+                front.push(next_front, front._cached_base)
+                next_front += 1 / 30
+            while next_wrist <= st:
+                wrist.push(next_wrist, wrist._cached_base)
+                next_wrist += 1 / 0.98
+            sampler.observe(ControlRecord(1, 1, n + 1, [1000] * 6, [1002] * 6, st, st + 0.002))
+
+        live = sampler.live_metrics()
+        assert sampler.frames == 6 and round(sampler.skew * 1000, 1) == 25.3
+        assert live["control_fps"] == 60
+        assert live["camera_health"]["front"]["fps"] == 30
+        assert live["camera_health"]["wrist"]["fps"] == 1
+        assert live["camera_health"]["wrist"]["ok"] is False
+        assert live["gap_camera"] == "wrist" and live["gap_reason"] == "stale_frame"
+        assert (writer.gap_count, writer.missing_frames) == (6, 55)
+        assert (live["gaps"], live["missing_frames"]) == (7, 58)
+        # Reading live metrics cannot close the active gap or double-count it on stop.
+        elapsed = sampler.finalize_segment(t0 + 6.502)
+        final = sampler.live_metrics()
+        manifest = writer.seal(status="committed", elapsed_s=elapsed)
+        assert final["gaps"] == manifest["gap_count"] == 7
+        assert final["missing_frames"] == manifest["missing_frames"] == 59
+        assert final["gap_reason"] == "stale_frame"
+        assert not manifest["trainable"]
+        sampler.reset_for_next_segment(None)
+        assert sampler.gap_camera == sampler.gap_reason == ""
+    finally:
+        writer.close_handles()
 
 
 def test_o2_causality_bad_timestamps_and_multi_scale_outages(tmp_path: Path) -> None:
@@ -577,7 +626,7 @@ class _StubPool:
                 cap.stopped = True
 
         # Add next_frame helper expected by _precheck_camera
-        def next_frame(after: float, timeout: float = 2.0):
+        def next_frame(after: float, *, cancel: threading.Event | None = None):
             ts = time.perf_counter()
             img = _make_patterned_frame(cap.role, 1)
             cap.push(ts, img)
@@ -596,6 +645,45 @@ class _StubPool:
 
     def stop(self) -> None:
         self._stop.set()
+
+
+def test_pick_final_snapshot_identifies_slow_control_with_healthy_cameras(tmp_path: Path) -> None:
+    """Drain queued records at stop, including the last gap, even before a regular UI update."""
+    recorder = PickRecorder(_StubBus(), _StubPool(), lambda: None, tmp_path, min_free_bytes=0)
+    recorder._active_session_id = "session"
+    recorder._active_segment_id = "segment"
+    recorder.update(phase="stopping", follow_state="stopping")
+    req = PickStart(
+        repo_id="local/slow_control", task=TASK, fps=10, confirmed=True,
+        session=7, page_id="a" * 32, pulse_token="tok",
+    )
+    t0 = 100.0
+    front = FakeCapture("front", maxlen=64)
+    wrist = FakeCapture("wrist", maxlen=64)
+    for n in range(61):
+        for cam in (front, wrist):
+            cam.push(t0 + n / 30, cam._cached_base)
+    sampler = CausalSampler(front, wrist, 10, None, ready_at=t0)
+    samples: queue.Queue[ControlRecord] = queue.Queue()
+    for n in range(3):
+        samples.put(ControlRecord(7, 1, n + 1, [1000] * 6, [1001] * 6, t0 + n, t0 + n + 0.002))
+    commands: queue.Queue[BoundaryCommand] = queue.Queue()
+    commands.put(BoundaryCommand("stop_save", 3, t0 + 2.002, "segment"))
+    released = threading.Event()
+    released.set()
+    try:
+        recorder._capture_loop(
+            req, "session", "segment", RECORD_SHAPE, sampler, samples, commands, threading.Event(), released,
+        )
+    finally:
+        recorder.shutdown(timeout=5.0)
+    final = recorder.snapshot()
+    assert final["phase"] == "saved" and final["record_state"] == "stopped"
+    assert final["control_fps"] == 1
+    assert all(camera["fps"] == 30 for camera in final["camera_health"].values())
+    assert final["gap_camera"] == "control" and final["gap_reason"] == "no_control_sample"
+    assert final["gaps"] == final["segments"][0]["gap_count"] == 2
+    assert final["missing_frames"] == final["segments"][0]["missing_frames"] == 17
 
 
 def test_o6_segment_idempotency_stale_id_late_callback_and_shutdown(
@@ -869,9 +957,6 @@ def test_r1_stale_segment_stop_rejected_without_stopping_follow(tmp_path: Path) 
 
 def test_r2_cut_boundary_never_leaks_next_segment_seq_into_old_segment(tmp_path: Path) -> None:
     """R2 (P1): Deterministic cut while consumer waits -> old segment max_seq <= cutoff_seq < new segment min_seq."""
-    import queue as pyqueue
-    from backend.pick_capture import BoundaryCommand
-
     bus = _StubBus()
     pool = _StubPool()
     hw = SimpleNamespace(front_cam="1", wrist_cam="2")
@@ -883,8 +968,8 @@ def test_r2_cut_boundary_never_leaks_next_segment_seq_into_old_segment(tmp_path:
         front.push(t0 + k * 0.1 - 0.005)
         wrist.push(t0 + k * 0.1 - 0.004)
     sampler = CausalSampler(front, wrist, 10, None, ready_at=t0)
-    sample_q: pyqueue.Queue[ControlRecord] = pyqueue.Queue(maxsize=64)
-    cmd_q: pyqueue.Queue[BoundaryCommand] = pyqueue.Queue()
+    sample_q: queue.Queue[ControlRecord] = queue.Queue(maxsize=64)
+    cmd_q: queue.Queue[BoundaryCommand] = queue.Queue()
     stop_flag = threading.Event()
     cameras_released = threading.Event()
     cameras_released.set()

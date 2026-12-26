@@ -403,7 +403,10 @@ def test_settings_applied_and_read_back_on_device_thread_only(monkeypatch):
         def get(self, key):
             return self.values.get(key, 0) if key != cv2.CAP_PROP_GAIN else 4
 
-        def read(self):
+        def grab(self):
+            return True
+
+        def retrieve(self):
             return True, np.full((480, 640, 3), 90, np.uint8)
 
         def release(self):
@@ -414,12 +417,14 @@ def test_settings_applied_and_read_back_on_device_thread_only(monkeypatch):
     with pool.acquire(80) as cap:
         cap.next_frame(time.perf_counter())
         assert vision.configure_camera(cap, table, "wrist")["mode"] == "software"
-        assert len(changes) == 2
+        initial_controls = [key for _, key, _ in changes]
+        assert initial_controls[:2] == [cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT]
+        assert initial_controls[2:] in ([], [cv2.CAP_PROP_FPS, cv2.CAP_PROP_FOURCC])
         explicit = {"exposure": -5, "white_balance": 4500, "focus": 80, "gain": 4}
         table["camera_controls"]["front"] = explicit
         assert vision.configure_camera(cap, table, "front")["values"] == explicit
         assert all(thread == cap.thread.ident for thread, _, _ in changes)
-        assert changes[2][1:] == (cv2.CAP_PROP_AUTO_EXPOSURE, 0)
+        assert changes[len(initial_controls)][1:] == (cv2.CAP_PROP_AUTO_EXPOSURE, 0)
         table["camera_controls"]["front"] = {"exposure": -9, "gain": 12}
         with pytest.raises(RuntimeError, match="未生效"):
             vision.configure_camera(cap, table, "front")

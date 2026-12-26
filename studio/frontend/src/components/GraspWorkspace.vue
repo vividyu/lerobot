@@ -268,7 +268,10 @@ async function refresh() {
   } catch {
     if (current === revision) statusError.value = '采集状态未更新，请检查网关。紧急情况请使用顶栏急停。'
   } finally {
-    if (current === revision) schedule(busy.value || (status.value?.saving_segments ?? 0) > 0 || status.value?.exporting ? 350 : 1600)
+    if (current === revision) {
+      const live = preview.value || busy.value || (status.value?.saving_segments ?? 0) > 0 || status.value?.exporting
+      schedule(live ? 350 : 1600)
+    }
   }
 }
 watch(watchStatus, enabled => {
@@ -399,17 +402,66 @@ const preview = ref(false)
 const cameraBusy = computed(() => props.job.running && props.job.uses_camera)
 const sizes = reactive({ front: '', wrist: '' })
 const faults = reactive({ front: false, wrist: false })
+const streamSeen = reactive({ front: false, wrist: false })
+const gapReasons: Record<string, string> = {
+  no_control_sample: '未收到控制数据',
+  control_latency: '控制指令延迟过高',
+  stale_frame: '画面已过期',
+  duplicate_frame: '重复帧',
+  no_new_frame: '未收到新画面',
+  camera_stopped: '相机已停止',
+  bad_shape: '图像尺寸或格式不符',
+  future_or_order: '时间戳无法配对',
+  queue_overflow: '采样队列已满',
+  sampler_error: '后台采样异常',
+}
+const gapDescription = computed(() => {
+  const reason = status.value?.gap_reason
+  if (!reason) return ''
+  const camera = status.value?.gap_camera
+  const source = camera === 'front' || camera === 'wrist' ? CAMERA_LABELS[camera] : camera === 'both' ? '双摄' : ''
+  return [source, gapReasons[reason] || '采样异常'].filter(Boolean).join(' · ')
+})
+const cameraViews = computed(() => cameras.map(camera => {
+  const s = status.value
+  const device = props.yaml[`${camera}_cam`]
+  const stream = s?.streams?.[device]
+  const health = !s?.follow_only && (followingBusy.value || !preview.value) ? s?.camera_health?.[camera] : undefined
+  const sampleError = health && !health.ok
+    ? gapReasons[health.reason || ''] || health.error || health.reason || '采样异常' : ''
+  // A pairing error can coexist with a fresh preview. Hide only a failed feed, keeping the MJPEG
+  // subscription alive so the image can recover as soon as the next status confirms fresh frames.
+  const disconnected = preview.value && streamSeen[camera] && s?.streams && !stream
+  const error = faults[camera] || disconnected ? '预览已中断，请检查设备后重新打开'
+    : preview.value && statusError.value ? '无法确认画面是否更新，请检查网关'
+    : stream?.error || (!stream && followingBusy.value ? sampleError : '')
+  const age = error && stream ? stream.age_ms : health?.age_ms
+  return {
+    camera, device,
+    fps: stream ? stream.fps : health?.fps,
+    format: stream?.format,
+    historical: !stream && !followingBusy.value,
+    warning: error || (followingBusy.value && sampleError ? `配对异常 · ${sampleError}` : ''),
+    age: age != null && age >= 0 ? age : null, blocked: !!error,
+  }
+}))
 for (const camera of cameras) {
+  watch(() => status.value?.streams?.[props.yaml[`${camera}_cam`]], stream => {
+    if (preview.value && stream) streamSeen[camera] = true
+  })
   watch(() => props.yaml[`${camera}_cam`], () => {
     sizes[camera] = ''
     faults[camera] = false
+    streamSeen[camera] = false
   })
 }
 function togglePreview() {
   preview.value = !preview.value
+  if (preview.value) schedule(350)
   for (const id of cameras) {
     sizes[id] = ''
     faults[id] = false
+    streamSeen[id] = false
   }
 }
 function dimensions(id: CameraName, event: Event) {
@@ -449,12 +501,16 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
     <div class="pick-metrics" v-if="status && phase !== 'idle'">
       <span>当前段 <b>第 {{ status.segment_index || 1 }} 段</b></span>
       <span>时长 <b>{{ status.elapsed_s.toFixed(1) }} s</b></span>
-      <span>有效帧 <b>{{ status.frames }} 帧</b></span>
-      <span>实采 <b>{{ status.actual_fps.toFixed(1) }} Hz</b></span>
-      <span>双摄最大时差 <b>{{ status.max_skew_ms.toFixed(1) }} ms</b></span>
+      <span data-testid="pick-control-rate">控制 <b>{{ status.control_fps?.toFixed(1) ?? '—' }} Hz</b></span>
+      <template v-if="!status.follow_only">
+        <span>有效帧 <b>{{ status.frames }} 帧</b></span>
+        <span data-testid="pick-pair-rate">配对 <b>{{ status.actual_fps.toFixed(1) }} / {{ status.fps }} Hz</b></span>
+        <span>最大配对时差 <b>{{ status.max_skew_ms.toFixed(1) }} ms</b></span>
+      </template>
       <span v-if="(status.gaps ?? 0) > 0 || (status.missing_frames ?? 0) > 0" class="warn">
         缺口 <b>{{ status.gaps ?? 0 }} 处 / {{ status.missing_frames ?? 0 }} 组</b>
       </span>
+      <span v-if="gapDescription" class="warn" data-testid="pick-gap-reason">最近缺口 · {{ gapDescription }}</span>
       <span v-if="(status.queue_depth ?? 0) > 0" class="warn" data-testid="pick-queue">
         队列 <b>{{ status.queue_depth }} / {{ status.queue_capacity ?? 256 }}</b>
       </span>
@@ -463,29 +519,30 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
       </span>
     </div>
     <div class="pick-cameras">
-      <section v-for="camera in cameras" :key="camera">
+      <section v-for="{ camera, device, fps, format, historical, warning, age, blocked } in cameraViews" :key="camera">
         <h3>
           <Camera class="blue" />{{ CAMERA_LABELS[camera] }}
-          <small>设备 {{ camera === 'front' ? yaml.front_cam : yaml.wrist_cam }}</small>
-          <small
-            v-if="status?.camera_health?.[camera] && !status.camera_health[camera].ok"
-            class="warn"
-            :data-testid="`pick-cam-health-${camera}`"
-          >
-            异常：{{ status.camera_health[camera].reason || '无新画面' }}
-            <template v-if="status.camera_health[camera].age_ms != null">
-              （{{ status.camera_health[camera].age_ms }} ms）
-            </template>
+          <small>设备 {{ device }}</small>
+          <small v-if="fps != null || format" :data-testid="`pick-cam-rate-${camera}`"
+            :class="fps != null && fps < (historical ? status?.fps ?? frequency : frequency) * 0.9 ? 'warn' : 'pick-rate'">
+            {{ historical ? '上次采集' : '源' }} {{ fps?.toFixed(1) ?? '—' }} Hz<template v-if="format"> · {{ format }}</template>
           </small>
           <small class="ml-auto" v-if="preview && !faults[camera]">{{ sizes[camera] || '连接中…' }}</small>
+          <small v-if="warning && !blocked" class="warn" :data-testid="`pick-cam-health-${camera}`">
+            {{ warning }}<template v-if="age != null"> · 帧龄 {{ age }} ms</template>
+          </small>
         </h3>
         <div class="pick-feed">
           <CameraStream v-if="preview && !faults[camera]" :alt="CAMERA_LABELS[camera]"
-            :camera="camera" :yaml="yaml"
+            :camera="camera" :yaml="yaml" :class="{ obscured: blocked }"
             @error="faults[camera] = true" @load="dimensions(camera, $event)" />
-          <div v-else class="pick-empty" :class="{ warn: faults[camera] }">
+          <div v-if="blocked" class="pick-empty warn" :data-testid="`pick-cam-health-${camera}`">
             <CameraOff />
-            {{ cameraBusy ? '任务独占摄像头' : faults[camera] ? '预览失败，检查设备后重新打开' :
+            <span>{{ warning }}<template v-if="age != null"> · 上一帧距今 {{ age }} ms</template></span>
+          </div>
+          <div v-else-if="!preview" class="pick-empty">
+            <CameraOff />
+            {{ cameraBusy ? '任务独占摄像头' :
               camera === 'wrist' ? '检查两指尖与玉石边缘' : openTable ? '检查玉石、底板和固定落点' : '检查玉石、灯箱前沿和固定落点' }}
           </div>
         </div>
@@ -641,13 +698,14 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
 }
 .pick-heading { font-weight: 600; }
 .pick-heading button { background: var(--hover); }
-.pick-metrics { justify-content: space-between; color: var(--muted); }
+.pick-metrics { justify-content: space-between; color: var(--muted); row-gap: 4px; }
 .pick-metrics b { color: #e2e8f0; font: 14px var(--mono); }
+.pick-rate { color: #bcd9ff; font-variant-numeric: tabular-nums; }
 .pick-cameras {
-  flex: 1;
-  min-height: 160px;
+  flex: 1 0 auto;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(200px, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
   gap: 12px;
 }
 .pick-cameras section, .pick-joints {
@@ -659,8 +717,11 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
   flex-direction: column;
 }
 .pick-stage h3 { padding: 9px 12px; border-bottom: 1px solid var(--line); }
+.pick-cameras h3 { gap: 4px 8px; }
+.pick-cameras small, .pick-empty { overflow-wrap: anywhere; }
 .pick-feed { position: relative; flex: 1; background: #0c1015; }
 .pick-feed img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.pick-feed img.obscured { visibility: hidden; }
 .pick-empty {
   height: 100%;
   display: grid;
