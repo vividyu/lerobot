@@ -270,7 +270,12 @@ def _payload_radius(table: dict, stone: dict) -> float:
     # The held volume rotates about the commanded grasp point, which can
     # differ from the observed centre. Never spend release margin on that shift.
     offset = _vector(stone.get("pick_offset_mm", [0, 0]), 2, "抓点偏移")
-    return max(_radius(stone["radius_mm"]), table["stone_radius_mm"]) + math.hypot(*offset)
+    measured = stone.get("carry_offset_mm", 0.0)
+    if not isinstance(measured, (int, float)) or not math.isfinite(measured) or measured < 0:
+        raise ValueError("实测抓取偏差无效，请重新定位。")
+    # Carry the largest of the planned and measured eccentricities, including
+    # the open/closed readbacks. A later lift cannot shrink this envelope.
+    return max(_radius(stone["radius_mm"]), table["stone_radius_mm"]) + max(math.hypot(*offset), measured)
 
 
 def _outline_hull(table: dict, item: dict, *, target: bool = False) -> np.ndarray | None:

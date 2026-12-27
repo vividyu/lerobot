@@ -115,7 +115,8 @@ def _image(frame: np.ndarray, color: str) -> np.ndarray:
     return cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
 
 
-def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
+def _direct_mask(hsv: np.ndarray, color: str) -> np.ndarray:
+    """Preserve measured colour evidence before opening, closing or smoothing."""
     if color == "white":
         result = cv2.inRange(hsv, (0, 0, 168), (179, 42, 255))
     elif color == "brown":
@@ -127,7 +128,11 @@ def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
         result = cv2.inRange(hsv, (start, 62, 55), (end, 255, 255))
         if color == "red":
             result |= cv2.inRange(hsv, (170, 62, 55), (179, 255, 255))
-    result = cv2.morphologyEx(result, cv2.MORPH_OPEN, _KERNEL)
+    return result
+
+
+def _mask(hsv: np.ndarray, color: str) -> np.ndarray:
+    result = cv2.morphologyEx(_direct_mask(hsv, color), cv2.MORPH_OPEN, _KERNEL)
     return cv2.morphologyEx(result, cv2.MORPH_CLOSE, _KERNEL)
 
 
@@ -632,24 +637,26 @@ class WristVisionError(ValueError):
 
 
 def _wrist_layers(
-    frame: np.ndarray, color: str, cfg: dict | None, *, pick_align: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Build wrist mask layers. Vein recovery is scoped strictly to fixed-drop green pickup alignment."""
+    frame: np.ndarray, color: str, cfg: dict | None, *, pick_align: bool = False, transport: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
+    """Preserve direct evidence separately from the reconstructed wrist silhouette."""
     hsv = _image(frame, color)
     base = _stone_mask(frame, hsv, color, cfg)
+    direct = _direct_mask(hsv, color)
     if color != "green" or not cfg or not (cfg.get("table") or {}).get("fixed_drop"):
-        return base, base, None, None
+        return base, base, None, None, direct
     # The fingers and cast shadows can be nearly black. Require both a majority
     # of green pixels and a separate high-contrast green core on the raw image.
     b, g, r = cv2.split(frame.astype(np.int16))
     green = cv2.inRange(hsv, (45, 46, 4), (84, 255, 135))
     green[(g - r < 3) | (g < b)] = 0
     core = (g - r >= 8) & (g - b >= 2) & (g >= 12)
-    if pick_align:
+    direct |= green | cv2.inRange(hsv, (50, 25, 30), (83, 255, 255))
+    if pick_align or transport:
         # Recover pale green mineral veins inside a dark-green jade silhouette
         # without touching neutral white board, cast shadows or black fingers.
-        # Keep the closing kernel tight (7x7) so nearby stones stay separate and
-        # internal holes remain hollow.
+        # This proposes an outer contour only. The original pixels below
+        # remain authoritative when the candidate is checked for a split.
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
         vein = (
             (lab[:, :, 1] <= 126)
@@ -658,6 +665,7 @@ def _wrist_layers(
             & (g - r >= 3)
             & (g >= b - 4)
         ).astype(np.uint8) * 255
+        direct |= vein
         shade = cv2.morphologyEx(
             cv2.medianBlur(green | vein, 5),
             cv2.MORPH_CLOSE,
@@ -670,14 +678,19 @@ def _wrist_layers(
                 continue
             region = cv2.drawContours(np.zeros_like(base), [contour], -1, 255, -1)
             inside = (region != 0) & (shade != 0)
+            # For a held or released stone preserve the stricter dark-core
+            # criteria. Count mineral veins only with independent majority
+            # green support, never as a substitute for the core or jaw ROI.
+            if transport:
+                inside = region != 0
             if (
-                np.mean(g[inside] < 35) >= 0.15
-                and np.mean((green[inside] != 0) | (vein[inside] != 0)) >= 0.70
-                and np.mean(green[inside] != 0) >= 0.45
-                and np.mean(core[inside]) >= 0.18
+                np.mean(g[inside] < (30 if transport else 35)) >= (0.20 if transport else 0.15)
+                and np.mean((green[inside] != 0) | (vein[inside] != 0)) >= (0.80 if transport else 0.70)
+                and np.mean(green[inside] != 0) >= (0.60 if transport else 0.45)
+                and np.mean(core[inside]) >= (0.20 if transport else 0.18)
             ):
-                dark[inside] = 255
-        return base | dark, base, dark, vein
+                dark[inside] = shade[inside]
+        return base | dark, base, dark, vein, direct
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
     shade = cv2.morphologyEx(cv2.medianBlur(green, 5), cv2.MORPH_CLOSE, kernel)
     shade = cv2.morphologyEx(shade, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
@@ -692,13 +705,72 @@ def _wrist_layers(
             and np.mean(core[inside]) >= 0.20
         ):
             dark[inside] = shade[inside]
-    return base | dark, base, dark, None
+    return base | dark, base, dark, None, direct
 
 
 def wrist_mask(frame: np.ndarray, color: str, cfg: dict | None) -> tuple[np.ndarray, np.ndarray | None]:
     """Rejoin dark green veins at wrist scale only. Keep independent candidates and central holes."""
-    merged, _, dark, _ = _wrist_layers(frame, color, cfg, pick_align=False)
+    merged, _, dark, _, _ = _wrist_layers(frame, color, cfg)
     return merged, dark
+
+
+def _direct_wrist_support(
+    frame: np.ndarray, direct: np.ndarray, mask: np.ndarray, contour: np.ndarray, center: np.ndarray,
+) -> tuple[bool, bool]:
+    """Return center support and a split flag using unfiltered pixels inside the contour."""
+    x, y, w, h = cv2.boundingRect(contour)
+    # Include a narrow margin so a second lobe that failed the independent
+    # dark-core threshold cannot disappear on the far side of a narrow gap.
+    # Other accepted contours retain their own focus and duplication checks.
+    margin = 12
+    right, bottom = min(frame.shape[1], x + w + margin), min(frame.shape[0], y + h + margin)
+    x, y = max(0, x - margin), max(0, y - margin)
+    w, h = right - x, bottom - y
+    region = cv2.drawContours(np.zeros((h, w), np.uint8), [contour], -1, 255, -1, offset=(-x, -y))
+    crop = np.s_[y:bottom, x:right]
+    support = direct[crop] & region
+    nearby = cv2.dilate(region, np.ones((2 * margin + 1,) * 2, np.uint8))
+    evidence = support | (direct[crop] & nearby & ~mask[crop])
+    # Four-connected foreground keeps both horizontal and diagonal one-pixel
+    # channels open. A substantial second island is not a surface vein.
+    _, _, stats, _ = cv2.connectedComponentsWithStats(evidence, connectivity=4)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    split = bool(np.count_nonzero(areas >= max(32, areas.sum() * 0.05)) > 1)
+    u, v = round(center[0]) - x, round(center[1]) - y
+    if support[v, u]:
+        return True, split
+    # An enclosed thin dark vein can cross the centroid. Reject open
+    # channels to the exterior, board-coloured holes and black fingers.
+    voids = cv2.copyMakeBorder(support, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    cv2.floodFill(voids, None, (u + 1, v + 1), 127, flags=8)
+    if voids[0, 0] == 127:
+        return False, split
+    pocket = voids[1:-1, 1:-1] == 127
+    level = np.max(frame[y : y + h, x : x + w][pocket], axis=1)
+    short, long = sorted(cv2.minAreaRect(cv2.findNonZero(pocket.astype(np.uint8)))[1])
+    vein = long >= 3 * max(short, 1) and short < min(w, h) * 0.10 and 4 <= np.median(level) < 35
+    return bool(vein), split
+
+
+def consistent_wrist_contours(
+    first: np.ndarray, second: np.ndarray, *, max_shift_px: float | None = None,
+) -> bool:
+    """Compare the same stationary exposure pair, never two different heights."""
+    a, b = cv2.contourArea(first), cv2.contourArea(second)
+    if min(a, b) <= 0 or min(a, b) < 0.75 * max(a, b):
+        return False
+    centers = [_centroid(c) for c in (first, second)]
+    if max_shift_px is not None and math.dist(*centers) > max_shift_px:
+        return False
+    # Compare measured exterior silhouettes after removing permitted subpixel
+    # jitter and translation. Preserve orientation and scale.
+    aligned = second + np.rint(np.subtract(*centers)).astype(np.int32)
+    x, y, w, h = cv2.boundingRect(np.concatenate((first, aligned)))
+    masks = [
+        cv2.drawContours(np.zeros((h, w), np.uint8), [c], -1, 255, -1, offset=(-x, -y))
+        for c in (first, aligned)
+    ]
+    return cv2.countNonZero(masks[0] & masks[1]) >= 0.70 * cv2.countNonZero(masks[0] | masks[1])
 
 
 def inspect_wrist(
@@ -712,7 +784,9 @@ def inspect_wrist(
 ) -> dict[str, Any]:
     """Inspect every wrist contour independently without short-circuiting shape vs sharpness."""
     use_pick = bool(pick_align and not delivery and box is None)
-    mask, base, dark, vein = _wrist_layers(frame, color, cfg, pick_align=use_pick)
+    mask, base, dark, vein, direct = _wrist_layers(
+        frame, color, cfg, pick_align=use_pick, transport=delivery or box is not None,
+    )
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     focus = None
     matrix = None
@@ -789,6 +863,12 @@ def inspect_wrist(
             entry["failed_checks"].append(
                 ("blur", f"夹爪画面中目标轮廓模糊（边缘梯度 {sharp['edge_median']:.1f}，要求至少 18）")
             )
+        if center_filled and cfg and (cfg.get("table") or {}).get("fixed_drop"):
+            supported, split = _direct_wrist_support(frame, direct, mask, contour, center)
+            entry.update(center_supported=supported, split=split)
+            if split:
+                entry["failed_checks"].append(("split", "夹爪画面目标有贯通间隙或多个独立色块"))
+            center_filled = supported
         if not center_filled:
             entry["failed_checks"].append(("center_empty", "夹爪画面中目标中心为空"))
         if entry["failed_checks"]:
@@ -884,14 +964,18 @@ def correction(
     return correction_report(frame, cfg, color, yaw_deg, pick_align=pick_align)[0]
 
 
-def holding(frame: np.ndarray, cfg: dict, color: str) -> bool:
-    """Check for one compact same-color patch strictly between the fingers after lifting."""
+def held_contour(frame: np.ndarray, cfg: dict, color: str) -> np.ndarray | None:
+    """Find one compact same-color patch strictly between the fingers after lifting."""
     _, _, _, box = _wrist(cfg)
     try:
-        wrist_object(frame, color, box, cfg)
+        return wrist_object(frame, color, box, cfg)[1]
     except ValueError:
-        return False
-    return True
+        return None
+
+
+def holding(frame: np.ndarray, cfg: dict, color: str) -> bool:
+    """Check the independently calibrated holding region."""
+    return held_contour(frame, cfg, color) is not None
 
 
 def _neutral_background(bgr: np.ndarray, cfg: dict, context: str) -> bool:

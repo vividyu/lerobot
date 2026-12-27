@@ -10,6 +10,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from copy import deepcopy
 from typing import Any
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -253,8 +254,7 @@ def preflight(
     allow_departure: bool = True,
 ) -> table_unfold.Departure | None:
     """Check the entire remaining route before committing to a new pick or drop point."""
-    if grasp_angles.enabled(cfg) and first == "张开夹爪":
-        check_roll_sweep(planner.cal, start[4], planner.roll)
+    check_roll_sweep(planner.cal, start[4], planner.roll)
     pick, tray = scene["stone"]["xy"], destination(scene)
     if cfg.get("table"):
         planner.set_scene(scene)
@@ -342,6 +342,7 @@ class ColorCycle:
         self.recovered = False
         self.motion_history: list[dict] = []
         self.samples = samples
+        self._wrist_pair: str | None = None
         self.calibration_id = calibration_id
         self.round_info = round_info
         self.latest_wrist_raw: np.ndarray | None = None
@@ -411,7 +412,7 @@ class ColorCycle:
         """Archive one wrist alignment or descent event without blocking or affecting control."""
         if self.samples is None:
             return
-        try:
+        with suppress(Exception):
             self.samples.record_wrist(
                 step=step,
                 frame_role=frame_role,
@@ -429,12 +430,10 @@ class ColorCycle:
                 calibration_id=self.calibration_id,
                 cfg=self.cfg,
                 wrist_quality=wrist_quality,
-                extra=extra,
+                extra={"pair_id": self._wrist_pair, **(extra or {})},
                 front_frame=self.latest_raw if self.front_context else None,
                 front_context=self.front_context,
             )
-        except Exception:
-            pass
 
     def record_motion(self, report: dict) -> None:
         """Retain per-leg measurements through restarts of the empty-grip approach."""
@@ -466,7 +465,7 @@ class ColorCycle:
             self.scene["occupied_slots"] = result["occupied_slots"]
             self.planner.set_scene(self.scene)
 
-    def front_frame(self, *, lifted_at: list | None = None, before_pick: bool = False):
+    def front_frame(self, *, over_pick: list | None = None, lifted_at: list | None = None, before_pick: bool = False):
         """Register the latest overhead image and check stationary neighbours."""
         self._last_camera = "front"
         if not self.table:
@@ -484,7 +483,12 @@ class ColorCycle:
             if self.capture is not None:
                 self._remember_front(table_vision.raw_frame(sample), prepared[2])
             # Neighbour comparisons must use the same detector on both exposures.
-            seg_perception.apply(self.segmenter, sample, *prepared)
+            if self.segmenter is not None and over_pick is not None:
+                seg_perception.apply(
+                    self.segmenter, sample, *prepared, tool=(self.planner.world, over_pick, self.reviewed)
+                )
+            else:
+                seg_perception.apply(self.segmenter, sample, *prepared)
             return table_vision.raw_frame(sample), *prepared
 
         raw, image, cfg, board, quality = observe_at_rest(observe, self.cancel, self.guard) if self.fixed else observe()
@@ -529,15 +533,17 @@ class ColorCycle:
     def wrist_frame(self, context="wrist_pick", *, released=False):
         """Sample the wrist using the profile for the current phase."""
         self._last_camera = "wrist"
+        self.latest_wrist_raw = self.latest_wrist_quality = None
         if not self.table:
             raw = fresh(self.wrist)
             self.latest_wrist_raw = raw
-            self.latest_wrist_quality = None
             return raw
         # Keep the last measured release alignment available for review.
         reset = {} if released else {"alignment": None}
 
         def observe():
+            # Never attach an earlier exposure to a failed retry.
+            self.latest_wrist_raw = None
             raw = fresh(self.wrist)
             self.latest_wrist_raw = raw
             try:
@@ -580,32 +586,29 @@ class ColorCycle:
     ) -> list[int]:
         """Validate measured poses and the intervening sweep independently of setpoint error."""
         previous = frames[0]
-        adaptive = self.planner.grasp_plan is not None
-        if adaptive:
-            rolls = [q[4] for q in frames]
-            check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
+        rolls = [q[4] for q in frames]
+        check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
         monitor = MotionFeedback(step, previous) if self.table else None
 
         def measured(target: list[int], actual: list[int], *, final: bool = False) -> None:
             nonlocal previous
             self.guard()
             self.feedback(target, actual)
-            if adaptive:
-                if final and abs(target[4] - actual[4]) > 20:
-                    raise RuntimeError("J5 实测未到达核验档位，已停止。")
-                if actual[4] != previous[4]:
-                    check_roll_sweep(self.planner.cal, previous[4], actual[4])
+            if final and self.planner.grasp_plan and abs(target[4] - actual[4]) > 20:
+                raise RuntimeError("J5 实测未到达核验档位，已停止。")
+            if actual[4] != previous[4]:
+                check_roll_sweep(self.planner.cal, previous[4], actual[4])
             if monitor:
                 if unfolding and abs(target[5] - actual[5]) > 20:
                     raise RuntimeError("展开时夹爪开度已变化，已停止。")
                 if actual != previous:
                     self.planner._sweep(np.asarray(previous), np.asarray(actual))
-                previous = list(actual)
                 try:
                     monitor.sample(target, actual, final=final)
                 except RuntimeError:
                     self.record_motion(monitor.report(target, actual))
                     raise
+            previous = list(actual)
 
         self.bus.sort_segment(frames, self.guard, measured)
         self.cancel.wait(0.18)
@@ -630,14 +633,15 @@ class ColorCycle:
         """Limit only the fixed-point grasp and bind the checked aperture to this cycle."""
         monitor = MotionFeedback("合爪", frames[0])
         previous = frames[0]
+        # The contact probe moves only J6, but its entire travel must clear the camera.
+        check_roll_sweep(self.planner.cal, previous[4], previous[4])
 
         def stationary(target, actual):
             nonlocal previous
             self.feedback(target, actual)
-            if self.planner.grasp_plan:
-                if abs(actual[4] - self.planner.roll) > 20:
-                    raise RuntimeError("合爪时 J5 偏离选定档位，已停止。")
-                check_roll_sweep(self.planner.cal, previous[4], actual[4])
+            if self.planner.grasp_plan and abs(actual[4] - self.planner.roll) > 20:
+                raise RuntimeError("合爪时 J5 偏离选定档位，已停止。")
+            check_roll_sweep(self.planner.cal, previous[4], actual[4])
             if previous != actual:
                 self.planner._sweep(np.asarray(previous), np.asarray(actual))
                 previous = list(actual)
@@ -695,16 +699,22 @@ class ColorCycle:
         self.check_grip(start)
         if self.planner.grasp_plan and step not in ("张开夹爪", "接近玉石") and abs(start[4] - self.planner.roll) > 20:
             raise RuntimeError("当前 J5 已偏离选定档位，已停止。")
-        if self.planner.grasp_plan and step in ("下降至观察高度", "近距复核", "下降抓取", "合爪"):
+        if self.planner.grasp_plan and step in ("下降至观察高度", "近距复核", "下降抓取"):
             grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=p, actual=start)
         if self.table and step == "合爪":
             # Decide whether the actual pickup can be lifted before taking the load.
             measured = self.planner.measured_pick(start, self.scene)
+            centers = self.scene["stone"].get("wrist_centers_xy")
+            grasp_angles.recheck(
+                self.planner, self.reviewed["stone"], pick=p, actual=start, before_close=True, centers=centers,
+            )
             preflight(self.planner, self.cfg, start, measured, self.guard, "合爪", board=self.latest_board)
             now = self.settled_read(start)
             if now != start:
-                grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=p, actual=now)
                 measured = self.planner.measured_pick(now, self.scene)
+                grasp_angles.recheck(
+                    self.planner, self.reviewed["stone"], pick=p, actual=now, before_close=True, centers=centers,
+                )
                 preflight(self.planner, self.cfg, now, measured, self.guard, "合爪", board=self.latest_board)
             self.scene = measured
             start = now
@@ -769,18 +779,19 @@ class ColorCycle:
         r1 = pick_align and self.table.get("board_model") == "u_r1"
         while True:
             self.report(name)
+            self._wrist_pair = uuid4().hex
             iteration = len(self.corrections) + 1
             yaw = math.degrees(ticks_to_urdf_joints(actual, self.bus.get_calibration())["joint1"])
             try:
                 image = self.wrist_frame()
-            except ValueError as exc:
+            except (ValueError, RuntimeError) as exc:
                 self._record_wrist(
                     step=name,
                     frame_role="first",
                     raw_frame=self.latest_wrist_raw,
                     norm_frame=None,
                     outcome="error",
-                    reject_code="wrist_quality",
+                    reject_code="wrist_quality" if self.latest_wrist_raw is not None else "wrist_capture",
                     reject_reason=str(exc),
                     confirm_captured=False,
                     iteration=iteration,
@@ -828,35 +839,30 @@ class ColorCycle:
                 )
                 raise RuntimeError("夹爪视觉纠偏结果无效，已停止下降。")
             need_confirm = bool(self.table or error <= 2.0)
+            # Store both sides of the same stationary check with the actual
+            # capture outcome. A requested exposure can be stale or absent.
+            try:
+                confirm = self.wrist_frame() if need_confirm else None
+            except (ValueError, RuntimeError) as exc:
+                captured = self.latest_wrist_raw is not None
+                self._record_wrist(
+                    step=name, frame_role="first", raw_frame=first_raw, norm_frame=image, report=report,
+                    confirm_captured=captured, delta_mm=delta, iteration=iteration, wrist_quality=first_quality,
+                    extra={"confirm_requested": True},
+                )
+                self._record_wrist(
+                    step=name, frame_role="confirm", raw_frame=self.latest_wrist_raw, norm_frame=None,
+                    outcome="error", reject_code="wrist_quality" if captured else "wrist_capture",
+                    reject_reason=str(exc), confirm_captured=captured, iteration=iteration,
+                    extra={"first_delta_mm": delta},
+                )
+                raise
             self._record_wrist(
-                step=name,
-                frame_role="first",
-                raw_frame=first_raw,
-                norm_frame=image,
-                report=report,
-                outcome="ok",
-                confirm_captured=need_confirm,
-                delta_mm=delta,
-                iteration=iteration,
-                wrist_quality=first_quality,
+                step=name, frame_role="first", raw_frame=first_raw, norm_frame=image, report=report,
+                confirm_captured=confirm is not None, delta_mm=delta, iteration=iteration,
+                wrist_quality=first_quality, extra={"confirm_requested": need_confirm},
             )
-            if need_confirm:
-                try:
-                    confirm = self.wrist_frame()
-                except ValueError as exc:
-                    self._record_wrist(
-                        step=name,
-                        frame_role="confirm",
-                        raw_frame=self.latest_wrist_raw,
-                        norm_frame=None,
-                        outcome="error",
-                        reject_code="wrist_quality",
-                        reject_reason=str(exc),
-                        confirm_captured=True,
-                        iteration=iteration,
-                        extra={"first_delta_mm": delta},
-                    )
-                    raise
+            if confirm is not None:
                 confirm_raw, confirm_quality = self.latest_wrist_raw, self.latest_wrist_quality
                 try:
                     obs2, report2 = vision.correction_report(
@@ -879,7 +885,14 @@ class ColorCycle:
                     )
                     raise
                 residual = aim(obs2["delta"])
-                if self.table and (not math.isfinite(math.hypot(*residual)) or math.dist(residual, delta) > 2):
+                mismatch = self.table and (
+                    not math.isfinite(math.hypot(*residual)) or math.dist(residual, delta) > 2
+                )
+                if mismatch or not vision.consistent_wrist_contours(report["selected"][1], report2["selected"][1]):
+                    reason = (
+                        "夹爪连续两帧纠偏方向或距离不一致，已停止。" if mismatch
+                        else "夹爪连续两帧目标尺寸或轮廓不一致，已停止。"
+                    )
                     self._record_wrist(
                         step=name,
                         frame_role="confirm",
@@ -887,8 +900,8 @@ class ColorCycle:
                         norm_frame=confirm,
                         report=report2,
                         outcome="error",
-                        reject_code="frame_mismatch",
-                        reject_reason="夹爪连续两帧纠偏方向或距离不一致，已停止。",
+                        reject_code="frame_mismatch" if mismatch else "shape_mismatch",
+                        reject_reason=reason,
                         confirm_captured=True,
                         delta_mm=residual,
                         iteration=iteration,
@@ -899,7 +912,7 @@ class ColorCycle:
                             if math.isfinite(math.hypot(*residual)) else None,
                         },
                     )
-                    raise RuntimeError("夹爪连续两帧纠偏方向或距离不一致，已停止。")
+                    raise RuntimeError(reason)
                 self._record_wrist(
                     step=name,
                     frame_role="confirm",
@@ -921,6 +934,14 @@ class ColorCycle:
             if error <= 2.0 and (not self.table or math.hypot(*residual) <= 2.0):
                 if math.hypot(*residual) > 2.0:
                     raise RuntimeError("连续两帧未对准玉石，已停止下降。")
+                if r1:
+                    # Both readings refer to the same measured hover. The raw
+                    # correction points at the stone centre, before aim() adds
+                    # the selected intentional displacement.
+                    hover = self.planner.tcp(actual)[:2]
+                    self.scene["stone"]["wrist_centers_xy"] = [
+                        np.add(hover, observation["delta"]).tolist() for observation in (obs, obs2)
+                    ]
                 self.report(name, wrist_image=encode(confirm))
                 return
             gain = min(0.85, 8 / max(error, 1e-9))
@@ -964,14 +985,19 @@ class ColorCycle:
 
     def verify_hold(self) -> None:
         """Require two consecutive positive observations after lifting."""
+        previous = None
         for _ in range(2):
             self.guard()
             if self.fixed:
                 self.check_grip(self.bus.sort_read())
             frame = self.wrist_frame("wrist_place")
             self.publish(wrist_image=encode(frame))
-            if not vision.holding(frame, self.cfg, self.color):
+            held = vision.held_contour(frame, self.cfg, self.color)
+            if held is None:
                 raise RuntimeError("夹爪画面未确认夹住目标，已停止。请检查夹持情况。")
+            if previous is not None and not vision.consistent_wrist_contours(previous, held, max_shift_px=6):
+                raise RuntimeError("夹持框内两帧目标位置、尺寸或轮廓不稳定，请检查夹持情况。")
+            previous = held
 
     def check_occupancy(self, scene: dict) -> None:
         """The initial review can defer the target. Later failures stop the cycle."""
@@ -1000,7 +1026,7 @@ class ColorCycle:
 
     def tray_frame(self, *, update: bool = False, over_pick: list | None = None) -> np.ndarray:
         """Require a matching plate within the permitted drift."""
-        frame, scene = self.front_frame(lifted_at=over_pick if update else None)
+        frame, scene = self.front_frame(over_pick=over_pick, lifted_at=over_pick if update else None)
         # R1 can still inspect B over A, including the last exposure before
         # transfer. Once above B the gripper itself covers the footprint.
         # No vacancy inference there: rely on the existing wrist and TCP checks.
@@ -1108,6 +1134,7 @@ class ColorCycle:
     def final_release_check(self, start: list[int]) -> list[int]:
         """Require two aligned observations and a stable pose before opening."""
         self.report("松爪前复核")
+        previous = None
         for i in range(2):
             self.tray_frame()
             self.planner.check_release_target(self.planner.tcp(start)[:2], self.scene)
@@ -1118,8 +1145,12 @@ class ColorCycle:
                 )
             if self.fixed:
                 image = self.wrist_frame("wrist_place")
-                if not vision.holding(image, self.cfg, self.color):
+                held = vision.held_contour(image, self.cfg, self.color)
+                if held is None:
                     raise RuntimeError("B 点松爪前未确认持物，请检查夹爪。")
+                if previous is not None and not vision.consistent_wrist_contours(previous, held, max_shift_px=6):
+                    raise RuntimeError("B 点松爪前两帧持物不一致，已禁止松爪。")
+                previous = held
             else:
                 result = self.measure("lower", start)
                 if result["margin_mm"] <= 0:
@@ -1164,6 +1195,8 @@ class ColorCycle:
                 )
                 if centers and math.dist(centers[0], center) > self.table["drift_tol_mm"]:
                     raise ValueError("连续两帧的落点不稳定。")
+                if contours and not vision.consistent_wrist_contours(contours[0], contour):
+                    raise ValueError("落点复核时目标尺寸或轮廓发生变化。")
                 centers.append(center)
                 contours.append(contour)
                 proof["tray_frames"] = i + 1
@@ -1173,11 +1206,17 @@ class ColorCycle:
             if self.planner.tcp(high)[2] <= self.planner.tcp(near)[2]:
                 raise ValueError("夹爪尚未抬高，无法确认脱爪。")
             self.report("确认脱爪")
+            previous = None
             for i in range(2):
                 self.guard()
                 self.validate()
                 image = self.wrist_frame("wrist_place", released=True)
-                table_evidence.wrist_detached(image, self.cfg, self.color, min(contours, key=cv2.contourArea))
+                detached = table_evidence.wrist_detached(
+                    image, self.cfg, self.color, min(contours, key=cv2.contourArea),
+                )
+                if previous is not None and not vision.consistent_wrist_contours(previous, detached, max_shift_px=6):
+                    raise ValueError("撤离后两帧目标位置、尺寸或轮廓不稳定。")
+                previous = detached
                 proof["empty_frames"] = i + 1
                 self.report("确认脱爪", verification=proof.copy())
         except ValueError as exc:
@@ -1225,57 +1264,48 @@ class ColorCycle:
         self.validate()
 
     def observe_descent(self, step: str = "近距复核") -> None:
-        """Verify the stone at rest. Only the surveyed hover plane may drive lateral corrections."""
-        centers = []
-        pick_align = bool(self.fixed)
-        for idx, role in enumerate(("descent_first", "descent_confirm")):
+        """Compare two images at this height. The hover XY calibration does not apply here."""
+        self._wrist_pair = uuid4().hex
+        first = None
+        for role in ("descent_first", "descent_confirm"):
             self.guard()
+            frame = report = None
+            code = "wrist_capture"
+            extra = {}
             try:
                 frame = self.wrist_frame()
-            except ValueError as exc:
+                report = vision.inspect_wrist(frame, self.color, cfg=self.cfg, pick_align=bool(self.fixed))
+                if not report["ok"]:
+                    code = report["reject_code"]
+                    raise vision.WristVisionError(report["error"], report)
+                center, contour, _ = report["selected"]
+                if first is None:
+                    first = (self.latest_wrist_raw, frame, report, self.latest_wrist_quality)
+                    continue
+                earlier, prior, _ = first[2]["selected"]
+                shift = math.dist(earlier, center)
+                extra["pixel_shift"] = round(shift, 2)
+                if shift > 6:
+                    code = "descent_drift"
+                    raise RuntimeError("下降时两帧玉石中心不稳定，已停止靠近。")
+                if not vision.consistent_wrist_contours(prior, contour):
+                    code = "descent_shape"
+                    raise RuntimeError("下降时两帧玉石尺寸或轮廓不稳定，已停止靠近。")
+            except (ValueError, RuntimeError) as exc:
+                captured = first is not None and self.latest_wrist_raw is not None
+                if first is not None:
+                    self._record_wrist(
+                        step=step, frame_role="descent_first", raw_frame=first[0], norm_frame=first[1],
+                        report=first[2], wrist_quality=first[3], confirm_captured=captured,
+                    )
+                if frame is None and self.latest_wrist_raw is not None:
+                    code = "wrist_quality"
                 self._record_wrist(
-                    step=step,
-                    frame_role=role,
-                    raw_frame=self.latest_wrist_raw,
-                    norm_frame=None,
-                    outcome="error",
-                    reject_code="wrist_quality",
-                    reject_reason=str(exc),
-                    confirm_captured=(idx > 0),
+                    step=step, frame_role=role, raw_frame=self.latest_wrist_raw, norm_frame=frame,
+                    report=report, outcome="error", reject_code=code, reject_reason=str(exc),
+                    confirm_captured=captured, wrist_quality=self.latest_wrist_quality, extra=extra,
                 )
                 raise
-            raw, quality = self.latest_wrist_raw, self.latest_wrist_quality
-            try:
-                center = vision.wrist_center(frame, self.cfg, self.color, pick_align=pick_align)
-            except vision.WristVisionError as exc:
-                self._record_wrist(
-                    step=step,
-                    frame_role=role,
-                    raw_frame=raw,
-                    norm_frame=frame,
-                    report=exc.report,
-                    outcome="error",
-                    reject_code=exc.report.get("reject_code", ""),
-                    reject_reason=str(exc),
-                    confirm_captured=(idx > 0),
-                    wrist_quality=quality,
-                )
-                raise
-            centers.append(center)
-        if math.dist(*centers) > 6:
-            self._record_wrist(
-                step=step,
-                frame_role="descent_confirm",
-                raw_frame=self.latest_wrist_raw,
-                norm_frame=frame,
-                outcome="error",
-                reject_code="descent_drift",
-                reject_reason="下降时两帧玉石中心不稳定，已停止靠近。",
-                confirm_captured=True,
-                wrist_quality=self.latest_wrist_quality,
-                extra={"pixel_shift": round(float(math.dist(*centers)), 2)},
-            )
-            raise RuntimeError("下降时两帧玉石中心不稳定，已停止靠近。")
 
     def descend(self, original: dict) -> None:
         """Replan from the aligned pose, then check feedback at every approach height."""

@@ -306,7 +306,7 @@ def _worker(path: str) -> None:
         raise
 
 
-def _check_onnx(raw: bytes, model: dict) -> None:
+def _check_onnx(raw: bytes, model: dict) -> Any:
     """Validate the raw YOLO segmentation ABI against a self-contained ONNX graph."""
     try:
         import onnxruntime as ort
@@ -314,7 +314,7 @@ def _check_onnx(raw: bytes, model: dict) -> None:
         raise ValueError("工控台缺少 ONNX Runtime，无法校验模型。") from exc
     try:
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
+        options.intra_op_num_threads = 2
         # Passing bytes prevents ONNX external-data references resolving against the host filesystem.
         session = ort.InferenceSession(raw, sess_options=options, providers=["CPUExecutionProvider"])
         inputs, outputs = session.get_inputs(), session.get_outputs()
@@ -332,9 +332,10 @@ def _check_onnx(raw: bytes, model: dict) -> None:
         or any(t.type != "tensor(float)" for t in inputs + outputs)
     ):
         raise ValueError("模型类别、尺寸或分割输出格式不兼容。")
+    return session
 
 
-def _verify(model: dict, raw: bytes) -> None:
+def _verify(model: dict, raw: bytes) -> Any:
     if not isinstance(model, dict) or model.get("format") != _FORMAT:
         raise ValueError("请导入 NexArm 分割模型包。")
     _identifier(model.get("version"))
@@ -366,7 +367,7 @@ def _verify(model: dict, raw: bytes) -> None:
         or any(type(v) not in (float, int) or not 0 <= v <= 1 for v in metrics.values())
     ):
         raise ValueError("模型验证或留出集指标无效。")
-    _check_onnx(raw, model)
+    return _check_onnx(raw, model)
 
 
 class SegTrain:
@@ -522,7 +523,8 @@ class SegTrain:
 
     def active(self) -> str:
         """Return the selection persisted by the last explicit activation."""
-        return self._selection()["active"]
+        with self._lock:
+            return self._selection()["active"]
 
     def info(self, model_id: str) -> dict:
         """Read model metadata without opening a checkpoint."""
@@ -544,18 +546,45 @@ class SegTrain:
             raise ValueError("模型缺失或校验失败，请重新导入。")
         return path
 
-    def activate(self, model_id: str) -> None:
+    def runtime_stamp(self, model_id: str) -> tuple:
+        """Cheap invalidation only. A session always runs the exact verified bytes."""
+        folder = self.root / "models" / _identifier(model_id)
+        try:
+            stamps = []
+            for name in ("manifest.json", "model.onnx"):
+                info = (folder / name).stat()
+                stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            return model_id, *stamps
+        except OSError as exc:
+            raise ValueError("模型缺失或读取失败，请重新导入。") from exc
+
+    def load_runtime(self, model_id: str, *, activating: bool = False) -> tuple:
+        """Check one immutable byte buffer and retain the session built from that buffer."""
+        stamp = self.runtime_stamp(model_id)
+        model = self.info(model_id)
+        metrics = model.get("metrics")
+        if not model.get("verified") or (
+            activating and (not isinstance(metrics, dict) or not metrics.get("test_map"))
+        ):
+            raise ValueError("需通过模型校验且独立测试集 mask mAP50-95 大于 0，当前模型仅可离线复核。")
+        _, _, onnx_stat = stamp
+        if not 0 < onnx_stat[2] <= _MAX_BYTES:
+            raise ValueError("分割模型文件大小无效。")
+        raw = (self.root / "models" / model_id / "model.onnx").read_bytes()
+        session = _verify(model, raw)
+        if stamp != self.runtime_stamp(model_id):
+            raise ValueError("加载期间模型发生变化，请重新选择。")
+        return stamp, model, session
+
+    def activate(self, model_id: str, prepare: Callable | None = None) -> None:
         """Switch to a tested version or back to OpenCV while Studio is idle."""
         with self._lock:
             if self._pending:
                 raise ValueError("训练中禁止切换模型。")
             if model_id != "opencv":
-                model = self.info(model_id)
-                if not model.get("verified") or not model["metrics"].get("test_map"):
-                    raise ValueError(
-                        "需通过模型校验且独立测试集 mask mAP50-95 大于 0，当前模型仅可离线复核。"
-                    )
-                _verify(model, self.model_path(model_id).read_bytes())
+                loaded = self.load_runtime(model_id, activating=True)
+                if prepare is not None:
+                    prepare(*loaded)
             previous = self.active()
             if previous != model_id:
                 _write(self.root / "selection.json", {"active": model_id, "previous": previous})
@@ -656,7 +685,7 @@ class SegTrain:
         return model
 
 
-def router(store: SegTrain) -> APIRouter:
+def router(store: SegTrain, prepare: Callable | None = None) -> APIRouter:
     """Serve local model management. Studio's job manager owns training start/stop."""
     api = APIRouter(prefix="/api/seg")
 
@@ -693,7 +722,7 @@ def router(store: SegTrain) -> APIRouter:
 
     @api.post("/activate")
     def activate(body: dict) -> dict:
-        call(store.activate, body.get("model_id"))
+        call(store.activate, body.get("model_id"), prepare)
         return {"ok": True}
 
     @api.post("/weights/import")

@@ -128,6 +128,7 @@ def measure(
     pick: list | None = None,
     actual: list | None = None,
     offset: list | None = None,
+    center: list | None = None,
 ) -> tuple[float, float]:
     """Project the whole contour, allowing for asymmetric material and visual residual."""
     cfg = planner.cfg
@@ -142,17 +143,30 @@ def measure(
         raise ValueError("偏移抓点超出轮廓内部可用范围。")
     xyz = np.array([*(pick if pick is not None else np.add(stone["xy"], offset)), cfg["pick_z"]])
     joints = planner._ik(xyz, math.pi / 2, planner.roll, cfg["open_tick"], 0)
+    if center is not None:
+        if actual is None:
+            raise ValueError("合爪前缺少实测关节。")
+        # Both are in base coordinates. This includes the intentional offset,
+        # the wrist residual and the descent error with their actual signs.
+        offset = np.subtract(planner.tcp(actual)[:2], center)
+        if (
+            not np.isfinite(offset).all()
+            or cv2.pointPolygonTest(outline.astype(np.float32), tuple(offset), True)
+            <= planner.table["uncertainty_mm"] + 2
+        ):
+            raise ValueError("合爪前实测抓点偏离轮廓内部可用范围。")
     projection = (outline - offset) @ closing_axis(planner, joints if actual is None else actual)
     left, right = -float(projection.min()), float(projection.max())
     if min(left, right) <= 0:
         raise ValueError("抓点偏离轮廓，无法确认两侧都有夹持面。")
-    # The calibrated travel is per jaw. Reserve the existing 2 mm worst-case
-    # wrist alignment residual in addition to the survey's uncertainty.
+    # Until both wrist readings are available, budget the full alignment
+    # tolerance. At closure test each actual residual, still reserving the
+    # full survey uncertainty and accounting for reduced encoder opening.
     opening = planner.cal["jaw_max_travel_m"] * 1000
     if actual is not None:
         span = cfg["close_tick"] - cfg["open_tick"]
         opening *= min(1.0, max(0.0, (cfg["close_tick"] - actual[5]) / span))
-    spare = opening - max(left, right) - cfg["table"]["uncertainty_mm"] - 2
+    spare = opening - max(left, right) - cfg["table"]["uncertainty_mm"] - (2 if center is None else 0)
     return left + right, spare
 
 
@@ -162,21 +176,31 @@ def recheck(
     *,
     pick: list | None = None,
     actual: list | None = None,
+    before_close: bool = False,
+    centers: list | None = None,
 ) -> None:
     """Never change the approved J5 setting during a descent or on an empty retry."""
-    if not enabled(planner.cfg):
+    selected = enabled(planner.cfg)
+    measured = before_close and (planner.cfg.get("table") or {}).get("board_model") == "u_r1"
+    if not selected and not measured:
         return
-    if not planner.grasp_plan or planner.grasp_plan["roll_tick"] != planner.roll:
+    if selected and (not planner.grasp_plan or planner.grasp_plan["roll_tick"] != planner.roll):
         raise ValueError("缺少匹配的 J5 选角记录，请重新预检。")
     if actual is not None and abs(actual[4] - planner.roll) > 20:
         raise ValueError("当前 J5 已偏离选定档位，已停止。")
-    width, spare = measure(
-        planner, stone, pick=pick, actual=actual, offset=planner.grasp_plan.get("offset_mm")
-    )
-    if spare <= 0:
-        raise ValueError("当前 J5 方向的夹持余量不足，请重新识别。")
-    if abs(width - planner.grasp_plan["width_mm"]) > 2 * planner.table["uncertainty_mm"]:
-        raise ValueError("当前轮廓的夹取宽度已变化，请重新识别。")
+    if measured and (
+        actual is None or pick is None or np.shape(centers) != (2, 2) or not np.isfinite(centers).all()
+    ):
+        raise ValueError("合爪前缺少有效的双帧夹爪定位或关节回读。")
+    for center in centers if measured else [None]:
+        width, spare = measure(
+            planner, stone, pick=pick, actual=actual,
+            offset=planner.grasp_plan.get("offset_mm") if selected else None, center=center,
+        )
+        if spare <= 0:
+            raise ValueError("当前 J5 方向的夹持余量不足，请重新识别。")
+        if selected and abs(width - planner.grasp_plan["width_mm"]) > 2 * planner.table["uncertainty_mm"]:
+            raise ValueError("当前轮廓的夹取宽度已变化，请重新识别。")
 
 
 def _neighbor_gap(planner: ColorPlanner, stone: dict) -> float | None:

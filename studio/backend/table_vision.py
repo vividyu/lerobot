@@ -375,7 +375,7 @@ def sample_front(
     """Collect a short stationary burst, extending it only while the camera settles."""
     minimum = max(_profile(table, ctx)["min_sharpness"] for ctx in ("front_pick", "front_place"))
     recent: deque[tuple[int, float, dict[int, np.ndarray]]] = deque(maxlen=_BURST_SIZE)
-    images: deque[tuple[dict, np.ndarray]] = deque(maxlen=_BURST_SIZE)
+    images: deque[tuple[int, dict, np.ndarray]] = deque(maxlen=_BURST_SIZE)
     reason = "画面模糊或缺少纹理"
     deadline = None
     for total in range(1, _MAX_EXPOSURES + 1):
@@ -401,7 +401,7 @@ def sample_front(
         focus = _marker_focus(frame, latest)
         recent.append((total, focus, latest))
         if table.get("board_model") == "u_r1":
-            images.append((latest, frame.copy()))
+            images.append((total, latest, frame.copy()))
         if total < _BURST_SIZE:
             continue
         # A tag must be visible in the current image and in every contributing exposure.
@@ -422,8 +422,14 @@ def sample_front(
             reason = "对焦或定位码可见范围尚未稳定"
             continue
         corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
-        exposures = tuple(img for marks, img in images if any(marks is current for current in group))
-        return FrontSample(frame, corners, latest, len(group), total, exposures)
+        # Registration can combine the best tags in a burst. Motion perception
+        # may only vote on the uninterrupted suffix ending at the current frame.
+        consecutive = []
+        for index, marks, img in reversed(images):
+            if index != total - len(consecutive) or not any(marks is current for current in group):
+                break
+            consecutive.append(img)
+        return FrontSample(frame, corners, latest, len(group), total, tuple(reversed(consecutive)))
     if allow_card:
         # A light-meter test can deliberately obscure the board. It never authorises a pick.
         return frame
@@ -436,6 +442,12 @@ def _homography(board: dict, k: np.ndarray, z: float) -> np.ndarray:
 
 
 def _project(pts: np.ndarray, h: np.ndarray) -> np.ndarray:
+    # These calibrated transforms have positive depth on the visible board.
+    # OpenCV otherwise maps a zero denominator to (0, 0) and folds negative
+    # depths back onto the plane, including during offline model comparison.
+    depth = np.asarray(pts, dtype=float) @ h[2, :2] + h[2, 2]
+    if not np.isfinite(depth).all() or np.any(depth <= np.finfo(np.float32).eps):
+        raise ValueError("工作面投影深度无效，请复核相机方向和标定。")
     xy = cv2.perspectiveTransform(pts[None].astype(float), h)[0]
     if not np.isfinite(xy).all():
         raise ValueError("工作面投影无效")

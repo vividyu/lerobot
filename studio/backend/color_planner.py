@@ -33,6 +33,7 @@ from .table_geometry import (
     validate_table_geometry,
     validate_targets,
 )
+from .wrist_clearance import check_roll_sweep
 
 FPS = 20
 _MARGIN = MOTION_LIMITS["margin_mm"]
@@ -165,10 +166,18 @@ class ColorPlanner:
         self.check(start)
         x, y, z = self.tcp(start)
         stone = scene["stone"]
-        error = math.dist([x, y], stone["xy"])
+        r1 = self.table.get("board_model") == "u_r1"
+        # The wrist has already corrected the command for hand-eye bias. Anchor
+        # both open and closed feedback to that same command, not to one another.
+        command = stone.get("grasp_command_xy", stone["xy"]) if r1 else stone["xy"]
+        error = math.dist([x, y], command)
         # Retain enough pad overlap to grasp the selected contour. Normal
         # static error alone is not a reason to discard a still usable pose.
         allowed = stone["radius_mm"] - self.table["uncertainty_mm"]
+        if r1:
+            # Stay within the final 2 mm wrist alignment tolerance even for
+            # large stones. A large radius is not permission for a missed descent.
+            allowed = min(allowed, 2.0)
         if not math.isfinite(error) or error > allowed:
             raise ValueError(f"合爪前横向偏差 {error:.2f} mm，超过 {allowed:.2f} mm，请重新定位。")
         surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
@@ -191,6 +200,20 @@ class ColorPlanner:
                 raise ValueError(f"合爪前实测高度 {z:.1f} mm，{exc}") from exc
         measured = deepcopy(scene)
         measured["stone"].update(xy=[x, y], grasp_z_mm=z)
+        if r1:
+            offset = math.hypot(*stone.get("pick_offset_mm", (0, 0)))
+            reach = max(offset + error, stone.get("carry_offset_mm", 0.0))
+            # Planned offset, descent tolerance, wrist residual and survey uncertainty.
+            limit = offset + allowed + 2.0 + self.table["uncertainty_mm"]
+            for center in stone.get("wrist_centers_xy", ()):
+                displacement = math.dist([x, y], center)
+                if not math.isfinite(displacement) or displacement >= limit:
+                    raise ValueError("实测抓点与夹爪双帧定位偏差过大。")
+                reach = max(reach, displacement)
+            measured["stone"].update(
+                grasp_command_xy=list(command),
+                carry_offset_mm=reach,
+            )
         scene_geometry(self.table, measured, use_outlines=bool(self.cfg.get("adaptive_pick")))
         return measured
 
@@ -497,6 +520,9 @@ class ColorPlanner:
                     approach = self.segment(start, [*via, target[2]], grip)
                     ingress = self.segment(approach[-1], xyz, grip, vertical=True)
                     return approach + ingress[1:]
+        # The world omits adjacent camera/tool mesh pairs. J5 interpolation
+        # is monotone here, including the Cartesian IK branch below.
+        self.min_mm = min(self.min_mm, check_roll_sweep(self.cal, start[4], goal[4]))
         self.check(goal)
         delta = np.asarray(goal) - initial
         span = float(np.max(np.abs(delta)))

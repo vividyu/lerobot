@@ -10,7 +10,7 @@ from . import color_vision, table_vision
 _IDENTITY = [1.0, 1.0, 1.0]
 
 
-def _measure(tile: np.ndarray, profile: dict) -> dict:
+def _measure(tile: np.ndarray, profile: dict, occlusion: np.ndarray | None = None) -> dict:
     # prepare_front has already normalised exposure and applied the operator's
     # manual channel gains. Remove those gains for *measurement* only.
     expected = np.asarray(profile["gain_bgr"], dtype=np.float32)
@@ -26,6 +26,8 @@ def _measure(tile: np.ndarray, profile: dict) -> dict:
         & (tile.max(axis=2) < 245)
         & (100 * np.ptp(balanced, axis=2) <= min(profile["max_cast_pct"], 20) * level)
     )
+    visible = np.ones_like(neutral) if occlusion is None else occlusion == 0
+    neutral &= visible
     height, width = level.shape
     patches = []
     for row in range(3):
@@ -34,7 +36,7 @@ def _measure(tile: np.ndarray, profile: dict) -> dict:
                 height * row // 3 : height * (row + 1) // 3, width * col // 3 : width * (col + 1) // 3
             ]
             valid = neutral[area]
-            if valid.mean() >= 0.35:
+            if visible[area].mean() >= 0.35 and valid.sum() >= 0.35 * visible[area].sum():
                 patches.append(np.median(balanced[area][valid], axis=0))
     clip = table_vision._clip_pct(tile)
     report = {
@@ -46,7 +48,7 @@ def _measure(tile: np.ndarray, profile: dict) -> dict:
     }
     if clip > profile["max_clip_pct"]:
         return {**report, "reason": "分区过曝"}
-    if len(patches) < 5 or neutral.mean() < 0.35:
+    if len(patches) < 5 or visible.mean() < 0.5 or neutral.sum() < 0.35 * visible.sum():
         return {**report, "reason": "底板中性区域不足，可能偏色、光照不足或被遮挡"}
 
     # Give each patch equal weight. A large stone in one patch should not
@@ -72,7 +74,7 @@ def _measure(tile: np.ndarray, profile: dict) -> dict:
     return {**report, "ok": True, "reason": ""}
 
 
-def calibrate(view: np.ndarray, runtime: dict) -> dict:
+def calibrate(view: np.ndarray, runtime: dict, *, pick_occlusion: np.ndarray | None = None) -> dict:
     """Measure independent residual casts in the rectified pick and landing tiles.
 
     This report concerns colour classification only. It cannot clear a failed
@@ -101,7 +103,9 @@ def calibrate(view: np.ndarray, runtime: dict) -> dict:
             zones[name] = {"ok": False, "reason": "分区超出图像", "gain_bgr": _IDENTITY.copy()}
             continue
         context = "front_place" if index else "front_pick"
-        report = _measure(view[y : y + h, x : x + w], table["profiles"][context])
+        area = np.s_[y : y + h, x : x + w]
+        occlusion = pick_occlusion[area] if not index and pick_occlusion is not None else None
+        report = _measure(view[area], table["profiles"][context], occlusion)
         zones[name] = {**report, "box": [x, y, w, h]}
     problems = [f"{key} · {zone['reason']}" for key, zone in zones.items() if not zone["ok"]]
     return {"ok": not problems, "reason": "、".join(problems), "zones": zones}

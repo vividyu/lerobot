@@ -82,6 +82,10 @@ def _number(value: float) -> float:
     return float(value)
 
 
+class _BlockedRollError(ValueError):
+    """A modeled clearance violation, distinct from an unavailable collision check."""
+
+
 def check_roll_sweep(cal: dict, start_tick: int, end_tick: int) -> float:
     """Require a strict camera clearance margin over the actual, unwrapped J5 stroke."""
     if physics.mj is None:
@@ -108,6 +112,32 @@ def check_roll_sweep(cal: dict, start_tick: int, end_tick: int) -> float:
         raise
     except Exception as exc:
         raise ValueError("J5 相机壳与夹爪净距检查失败，请复核模型和标定") from exc
-    if not math.isfinite(gap) or gap <= MOTION_LIMITS["margin_mm"]:
-        raise ValueError(f"J5 转动时相机壳与夹爪净距不足（保守下界 {gap:.2f} mm）")
+    if not math.isfinite(gap):
+        raise ValueError("J5 相机壳净距计算异常")
+    if gap <= MOTION_LIMITS["margin_mm"]:
+        raise _BlockedRollError(f"J5 转动时相机壳与夹爪净距不足（保守下界 {gap:.2f} mm）")
     return gap
+
+
+def connected_roll_limits(cal: dict, start_tick: int, low: int, high: int) -> tuple[int, int]:
+    """Intersect soft limits with the continuous safe J5 interval containing the start."""
+    start = _tick(start_tick)
+    if not _tick(low) <= start <= _tick(high):
+        raise ValueError("J5 起点超出关节限位")
+    check_roll_sweep(cal, start, start)
+
+    def boundary(direction: int, span: int) -> int:
+        # A longer sweep contains every shorter sweep on that side. Search
+        # whole strokes, never accept a second safe island across a collision.
+        good, bad = 0, span + 1
+        while bad - good > 1:
+            mid = (good + bad) // 2
+            try:
+                check_roll_sweep(cal, start, start + direction * mid)
+            except _BlockedRollError:
+                bad = mid
+            else:
+                good = mid
+        return start + direction * good
+
+    return boundary(-1, start - int(low)), boundary(1, int(high) - start)

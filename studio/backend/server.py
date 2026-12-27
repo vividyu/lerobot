@@ -613,7 +613,7 @@ def create_app(
     app.include_router(mechanical_router(bus))
     app.include_router(sorting.router)
     app.include_router(seg_data.router(data))
-    app.include_router(seg_train.router(training))
+    app.include_router(seg_train.router(training, sorting.segmenter.prepare_loaded))
     app.include_router(seg_runtime.router(data, sorting))
     # Never queue stale requests behind a control handoff, reset or firmware transition.
     writes = 0

@@ -478,6 +478,7 @@ class ColorSort:
             # Simulation has no reference to the camera pool, active job, or a real bus.
             trial = TableSimulation(for_color(cfg, req.color), req.color, req.scenario, req.seed)
             trial.segmenter = self.segmenter
+            self._prepare_vision(cfg)
             return trial.run()
 
     def start_stress(self, req: StressRequest) -> dict:
@@ -682,6 +683,12 @@ class ColorSort:
             "limits": v1_joint_limits(qt.load_sorting_config(self.bus.config_path)),
         }
 
+    def _prepare_vision(self, cfg: dict) -> None:
+        """Keep ONNX initialization outside the fresh-frame interval and all motion."""
+        table = cfg.get("table") or {}
+        if table.get("board_model") == "u_r1" and table.get("destinations") and self.segmenter:
+            self.segmenter.prepare_active()
+
     def _seg_model(self) -> str:
         table = (self.state.get("config") or {}).get("table") or {}
         if self.segmenter and table.get("board_model") == "u_r1" and table.get("destinations"):
@@ -833,6 +840,7 @@ class ColorSort:
             cfg = for_color(cfg, req.color)
             capture = self._capture_run(cfg)
             try:
+                self._prepare_vision(cfg)
                 frame = self.capture_front(cfg, capture)
                 scene, view = preview(frame, cfg, req.color, segmenter=self.segmenter)
                 if capture:
@@ -892,6 +900,7 @@ class ColorSort:
         try:
             config = for_color(self.state["config"], self.state["color"])
             if config.get("table"):
+                self._prepare_vision(config)
                 capture = self._capture_run(config)
                 frame = self.capture_front(config, capture)
                 scene, view = preview(
@@ -1163,6 +1172,7 @@ class ColorSort:
 
     def _run(self) -> None:
         try:
+            self._prepare_vision(self.state["config"])
             capture = self._capture_run(self.state["config"])
             indices = self.indices()
             with (

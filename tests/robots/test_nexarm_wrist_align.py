@@ -11,13 +11,12 @@ import cv2
 import numpy as np
 import pytest
 
+from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
 from studio.backend import color_vision as vision, table_evidence
 from studio.backend.table_config import fixed_template
 from studio.backend.vision_samples import VisionSampleStore
 from tests.robots.test_nexarm_contest_joint import STONES, _approve, _wait
 from tests.robots.test_nexarm_fixed_joint import _approval, fixed, rig  # noqa: F401
-
-from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
 
 pytestmark = pytest.mark.base
 
@@ -169,10 +168,10 @@ def test_screenshot_replay_baseline_and_vein_recovery() -> None:
     spread = np.ptp(np.asarray(centers), axis=0)
     assert spread[0] < 4.0 and spread[1] < 4.0
 
-    # 3. Delivery & holding stay strictly isolated from pickup vein recovery.
+    # 3. A pickup screenshot is not holding evidence or proof of a landing.
     assert not vision.holding(nominal, cfg, "green")
-    with pytest.raises(ValueError, match="完整度"):
-        vision.wrist_object(nominal, "green", cfg=cfg, delivery=True)
+    with pytest.raises(ValueError):
+        table_evidence.wrist_landing(nominal, cfg, {"radius_mm": 18, "color": "green"}, [90, 0, 45], 0)
 
 
 @pytest.mark.parametrize(
@@ -245,8 +244,8 @@ def test_wrist_align_negative_cases(fault: str, expected_code: str | None) -> No
         vision.wrist_center(frame, cfg, "green", pick_align=True)
 
 
-def test_pickup_vein_recovery_isolated_from_delivery_and_holding() -> None:
-    """A veined dark-green stone that fails baseline must NOT silently pass delivery or holding."""
+def test_transport_keeps_its_own_size_box_and_detachment_requirements() -> None:
+    """Mineral veins can contribute to shape, never substitute for the phase-specific evidence."""
     cfg = _fixed_cfg()
     veined = _veined_dark_jade((320, 240), radius=74, vein_side="bottom", side_light=True, circular=True)
     # Confirm baseline fails solidity while pick_align passes.
@@ -254,12 +253,17 @@ def test_pickup_vein_recovery_isolated_from_delivery_and_holding() -> None:
     pick_rep = vision.inspect_wrist(veined, "green", cfg=cfg, pick_align=True)
     assert not base_rep["ok"] and base_rep["reject_code"] == "shape_solidity"
     assert pick_rep["ok"]
-    # Delivery & holding must stay on baseline rules (no leakage).
-    with pytest.raises(ValueError, match="完整度"):
-        table_evidence.wrist_landing(veined, cfg, {"radius_mm": 18, "color": "green"}, [13.6, -179.3, 45.0], 0.0)
-    with pytest.raises(ValueError, match="完整度"):
-        table_evidence.wrist_detached(veined, cfg, "green", pick_rep["selected"][1])
-    assert not vision.holding(veined, cfg, "green")
+    stone = {"radius_mm": 18, "color": "green"}
+    tcp = [13.6, -179.3, 45.0]
+    xy, near = table_evidence.wrist_landing(veined, cfg, stone, tcp, 0)
+    assert xy == pytest.approx(tcp[:2], abs=0.5)
+    assert not vision.holding(veined, cfg, "green")  # exceeds hold_box
+    with pytest.raises(ValueError, match="尺寸不符"):
+        table_evidence.wrist_landing(veined, cfg, {**stone, "radius_mm": 6}, tcp, 0)
+    with pytest.raises(ValueError, match="偏离 B 点"):
+        table_evidence.wrist_landing(veined, cfg, stone, [50, -179.3, 45], 0)
+    with pytest.raises(ValueError, match="未缩小"):
+        table_evidence.wrist_detached(veined, cfg, "green", near)
 
 
 def test_vision_sample_store_resilience(tmp_path: Path) -> None:
@@ -324,34 +328,30 @@ def test_vision_sample_store_resilience(tmp_path: Path) -> None:
     assert tiny.record_wrist(step="夹爪视觉纠偏", frame_role="first", color="green", raw_frame=img, norm_frame=img) is None
 
 
-def _setup_folded_veined(rig, fixed, monkeypatch, *, numbered: bool) -> list[dict] | None:
-    """Configure folded-start pose and inject a veined dark-green jade on pickup wrist views."""
+def _veined_projection(image, paint, step, side_light, seen):
+    """Paint the same mineral texture at the simulator's current stone projection."""
+    mask = np.all(image == paint, axis=2).astype(np.uint8)
+    if not mask.any():
+        return image
+    uv, radius = cv2.minEnclosingCircle(cv2.findNonZero(mask))
+    r = 64 if step in {"夹爪视觉纠偏", "下降至观察高度", "近距复核", "下降抓取"} else round(radius)
+    seen[step] = r
+    frame = _veined_dark_jade(tuple(map(round, uv)), radius=r, circular=True, side_light=side_light)
+    if not side_light:
+        frame[np.all(frame == (138, 134, 136), axis=2)] = 128
+    return frame
+
+
+def _setup_folded_veined(rig, fixed, monkeypatch, *, numbered, side_light, seen):  # noqa: F811
+    """Keep the veined dark-green jade throughout pickup, transport and withdrawal."""
     fixed.cfg["table"]["unfold"] = {"left_mm": 300.0, "height_mm": 500.0}
     fixed.cfg["table"]["start_ticks"] = [972, 3044, 1071, 2078, 2052, 1198]
     fixed.q = list(fixed.cfg["table"]["start_ticks"])
     rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
-
     base_render = fixed.render_wrist
-    pick_steps = {"夹爪视觉纠偏", "下降至观察高度", "近距复核", "下降抓取"}
 
     def veined_wrist():
-        step = rig.task.state["step"]
-        if step in pick_steps:
-            # Use TableSimulation's exact wrist projection (including the simulated [-4, 2] mm
-            # pre-grasp offset) so visual servoing steers onto the simulated stone at fixed.pick.
-            from studio.backend.bus_manager import ticks_to_urdf_joints
-
-            uv = np.array([320.0, 240.0])
-            if step == "夹爪视觉纠偏" and hasattr(rig.task, "planner"):
-                tcp = np.array(rig.task.planner.tcp(fixed.q)[:2])
-                yaw = ticks_to_urdf_joints(fixed.q, fixed.cal)["joint1"]
-                c, s = math.cos(yaw), math.sin(yaw)
-                rot = np.array([[c, -s], [s, c]])
-                uv = uv + rot @ (np.asarray(fixed.pick) - (tcp + [-4.0, 2.0])) / [0.2, -0.2]
-            return _veined_dark_jade(
-                (int(round(uv[0])), int(round(uv[1]))), radius=64, side_light=True, circular=True,
-            )
-        return base_render()
+        return _veined_projection(base_render(), fixed.paint, rig.task.state["step"], side_light, seen)
 
     monkeypatch.setattr(fixed, "render_wrist", veined_wrist)
     if numbered:
@@ -362,14 +362,18 @@ def _setup_folded_veined(rig, fixed, monkeypatch, *, numbered: bool) -> list[dic
 
 
 @pytest.mark.parametrize("numbered", [False, True])
-def test_folded_joint_veined_jade_single_b_and_contest_slot1(rig, fixed, monkeypatch, numbered: bool) -> None:  # noqa: F811
+@pytest.mark.parametrize("side_light", [False, True])
+def test_folded_joint_veined_jade_single_b_and_contest_slot1(rig, fixed, monkeypatch, numbered, side_light) -> None:  # noqa: F811
     """Full folded-start joint C++ OEM sim through Step 9, descent checks, contact grasp and wrist delivery."""
-    slots = _setup_folded_veined(rig, fixed, monkeypatch, numbered=numbered)
+    seen = {}
+    slots = _setup_folded_veined(rig, fixed, monkeypatch, numbered=numbered, side_light=side_light, seen=seen)
     result = _wait(rig)
     assert result["phase"] == "completed", (
         result["step"], result["message"], fixed.pick_error, result.get("corrections"), fixed.pick.tolist(),
     )
     assert fixed.grasp_attempts == fixed.release_count == 1
+    assert seen["试提核验"] == seen["松爪前复核"] == 45
+    assert seen["夹爪复核落点"] > seen["确认脱爪"] > 45
     assert result["verification"]["cleared"] and result["verification"]["empty_frames"] == 2
     assert result["verification"]["tray_frames"] == 2
     target_xy = slots[0]["xy"] if slots else fixed.cfg["table"]["fixed_drop"]["xy"]
@@ -385,7 +389,13 @@ def test_folded_joint_veined_jade_single_b_and_contest_slot1(rig, fixed, monkeyp
     assert goals and goals[-1][5] == fixed.cfg["open_tick"]
 
 
-@pytest.mark.parametrize("fault", ["first_hollow", "confirm_missing", "confirm_flat_blur", "confirm_swap"])
+@pytest.mark.parametrize(
+    "fixed,fault", [
+        ("corner", "first_hollow"), ("corner", "confirm_missing"), ("corner", "confirm_flat_blur"),
+        ("corner", "confirm_swap"), ("corner", "same_center_swap"), ("r1", "same_center_swap"),
+        ("corner", "split"), ("r1", "split"),
+    ], indirect=["fixed"],
+)
 def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed, monkeypatch, fault: str) -> None:  # noqa: F811
     """Step-9 failures must never descend, close jaws or auto-resume, and must save exact diagnostics."""
     base_wrist = fixed.render_wrist
@@ -414,13 +424,25 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
                 return np.full((480, 640, 3), (138, 134, 136), dtype=np.uint8)
             if fault == "confirm_swap" and seen["align_calls"] == 2:
                 return _veined_dark_jade((356, 240), radius=64)  # shifted > 7 mm
+            if fault == "same_center_swap" and seen["align_calls"] == 2:
+                blank = np.full((480, 640, 3), 128, dtype=np.uint8)
+                for x in (144, 472):
+                    cv2.rectangle(blank, (x, 185), (x + 24, 295), (35, 35, 35), -1)
+                    for y in range(192, 294, 12):
+                        cv2.line(blank, (x + 4, y), (x + 20, y), (145, 145, 145), 2)
+                cv2.circle(blank, (320, 240), 12, (30, 110, 20), -1)
+                return blank
+            if fault == "split":
+                frame = _veined_dark_jade((320, 240), radius=64, circular=True)
+                frame[160:320, 318:323] = (138, 134, 136)
+                return frame
             return _veined_dark_jade((320, 240), radius=64)
         return base_wrist()
 
     def render_front():
         frame = base_front()
         # Simulate tool tip occluding A right at Step 8 hover height.
-        if rig.task.state["step"] == "移至预抓高度":
+        if fixed.table.get("board_model") != "u_r1" and rig.task.state["step"] == "移至预抓高度":
             cv2.circle(frame, (320, 240), 4, (175, 175, 175), -1)
         return frame
 
@@ -430,7 +452,7 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
     result = _wait(rig)
 
     assert result["phase"] == "error"
-    assert result["step"] == "夹爪视觉纠偏"
+    assert result["step"] == "夹爪视觉纠偏", result["message"]
     assert fixed.grasp_attempts == fixed.release_count == 0
     assert not result.get("possible_load")
     # Zero motion commands after Step 9 entered (no blind descent or jaw close).
@@ -442,7 +464,7 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
         for p in sorted(Path(rig.task.samples.root).glob("*/*/meta.json"))
     ]
     assert metas
-    last = metas[-1]
+    (last,) = [m for m in metas if m["outcome"] == "error"]
     assert last["step"] == "夹爪视觉纠偏" and last["outcome"] == "error"
     if fault == "first_hollow":
         assert last["frame_role"] == "first" and last["confirm_captured"] is False
@@ -453,6 +475,10 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
     elif fault == "confirm_flat_blur":
         assert last["frame_role"] == "confirm" and last["reject_code"] == "wrist_quality"
         assert "raw_wrist" in last["files"]
+    elif fault == "same_center_swap":
+        assert last["frame_role"] == "confirm" and last["reject_code"] == "shape_mismatch"
+    elif fault == "split":
+        assert last["frame_role"] == "first" and last["reject_code"] == "split"
     else:
         assert last["frame_role"] == "confirm" and last["reject_code"] == "frame_mismatch"
         assert "两帧纠偏" in result["message"]
@@ -500,16 +526,26 @@ def test_step9_estop_and_control_loss_halt_immediately_without_descent(rig, fixe
         if rig.task.state["step"] == "夹爪视觉纠偏" and not state["triggered"]:
             state["triggered"] = True
             state["writes_at_abort"] = rig.sim.history.count(CMD_WRITE_POS)
-            if abort_kind == "estop":
-                assert rig.api.post(v1.STOP).status_code == 200
-            else:
-                rig.task.cancel.set()
+            rig.sim.paused.set()
+            assert rig.sim.resume.wait(5)
             return _veined_dark_jade((320, 240), radius=64, circular=True)
         return base_wrist()
 
     monkeypatch.setattr(fixed, "render_wrist", interrupt_wrist)
     assert rig.post("auto", **_approval(rig)).status_code == 200
-    result = _wait(rig)
+    # Stop renewing the lease before revoking it. Do not race a second
+    # pulse request against the E-stop which invalidates that very token.
+    try:
+        _wait(rig, until_pause=True)
+        assert state["triggered"]
+        if abort_kind == "estop":
+            assert rig.api.post(v1.STOP).status_code == 200
+        else:
+            rig.mgr._v1.pulse_at = 0.0
+    finally:
+        rig.sim.resume.set()
+    rig.mgr._motion_thread.join(5)
+    result = rig.task.status()
     assert state["triggered"]
     assert result["phase"] in ("error", "stopped")
     assert fixed.grasp_attempts == fixed.release_count == 0

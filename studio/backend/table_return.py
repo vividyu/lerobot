@@ -11,7 +11,7 @@ from .color_planner import FPS, ColorPlanner
 from .motion_feedback import MotionFeedback
 from .photo_pose import MOTION_LIMITS
 from .table_geometry import TableWorld
-from .wrist_clearance import check_roll_sweep
+from .wrist_clearance import check_roll_sweep, connected_roll_limits
 
 
 class TableReturn:
@@ -29,14 +29,21 @@ class TableReturn:
     def plan(self, start: list[int], target: list[int], cancel: threading.Event) -> dict:
         """No nearby substitute for home, no self-collision exemption on departure."""
         self.planner.check(start)
+        if cancel.is_set():
+            raise InterruptedError("规划已取消")
+        # Camera and tool share the upstream motion, so moving other joints
+        # cannot bypass a blocked J5 angle. Constrain both RRT trees and every
+        # interpolated edge without changing the operator's joint limits.
+        check_roll_sweep(self.planner.cal, start[4], target[4])
+        limits = self.planner.limits.copy()
+        limits[4] = connected_roll_limits(self.planner.cal, start[4], *limits[4])
         # Validate each rounded edge at the actual write rate, including RRT turns.
         result = photo_planner.plan_motion(
-            self.world, start, target, self.planner.limits, {**MOTION_LIMITS, "fps": FPS}, cancel,
+            self.world, start, target, limits, {**MOTION_LIMITS, "fps": FPS}, cancel,
         )
-        if self.planner.cfg.get("grasp_profiles") or self.planner.cfg.get("adaptive_pick"):
-            rolls = [frame[4] for frame in result["frames"]]
-            gap = check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
-            result["min_clearance_mm"] = min(result["min_clearance_mm"], int(gap * 10) / 10)
+        rolls = [frame[4] for frame in result["frames"]]
+        gap = check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
+        result["min_clearance_mm"] = min(result["min_clearance_mm"], int(gap * 10) / 10)
         return result
 
     def confirm(self, actual: list[int], frames: list[list[int]]) -> None:
@@ -44,8 +51,7 @@ class TableReturn:
         if any(abs(a - b) > 3 for a, b in zip(actual, frames[0], strict=True)):
             raise RuntimeError("返程起姿或夹爪开度已改变，请重新规划。")
         self.planner.check(actual)
-        if self.planner.cfg.get("grasp_profiles") or self.planner.cfg.get("adaptive_pick"):
-            check_roll_sweep(self.planner.cal, actual[4], frames[1][4])
+        check_roll_sweep(self.planner.cal, actual[4], frames[1][4])
         self.planner._sweep(np.asarray(actual), np.asarray(frames[1]))
         self.previous = list(actual)
         self.monitor = MotionFeedback(self.planner.step, actual)
@@ -56,8 +62,7 @@ class TableReturn:
         if abs(actual[5] - target[5]) > 20:
             raise RuntimeError("返程时夹爪开度已改变，已停止。")
         self.planner.check(actual)
-        if self.planner.cfg.get("grasp_profiles") or self.planner.cfg.get("adaptive_pick"):
-            check_roll_sweep(self.planner.cal, self.previous[4], actual[4])
+        check_roll_sweep(self.planner.cal, self.previous[4], actual[4])
         self.planner._sweep(np.asarray(self.previous), np.asarray(actual))
         self.previous = list(actual)
         if final and any(abs(a - t) > 20 for a, t in zip(actual[:5], target[:5], strict=True)):

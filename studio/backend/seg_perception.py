@@ -8,17 +8,36 @@ import time
 import cv2
 import numpy as np
 
-from . import color_vision, seg_light, table_vision
-from .seg_runtime import COLORS, Segmenter, project, projection
+from . import color_vision, photo_planner, seg_light, table_vision
+from .bus_manager import BASE_RIGHT_MID_X_MM, ticks_to_urdf_joints
+from .seg_runtime import COLORS, Segmenter, projection
 
 
 def _instances(
     image: np.ndarray, engine: Segmenter, model_id: str, mapping: dict, table: dict, region: np.ndarray
 ) -> list[dict]:
     instances = []
+    k = np.asarray(mapping["k"], dtype=float)
+    dist = np.asarray(mapping["dist"], dtype=float)
+    inverse = np.asarray(mapping["inverse"], dtype=float)
+    plane = table_vision._view(table)
+    x, y, width, height = cv2.boundingRect(region)
     for obj in engine.predict(image, model_id):
-        world = project(obj["points"], mapping)
-        xy = table_vision.preview_xy(table, world)
+        # Cull out-of-view contours before dividing by depth. A contour
+        # straddling both the pick zone and horizon cannot prove empty space.
+        pixels = np.asarray(obj["points"], dtype=float).reshape(-1, 1, 2)
+        corrected = cv2.undistortPoints(pixels, k, dist, P=k)[:, 0]
+        rays = corrected @ inverse[:, :2].T + inverse[:, 2]
+        u, v, z = (rays @ plane.T).T
+        if not np.isfinite(rays).all():
+            raise ValueError("玉石轮廓投影异常，请复核底板和内参。")
+        if (np.all(z <= 0) or np.all(u < (x - 1) * z) or np.all(u > (x + width) * z)
+                or np.all(v < (y - 1) * z) or np.all(v > (y + height) * z)):
+            continue
+        if (z <= 1e-9).any():
+            raise ValueError("取料区轮廓跨越相机投影边界，请复核底板和内参。")
+        world = rays[:, :2] / z[:, None]
+        xy = np.column_stack((u, v)) / z[:, None]
         if not np.isfinite(xy).all() or np.max(np.abs(xy)) > 10000:
             raise ValueError("玉石轮廓投影异常，请复核底板和内参。")
         mask = cv2.fillPoly(np.zeros_like(region), [np.rint(xy).astype(np.int32)], 255) & region
@@ -50,7 +69,110 @@ def _same(a: list, b: list) -> bool:
     return True
 
 
-def _fuse(view: np.ndarray, runtime: dict, instances: list, region: np.ndarray) -> tuple[dict, list]:
+def _tool_parts(world, ticks: list, board: dict, table: dict, region: np.ndarray) -> list[np.ndarray]:
+    """Project the measured wrist and fingers into the registered stone plane."""
+    # Use separate data so image processing cannot mutate the planner's pose.
+    model = world.model
+    pose = photo_planner.mj.MjData(model)
+    angles = ticks_to_urdf_joints(ticks, world.cal)
+    pose.qpos[:] = [angles[key] for key in world.keys]
+    photo_planner.mj.mj_fwdPosition(model, pose)
+    camera = np.asarray(board["camera_mm"], dtype=float)
+    origin = np.array([BASE_RIGHT_MID_X_MM, 0, (table.get("corner") or {}).get("surface_z_mm", 0)])
+    plane = table_vision._view(table)
+    parts = []
+    links = {"link4", "camera_link", "link5", "gripper_link", "gripper_base_link",
+             "left_jaw_link", "right_jaw_link"}
+    for index, name in enumerate(world.names):
+        if name not in links:
+            continue
+        mesh = model.geom_dataid[index]
+        if mesh < 0:
+            continue
+        offset = model.mesh_vertadr[mesh]
+        verts = model.mesh_vert[offset : offset + model.mesh_vertnum[mesh]]
+        xyz = (verts @ pose.geom_xmat[index].reshape(3, 3).T + pose.geom_xpos[index]) * 1000 - origin
+        depth = camera[2] - xyz[:, 2:]
+        if np.min(depth) <= 0:
+            continue
+        xy = camera[:2] + (xyz[:, :2] - camera[:2]) * ((camera[2] - table["stone_height_mm"]) / depth)
+        uv = xy @ plane[:2, :2].T + plane[:2, 2]
+        if not np.isfinite(uv).all() or np.max(np.abs(uv)) > 10000:
+            continue
+        hull = cv2.convexHull(np.rint(uv).astype(np.int32))
+        part = cv2.fillConvexPoly(np.zeros_like(region), hull, 255) & region
+        if cv2.countNonZero(part) >= 40:
+            parts.append(part)
+    return parts
+
+
+def _neutral_shadow(view: np.ndarray, region: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
+    floor = float(np.median(gray[region != 0]))
+    neutral = cv2.inRange(cv2.cvtColor(view, cv2.COLOR_BGR2HSV), (0, 0, 0), (179, 40, int(floor - 28)))
+    return cv2.morphologyEx(neutral & region, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def _match_tool(
+    view: np.ndarray, board: dict, table: dict, region: np.ndarray, world, ticks: list, reviewed: dict,
+    *, exposures: tuple, lighting: dict,
+) -> np.ndarray | None:
+    """Defer only a compact neutral silhouette matching a known tool part, never a whole ROI."""
+    if world is None:
+        return None
+    dark = _neutral_shadow(view, region)
+    if cv2.countNonZero(dark) < 40:
+        return None
+    parts = _tool_parts(world, ticks, board, table, region)
+    if not parts:
+        return None
+    parts.append(np.bitwise_or.reduce(parts))
+    # Compare both area and boundary. No blanket TCP-radius exemption: an
+    # extra object, protrusion or disconnected dark patch is still evidence.
+    shapes = [(part, cv2.countNonZero(part)) for part in parts]
+    hidden = np.zeros_like(region)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+    for i in range(1, count):
+        n = stats[i, cv2.CC_STAT_AREA]
+        if n < 40:
+            continue
+        obj = cv2.inRange(labels, i, i)
+        for shape, size in shapes:
+            if cv2.countNonZero(shape & obj) < 0.75 * max(n, size):
+                continue
+            if cv2.countNonZero(obj & ~cv2.dilate(shape, np.ones((5, 5), np.uint8))):
+                continue
+            hidden |= obj
+            break
+    if not cv2.countNonZero(hidden):
+        return None
+    # A silhouette through a stationary neighbour cannot prove its unchanged
+    # position, even if the detector still predicts the same mask.
+    plane = table_vision._view(table)
+    for item in reviewed["items"]:
+        if item.get("selected") or item is reviewed["stone"] or item["kind"] != "stone":
+            continue
+        center = np.asarray(item["xy"]) @ plane[:2, :2].T + plane[:2, 2]
+        radius = math.ceil((item["outer_radius_mm"] + table["uncertainty_mm"]) * plane[0, 0])
+        area = cv2.circle(np.zeros_like(region), tuple(np.rint(center).astype(int)), radius, 255, -1)
+        if cv2.countNonZero(area & hidden):
+            raise table_vision.ExposureError("夹爪投影遮挡邻石，无法复核其位置。")
+    # A newly arrived object must not vanish simply because it happens to
+    # coincide with the predicted jaw on the last frame of the burst.
+    _, points, z = table_vision._zones(table)[0]
+    k, dist = table_vision._camera(table)
+    for raw in exposures:
+        area, tile = table_vision._zone_view(raw, board, k, points, z, plane, distortion=dist)
+        observed = _neutral_shadow(table_vision.corrected_preview(tile, lighting), region[area])
+        missing = hidden[area] & ~cv2.dilate(observed, np.ones((3, 3), np.uint8))
+        if cv2.countNonZero(missing) >= 12:
+            raise table_vision.ExposureError("连续三帧夹爪投影不稳定，无法排除新增物体。")
+    return hidden
+
+
+def _fuse(
+    view: np.ndarray, runtime: dict, instances: list, region: np.ndarray, tool: np.ndarray | None = None,
+) -> tuple[dict, list]:
     """Require independent hue support. Keep unmatched silhouettes as obstacles, never as grasps."""
     hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
     evidence = {
@@ -58,7 +180,7 @@ def _fuse(view: np.ndarray, runtime: dict, instances: list, region: np.ndarray) 
     }
     masks = {c: np.zeros_like(region) for c in COLORS}
     unknown = np.zeros_like(region)
-    used = np.zeros_like(region)
+    accepted = {}
     for item in instances:
         mask = item["mask"]
         n = cv2.countNonZero(mask)
@@ -73,19 +195,39 @@ def _fuse(view: np.ndarray, runtime: dict, instances: list, region: np.ndarray) 
         ):
             unknown |= mask
             continue
-        if cv2.countNonZero(masks[color]) or cv2.countNonZero(mask & used) > n * 0.12:
+        if color in accepted:
             raise table_vision.ExposureError("玉石重复或实例重叠，无法核实三块实物，请重新观察。")
-        masks[color] = mask
-        used |= mask
+        masks[color] = mask.copy()
+        for other, previous in accepted.items():
+            shared = mask & previous
+            if cv2.countNonZero(shared) > 0.12 * min(n, cv2.countNonZero(previous)):
+                raise table_vision.ExposureError("玉石实例重叠，无法核实边界，请重新观察。")
+            # Never give a shared pixel to two grasps, even on small overlaps.
+            masks[other] &= ~shared
+            masks[color] &= ~shared
+            unknown |= shared
+        accepted[color] = mask
+    used = np.bitwise_or.reduce(list(masks.values()))
     # A model miss may not erase a physical neighbour observed by the colour detector.
     for c in COLORS:
         residual = evidence[c] & ~cv2.dilate(masks[c], np.ones((5, 5), np.uint8))
         unknown |= residual
-    # Neutral or out-of-palette objects can be invisible to both classifiers.
-    # Retain compact dark silhouettes. Thin printed strokes should not become stones.
+    # The target classes do not define the obstacle palette. Keep foreign
+    # hues, bright/dark neutral silhouettes, and colours outside all six
+    # stone classes. A white board is not itself a discrete white object.
     gray = cv2.cvtColor(view, cv2.COLOR_BGR2GRAY)
     floor = float(np.median(gray[region != 0]))
-    residual = cv2.inRange(gray, 0, max(0, int(floor - 40))) & region
+    unknown |= (color_vision._mask(hsv, "yellow") | color_vision._mask(hsv, "blue")) & region
+    white = color_vision._mask(hsv, "white") & region
+    if cv2.countNonZero(white) < cv2.countNonZero(region) / 2:
+        # Internal white veins can belong to a colour-supported stone.
+        unknown |= white & ~cv2.erode(used, np.ones((3, 3), np.uint8))
+    dark = cv2.inRange(gray, 0, max(0, int(floor - 40)))
+    if tool is not None:
+        dark &= ~tool  # Never subtract model masks or chromatic evidence.
+    bright = cv2.inRange(gray, int(floor + 30), 255)
+    saturated = cv2.inRange(hsv, (0, 60, 48), (179, 255, 255))
+    residual = (dark | bright | saturated) & region
     residual &= ~cv2.dilate(used, np.ones((7, 7), np.uint8))
     residual = cv2.morphologyEx(residual, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     for outline in cv2.findContours(residual, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
@@ -105,7 +247,7 @@ def _fuse(view: np.ndarray, runtime: dict, instances: list, region: np.ndarray) 
             if np.any(near[outline[:, 0, 1], outline[:, 0, 0]]):
                 continue
         cv2.drawContours(unknown, [outline], -1, 255, -1)
-    contours, _ = cv2.findContours(unknown, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(unknown, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     return masks, [c for c in contours if cv2.contourArea(c) >= 12]
 
 
@@ -116,6 +258,8 @@ def apply(
     runtime: dict,
     board: dict,
     quality: dict,
+    *,
+    tool: tuple | None = None,
 ) -> None:
     """Populate only ephemeral features for a verified, fresh, stationary R1 exposure."""
     table = runtime["table"]
@@ -132,18 +276,22 @@ def apply(
         np.zeros(view.shape[:2], np.uint8), np.rint(np.asarray(runtime["pick"])[:4, :2]).astype(np.int32), 255
     )
     latest = _instances(sample.frame, engine, model_id, mapping, table, region)
-    matches = 1
-    for frame in reversed(sample.exposures[:-1]):
-        if _same(latest, _instances(frame, engine, model_id, mapping, table, region)):
-            matches += 1
-        if matches == 3:
-            break
-    if matches < 3:
-        raise table_vision.ExposureError("多帧玉石位置、轮廓或类别不稳定，等待画面稳定后重试。")
-    light = seg_light.calibrate(view, runtime)
+    checked = [latest]
+    for frame in reversed(sample.exposures[-3:-1]):
+        earlier = _instances(frame, engine, model_id, mapping, table, region)
+        if not all(_same(previous, earlier) for previous in checked):
+            raise table_vision.ExposureError("最近连续三帧玉石位置、轮廓或类别不稳定，等待画面稳定后重试。")
+        checked.append(earlier)
+    occlusion = None
+    if tool is not None:
+        occlusion = _match_tool(
+            view, board, table, region, *tool,
+            exposures=sample.exposures[-3:-1], lighting=quality["front_pick"],
+        )
+    light = seg_light.calibrate(view, runtime, pick_occlusion=occlusion)
     if not light["zones"]["pick"]["ok"]:
         raise table_vision.ExposureError("取料区 " + light["zones"]["pick"]["reason"])
-    masks, unknown = _fuse(seg_light.corrected(view, light), runtime, latest, region)
+    masks, unknown = _fuse(seg_light.corrected(view, light), runtime, latest, region, occlusion)
     elapsed = time.monotonic() - start
     if elapsed > 0.65 or engine.active() != model_id:
         raise ValueError("视觉复核超时或模型变化，旧画面已作废。")
@@ -153,7 +301,8 @@ def apply(
         seg_light=light,
         segmentation={
             "model_id": model_id,
-            "stable_frames": matches,
+            "stable_frames": len(checked),
+            "tool_pixels": cv2.countNonZero(occlusion) if occlusion is not None else 0,
             "instances": len(latest),
             "unknown": len(unknown),
             "elapsed_ms": round(elapsed * 1000, 1),

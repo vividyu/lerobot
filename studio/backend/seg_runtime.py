@@ -6,6 +6,7 @@ import contextlib
 import math
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
@@ -93,51 +94,84 @@ def _single_color(image: np.ndarray, points: list) -> str | None:
     return votes[-1][1] if votes[-1][0] > max(votes[-2][0] * 1.5, cv2.countNonZero(region) * 0.2) else None
 
 
+@dataclass(frozen=True)
+class _Runtime:
+    stamp: tuple
+    size: int
+    single: bool
+    session: Any
+
+    def infer(self, image: np.ndarray) -> list[dict]:
+        """Use only the current frame, including during the synthetic warm-up."""
+        tensor, pad = _letterbox(image, self.size)
+        try:
+            outputs = self.session.run(None, {self.session.get_inputs()[0].name: tensor})
+        except Exception as exc:
+            raise ValueError("分割推理失败，请检查 ONNX Runtime 或手动切回 OpenCV。") from exc
+        return _decode(outputs, image.shape, self.size, pad, self.single)
+
+
 class Segmenter:
-    """Cache one immutable, digest-checked model, never a previous image or prediction."""
+    """Keep separate live and comparison sessions. Never retain images or detections."""
 
     def __init__(self, models: Any):
         """Bind the model catalogue without importing any optional runtime yet."""
         self.models = models
-        self.lock = threading.Lock()
-        self._key = None
-        self._session = None
+        self._live_lock = threading.Lock()
+        self._review_lock = threading.Lock()
+        self._live: _Runtime | None = None
+        self._review: _Runtime | None = None
 
     def active(self) -> str:
         """Read the operator's current selection."""
         return self.models.active()
 
-    def predict(self, image: np.ndarray, model_id: str) -> list[dict]:
-        """Return scored polygons in the supplied BGR frame's original pixels."""
-        with self.lock:
-            info = self.models.info(model_id)
-            path = self.models.model_path(model_id)
-            size, single = info["imgsz"], info["single_class"]
-            if info["classes"] != (["stone"] if single else list(COLORS)):
-                raise ValueError("模型类别顺序不匹配，已停止识别。")
-            key = (model_id, info["onnx_sha256"], size, single)
-            try:
-                if self._key != key:
-                    import onnxruntime as ort
+    def _warm(self, stamp: tuple, info: dict, session: Any) -> _Runtime:
+        runtime = _Runtime(stamp, info["imgsz"], info["single_class"], session)
+        runtime.infer(np.full((480, 640, 3), 114, dtype=np.uint8))
+        if self.models.runtime_stamp(info["id"]) != stamp:
+            raise ValueError("预热期间模型发生变化，请重新选择。")
+        return runtime
 
-                    opts = ort.SessionOptions()
-                    opts.intra_op_num_threads = 2
-                    self._session = ort.InferenceSession(
-                        path.read_bytes(), sess_options=opts, providers=["CPUExecutionProvider"]
-                    )
-                    self._key = key
-                tensor, pad = _letterbox(image, size)
-                outputs = self._session.run(None, {self._session.get_inputs()[0].name: tensor})
-            except Exception as exc:
-                raise ValueError("分割推理失败，请检查 ONNX Runtime 或手动切回 OpenCV。") from exc
-            return _decode(outputs, image.shape, size, pad, single)
+    def prepare_loaded(self, stamp: tuple, info: dict, session: Any) -> None:
+        """Complete a dry run before publishing an operator's new selection."""
+        with self._live_lock:
+            self._live = self._warm(stamp, info, session)
+
+    def prepare_active(self) -> None:
+        """Warm persisted selections before acquiring any new camera exposures."""
+        model_id = self.active()
+        if model_id == "opencv":
+            return
+        with self._live_lock:
+            if self._live is None or self._live.stamp != self.models.runtime_stamp(model_id):
+                self._live = self._warm(*self.models.load_runtime(model_id, activating=True))
+        if model_id != self.active():
+            raise ValueError("预热期间识别版本已变化，请重新识别。")
+
+    def predict(self, image: np.ndarray, model_id: str) -> list[dict]:
+        """Reject a file swap during a burst instead of hot-swapping the active session."""
+        with self._live_lock:
+            if self._live is None:
+                self._live = self._warm(*self.models.load_runtime(model_id, activating=True))
+            if self._live.stamp != self.models.runtime_stamp(model_id):
+                raise ValueError("识别模型文件已变化，请重新核验模型并重新识别。")
+            result = self._live.infer(image)
+            if self._live.stamp != self.models.runtime_stamp(model_id):
+                raise ValueError("视觉复核期间模型文件发生变化，已丢弃结果。")
+            return result
 
     def suggest(self, image: np.ndarray, model_id: str) -> list[dict]:
         """Build editable proposals without changing any annotations or active model."""
         if model_id == "opencv":
             return seg_data.suggest(image)
+        with self._review_lock:
+            if self._review is None or self._review.stamp != self.models.runtime_stamp(model_id):
+                stamp, info, session = self.models.load_runtime(model_id)
+                self._review = _Runtime(stamp, info["imgsz"], info["single_class"], session)
+            predictions = self._review.infer(image)
         result = []
-        for obj in self.predict(image, model_id):
+        for obj in predictions:
             color = obj["color"] or _single_color(image, obj["points"])
             if color:
                 result.append({"color": color, "points": obj["points"]})

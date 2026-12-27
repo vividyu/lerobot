@@ -90,7 +90,7 @@ def wrist_landing(
     return xy, contour
 
 
-def wrist_detached(frame: np.ndarray, cfg: dict, color: str, near_contour: np.ndarray) -> None:
+def wrist_detached(frame: np.ndarray, cfg: dict, color: str, near_contour: np.ndarray) -> np.ndarray:
     """A released stone recedes during vertical withdrawal. A stuck one travels with the camera."""
     uv, contour = vision.wrist_object(frame, color, cfg=cfg, delivery=True)
     # Compare in the image only. The hover calibration does not apply at transit height.
@@ -98,6 +98,7 @@ def wrist_detached(frame: np.ndarray, cfg: dict, color: str, near_contour: np.nd
         raise ValueError("抬高后同色目标已偏离近照轮廓，无法确认是同一块玉石。")
     if cv2.contourArea(contour) >= 0.90 * cv2.contourArea(near_contour):
         raise ValueError("抬高后玉石轮廓未缩小，可能粘爪。")
+    return contour
 
 
 def require_clear_view(tcp: list, board: dict, table: dict, tray: dict) -> None:
