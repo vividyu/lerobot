@@ -649,7 +649,7 @@ async function runBatch(resume = false){
   const summary = previous
     ? '继续上轮，重新识别跳过项（' + skipped + '），保留已完成项。请确认玉石已人工分开、夹爪空置、从臂待命、待处理落点空置'
     : chosen.value.map(d=>colors[d.color].name+' → '+d.id+' 号').join('、')
-  const order = useSegmentation.value ? '先尝试周围空间较大的玉石' : '按编号连续运动'
+  const order = rankBatch.value ? '在每次抓取前按可抓数量和夹爪净距重新排序' : '按编号连续运动'
   const check=await confirmGrab(
     summary+'。从臂将'+order+'，每色最多一块，跳过的目标最后复查一次。'+unfoldNotice(saved.value.table)+
     '松爪后由夹爪摄像头复核落点。请确认' + (previous ? '' : '夹爪和所选落点空置、') +

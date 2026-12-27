@@ -205,6 +205,7 @@ class TableSimulation:
         self.stones = []
         self.releases = []
         self.pick_error = None
+        self.pick_eccentricity = None
         self.result = {
             "simulated": True,
             "phase": "idle",
@@ -433,18 +434,39 @@ class TableSimulation:
             self.releases.append((self.color, self.pick.tolist(), self.drop.tolist()))
             self.active["xy"] = self.drop.copy()
 
+    def _jaw_span(self) -> tuple[np.ndarray, float]:
+        """Project the simulated stone at the actual wrist angle, independent of vision."""
+        axis = closing_axis(self.planner, self.q)
+        theta = math.atan2(axis[1], axis[0]) - math.radians(self.long_axis_deg)
+        return axis, math.hypot(
+            2 * self.table["stone_radius_mm"] * math.cos(theta), self.width_mm * math.sin(theta)
+        )
+
+    def _within_jaws(self, xy: np.ndarray) -> bool:
+        """Check the approved tool offset against the virtual stone, not the detected mask."""
+        delta = xy - self.pick
+        self.pick_eccentricity = math.hypot(*delta)
+        self.pick_error = self.pick_eccentricity
+        if not self.cfg.get("adaptive_pick") or self.table.get("board_model") != "u_r1":
+            return self.pick_error <= 2.5
+        plan = self.planner.grasp_plan or {}
+        offset = plan.get("offset_mm", [0.0, 0.0])
+        self.pick_error = math.dist(delta, offset)
+        if not math.hypot(*offset) <= 3.0 or not self.pick_error <= 2.5:
+            return False
+        axis, width = self._jaw_span()
+        opening = self.cal["jaw_max_travel_m"] * 1000
+        return abs(float(delta @ axis)) + width / 2 < opening and self.pick_eccentricity < min(
+            self.table["stone_radius_mm"], self.width_mm / 2
+        )
+
     def fixed_feedback(self, step: str, goal: list[int]) -> list[int]:
         """Apply a single A→B setpoint to the virtual jaws, including obstructed readback."""
         self.q = list(goal)
         if step == "合爪" and self._last_step != step:
             self.grasp_attempts += 1
             if self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick"):
-                # Use the physical ellipse and measured pose, independent of the
-                # detected contour and the width predicted by the selector.
-                axis = closing_axis(self.planner, self.q)
-                theta = math.atan2(axis[1], axis[0]) - math.radians(self.long_axis_deg)
-                width = math.hypot(2 * self.table["stone_radius_mm"] * math.cos(theta),
-                                   self.width_mm * math.sin(theta))
+                _, width = self._jaw_span()
                 span = self.cal["gripper_closed_ticks"] - self.cal["gripper_open_ticks"]
                 self.contact_tick = round(self.cal["gripper_closed_ticks"] -
                                           width / (self.cal["jaw_max_travel_m"] * 2000) * span)
@@ -469,12 +491,12 @@ class TableSimulation:
                 self.q[5] = min(goal[5], self.cfg["open_tick"] + 10)
             elif goal[5] >= self.contact_tick:
                 x, y, z = self.planner.tcp(self.q)
-                self.pick_error = math.dist([x - 4, y + 2], self.pick)
+                fits = self._within_jaws(np.array([x - 4, y + 2]))
                 surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
                 tip = z + TIP_ABOVE_TCP_MM - surface
                 if (
                     self.scenario != "empty"
-                    and self.pick_error <= 2.5
+                    and fits
                     and 0 < tip < self.table["stone_height_mm"]
                 ):
                     self.grasped = True
@@ -571,6 +593,7 @@ class TableSimulation:
             "tray_xy": None if self.fixed else self.tray.tolist(),
             "destination_xy": self.destination.tolist(),
             "pick_error_mm": self.pick_error,
+            "pick_eccentricity_mm": self.pick_eccentricity,
             "release_error_mm": None if self.drop is None else math.dist(self.drop, self.destination),
         }
         return result

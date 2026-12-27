@@ -259,7 +259,10 @@ def preflight(
     if cfg.get("table"):
         planner.set_scene(scene)
         planner.check_release_target(release_xy or tray["xy"], scene)
-    planner.validate_scene(scene["stone"].get("source_xy", pick), tray["xy"], tray["outer_radius_mm"])
+    planner.validate_scene(
+        scene["stone"].get("source_xy", pick), tray["xy"], tray["outer_radius_mm"],
+        observed_xy=scene["stone"].get("observed_xy"),
+    )
     stages = route(cfg, pick, release_xy or tray["xy"])
     departure = None
     if allow_departure and first == "张开夹爪" and (cfg.get("table") or {}).get("fixed_drop"):
@@ -338,6 +341,7 @@ class ColorCycle:
         self.release_xy = None
         self.drop_steps: list[list[float]] = []
         self.runtime_cfg = cfg
+        self._source_view: np.ndarray | None = None
         self.segmenter = None
         self.recovered = False
         self.motion_history: list[dict] = []
@@ -441,7 +445,7 @@ class ColorCycle:
         self.publish(motion_feedback=list(self.motion_history))
 
     def update_slots(self, image: np.ndarray, result: dict) -> None:
-        """Track physical obstacles without treating an obscured slot as a new obstacle."""
+        """Keep prior deliveries and reserve obscured neighbouring circles on R1."""
         if not self.fixed:
             return
         observations = fixed_vision.observed_slots(image, self.runtime_cfg)
@@ -450,7 +454,12 @@ class ColorCycle:
             return
         known = {slot["id"]: slot for slot in self.scene.get("occupied_slots", [])}
         for slot in observations:
-            if slot["xy"] == self.fixed["xy"] or slot["state"] != "occupied":
+            if slot["xy"] == self.fixed["xy"]:
+                continue
+            if self.table.get("board_model") == "u_r1" and slot["state"] == "unknown":
+                known[slot["id"]] = slot
+                continue
+            if slot["state"] != "occupied":
                 continue
             # An obscured neighbouring space cannot erase a previously observed load.
             saved = known.get(slot["id"])
@@ -777,6 +786,10 @@ class ColorCycle:
         last = math.inf
         pick_align = bool(self.fixed)
         r1 = pick_align and self.table.get("board_model") == "u_r1"
+        if r1:
+            # Even a fixed-direction grasp needs an immutable pre-correction
+            # centre. Keep the observed contour in that same reference frame.
+            self.scene["stone"].setdefault("observed_xy", list(self.reviewed["stone"]["xy"]))
         while True:
             self.report(name)
             self._wrist_pair = uuid4().hex
@@ -970,7 +983,10 @@ class ColorCycle:
                 raise RuntimeError("夹爪视觉纠偏超限或未收敛，请检查手眼标定和目标位置。")
             last = error
             goal = destination(self.scene)
-            self.planner.validate_scene(candidate, goal["xy"], goal["outer_radius_mm"])
+            self.planner.validate_scene(
+                candidate, goal["xy"], goal["outer_radius_mm"],
+                observed_xy=self.scene["stone"].get("observed_xy"),
+            )
             pick[:] = candidate
             check_scene(self.scene, cfg=self.cfg)
             grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=candidate)
@@ -1019,7 +1035,7 @@ class ColorCycle:
                 check_scene(scene, self.reviewed, cfg=self.cfg)
                 grasp_angles.recheck(self.planner, scene["stone"])
         elif not scene.get("stone_missing") or not vision.source_empty(
-            frame, self.runtime_cfg, self.color, original
+            frame, self.runtime_cfg, self.color, original, before=self._source_view,
         ):
             raise RuntimeError("A 点仍有目标或视线受阻，请检查夹持状态。")
         return frame
@@ -1362,6 +1378,7 @@ class ColorCycle:
             self.planner, self.cfg, actual, planned, self.guard, board=self.latest_board, allow_departure=False,
         )
         self.reviewed, self.scene = deepcopy(scene), deepcopy(planned)
+        self._source_view = frame
         self.corrections.clear()
         self.recovered = True
         self.report(
@@ -1470,6 +1487,9 @@ class ColorCycle:
             grasp_angles.recheck(self.planner, scene["stone"])
             if self.fixed:
                 self.check_occupancy(scene)
+                # Keep the registered image of this verified target only. A
+                # retry replaces it, and it never crosses a cycle boundary.
+                self._source_view = frame
         except ValueError as exc:
             raise Unavailable(str(exc)) from exc
 
@@ -1545,7 +1565,7 @@ class ColorCycle:
         else:
             self.verify_hold()
         observed = self.tray_frame()
-        if not vision.source_empty(observed, self.runtime_cfg, self.color, original):
+        if not vision.source_empty(observed, self.runtime_cfg, self.color, original, before=self._source_view):
             raise RuntimeError("原位仍有目标颜色，无法确认玉石已取走。")
         if self.fixed:
             partial = self.move("释放前缓降")

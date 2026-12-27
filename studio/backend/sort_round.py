@@ -40,6 +40,10 @@ class SortRound:
         ]
         self.current = None
         self.delivered: dict[int, dict] = {}
+        # The landing receipt is from the wrist. Retain the first matching
+        # overhead position for a like-for-like check after a manual pause.
+        self._overhead: dict[int, list] = {}
+        self._uncertainty = config["table"].get("uncertainty_mm", 0.0)
         self.r1 = config["table"].get("board_model") == "u_r1"
         self.resuming = False
 
@@ -68,11 +72,38 @@ class SortRound:
             known = self.delivered.get(i["number"])
             if not known:
                 continue
-            observed = next((s for s in slots if s["id"] == i["number"]), {})
+            matches = [s for s in slots if s["id"] == i["number"]]
+            observed = matches[0] if len(matches) == 1 else {}
+            if observed.get("state") == "occupied" and not observed.get("color"):
+                raise ValueError(f"{i['number']} 号检测到物体但颜色未确认，请检查阴影和反光后重新复核。")
+            prior = self._overhead.get(i["number"])
             if (observed.get("state") != "occupied" or observed.get("color") != i["color"]
-                    or not observed.get("observed_xy")
-                    or math.dist(observed["observed_xy"], known["observed_xy"]) > tolerance):
+                    or observed.get("xy") != known["xy"] or not observed.get("observed_xy")
+                    or not math.dist(observed["observed_xy"], known["observed_xy"]) <= tolerance + self._uncertainty
+                    or (prior is not None and not math.dist(observed["observed_xy"], prior) <= tolerance)):
                 raise ValueError(f"无法复核 {i['number']} 号原有玉石的位置与颜色，已停止继续。")
+
+    def include_delivered(self, scene: dict) -> dict:
+        """Keep the same placement obstacles for ranking and preflight, even under occlusion."""
+        known = self.delivered.copy()
+        # Do not exclude the current colour here. During ranking another slot
+        # may be picked first. The geometry check excludes only its own target.
+        for slot in scene.get("slots", scene.get("occupied_slots", [])):
+            if slot["state"] == "occupied":
+                receipt = self.delivered.get(slot["id"])
+                if (
+                    receipt and slot.get("color") == receipt["color"] and slot.get("observed_xy")
+                    and math.dist(receipt["observed_xy"], slot["observed_xy"]) <= 2 * self._uncertainty
+                ):
+                    self._overhead.setdefault(slot["id"], list(slot["observed_xy"]))
+                if slot["id"] not in known or slot.get("observed_xy"):
+                    known[slot["id"]] = slot
+            elif self.r1 and slot["state"] == "unknown":
+                # Model the entire obscured circle. Keep the original receipt
+                # independently in self.delivered for the next verification.
+                known[slot["id"]] = slot
+        scene["occupied_slots"] = list(known.values())
+        return scene
 
     @staticmethod
     def prefer(pending: list[dict], scene: dict) -> dict:
@@ -94,7 +125,7 @@ class SortRound:
         if not verification.get("cleared") or not verification.get("landed_xy"):
             raise RuntimeError("落地位置尚未核实，已停止后续抓取。")
         self.delivered[slot["id"]] = dict(
-            id=slot["id"], xy=list(slot["xy"]), state="occupied",
+            id=slot["id"], xy=list(slot["xy"]), color=slot["color"], state="occupied",
             observed_xy=list(verification["landed_xy"]), radius_mm=radius,
         )
 

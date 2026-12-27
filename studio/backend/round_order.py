@@ -7,21 +7,43 @@ from copy import copy
 from functools import cache
 from itertools import permutations
 
+import cv2
 import numpy as np
 
-from . import fixed_vision, grasp_angles
+from . import fixed_vision, grasp_angles, photo_planner
 from .photo_pose import MOTION_LIMITS
 from .table_geometry import DROP_RADIUS_MM, scene_geometry
+from .wrist_clearance import check_roll_sweep
+
+# Lower jaw sections of the supplied NexArm STL (up to 27 mm above the
+# nominal board). J6 travel specifies the inner pad, not the outside edge.
+_FINGER_WALL_MM = 12.0
+_FINGER_HALF_WIDTH_MM = 13.5
 
 
-def _approaches(planner, cfg: dict, stone: dict) -> list[tuple]:
-    """Estimate opening and approach axes once, outside the permutation loop."""
-    arm = copy(planner)
+def _rolls(planner, cfg: dict, start_roll: int | None) -> dict:
+    """Every reachable roll must belong to the same continuous J5 interval."""
     options = [cfg["roll_tick"]]
     if grasp_angles.enabled(cfg):
         options.extend(p["roll_tick"] for p in cfg.get("grasp_profiles") or [])
-    result = []
+    if planner is None or photo_planner.mj is None:
+        # The offline 2-D screen remains available without the optional engine.
+        return dict.fromkeys(options)
+    origin = cfg["table"]["start_ticks"][4] if start_roll is None else start_roll
+    reachable = {}
     for roll in options:
+        try:
+            reachable[roll] = check_roll_sweep(planner.cal, origin, roll)
+        except ValueError:
+            continue
+    return reachable
+
+
+def _approaches(planner, cfg: dict, stone: dict, rolls: dict) -> list[tuple]:
+    """Estimate opening and approach axes once, outside the permutation loop."""
+    arm = copy(planner)
+    result = []
+    for roll, shell in rolls.items():
         arm.roll = roll
         arm.cfg = {**cfg, "roll_tick": roll}
         try:
@@ -30,36 +52,61 @@ def _approaches(planner, cfg: dict, stone: dict) -> list[tuple]:
             continue
         for offset in offsets:
             try:
-                _, spare = grasp_angles.measure(arm, stone, offset=offset)
-                if not math.isfinite(spare) or spare <= 0:
-                    continue
                 xy = np.asarray(stone["xy"]) + offset
-                x0, y0, x1, y1 = cfg["table"]["pick_bounds"]
-                if not (x0 <= xy[0] <= x1 and y0 <= xy[1] <= y1):
-                    continue
                 q = arm._ik(np.array([*xy, cfg["pick_z"]]), math.pi / 2, roll, cfg["open_tick"], 0)
                 axis = grasp_angles.closing_axis(arm, q)
-                result.append((roll, offset, spare, xy, axis))
+                if grasp_angles.enabled(cfg):
+                    _, spare = grasp_angles.measure(arm, stone, offset=offset)
+                else:
+                    # Fixed J5 does not run the alternate-angle selection.
+                    # The two actual wrist centres are checked before closure.
+                    extent = max(abs(grasp_angles._outline(stone) @ axis))
+                    spare = arm.cal["jaw_max_travel_m"] * 1000 - extent - cfg["table"]["uncertainty_mm"]
+                if math.isfinite(spare) and spare > 0:
+                    # Check the rounded encoder solution, not an unattainable
+                    # infinitesimal displacement between two servo ticks.
+                    result.append((roll, offset, spare, arm.tcp(q)[:2], axis, shell))
             except ValueError:
                 continue
     return result
 
 
 def _gap(other: dict, xy: np.ndarray, axis: np.ndarray, opening: float) -> float:
-    """2-D room to the jaw centreline sweep. Not a mesh or path clearance."""
+    """Signed gap to both pads swept from full opening to closure, in mm."""
     direction = np.array([axis, [-axis[1], axis[0]]])
+    length, width = opening + _FINGER_WALL_MM, _FINGER_HALF_WIDTH_MM
     if other.get("outline_mm") and not other.get("unverified"):
-        # Use both support intervals of the actual contour. An elongated stone
-        # beside a finger need not occupy its enclosing circle in that direction.
+        # The convex Minkowski difference preserves diagonal corner clearance.
+        # Axis-aligned intervals alone falsely reject tilted neighbours.
         points = (np.asarray(other["outline_mm"]) - xy) @ direction.T
-        lo, hi = points.min(axis=0), points.max(axis=0)
-        return math.hypot(max(0, lo[0] - opening, -opening - hi[0]), max(0, lo[1], -hi[1]))
-    x, y = direction @ (np.asarray(other["xy"]) - xy)
-    return math.hypot(max(0, abs(x) - opening), y) - other["outer_radius_mm"]
+        corners = np.array([[length, width], [length, -width], [-length, width], [-length, -width]])
+        difference = cv2.convexHull(np.float32((points[:, None] - corners).reshape(-1, 2)))
+        return -cv2.pointPolygonTest(difference, (0, 0), True)
+    x, y = np.abs(direction @ (np.asarray(other["xy"]) - xy)) - [length, width]
+    return math.hypot(max(0, x), max(0, y)) + min(0, max(x, y)) - other["outer_radius_mm"]
 
 
-def _room(stone, others, approaches, planner, cfg):
+def _contact_gap(shape, xy, axis, opening, uncertainty):
+    """Use the same expanded obstacles and eccentric load as the 3-D planner."""
+    carried, _, extras = shape
+    gap = math.inf
+    for x, y, radius, _, *outline in extras:
+        if outline:
+            other = {"outline_mm": outline[0]}
+            distance = -cv2.pointPolygonTest(np.float32(outline[0]), tuple(xy), True)
+        else:
+            other = {"xy": [x, y], "outer_radius_mm": radius + uncertainty}
+            distance = math.dist(xy, [x, y]) - radius - uncertainty
+        # The neighbour is already expanded. Reserve the independent tool /
+        # carried-stone allowance once more on this side of the gap.
+        gap = min(gap, _gap(other, xy, axis, opening) - uncertainty, distance - carried - uncertainty)
+    return gap
+
+
+def _room(observed, approaches, planner, cfg):
     """Estimate the most forgiving angle and offset with the current neighbours."""
+    stone, others = observed["stone"], observed["items"][1:]
+    table = cfg["table"]
     for other in others:
         if math.dist(stone["xy"], other["xy"]) < DROP_RADIUS_MM + other[
             "radius_mm"
@@ -67,6 +114,7 @@ def _room(stone, others, approaches, planner, cfg):
             raise ValueError("邻石间距不足")
     if planner is None:
         # No arm calibration was supplied. Do not guess a travel or a J5 angle.
+        scene_geometry(table, observed, use_outlines=bool(cfg.get("adaptive_pick")))
         gap = min(
             (
                 math.dist(stone["xy"], o["xy"]) - stone["outer_radius_mm"] - o["outer_radius_mm"]
@@ -79,21 +127,37 @@ def _room(stone, others, approaches, planner, cfg):
         return {"rolls": [], "offset_mm": [0.0, 0.0], "gap_mm": gap, "spare_mm": None, "room_mm": gap}
 
     opening = planner.cal["jaw_max_travel_m"] * 1000
-    budget = MOTION_LIMITS["margin_mm"] + 2 * cfg["table"]["uncertainty_mm"]
+    margin = MOTION_LIMITS["margin_mm"]
+    uncertainty = table["uncertainty_mm"]
     accepted = []
-    for roll, offset, spare, xy, axis in approaches:
-        gap = min((_gap(other, xy, axis, opening) for other in others), default=math.inf)
-        if gap > budget:
-            accepted.append((roll, offset, spare, gap))
+    shapes = {}
+    reason = "当前抓点或 J5 方向余量不足"
+    for roll, offset, spare, xy, axis, shell in approaches:
+        key = tuple(offset)
+        if key not in shapes:
+            private = grasp_angles.planned_scene(observed, {"offset_mm": offset}) if any(offset) else observed
+            try:
+                shapes[key] = scene_geometry(table, private, use_outlines=bool(cfg.get("adaptive_pick")))
+            except ValueError as exc:
+                reason = str(exc)
+                shapes[key] = None
+        if shapes[key] is None:
+            continue
+        gap = _contact_gap(shapes[key], xy, axis, opening, uncertainty)
+        if gap > margin:
+            accepted.append((roll, offset, spare, gap, shell))
     if not accepted:
-        raise ValueError("当前抓点或 J5 方向余量不足")
-    _, offset, spare, gap = max(accepted, key=lambda a: (min(a[2], a[3] - budget), -math.hypot(*a[1])))
+        raise ValueError(reason)
+    _, offset, spare, gap, shell = max(
+        accepted, key=lambda a: (min(a[2], a[3] - margin), -math.hypot(*a[1]), a[3])
+    )
     return {
         "rolls": sorted({int(a[0]) for a in accepted}),
         "offset_mm": list(map(float, offset)),
         "spare_mm": round(float(spare), 2),
         "gap_mm": None if math.isinf(gap) else round(gap, 2),
-        "room_mm": round(float(min(spare, gap - budget)), 2),
+        "j5_clearance_mm": None if shell is None else round(shell, 2),
+        "room_mm": round(float(min(spare, gap - margin)), 2),
     }
 
 
@@ -103,6 +167,7 @@ def plan_order(
     cfg: dict,
     *,
     start_xy=None,
+    start_roll: int | None = None,
     planner=None,
 ) -> dict:
     """Re-evaluate the neighbours after each hypothetical success in every possible R1 order.
@@ -129,10 +194,11 @@ def plan_order(
     ):
         raise ValueError("待抓颜色和编号与 R1 标定不一致。")
     stones = [item for item in scene["items"] if item["kind"] == "stone"]
+    rolls = _rolls(planner, cfg, start_roll)
 
     @cache
     def angles(index):
-        return _approaches(planner, cfg, stones[index]) if planner is not None else None
+        return _approaches(planner, cfg, stones[index], rolls) if planner is not None else None
 
     @cache
     def assess(number, removed):
@@ -153,8 +219,7 @@ def plan_order(
                         "items": [stone, *others],
                         "occupied_slots": scene.get("occupied_slots", []),
                     }
-                    scene_geometry(local, observed, use_outlines=bool(cfg.get("adaptive_pick")))
-                    room = _room(stone, others, angles(index), planner, cfg)
+                    room = _room(observed, angles(index), planner, {**cfg, "table": local})
                 except ValueError as exc:
                     reason = str(exc)
                     continue
@@ -167,42 +232,48 @@ def plan_order(
                             "feasible": True,
                             "reason": "待重新识别和预检",
                             "xy": xy,
+                            "stone_xy": list(stone["xy"]),
                             **room,
                         },
                     )
                 )
             if choices:
-                return max(choices, key=lambda c: _space(c[1]))
-        return None, {"number": number, "feasible": False, "reason": reason, "gap_mm": None, "rolls": []}
+                return choices
+        return [(None, {"number": number, "feasible": False, "reason": reason, "gap_mm": None, "rolls": []})]
 
-    def evaluate(order):
-        steps = []
-        removed = frozenset()
-        distance, position = 0.0, start_xy
-        for pos, number in enumerate(order):
-            index, step = assess(number, removed)
+    def available(number, removed):
+        return any(index is not None for index, _ in assess(number, removed))
+
+    def evaluate(order, steps=(), removed=frozenset(), distance=0.0, position=start_xy):
+        # Compare the entire remaining round for each possible same-colour
+        # choice. Picking the easiest one can strand another colour indefinitely.
+        if len(steps) == len(order):
+            return {
+                "order": list(order),
+                "feasible_count": len(removed),
+                "distance_mm": round(distance, 1),
+                "steps": list(steps),
+            }
+        number = order[len(steps)]
+        branches = []
+        for index, step in assess(number, removed):
+            after, endpoint, travel = removed, position, distance
             unlocked = []
             if index is not None:
                 xy = step["xy"]
                 if position is not None:
-                    distance += math.dist(position, xy)
+                    travel += math.dist(position, xy)
                 drop = destinations[number]["xy"]
-                position = route(cfg, xy, drop)["移出落点"][0][:2]
-                distance += math.dist(xy, drop) + math.dist(drop, position)
+                endpoint = route(cfg, xy, drop)["移出落点"][0][:2]
+                travel += math.dist(xy, drop) + math.dist(drop, endpoint)
                 after = removed | {index}
                 unlocked = [
                     n
-                    for n in order[pos + 1 :]
-                    if assess(n, removed)[0] is None and assess(n, after)[0] is not None
+                    for n in order[len(steps) + 1 :]
+                    if not available(n, removed) and available(n, after)
                 ]
-                removed = after
-            steps.append({**step, "unlocked": unlocked})
-        return {
-            "order": list(order),
-            "feasible_count": len(removed),
-            "distance_mm": round(distance, 1),
-            "steps": steps,
-        }
+            branches.append(evaluate(order, (*steps, {**step, "unlocked": unlocked}), after, travel, endpoint))
+        return min(branches, key=_rank)
 
     alternatives = sorted((evaluate(order) for order in permutations(numbers)), key=_rank)
     best = alternatives[0]
@@ -223,11 +294,20 @@ def _space(step):
 
 def _rank(plan):
     steps = plan["steps"]
+    # A narrow jaw opening can cap room_mm for every permutation. Track
+    # clearance for lateral wrist corrections separately: do not let a short
+    # transfer win when another sequence clears a nearby obstacle first.
+    correction = [
+        min(8.0, step["gap_mm"] - MOTION_LIMITS["margin_mm"])
+        for step in steps
+        if step["feasible"] and step["rolls"] and step["gap_mm"] is not None
+    ]
     return (
         -plan["feasible_count"],
         tuple(not s["feasible"] for s in steps),
-        -min((_space(s) for s in steps if s["feasible"]), default=0.0),
         tuple(-len(s["unlocked"]) for s in steps),
+        -min(correction, default=8.0),
+        -min((_space(s) for s in steps if s["feasible"]), default=0.0),
         -sum(len(s["rolls"]) for s in steps),
         -math.fsum(_space(s) for s in steps if s["feasible"]),
         plan["distance_mm"],

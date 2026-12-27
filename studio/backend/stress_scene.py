@@ -111,11 +111,6 @@ class StressScene(TableSimulation):
         scene = color_vision.scan(image, rt, color)
         slots = fixed_vision.observed_slots(image, rt)
         scene["slots"] = slots
-        scene["occupied_slots"] = [
-            slot
-            for slot in slots
-            if slot["state"] == "occupied" and slot["xy"] != cfg["table"]["fixed_drop"]["xy"]
-        ]
         if issue := fixed_vision.target_issue(cfg["table"], slots):
             scene["reason"] = issue
         return scene, board
@@ -123,17 +118,23 @@ class StressScene(TableSimulation):
     def order(self, pending, scene):
         """Apply the normal order selection using only observed geometry."""
         arm = ColorPlanner(self.cal, self.limits, None, self.base)
-        return plan_order(pending, scene, self.base, start_xy=arm.tcp(self.q)[:2], planner=arm)
+        return plan_order(
+            pending, scene, self.base, start_xy=arm.tcp(self.q)[:2], start_roll=self.q[4], planner=arm
+        )
 
     def execute(self, batch, row):
         """Re-observe after every release and count only verified, correct placements."""
+        preferred = None
 
         def choose(pending):
+            nonlocal preferred
             scene, _ = self.observe(pending[0]["color"])
-            number = self.order(pending, scene)["order"][0]
-            return next(item for item in pending if item["number"] == number)
+            step = self.order(pending, batch.include_delivered(scene))["steps"][0]
+            preferred = step.get("stone_xy")
+            return next(item for item in pending if item["number"] == step["number"])
 
         def perform(item):
+            nonlocal preferred
             color = item["color"]
             row["order"].append(item["number"])
             self.cfg = for_color(self.base, color)
@@ -143,11 +144,13 @@ class StressScene(TableSimulation):
             self._focus(next(s for s in self.stones if s["color"] == color))
             self.result.update(step="", verification=None, recovery_count=0)
             scene, board = self.observe(color)
-            known = batch.delivered.copy()
-            for slot in scene["occupied_slots"]:
-                if slot["id"] not in known or slot.get("observed_xy"):
-                    known[slot["id"]] = slot
-            scene["occupied_slots"] = list(known.values())
+            batch.include_delivered(scene)
+            if preferred is not None:
+                same = [s for s in scene["candidates"] if s["xy"] == preferred]
+                preferred = None
+                if len(same) != 1:
+                    raise Unavailable("无法将排序抓点对应到唯一玉石，请重新识别。")
+                color_vision.select_candidate(scene, same[0])
             start = self.sort_read()
             try:
                 check_scene(scene, cfg=self.cfg)
@@ -236,7 +239,7 @@ def run_round(cfg, mode, scenario, seed, cancel=None):
             ]
             if len(matches) == 1 and math.dist(matches[0]["xy"], actual["xy"]) <= color_vision.PICK_CHECK_MM:
                 row["recognized"] += 1
-        plan = sim.order(batch.items, scene)
+        plan = sim.order(batch.items, batch.include_delivered(scene))
         if mode == "screen":
             row.update(order=plan["order"], completed=plan["feasible_count"])
             row["unavailable"] = row["completed"] < 3 and row["recognized"] == 3

@@ -29,6 +29,13 @@ const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scen
 const alignment=computed(()=>props.state?.alignment)
 const contact=computed(()=>props.state?.contact)
 const grasp=computed(()=>props.state?.grasp_plan)
+const order = computed(() => props.state?.order_plan)
+const currentOrder = computed(() => {
+  const batch = props.state?.batch
+  return (phase.value === 'planning' || phase.value === 'running')
+    && (!batch || batch.current === order.value?.order[0])
+})
+const ranked = computed(() => currentOrder.value ? order.value?.steps?.[0] : undefined)
 const neighborGap=computed(()=>grasp.value?.candidates.find(c=>c.roll_tick===grasp.value?.roll_tick)?.neighbor_mm)
 const otherAngles=computed(()=>grasp.value?.candidates.filter(c=>c.roll_tick!==grasp.value?.roll_tick)??[])
 const segmentation = computed(() => {
@@ -121,9 +128,16 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
           </section>
           <section class="readings">
-            <div v-if="state?.order_plan?.order.length" data-testid="sort-order">
-              <span>建议顺序</span><b>{{state.order_plan.order.join(' → ')}}</b>
-              <p class="meta order-reason">{{state.order_plan.reason}}</p>
+            <div v-if="order?.order.length" data-testid="sort-order">
+              <span>{{ currentOrder ? '建议顺序' : '上次排序' }}</span><b>{{order.order.join(' → ')}}</b>
+              <p v-if="currentOrder" class="meta order-reason">{{order.reason}}</p>
+              <p v-else-if="order.feasible_count!=null" class="meta order-reason">当时预计可抓 {{order.feasible_count}} / {{order.order.length}} 块</p>
+            </div>
+            <div v-if="ranked?.feasible && ranked.stone_xy">
+              <span>建议石心 X / Y</span><b>{{xy(ranked.stone_xy)}} mm</b>
+            </div>
+            <div v-if="ranked?.feasible && ranked.gap_mm!=null">
+              <span>预估平面净距</span><b>{{result(ranked.gap_mm)}}</b>
             </div>
             <template v-if="grasp">
               <h3 data-testid="grasp-plan">{{state?.simulated?'模拟选角':'抓取选角'}} · J5
@@ -182,7 +196,10 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <b>{{ result(state.simulation.release_error_mm) }}</b>
             </div>
             <div v-if="state?.simulation?.pick_error_mm!=null">
-              <span>模拟抓取偏差</span><b>{{ result(state.simulation.pick_error_mm) }}</b>
+              <span>模拟抓点偏差</span><b>{{ result(state.simulation.pick_error_mm) }}</b>
+            </div>
+            <div v-if="state?.config?.adaptive_pick && state.simulation?.pick_eccentricity_mm!=null">
+              <span>模拟距石心</span><b>{{ result(state.simulation.pick_eccentricity_mm) }}</b>
             </div>
             <template v-if="alignment&&!fixed">
               <h3>{{ verification?'松爪前对准':'放置对准' }} <small>{{ alignment.stage }}</small></h3>

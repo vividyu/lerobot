@@ -17,7 +17,7 @@ from .bus_manager import (
     MOUNT_HALF_Y_MM,
     MOUNT_THICKNESS_MM,
 )
-from .color_vision import COLORS, DROP_RADIUS_MM, MAX_OUTLINE_POINTS
+from .color_vision import COLORS, DROP_RADIUS_MM, MAX_OUTLINE_POINTS, in_pick_guide
 from .photo_pose import MOTION_LIMITS
 
 _MARGIN = MOTION_LIMITS["margin_mm"]
@@ -250,19 +250,29 @@ def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> 
             raise ValueError(f"{label}过于靠近固定障碍物。")
 
 
-def validate_targets(table: dict, pick: list, tray: list, stone_radius: float, tray_radius: float) -> None:
-    """Validate the two actual objects, including their placement inside the surveyed areas."""
+def validate_targets(
+    table: dict, pick: list, tray: list, stone_radius: float, tray_radius: float, *,
+    observed_xy: list | None = None,
+) -> None:
+    """Use the surveyed stone centre for R1 eligibility, the TCP for physical clearance."""
     fixed = table.get("fixed_drop")
     if fixed and math.dist(tray, fixed["xy"]) > _EDGE_EPS:
         raise ValueError("B 点与已确认的落点不一致。")
-    for label, xy, radius, bounds in (
-        ("原石", pick, stone_radius, table["pick_bounds"]),
-        ("B 点" if fixed else "盘子", tray, tray_radius, table["place_bounds"]),
-    ):
-        check_footprint(xy, _radius(radius), table, label)
-        if _edge(xy, bounds) < 0:
-            raise ValueError(f"{label}超出开放桌面的标定中心范围。")
-    if math.dist(pick, tray) <= stone_radius + tray_radius + _MARGIN:
+    center = pick
+    if table.get("board_model") == "u_r1" and observed_xy is not None:
+        # The printed line is a placement guide. A selected grasp offset, wrist
+        # correction or a measured encoder residual can cross that line only
+        # if both the original footprint and the shifted footprint are safe.
+        center = observed_xy
+        check_footprint(pick, _radius(stone_radius), table, "抓取点")
+    check_footprint(center, _radius(stone_radius), table, "原石")
+    if not in_pick_guide(table, center):
+        raise ValueError("原石超出开放桌面的标定中心范围。")
+    label = "B 点" if fixed else "盘子"
+    check_footprint(tray, _radius(tray_radius), table, label)
+    if _edge(tray, table["place_bounds"]) < 0:
+        raise ValueError(f"{label}超出开放桌面的标定中心范围。")
+    if min(math.dist(pick, tray), math.dist(center, tray)) <= stone_radius + tray_radius + _MARGIN:
         raise ValueError("原石和落点间距不足。" if fixed else "原石和盘子间距不足。")
 
 
@@ -349,6 +359,11 @@ def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0
         raise ValueError("B 点释放余量不足。" if fixed else "带载预计落点与盘沿之间的余量不足。")
 
 
+def stationary_stone_height(table: dict) -> float:
+    """Cover R1 survey error for every stationary stone, including while unfolding."""
+    return table["stone_height_mm"] + (table["uncertainty_mm"] if table.get("board_model") == "u_r1" else 0)
+
+
 def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> tuple:
     """Resolve stationary obstacles, preserving hashable geometry for reuse across plans."""
     stone, tray = scene["stone"], destination(scene)
@@ -360,20 +375,37 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
         if table.get("fixed_drop")
         else max(_radius(tray["outer_radius_mm"]), table["tray_radius_mm"])
     )
-    validate_targets(table, stone.get("source_xy", stone["xy"]), tray["xy"], sr, tr)
+    source = stone.get("source_xy", stone["xy"])
+    center = stone.get("observed_xy")
+    if table.get("board_model") == "u_r1" and center is not None:
+        # Do not let a replan reset the wrist or encoder budget. After trial
+        # lift, source stays at the actual pickup rather than following TCP.
+        reference = _vector(center, 2, "观测中心")
+        offset = _vector(stone.get("pick_offset_mm", [0, 0]), 2, "抓点偏移")
+        command = _vector(stone.get("grasp_command_xy", source), 2, "抓取指令")
+        if math.hypot(*offset) > 3 or math.dist(command, np.add(reference, offset)) > 18:
+            raise ValueError("抓点偏移或夹爪视觉纠偏超限，请重新定位。")
+        if math.dist(_vector(source, 2, "实际抓取点"), command) > 2:
+            raise ValueError("实测抓取点横向偏差超限，请重新定位。")
+    validate_targets(table, source, tray["xy"], sr, tr, observed_xy=center)
     release_target(tray["xy"], table, scene)
     if len(scene["items"]) > 32:
         raise ValueError("画面物体过多，请整理桌面。")
     extras = []
+    competition = bool(table.get("destinations"))
+    stone_height = stationary_stone_height(table)
     # Observed stones already placed during the round may be outside the
     # current camera crop. Keep them in the collision model on every replan.
     for slot in scene.get("occupied_slots", []):
         if slot["state"] == "empty" or math.dist(slot["xy"], tray["xy"]) <= _EDGE_EPS:
             continue
-        xy = _vector(slot.get("observed_xy") or slot["xy"], 2, "已占用落点")
-        radius = max(_radius(slot.get("radius_mm") or DROP_RADIUS_MM), table["stone_radius_mm"])
-        extras.append((*xy, radius, table["stone_height_mm"]))
-    competition = bool(table.get("destinations"))
+        if table.get("board_model") == "u_r1" and slot["state"] == "unknown":
+            xy = _vector(slot["xy"], 2, "未核实落点")
+            radius = DROP_RADIUS_MM
+        else:
+            xy = _vector(slot.get("observed_xy") or slot["xy"], 2, "已占用落点")
+            radius = max(_radius(slot.get("radius_mm") or DROP_RADIUS_MM), table["stone_radius_mm"])
+        extras.append((*xy, radius, stone_height))
     identified = set()
     peers = [(stone["xy"], sr), (tray["xy"], tr)]
     for item in scene["items"]:
@@ -407,12 +439,12 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
             elif gap <= _MARGIN:
                 raise ValueError("桌面物体间距不足。")
         peers.append((xy, radius))
-        height = table["rim_height_mm"] if is_tray else table["stone_height_mm"]
+        height = table["rim_height_mm"] if is_tray else stone_height
         if outline is None:
             extras.append((*xy, radius, height))
         else:
             polygon = tuple(map(tuple, outline.tolist()))
-            extras.append((*xy, radius, height + table["uncertainty_mm"], polygon))
+            extras.append((*xy, radius, height, polygon))
     return sr, tr, tuple(extras)
 
 

@@ -334,6 +334,13 @@ def _project_contour(contour: np.ndarray, transform: np.ndarray) -> np.ndarray:
     return shape
 
 
+def _known_neighbor(point: list | tuple, reference: dict | None) -> bool:
+    """The lifted target cannot take over a previously observed same-colour neighbour."""
+    return reference is not None and any(
+        math.dist(point, neighbor) < 18 for neighbor in reference.get("neighbors", [])
+    )
+
+
 def _item(
     frame: np.ndarray,
     contour: np.ndarray,
@@ -345,6 +352,7 @@ def _item(
     fixed_pick: bool = False,
     shadow_corrected: bool = False,
     held_projection: tuple[np.ndarray, float] | None = None,
+    reference: dict | None = None,
     include_outline: bool = False,
 ) -> dict:
     shape = _project_contour(contour, transform)
@@ -356,14 +364,14 @@ def _item(
     if not _sharp(frame, contour, band=band, fixed_pick=fixed_pick):
         raise ValueError("轮廓不清晰，请等对焦稳定并检查阴影")
     center = _centroid(shape)
+    scale = 1.0
     if kind == "stone":
         if hole is not None:
             raise ValueError("中心为空，无法确定抓点")
         radius = float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max())
         # A lifted stone is closer to the lens. Correct its apparent size only
         # where the measured gripper projects, never during pickup selection.
-        scale = 1.0
-        if held_projection is not None:
+        if held_projection is not None and not _known_neighbor(center, reference):
             projected, magnification = held_projection
             if magnification > 1 and math.dist(center, projected) <= radius:
                 scale = magnification
@@ -393,7 +401,9 @@ def _item(
         "outer_radius_mm": float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max()),
         "box": list(cv2.boundingRect(contour)),
     }
-    if include_outline and kind == "stone" and held_projection is None:
+    # Only the enlarged hand-held object has left the calibrated plane.
+    # A stationary peer still needs its full contour for clearance checks.
+    if include_outline and kind == "stone" and scale == 1.0:
         # Preserve every jaw-axis extremum. Never shrink the outline by
         # decimating vertices or rounding millimetres to the nearest pixel.
         outline = shape if len(shape) <= MAX_OUTLINE_POINTS else cv2.convexHull(shape)
@@ -454,12 +464,24 @@ def _unverified_stone(contour, transform, color, table, *, clipped):
     }
 
 
+def in_pick_guide(table: dict, xy: list) -> bool:
+    """Use the R1 display precision only for the printed centre guide, never for physical limits."""
+    x0, y0, x1, y1 = table["pick_bounds"]
+    x, y = xy
+    if not math.isfinite(x) or not math.isfinite(y):
+        return False
+    distance = min(x - x0, y - y0, x1 - x, y1 - y)
+    # Treat fractions of half a displayed tenth as on the line. Preserve
+    # the original centroid for every collision, offset and correction check.
+    return distance >= 0 or (table.get("board_model") == "u_r1" and distance > -0.05 + 1e-10)
+
+
 def _candidates(items, candidates, table, reference, held_projection):
     """Rank by available lateral room, or recover only the previously selected object."""
     if reference is not None:
         def matches(item):
             point = item["xy"]
-            if any(math.dist(point, neighbor) < 18 for neighbor in reference.get("neighbors", [])):
+            if _known_neighbor(point, reference):
                 return False
             if held_projection is not None:
                 projected, scale = held_projection
@@ -477,9 +499,8 @@ def _candidates(items, candidates, table, reference, held_projection):
         )
         return (-gap, *xy)
 
-    x0, y0, x1, y1 = table["pick_bounds"]
     return sorted(
-        (item for item in candidates if x0 <= item["xy"][0] <= x1 and y0 <= item["xy"][1] <= y1),
+        (item for item in candidates if in_pick_guide(table, item["xy"])),
         key=rank,
     )
 
@@ -559,7 +580,8 @@ def scan(
                         frame, contour, hole, transform, kind, hue, fixed_pick=fixed and kind == "stone",
                         shadow_corrected=trimmed,
                         held_projection=held_projection if fixed and hue == color else None,
-                        include_outline=r1 and (held_projection is None or (cfg.get("adaptive_pick") and hue != color)),
+                        reference=reference,
+                        include_outline=r1,
                     )
                     if kind == "stone" and not mask[round(item["uv"][1]), round(item["uv"][0])]:
                         raise ValueError("玉石中心不可见")
@@ -988,7 +1010,65 @@ def _neutral_background(bgr: np.ndarray, cfg: dict, context: str) -> bool:
     )
 
 
-def source_empty(frame: np.ndarray, cfg: dict, color: str, stone: dict) -> bool:
+def _stable_board_shadow(
+    before: np.ndarray | None, frame: np.ndarray, cfg: dict, stone: dict, pixels: np.ndarray, background: np.ndarray,
+) -> bool:
+    """Prove a local penumbra was present on the registered R1 board before pickup."""
+    table = cfg["table"]
+    if table.get("board_model") != "u_r1" or before is None or before.shape != frame.shape:
+        return False
+    target = table["profiles"]["front_pick"]["target_gray"]
+    # Only the narrow range between the exposure floor and the ordinary
+    # empty-board test. Never compensate a black cover, colour cast or glare.
+    if min(background) < max(55, 0.55 * target) or max(background) >= 0.65 * target or np.ptp(background) > 8:
+        return False
+    x, y, w, h = map(int, stone["box"])
+    u, v = np.rint(stone["uv"]).astype(int)
+    color = stone["color"]
+    original = _stone_mask(before, _image(before, color), color, cfg)
+    if not original[v, u] or cv2.countNonZero(original[y : y + h, x : x + w]) < w * h / 4:
+        return False
+    # Require a uniformly clear source, even for objects too small to meet
+    # the usual colour/area thresholds. Include the original box boundary.
+    cleared = frame[y - 3 : y + h + 3, x - 3 : x + w + 3]
+    if np.max(np.abs(cleared - background)) > 8:
+        return False
+
+    # Seek an unchanged path through a soft gradient to well-lit board.
+    # A new shadow, a hard edge or a uniformly dark image cannot provide it.
+    polygon = np.rint(pixels).astype(np.int32)
+    left, top, width, height = cv2.boundingRect(polygon)
+    area = np.s_[top : top + height, left : left + width]
+    x, y = x - left, y - top
+    if min(x, y, width - x - w, height - y - h) < 6:
+        return False
+    support = cv2.fillConvexPoly(np.zeros((height, width), np.uint8), polygon - np.int32([left, top]), 255)
+    support[y : y + h, x : x + w] = 0
+    support[np.max(cv2.absdiff(before[area], frame[area]), axis=2) > 8] = 0
+    for tile in (before[area], frame[area]):
+        gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+        support[np.ptp(tile, axis=2) > 16] = 0
+        support[(gray < min(background) - 8) | (gray > min(235, 1.65 * target))] = 0
+        support[cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, None) > 12] = 0
+    _, labels = cv2.connectedComponents(cv2.erode(support, None))
+    # All sides of the former footprint must belong to this same surface.
+    ring = np.zeros_like(labels, np.uint8)
+    cv2.rectangle(ring, (x - 5, y - 5), (x + w + 4, y + h + 4), 255, 1)
+    old_ring = before[area][ring != 0]
+    if np.max(np.abs(old_ring - background)) > 8 or np.max(np.median(old_ring, axis=0)) >= 0.65 * target:
+        return False
+    ids = np.unique(labels[ring != 0])
+    if len(ids) != 1 or ids[0] == 0:
+        return False
+    well_lit = np.minimum(before[area], frame[area]).min(axis=2) >= 0.9 * target
+    anchors = np.uint8((labels == ids[0]) & well_lit)
+    stats = cv2.connectedComponentsWithStats(anchors)[2]
+    return bool(np.any(stats[1:, cv2.CC_STAT_AREA] >= w * h))
+
+
+def source_empty(
+    frame: np.ndarray, cfg: dict, color: str, stone: dict, *, before: np.ndarray | None = None,
+) -> bool:
     """Check the old footprint after the arm clears it. This alone cannot verify a drop."""
     hsv = _image(frame, color)
     pixels, transform = _planes(cfg)[0]
@@ -1012,7 +1092,7 @@ def source_empty(frame: np.ndarray, cfg: dict, color: str, stone: dict) -> bool:
     boundary[3:-3, 3:-3] = False
     background = np.median(crop[boundary], axis=0)
     if (cfg.get("table") or {}).get("fixed_drop") and not _neutral_background(background, cfg, "front_pick"):
-        return False
+        return _stable_board_shadow(before, frame, cfg, stone, pixels, background)
     if max(background) < 24:
         return False
     residual = np.max(np.abs(crop[3:-3, 3:-3] - background), axis=2)

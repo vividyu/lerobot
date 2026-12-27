@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
@@ -261,15 +262,29 @@ def preview(frame, cfg, color, reference=None, *, stone=None, segmenter=None):
         return vision.scan(frame, cfg, color), {"image": encode(frame)}
     image, runtime, board, quality = table_vision.prepare_front(frame, cfg, reference)
     seg_perception.apply(segmenter, frame, image, runtime, board, quality)
-    mask = vision.pick_pixels(image, color, runtime)
-    scene = vision.scan(image, runtime, color, reference=stone)
+    return _describe(frame, image, runtime, board, quality, color, stone=stone)
+
+
+def _describe(frame, image, runtime, board, quality, color, *, stone=None, slots=None):
+    """Bind the mask, destination plane and quality to the actual colour of this cycle."""
+    cfg = for_color(runtime, color)
+    if cfg["table"].get("destinations"):
+        number = next(s["id"] for s in cfg["table"]["destinations"] if s["color"] == color)
+        cfg["place"] = cfg["drop_zones"][number]
+        quality = {**quality, "front_place": cfg["drop_quality"][number]}
+    mask = vision.pick_pixels(image, color, cfg)
+    scene = vision.scan(image, cfg, color, reference=stone)
     if cfg["table"].get("fixed_drop"):
-        slots = fixed_vision.observed_slots(image, runtime)
+        if slots is None:
+            slots = fixed_vision.observed_slots(image, cfg)
         target = cfg["table"]["fixed_drop"]["xy"]
         if cfg["table"].get("destinations"):
             scene["slots"] = slots
             scene["occupied_slots"] = [
-                slot for slot in slots if slot["state"] == "occupied" and slot["xy"] != target
+                slot for slot in slots if slot["xy"] != target and (
+                    slot["state"] == "occupied"
+                    or (cfg["table"].get("board_model") == "u_r1" and slot["state"] == "unknown")
+                )
             ]
         if issue := fixed_vision.target_issue(cfg["table"], slots):
             scene["reason"] = issue
@@ -280,6 +295,18 @@ def preview(frame, cfg, color, reference=None, *, stone=None, segmenter=None):
         "image": encode(image),
         "mask_image": encode(mask.astype("uint8") * 255),
     }
+
+
+@dataclass(frozen=True)
+class _RankedPick:
+    """One stationary burst, for the immediately following preflight only."""
+
+    number: int
+    color: str
+    sampled_at: float
+    scene: dict
+    view: dict
+    stone_xy: list | None
 
 
 class ColorSort:
@@ -1045,20 +1072,50 @@ class ColorSort:
             capture.observe(table_vision.raw_frame(frame), view.get("board"))
         return scene, view
 
-    def _round_view(self, front, color, capture):
+    def _round_view(self, front, capture, *, pending=None):
+        """Acquire one registered view for a resume check or a fresh order decision."""
+        color = pending[0]["color"] if pending else self.state["color"]
         cfg = for_color(self.state["config"], color)
         if capture:
             capture.latest = None
+            capture.context.update(scope="round", color=None, number=None, rechecks=None)
+
+        def observe():
+            frame = fresh_front(front, cfg, self._guard_auto, on_frame=capture.remember if capture else None)
+            sampled_at = time.perf_counter()
+            image, runtime, board, quality = table_vision.prepare_front(frame, cfg)
+            seg_perception.apply(self.segmenter, frame, image, runtime, board, quality)
+            slots = fixed_vision.observed_slots(image, runtime)
+            if capture:
+                capture.observe(table_vision.raw_frame(frame), board)
+            return frame, sampled_at, image, runtime, board, quality, slots
+
         try:
-            scene, _ = observe_at_rest(
-                lambda: self._auto_view(front, cfg, color, capture),
-                self.cancel, self._guard_auto,
+            frame, sampled_at, image, runtime, board, quality, slots = observe_at_rest(
+                observe, self.cancel, self._guard_auto,
             )
+            if pending is None:
+                self.round.verify_delivered(slots, cfg["table"]["uncertainty_mm"])
+                return None
+            scene = vision.scan(image, runtime, color)
+            scene["slots"] = slots
+            self.round.include_delivered(scene)
+            self._guard_auto()
+            arm = self._planner(cfg)
+            actual = self.bus.sort_read()
+            suggestion = plan_order(
+                pending, scene, cfg, start_xy=arm.tcp(actual)[:2], start_roll=actual[4], planner=arm,
+            )
+            self._guard_auto()
+            self.publish(order_plan=suggestion)
+            first = suggestion["steps"][0]
+            item = next(i for i in pending if i["number"] == first["number"])
+            scene, view = _describe(frame, image, runtime, board, quality, item["color"], slots=slots)
+            return _RankedPick(item["number"], item["color"], sampled_at, scene, view, first.get("stone_xy"))
         except Exception as exc:
             if capture:
                 capture.reject(exc)
             raise
-        return scene
 
     def _check_resume(self, front, capture) -> None:
         self._guard_auto()
@@ -1067,30 +1124,46 @@ class ColorSort:
         if (not isinstance(home, list) or len(home) != 6 or any(type(i) is not int for i in home)
                 or any(abs(actual[j] - home[j]) > 20 for j in range(5))):
             raise ValueError("请在控制页复核已示教的待命位，确认空爪后再继续。")
-        scene = self._round_view(front, self.state["color"], capture)
-        self.round.verify_delivered(scene["slots"], self.state["config"]["table"]["uncertainty_mm"])
+        self._round_view(front, capture)
         self._guard_auto()
 
-    def _prepare_auto(self, front, cfg: dict, capture) -> None:
-        """Reobserve before each acquisition. Never defer faults after writes begin."""
+    def _prepare_auto(self, front, cfg: dict, capture, ranked: _RankedPick | None = None) -> None:
+        """Use the current ranking burst at most once. Motion always needs independent fresh checks."""
         self._guard_auto()
         color = self.state["color"]
-        scene, view = observe_at_rest(
-            lambda: self._auto_view(front, cfg, color, capture),
-            self.cancel, self._guard_auto,
-        )
+        if ranked and (ranked.color != color or not self.round or self.round.current != ranked.number):
+            raise RuntimeError("排序结果与当前颜色或落点不符，请重新识别。")
+        preferred = None
+        if ranked and 0 <= time.perf_counter() - ranked.sampled_at <= 0.65:
+            scene, view, preferred = ranked.scene, ranked.view, ranked.stone_xy
+        else:
+            if capture:
+                capture.latest = None
+            scene, view = observe_at_rest(
+                lambda: self._auto_view(front, cfg, color, capture),
+                self.cancel, self._guard_auto,
+            )
         if self.round:
-            # Include prior deliveries even when a different camera crop or
-            # an occlusion hides their silhouettes. Only add confirmed objects.
-            known = self.round.delivered.copy()
-            for slot in scene["occupied_slots"]:
-                if slot["id"] not in known or slot.get("observed_xy"):
-                    known[slot["id"]] = slot
-            scene["occupied_slots"] = list(known.values())
+            self.round.include_delivered(scene)
         self.publish(scene=deepcopy(scene), **view)
         self.start_ticks = self.bus.sort_read()
         self._guard_auto()
-        if not self.round:
+        multiple = (
+            cfg["table"].get("board_model") == "u_r1"
+            and len(scene.get("candidates", [])) > 1
+        )
+        if multiple and preferred is None and (cfg.get("adaptive_pick") or self._seg_model() != "opencv"):
+            # Single-colour requests and the last remaining colour skip the
+            # permutation step, but still need to compare same-colour stones.
+            number = next(s["id"] for s in cfg["table"]["destinations"] if s["color"] == color)
+            arm = self._planner(cfg)
+            suggestion = plan_order(
+                [{"color": color, "number": number}], scene, cfg,
+                start_xy=arm.tcp(self.start_ticks)[:2], start_roll=self.start_ticks[4], planner=arm,
+            )
+            preferred = suggestion["steps"][0].get("stone_xy")
+            self.publish(order_plan=suggestion)
+        if not self.round and not multiple:
             check_scene(scene, cfg=cfg)
             self.planner = self._planner(cfg)
             if enabled(cfg):
@@ -1098,15 +1171,23 @@ class ColorSort:
                     self.planner, self.start_ticks, scene, self._guard_auto, view["board"], preflight,
                 )
         else:
-            self._select_feasible(cfg, scene, view["board"])
+            self._select_feasible(cfg, scene, view["board"], preferred)
         self.publish(message="正在复核双摄、抓取、带载搬运和撤离路径。", grasp_plan=self.planner.grasp_plan)
 
-    def _select_feasible(self, cfg, scene, board) -> None:
+    def _select_feasible(self, cfg, scene, board, preferred=None) -> None:
         """Only target-local failures here may enter the one-pass recheck queue."""
         if scene["reason"] or not scene.get("stone"):
             raise Unavailable(scene["reason"] or "没有找到可抓取的玉石。")
         reason = ""
-        for candidate in scene["candidates"]:
+        candidates = scene["candidates"]
+        if preferred is not None:
+            # Same pixels and same plane. A nearest-neighbour guess can bind
+            # the other stone of this colour after an ambiguous detection.
+            matches = [c for c in candidates if c["xy"] == preferred]
+            if len(matches) != 1:
+                raise Unavailable("无法将排序抓点对应到唯一玉石，请重新识别。")
+            candidates = [matches[0], *(c for c in candidates if c is not matches[0])]
+        for candidate in candidates:
             self._guard_auto()
             vision.select_candidate(scene, candidate)
             planner = self._planner(cfg)
@@ -1123,7 +1204,7 @@ class ColorSort:
             return
         raise Unavailable(reason or "未找到可行的抓放路径。")
 
-    def _perform(self, front, wrist, capture, item=None) -> None:
+    def _perform(self, front, wrist, capture, item=None, ranked: _RankedPick | None = None) -> None:
         color = self.state["color"]
         cfg = for_color(self.state["config"], color)
         if item:
@@ -1134,12 +1215,13 @@ class ColorSort:
                 steps=_steps(cfg), wrist_image="", message=f"正在核对 {item['number']} 号落点。",
             )
         if capture:
-            capture.context.update(color=color, number=item["number"] if item else None,
+            capture.context.update(scope="pick", color=color, number=item["number"] if item else None,
                                    rechecks=item["rechecks"] if item else 0)
-            capture.latest = None
+            if ranked is None:
+                capture.latest = None
         if self.state["auto_run"]:
             try:
-                self._prepare_auto(front, cfg, capture)
+                self._prepare_auto(front, cfg, capture, ranked)
             except Exception as exc:
                 if capture:
                     capture.reject(exc)
@@ -1188,22 +1270,25 @@ class ColorSort:
                 if self.round:
                     if self.round.resuming:
                         self._check_resume(front, capture)
+                    ranked = None
+
+                    def perform(item):
+                        nonlocal ranked
+                        current, ranked = ranked, None
+                        self._perform(front, wrist, capture, item, current)
+
                     choose = None
                     cfg = self.state["config"]
                     if self.round.r1 and (
                         cfg.get("adaptive_pick") or (self.segmenter and self.segmenter.active() != "opencv")
                     ):
                         def choose(pending):
-                            scene = self._round_view(front, pending[0]["color"], capture)
-                            arm = self._planner(cfg)
-                            self._guard_auto()
-                            xy = arm.tcp(self.bus.sort_read())[:2]
-                            suggestion = plan_order(pending, scene, cfg, start_xy=xy, planner=arm)
-                            self.publish(order_plan=suggestion)
-                            return next(item for item in pending if item["number"] == suggestion["order"][0])
+                            nonlocal ranked
+                            ranked = self._round_view(front, capture, pending=pending)
+                            return next(item for item in pending if item["number"] == ranked.number)
 
                     message = self.round.run(
-                        lambda item: self._perform(front, wrist, capture, item), self._guard_auto, self.publish,
+                        perform, self._guard_auto, self.publish,
                         choose=choose,
                     )
                 else:

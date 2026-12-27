@@ -61,7 +61,11 @@ def test_invalid_unobserved_and_legacy_obstacles_do_not_gain_a_narrower_envelope
     assert len(original[2][0]) == 4
     old = {**table, "board_model": None}
     assert not geo.can_check_pair(old, scene["stone"], red)
-    assert geo.scene_geometry(old, scene, use_outlines=True) == original
+    # Legacy boards retain the cylindrical envelope at the old height.
+    legacy = geo.scene_geometry(old, scene, use_outlines=True)
+    assert legacy[:2] == original[:2]
+    assert legacy[2] == ((*original[2][0][:3], old["stone_height_mm"]),)
+    assert original[2][0][3] == table["stone_height_mm"] + table["uncertainty_mm"]
     for change in (
         {"unverified": True},
         {"color": "unknown"},

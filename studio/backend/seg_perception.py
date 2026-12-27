@@ -180,7 +180,8 @@ def _fuse(
     }
     masks = {c: np.zeros_like(region) for c in COLORS}
     unknown = np.zeros_like(region)
-    accepted = {}
+    accepted = []
+    ambiguous = np.zeros_like(region)
     for item in instances:
         mask = item["mask"]
         n = cv2.countNonZero(mask)
@@ -195,18 +196,27 @@ def _fuse(
         ):
             unknown |= mask
             continue
-        if color in accepted:
-            raise table_vision.ExposureError("玉石重复或实例重叠，无法核实三块实物，请重新观察。")
-        masks[color] = mask.copy()
-        for other, previous in accepted.items():
+        # Use the original instance masks for all pairwise tests. Only separated
+        # components can share a colour layer without becoming one grasp target.
+        near = cv2.dilate(mask, None)
+        for other, previous in accepted:
+            if not cv2.countNonZero(near & previous):
+                continue
+            if color == other:
+                # Even a diagonal contact joins contours in findContours. Retain
+                # both as one obstacle, without vetoing distant colours.
+                ambiguous |= mask | previous
+                continue
             shared = mask & previous
             if cv2.countNonZero(shared) > 0.12 * min(n, cv2.countNonZero(previous)):
                 raise table_vision.ExposureError("玉石实例重叠，无法核实边界，请重新观察。")
             # Never give a shared pixel to two grasps, even on small overlaps.
-            masks[other] &= ~shared
-            masks[color] &= ~shared
-            unknown |= shared
-        accepted[color] = mask
+            ambiguous |= shared
+        masks[color] |= mask
+        accepted.append((color, mask))
+    for mask in masks.values():
+        mask &= ~ambiguous
+    unknown |= ambiguous
     used = np.bitwise_or.reduce(list(masks.values()))
     # A model miss may not erase a physical neighbour observed by the colour detector.
     for c in COLORS:

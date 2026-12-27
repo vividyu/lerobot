@@ -206,7 +206,12 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
 export interface SortState extends TableCheck {
   auto_capture?: 'off'|'on'|'warning'|'paused'
   grasp_plan?: GraspPlan | null
-  order_plan?: {order:number[];reason:string} | null
+  order_plan?: {
+    order: number[]
+    reason: string
+    feasible_count?: number
+    steps?: {number: number; feasible: boolean; stone_xy?: number[]; gap_mm: number|null}[]
+  } | null
   seg_model_id?: string
   scene_type?: SceneType
   needs_review?: boolean
@@ -237,6 +242,7 @@ export interface SortState extends TableCheck {
   initial?: { image: string; scene: SortState['scene'] }
   simulation?: {
     pick_error_mm?: number|null
+    pick_eccentricity_mm?: number|null
     writes: number
     release_error_mm: number|null
     release_count:number

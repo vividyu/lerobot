@@ -112,7 +112,9 @@ def test_shifted_grasp_or_verified_roll_changes_the_estimate_without_moving():
     cfg, batch, scene = _scene()
     arm = _arm(cfg)
     xy = [185.0, -120.0]
-    stone = _shape(xy, _axis(arm, xy), 14, 22, 8)
+    # At the fixed opening an edge 23 mm off-centre leaves no room for
+    # the survey uncertainty. A balanced offset or another roll can fit.
+    stone = _shape(xy, _axis(arm, xy), 14, 23, 10)
     scene["items"] = [{**stone, "color": "green"}]
     pending = batch.items[:1]
     assert not plan_order(pending, scene, cfg, planner=arm)["feasible_count"]
@@ -128,6 +130,7 @@ def test_shifted_grasp_or_verified_roll_changes_the_estimate_without_moving():
 
 def test_neighbor_silhouette_orientation_changes_jaw_space_at_equal_outer_radius():
     cfg, batch, scene = _scene()
+    cfg["adaptive_pick"] = True
     arm = _arm(cfg)
     xy = [185.0, -104.0]
     axis = _axis(arm, xy)
@@ -135,6 +138,9 @@ def test_neighbor_silhouette_orientation_changes_jaw_space_at_equal_outer_radius
     gaps = []
     for span, depth in [(16, 7), (7, 16)]:
         neighbor = _shape(xy + 80 * axis, axis, span, span, depth)
+        # A validated R1 outline uses its observed enclosing radius. A
+        # conflicting radius must fall back to the same cylinder as MuJoCo.
+        neighbor["radius_mm"] = neighbor["outer_radius_mm"]
         scene["items"] = [target, {**neighbor, "color": "red"}]
         plan = plan_order(batch.items[:1], scene, cfg, planner=arm)
         assert plan["feasible_count"] == 1

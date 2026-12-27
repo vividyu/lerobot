@@ -13,7 +13,7 @@ from . import photo_planner as physics
 from .bus_manager import TICKS_TO_RAD
 from .color_planner import FPS, ColorPlanner
 from .photo_pose import MOTION_LIMITS
-from .table_geometry import TableWorld
+from .table_geometry import TableWorld, stationary_stone_height
 
 STEPS = ("展开 · 抬肘", "展开 · 抬肩", "展开 · 对正底座", "展开 · 转入板内", "展开 · 预定位")
 
@@ -112,7 +112,7 @@ def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: 
     # The target stone is also an obstacle until the arm has cleared the
     # exterior and reached the high, vertical pre-position.
     sr, tr, extras = normal.shape
-    stone = (*scene["stone"]["xy"], sr, planner.table["stone_height_mm"])
+    stone = (*scene["stone"]["xy"], sr, stationary_stone_height(planner.table))
     shape = (sr, tr, (*extras, stone))
     world = TableWorld(planner.cal, planner.cfg, shape, planner.reserve)
     departure = Departure(list(start), targets, world)

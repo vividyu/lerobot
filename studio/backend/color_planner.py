@@ -201,6 +201,7 @@ class ColorPlanner:
         measured = deepcopy(scene)
         measured["stone"].update(xy=[x, y], grasp_z_mm=z)
         if r1:
+            measured["stone"].setdefault("observed_xy", list(stone["xy"]))
             offset = math.hypot(*stone.get("pick_offset_mm", (0, 0)))
             reach = max(offset + error, stone.get("carry_offset_mm", 0.0))
             # Planned offset, descent tolerance, wrist residual and survey uncertainty.
@@ -242,7 +243,10 @@ class ColorPlanner:
         scene_geometry(self.table, measured, use_outlines=bool(self.cfg.get("adaptive_pick")))
         return measured
 
-    def validate_scene(self, pick_xy: list[float], tray_xy: list[float], radius_mm: float) -> None:
+    def validate_scene(
+        self, pick_xy: list[float], tray_xy: list[float], radius_mm: float, *,
+        observed_xy: list[float] | None = None,
+    ) -> None:
         """Check either the board's two work zones or the legacy lamp aperture."""
         if not math.isfinite(radius_mm) or radius_mm <= 0:
             raise ValueError("盘子半径无效。")
@@ -252,7 +256,7 @@ class ColorPlanner:
         if self.table:
             sr = self.world.shape[0] if self.world is not None else self.table["stone_radius_mm"]
             outer = DROP_RADIUS_MM if self.fixed else max(radius_mm, self.table["tray_radius_mm"])
-            validate_targets(self.table, pick_xy, tray_xy, sr, outer)
+            validate_targets(self.table, pick_xy, tray_xy, sr, outer, observed_xy=observed_xy)
             return
         c = self.lamp
         front, basis = _lamp_frame(c)

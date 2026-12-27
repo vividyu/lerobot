@@ -882,6 +882,7 @@ def prepare_front(
     slots = table.get("destinations")
     if slots:
         runtime["drop_zones"] = {}
+        runtime["drop_quality"] = {}
         runtime["unverified_slots"] = {}
     for index, (key, points, z) in enumerate(_zones(table)):
         context = "front_" + key
@@ -898,6 +899,8 @@ def prepare_front(
             distortion=dist if direct else None, paper=paper if direct else None,
         )
         corrected, report = _lighting(frame, table, context, region=region, board=board)
+        if slot:
+            runtime["drop_quality"][slot["id"]] = report
         if key == "place" and table.get("fixed_drop") and report["local_clip_only"]:
             # A clipped patch belongs to that destination only. Never use its
             # normalised pixels as proof that the space is empty or a drop succeeded.
