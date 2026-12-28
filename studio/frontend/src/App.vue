@@ -27,7 +27,7 @@ import GraspWorkspace from './components/GraspWorkspace.vue'
 import JadeWorkspace from './components/jade/JadeWorkspace.vue'
 import MechanicalWorkspace from './components/MechanicalWorkspace.vue'
 import ColorSortWorkspace from './components/ColorSortWorkspace.vue'
-import type { TableConfig } from './services/colorSort'
+import { usesContestStones, type TableConfig } from './services/colorSort'
 import DigitalTwinViewport from './components/DigitalTwinViewport.vue'
 import ControlSidebar from './components/ControlSidebar.vue'
 import TelemetryDock from './components/TelemetryDock.vue'
@@ -1136,6 +1136,7 @@ onBeforeUnmount(() => {
         </div>
         <JadeWorkspace
           :active="jade"
+          :contest-table="usesContestStones(openTable) ? openTable : null"
           :auto-request="autoAnnotationRequest"
           :blocked="trainingBlock"
           :job="jobStatus"

@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from . import color_vision, seg_data, table_vision
 from .photo_pose import fingerprint
 
-COLORS = ("green", "red", "brown")
+COLORS = seg_data.COLORS
 
 
 def _letterbox(image: np.ndarray, size: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
@@ -32,9 +32,17 @@ def _letterbox(image: np.ndarray, size: int) -> tuple[np.ndarray, tuple[int, int
     return blob, (left, top, nw, nh)
 
 
-def _decode(outputs: list[np.ndarray], shape: tuple, size: int, pad: tuple, single: bool) -> list[dict]:
+def _decode(
+    outputs: list[np.ndarray],
+    shape: tuple,
+    size: int,
+    pad: tuple,
+    single: bool,
+    classes: list[str] | None = None,
+) -> list[dict]:
     """Decode YOLO26 segment export with external NMS, retaining per-instance masks."""
-    nc = 1 if single else 3
+    names = seg_data.class_names(single, classes)
+    nc = len(names)
     n = sum((size // stride) ** 2 for stride in (8, 16, 32))
     if [a.shape for a in outputs] != [(1, 36 + nc, n), (1, 32, size // 4, size // 4)] or not all(
         np.isfinite(a).all() for a in outputs
@@ -42,25 +50,43 @@ def _decode(outputs: list[np.ndarray], shape: tuple, size: int, pad: tuple, sing
         raise ValueError("分割模型输出异常，请核对输入尺寸和模型版本。")
     rows = outputs[0][0].T
     proto = outputs[1][0]
-    scores = rows[:, 4 : 4 + nc].max(axis=1)
+    probabilities = rows[:, 4 : 4 + nc]
+    if np.any(probabilities < 0) or np.any(probabilities > 1.001):
+        raise ValueError("分割模型输出的类别置信度异常。")
+    scores = probabilities.max(axis=1)
     indices = np.flatnonzero(scores >= 0.35)
     if not len(indices):
         return []
-    if len(indices) > 1024 or np.any(scores > 1.001):
+    if len(indices) > 1024:
         raise ValueError("分割输出候选异常，请检查模型。")
     boxes = rows[indices, :4].copy()
+    if np.any(boxes[:, 2:] <= 0):
+        raise ValueError("分割框尺寸异常。")
     boxes[:, :2] -= boxes[:, 2:] / 2
-    keep = cv2.dnn.NMSBoxes(boxes.tolist(), scores[indices].tolist(), 0.349, 0.6)
+    labels = probabilities[indices].argmax(axis=1)
+    # Never let a higher scoring stone suppress obstacle evidence, including
+    # an ambiguous single anchor with two plausible classifications.
+    groups = [np.arange(len(indices))]
+    if "obstacle" in names:
+        obstacle_id = names.index("obstacle")
+        obstacle = probabilities[indices, obstacle_id] >= 0.35
+        labels[obstacle] = obstacle_id
+        scores[indices[obstacle]] = probabilities[indices[obstacle], obstacle_id]
+        groups = [np.flatnonzero(~obstacle), np.flatnonzero(obstacle)]
+    keep = []
+    for group in groups:
+        if len(group):
+            chosen = cv2.dnn.NMSBoxes(boxes[group].tolist(), scores[indices[group]].tolist(), 0.349, 0.6)
+            keep.extend(group[np.asarray(chosen, dtype=int).ravel()])
     if len(keep) > 64:
         raise ValueError("检测实例过多，无法可靠分离。")
     h, w = shape[:2]
     left, top, nw, nh = pad
     result = []
-    for k in np.asarray(keep).ravel():
+    for k in keep:
         row = rows[indices[k]]
+        color = None if single else names[labels[k]]
         x, y, bw, bh = boxes[k]
-        if bw <= 0 or bh <= 0:
-            raise ValueError("分割框尺寸异常。")
         logits = (row[-32:] @ proto.reshape(32, -1)).reshape(proto.shape[1:])
         if not np.isfinite(logits).all():
             raise ValueError("分割掩膜异常。")
@@ -68,21 +94,27 @@ def _decode(outputs: list[np.ndarray], shape: tuple, size: int, pad: tuple, sing
         mask = (cv2.resize(logits, (w, h)) > 0).astype(np.uint8)
         x0, y0 = max(0, math.floor((x - left) * w / nw)), max(0, math.floor((y - top) * h / nh))
         x1, y1 = max(0, math.ceil((x + bw - left) * w / nw)), max(0, math.ceil((y + bh - top) * h / nh))
+        if x0 >= x1 or y0 >= y1:
+            continue
         mask[:, :x0] = mask[:, x1:] = mask[:y0] = mask[y1:] = 0
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not contours:
-            continue
-        contour = max(contours, key=cv2.contourArea)
-        if cv2.contourArea(contour) < 12:
-            continue
-        points = cv2.approxPolyDP(contour, max(0.8, cv2.arcLength(contour, True) * 0.007), True)
-        if 3 <= len(points) <= 256:
+        if color != "obstacle" and contours:
+            contours = [max(contours, key=cv2.contourArea)]
+        for contour in contours:
+            if cv2.contourArea(contour) < 12:
+                continue
+            # Include disjoint obstacle fragments and retain concavities. A
+            # large perimeter must not smooth away a narrow protrusion.
+            epsilon = max(0.8, cv2.arcLength(contour, True) * 0.007)
+            points = cv2.approxPolyDP(contour, min(1.5, epsilon), True)
+            if len(points) > 256:
+                points = cv2.approxPolyDP(contour, epsilon, True)
+            if not 3 <= len(points) <= 256:
+                continue
+            if len(result) >= 64:
+                raise ValueError("检测实例过多，无法可靠分离。")
             result.append(
-                {
-                    "color": None if single else COLORS[int(row[4:7].argmax())],
-                    "points": points[:, 0].tolist(),
-                    "score": float(scores[indices[k]]),
-                }
+                {"color": color, "points": points[:, 0].tolist(), "score": float(scores[indices[k]])}
             )
     return result
 
@@ -100,6 +132,7 @@ class _Runtime:
     size: int
     single: bool
     session: Any
+    classes: list[str] | None = None
 
     def infer(self, image: np.ndarray) -> list[dict]:
         """Use only the current frame, including during the synthetic warm-up."""
@@ -108,7 +141,7 @@ class _Runtime:
             outputs = self.session.run(None, {self.session.get_inputs()[0].name: tensor})
         except Exception as exc:
             raise ValueError("分割推理失败，请检查 ONNX Runtime 或手动切回 OpenCV。") from exc
-        return _decode(outputs, image.shape, self.size, pad, self.single)
+        return _decode(outputs, image.shape, self.size, pad, self.single, self.classes)
 
 
 class Segmenter:
@@ -127,7 +160,7 @@ class Segmenter:
         return self.models.active()
 
     def _warm(self, stamp: tuple, info: dict, session: Any) -> _Runtime:
-        runtime = _Runtime(stamp, info["imgsz"], info["single_class"], session)
+        runtime = _Runtime(stamp, info["imgsz"], info["single_class"], session, info.get("classes"))
         runtime.infer(np.full((480, 640, 3), 114, dtype=np.uint8))
         if self.models.runtime_stamp(info["id"]) != stamp:
             raise ValueError("预热期间模型发生变化，请重新选择。")
@@ -168,7 +201,9 @@ class Segmenter:
         with self._review_lock:
             if self._review is None or self._review.stamp != self.models.runtime_stamp(model_id):
                 stamp, info, session = self.models.load_runtime(model_id)
-                self._review = _Runtime(stamp, info["imgsz"], info["single_class"], session)
+                self._review = _Runtime(
+                    stamp, info["imgsz"], info["single_class"], session, info.get("classes")
+                )
             predictions = self._review.infer(image)
         result = []
         for obj in predictions:

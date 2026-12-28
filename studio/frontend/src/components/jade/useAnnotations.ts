@@ -43,7 +43,7 @@ export function useAnnotations(current: ComputedRef<Sample | undefined>, task: T
   function commit(masks: Polygon[], selected: number) {
     const d = draft.value!
     if (masks.length > 64) {
-      warning.value = '每张图最多标注 64 块玉石。'
+      warning.value = '每张图最多标注 64 个轮廓。'
       return
     }
     d.undo.push({ masks: d.masks, selected: d.selected })
@@ -102,7 +102,7 @@ export function useAnnotations(current: ComputedRef<Sample | undefined>, task: T
       const masks = d.masks.slice()
       masks.splice(d.selected, 1, ...parts.map(points => ({ color: mask.color, points })))
       commit(masks, d.selected + 1)
-      warning.value = '已拆成两块，请分别核对颜色和边界。'
+      warning.value = '已拆成两个轮廓，请分别核对类别和边界。'
     } else if (d.path.length < 256) d.path.push(p)
     else warning.value = '已达 256 点，请先闭合轮廓。'
   }
@@ -125,7 +125,7 @@ export function useAnnotations(current: ComputedRef<Sample | undefined>, task: T
       const { polygons } = await segmentation.suggest(id, model)
       if (current.value?.id !== id) return
       if (polygons.length) commit(polygons, 0)
-      else warning.value = '没有检测到玉石。请手动标注，或确认画面为空板。'
+      else warning.value = '未检测到目标。请手动标注，或确认画面为空板。'
     })
   }
   function save(reviewed: boolean) {
@@ -135,7 +135,7 @@ export function useAnnotations(current: ComputedRef<Sample | undefined>, task: T
       const sample = await segmentation.save(s.id, d.revision, d.masks, reviewed, reviewed && !d.masks.length && d.empty)
       reset(sample)
       saved(sample)
-      return reviewed ? '已审核 · ' + (sample.polygons.length ? sample.polygons.length + ' 块玉石' : '空板') : '已保存草稿，审核后可加入数据版本。'
+      return reviewed ? '已审核 · ' + (sample.polygons.length ? sample.polygons.length + ' 个轮廓' : '空板') : '已保存草稿，审核后可加入数据版本。'
     })
   }
   return { draft, color, warning, dirty, changed, conflict, inProgress, toggle, setColor, undo, cancel, close,

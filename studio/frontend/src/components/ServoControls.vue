@@ -75,9 +75,12 @@ const emit = defineEmits<{
           <div v-if="returnPlan.return_scene" class="text-slate-300">
             {{ returnPlan.return_scene }} · 空爪返程，取料区和落点按有料避让
           </div>
+          <div v-if="returnPlan.elbow_departure" class="text-amber-300">
+            请确认空爪且无阻挡。先单独抬肘，实测脱离折叠区后再去高位待命。
+          </div>
           <div v-if="returnPlan.trajectory" class="text-[11px] text-slate-400 font-mono">
             {{ returnPlan.kind === 'direct' ? '直达' : '绕行' }} · {{ returnPlan.length_mm }} mm ·
-            {{ returnPlan.duration_s?.toFixed(2) }} s · 净距 ≥ {{ returnPlan.min_clearance_mm }} mm
+            {{ returnPlan.duration_s?.toFixed(2) }} s · {{ returnPlan.elbow_departure ? '脱离后净距' : '净距' }} ≥ {{ returnPlan.min_clearance_mm }} mm
           </div>
           <div
             v-if="returnPlan.message"

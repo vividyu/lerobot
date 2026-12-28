@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision, fixed_vision, seg_perception, table_vision
-from .bus_manager import default_urdf_calibration, ticks_to_urdf_joints, v1_joint_limits
+from .bus_manager import default_urdf_calibration, qt, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
 from .grasp_angles import choose, closing_axis
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
@@ -28,9 +28,16 @@ PAINT = {
     "white": (233, 233, 233),
     "brown": (48, 91, 149),
 }
+CONTEST_PAINT = {"green": (124, 156, 119), "red": (102, 64, 123), "brown": (190, 215, 220)}
 _R1_HEIGHT = 392.0
 _WIDE_FOCAL = 272.18
 _WIDE_K1 = 0.010001
+
+
+def _contest_paint(table: dict) -> dict:
+    if table.get("contest_third") == "taupe":
+        return {**CONTEST_PAINT, "brown": (87, 91, 98)}
+    return CONTEST_PAINT
 
 
 def _mid(bounds):
@@ -169,6 +176,8 @@ class TableSimulation:
         self.scenario = scenario
         # The measured jade is pale green, well below the legacy saturated-colour threshold.
         self.paint = (96, 106, 90) if self.fixed and color == "green" else PAINT[color]
+        if self.table.get("contest_stones"):
+            self.paint = _contest_paint(self.table).get(color, self.paint)
         self.q = list(self.table["start_ticks"])
         self.cal = default_urdf_calibration()
         # The fingers stop on the stone. Commanded ticks and feedback then diverge.
@@ -233,8 +242,9 @@ class TableSimulation:
         """Load one persistent physical arrangement, independent of the requested colour order."""
         if not self.fixed or not stones or self.grasped or self.release_count:
             raise ValueError("仅能在定点演练开始前布置玉石。")
+        palette = _contest_paint(self.table) if self.table.get("contest_stones") else {}
         self.stones = [
-            {"color": color, "xy": np.array(xy, dtype=float), "paint": PAINT[color]}
+            {"color": color, "xy": np.array(xy, dtype=float), "paint": palette.get(color, PAINT[color])}
             for color, xy in stones
         ]
         self._focus(self.stones[0])
@@ -530,7 +540,7 @@ class TableSimulation:
         if step == "松爪":
             self.release()
 
-    def run(self):
+    def run(self, *, allow_folded_open: bool = False):
         """Exercise production perception and planning against virtual feedback."""
         result = self.result
         try:
@@ -553,7 +563,8 @@ class TableSimulation:
                 issue := fixed_vision.target_issue(self.table, fixed_vision.observed_slots(img, rt))
             ):
                 raise ValueError(issue)
-            self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg)
+            home = qt.load_sorting_config()["poses"].get("home") if self.table.get("board_model") == "u_r1" else None
+            self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg, home=home)
             self.planner, _ = choose(self.planner, self.q.copy(), scene, lambda: None, board, preflight)
             result["grasp_plan"] = self.planner.grasp_plan
             cycle = ColorCycle(
@@ -568,6 +579,7 @@ class TableSimulation:
                 self.front,
                 self.wrist,
                 board,
+                allow_folded_open=allow_folded_open,
             )
             cycle.segmenter = self.segmenter
             cycle.run(self.q.copy())

@@ -5,14 +5,15 @@ import {
   PenTool, Save, ScanLine, Scissors, Trash2, Undo2, WandSparkles, X,
 } from 'lucide-vue-next'
 import {
-  fileData, modelLabel, segmentation, shades, splits, type Confirm, type Model, type Sample, type Split, type Task,
+  classLabel, fileData, modelLabel, segmentation, shades, splits, type Confirm, type Model, type Sample, type Shade, type Split, type Task,
 } from '../../services/segmentation'
 import { useAnnotations } from './useAnnotations'
-import { autoCaptureEvents } from '../../services/colorSort'
+import { autoCaptureEvents, contestColorsFor, type TableConfig } from '../../services/colorSort'
 import MaskCanvas from './MaskCanvas.vue'
 
 const props = defineProps<{
   samples: Sample[]
+  contestTable?: TableConfig | null
   autoRequest: number
   models: Model[]
   active: boolean
@@ -25,6 +26,8 @@ const props = defineProps<{
   confirmControl: Confirm
 }>()
 const emit = defineEmits<{ saved: [sample: Sample]; step: [step: 'collect' | 'annotate' | 'train']; dirty: [dirty: boolean] }>()
+const label = (key: Shade) => props.contestTable && key !== 'obstacle'
+  ? contestColorsFor(props.contestTable)[key].name : shades[key].label
 const session = ref('')
 const split = ref<Split>('train')
 const filter = ref('')
@@ -87,8 +90,8 @@ const {
 watch(() => props.samples.some(s => dirty(s.id)), hasDraft => emit('dirty', hasDraft))
 const hint = computed(() => {
   const d = draft.value
-  if (d?.tool === 'draw') return '沿石缘逐点点击，点起点或按 Enter 闭合。Esc 取消。'
-  if (d?.tool === 'cut') return '沿两石接缝点两处，直线将切开所选轮廓。Esc 取消。'
+  if (d?.tool === 'draw') return '沿物体边缘逐点点击，点起点或按 Enter 闭合。Esc 取消。'
+  if (d?.tool === 'cut') return '沿物体接缝点两处，直线将切开所选轮廓。Esc 取消。'
   return '拖动改点，双击轮廓补点，右键删点。滚轮缩放，按住 Shift 拖动平移。'
 })
 function jump(offset: number) {
@@ -281,31 +284,31 @@ async function discard() {
       </template>
       <template v-else-if="current && draft">
         <section>
-          <div class="jade-row between"><h3>逐石标注</h3><small :class="{warn:changed,ok:!changed&&current.reviewed}">{{ changed?'未保存':current.reviewed?'已审核':current.revision?'已存草稿':'待标注' }}</small></div>
+          <div class="jade-row between"><h3>轮廓标注</h3><small :class="{warn:changed,ok:!changed&&current.reviewed}">{{ changed?'未保存':current.reviewed?'已审核':current.revision?'已存草稿':'待标注' }}</small></div>
           <div class="jade-row">
             <select v-model="source" :disabled="pending" aria-label="预标注来源">
               <option value="opencv">OpenCV</option>
-              <option v-for="model of models" :key="model.id" :value="model.id">{{ modelLabel(model.id) }}</option>
+              <option v-for="model of models" :key="model.id" :value="model.id" :title="model.id">{{ classLabel(model) }} · {{ modelLabel(model.id) }}</option>
             </select>
             <button data-testid="jade-suggest" class="jade-action" :disabled="locked || pending || inProgress" @click="suggest(source)"><WandSparkles/>预标注</button>
           </div>
           <small v-if="provenance" class="blue" data-testid="jade-auto-meta">{{provenance}}</small>
-          <small>预标注会替换本页轮廓，可撤销。请核对贴靠边界并排除投影。</small>
+          <small>预标注会替换轮廓，可撤销。只圈玉石和实体障碍物，排除反光与阴影。</small>
           <div class="jade-row between">
-            <b>{{ draft.tool==='draw'?'新轮廓颜色':draft.selected>=0?'第 '+(draft.selected+1)+' 块':'选择颜色' }}</b>
-            <small>{{ draft.masks.length }} 块</small>
+            <b>{{ draft.tool==='draw'?'新轮廓类别':draft.selected>=0?'轮廓 '+(draft.selected+1):'选择类别' }}</b>
+            <small>共 {{ draft.masks.length }} 个</small>
           </div>
           <div class="shade-buttons">
             <button v-for="(item,key) of shades" :key="key" :data-testid="'jade-color-'+key" :disabled="pending || draft.tool==='cut'"
-                    :aria-pressed="color===key" :style="{'--shade':item.ink}" @click="setColor(key)"><i/>{{ item.label }}</button>
+                    :aria-pressed="color===key" :style="{'--shade':item.ink}" @click="setColor(key)"><i/>{{ label(key) }}</button>
           </div>
           <div v-if="draft.masks.length" class="mask-list">
             <button v-for="(mask,i) of draft.masks" :key="i" :disabled="pending || draft.tool!=='edit'"
                     :class="{active:i===draft.selected}" :style="{'--shade':shades[mask.color].ink}" @click="draft.selected=i">
-              <i/>{{ String(i+1).padStart(2,'0') }}　{{ shades[mask.color].label }}<small class="ml-auto">{{ mask.points.length }} 点</small>
+              <i/>{{ String(i+1).padStart(2,'0') }}　{{ label(mask.color) }}<small class="ml-auto">{{ mask.points.length }} 点</small>
             </button>
           </div>
-          <label v-else class="jade-check"><input v-model="draft.empty" type="checkbox" data-testid="jade-empty" :disabled="pending || inProgress"/>确认画面为空板（无玉石）</label>
+          <label v-else class="jade-check"><input v-model="draft.empty" type="checkbox" data-testid="jade-empty" :disabled="pending || inProgress"/>确认空板（无玉石或障碍物）</label>
         </section>
         <section class="review">
           <p v-if="locked" class="warn">任务进行中，结束后可保存和审核。</p>
@@ -320,7 +323,7 @@ async function discard() {
           <button v-else-if="current.reviewed" class="blue" @click="emit('step','train')">前往训练<ChevronRight/></button>
         </section>
       </template>
-      <section v-else><h3>逐石标注</h3><p class="muted">从左侧样本库选择全景图片，逐块核对玉石颜色和轮廓。</p></section>
+      <section v-else><h3>轮廓标注</h3><p class="muted">从左侧样本库选择全景图片，逐个核对玉石和障碍物的轮廓。</p></section>
     </aside>
   </section>
 </template>
@@ -345,8 +348,8 @@ async function discard() {
 .tools button { padding: 0 8px; }
 .jade-row.assign { display: grid; grid-template-columns: minmax(0,1fr) auto 82px; }
 .assign button { padding: 0; text-align: left; display: block; }
-.shade-buttons { display: grid; grid-template-columns: repeat(3,1fr); gap: 7px; }
-.shade-buttons button { border: 1px solid #414b5a; }
+.shade-buttons { display: grid; grid-template-columns: repeat(3,1fr) 1.25fr; gap: 4px; }
+.shade-buttons button { padding: 0 3px; gap: 4px; font-size: 13px; border: 1px solid #414b5a; }
 .shade-buttons button[aria-pressed=true] { background: #263440; border-color: var(--shade); color: #fff; }
 .shade-buttons i, .mask-list i { width: 9px; height: 9px; border-radius: 50%; background: var(--shade); }
 .mask-list { display: grid; gap: 2px; max-height: clamp(98px,20vh,190px); overflow-y: auto; }

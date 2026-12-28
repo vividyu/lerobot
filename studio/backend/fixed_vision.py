@@ -10,12 +10,12 @@ import numpy as np
 from . import color_vision as vision
 
 
-def _area(cfg: dict) -> tuple[dict, np.ndarray, np.ndarray]:
+def _area(cfg: dict, *, geometry_only: bool = False) -> tuple[dict, np.ndarray, np.ndarray]:
     """Use the calibrated destination plane, including custom board scales."""
     table = cfg["table"]
     for slot in table.get("destinations") or []:
         problem = cfg.get("unverified_slots", {}).get(slot["id"])
-        if problem and slot["xy"] == table["fixed_drop"]["xy"]:
+        if not geometry_only and problem and slot["xy"] == table["fixed_drop"]["xy"]:
             raise ValueError(problem)
     plane = vision._planes(cfg)[1]
     destination = vision._destination(cfg, plane)
@@ -66,8 +66,13 @@ def observed_slots(image: np.ndarray, runtime_cfg: dict) -> list[dict]:
     return _inspect_slots(image, runtime_cfg, pre_pick=True)
 
 
+def lighting_only(slot: dict) -> bool:
+    """A measured lighting ambiguity is neither an obstacle nor a landing receipt."""
+    return slot.get("state") == "unknown" and slot.get("obstruction") is False
+
+
 def target_issue(table: dict, slots: list[dict]) -> str:
-    """R1 must positively identify its active numbered destination as vacant."""
+    """Bind R1 to its printed number and reject obstacles without requiring a blank image."""
     target = table["fixed_drop"]["xy"]
     rows = [row for row in slots if row.get("xy") == target]
     if any(row.get("state") == "occupied" for row in rows):
@@ -75,8 +80,10 @@ def target_issue(table: dict, slots: list[dict]) -> str:
     if table.get("board_model") == "u_r1":
         expected = next((s["id"] for s in table.get("destinations") or [] if s["xy"] == target), None)
         row = rows[0] if len(rows) == 1 else {}
-        if expected is None or row.get("id") != expected or row.get("state") != "empty":
-            return "目标落点尚未确认空闲，请检查遮挡或阴影。"
+        if expected is None or row.get("id") != expected or sum(s.get("id") == expected for s in slots) != 1:
+            return "落点编号或坐标不匹配，无法核对空闲区域。"
+        if row.get("state") != "empty" and not lighting_only(row):
+            return "目标落点有遮挡或画面无效，请检查落点是否空闲。"
     return ""
 
 
@@ -115,6 +122,30 @@ def _isolated_objects(
     return found
 
 
+def _visible_obstruction(image: np.ndarray, area: np.ndarray, cfg: dict) -> bool:
+    """Look for physical edges or material in a non-uniform R1 landing circle.
+
+    Broad neutral ramps from a light or shadow can cross the entire circle.
+    Use local contrast inside the footprint, never the printed perimeter.
+    """
+    x, y, w, h = cv2.boundingRect(area.astype(np.uint8))
+    tile = image[y:y + h, x:x + w]
+    mask = area[y:y + h, x:x + w]
+    if mask.sum() < 200:
+        return True
+    bg = np.median(tile[mask], axis=0)
+    if not vision._neutral_background(bg, cfg, "front_place"):
+        return True
+    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+    inner = cv2.erode(mask.astype(np.uint8), None, borderValue=0).astype(bool)
+    edge = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, None)
+    # Apply the same contrast, chroma and connected area criteria as _neutral
+    # to sharp silhouettes, retaining colour even on a clipped background.
+    marked = (inner & (edge > 24)) | (mask & (np.ptp(tile, axis=2) > 0.095 * tile.max(axis=2)))
+    stats = cv2.connectedComponentsWithStats(marked.astype(np.uint8))[2]
+    return bool(np.any(stats[1:, cv2.CC_STAT_AREA] >= 8))
+
+
 def _inspect_slots(image: np.ndarray, runtime_cfg: dict, *, pre_pick: bool) -> list[dict]:
     vision._check_frame(image)
     table = runtime_cfg["table"]
@@ -128,13 +159,22 @@ def _inspect_slots(image: np.ndarray, runtime_cfg: dict, *, pre_pick: bool) -> l
         row = {"id": slot["id"], "xy": list(slot["xy"]), "state": "unknown"}
         result.append(row)
         plane = zones.get(slot["id"])
-        if reason := runtime_cfg.get("unverified_slots", {}).get(slot["id"]):
+        check_obstacles = pre_pick and table.get("board_model") == "u_r1"
+        reason = runtime_cfg.get("unverified_slots", {}).get(slot["id"])
+        if reason:
             row["reason"] = reason
-            continue
+            if not check_obstacles:
+                continue
         if plane is None:
             continue
         cfg = {**runtime_cfg, "place": plane, "table": {**table, "fixed_drop": {"xy": slot["xy"]}}}
-        _, transform, area = _area(cfg)
+        _, transform, area = _area(cfg, geometry_only=check_obstacles)
+        if reason:
+            # Even on a locally overexposed tile, check for a real obstruction.
+            # Never infer vacancy or a successful deposit from clipped pixels.
+            quality = runtime_cfg.get("drop_quality", {}).get(slot["id"], {})
+            row["obstruction"] = bool(quality.get("pale_obstruction")) or _visible_obstruction(image, area, cfg)
+            continue
         try:
             _neutral(image, area, cfg)
         except ValueError:
@@ -154,6 +194,8 @@ def _inspect_slots(image: np.ndarray, runtime_cfg: dict, *, pre_pick: bool) -> l
             row.update(state="occupied", observed_xy=item["xy"], radius_mm=item["radius_mm"])
             if item["color"] in vision.COLORS:
                 row["color"] = item["color"]
+        elif check_obstacles:
+            row["obstruction"] = bool(found) or _visible_obstruction(image, area, cfg)
     return result
 
 

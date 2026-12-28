@@ -1,4 +1,4 @@
-import type { Color, NumberedDrop, TableConfig } from '../services/colorSort'
+import { contestColors, type Color, type NumberedDrop, type TableConfig } from '../services/colorSort'
 import { dimensions, FIXED_CLEARANCE_MM, isR1, onBoard, paperCorners } from './tableLayout'
 
 type Rect = number[]
@@ -59,3 +59,17 @@ export function dropProblem(table:TableConfig, entries:NumberedDrop[]):string {
 }
 
 export const initialColors: Color[] = ['green','red','brown']
+
+export function setContestStones(table:TableConfig, enabled:boolean){
+  if (!enabled || !isR1(table)) {
+    delete table.contest_stones
+    delete table.contest_third
+    return
+  }
+  table.contest_stones = true
+  const drops = table.destinations
+  if (drops?.some(d => !Object.hasOwn(contestColors,d.color))) {
+    // A previous six-colour survey may have used blue, white or yellow.
+    for (const d of drops) d.color = initialColors[d.id-1]
+  }
+}

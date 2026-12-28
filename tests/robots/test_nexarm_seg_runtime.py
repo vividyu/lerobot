@@ -41,6 +41,60 @@ def test_letterbox_decode_crops_to_original_coordinates():
         seg_runtime._decode([rows, proto], (48, 96, 3), 64, padding, True)
 
 
+@pytest.mark.base
+def test_stone_nms_cannot_suppress_overlapping_or_disconnected_obstacles():
+    image = np.full((64, 64, 3), 114, np.uint8)
+    _, pad = seg_runtime._letterbox(image, 64)
+    names = ["green", "red", "brown", "obstacle"]
+    rows = np.zeros((1, 40, 84), np.float32)
+    rows[0, :4, :3] = np.array([[32, 32, 32, 32]]).T
+    rows[0, 4, 0] = 0.98
+    rows[0, 7, 1:3] = [0.83, 0.79]
+    rows[0, 8, 0] = 1
+    rows[0, 9, 1:3] = 1
+    proto = np.ones((1, 32, 16, 16), np.float32)
+    proto[0, 1, :, 7:9] = -1
+    results = seg_runtime._decode([rows, proto], image.shape, 64, pad, False, names)
+    assert [obj["color"] for obj in results] == ["green", "obstacle", "obstacle"]
+    assert [obj["score"] for obj in results] == pytest.approx([0.98, 0.83, 0.83])
+    assert all(cv2.boundingRect(np.int32(o["points"]))[2] < 16 for o in results[1:])
+    # A single contradictory anchor cannot authorize a stone pick.
+    rows[0, 7, 0] = 0.93
+    results = seg_runtime._decode([rows, proto], image.shape, 64, pad, False, names)
+    assert len(results) == 1 and results[0]["color"] == "obstacle"
+    assert results[0]["score"] == pytest.approx(0.93)
+    for single, declared in [(False, None), (False, names[::-1]), (True, names)]:
+        with pytest.raises(ValueError):
+            seg_runtime._decode([rows, proto], image.shape, 64, pad, single, declared)
+    for broken in (-0.02, 1.1, np.nan):
+        rows[0, 5, 0] = broken
+        with pytest.raises(ValueError, match="异常"):
+            seg_runtime._decode([rows, proto], image.shape, 64, pad, False, names)
+
+
+@pytest.mark.base
+@pytest.mark.parametrize("classes", [["stone"], ["green", "red", "brown", "obstacle"]])
+def test_live_inference_and_annotation_keep_model_kind(classes):
+    single = len(classes) == 1
+    info = {"id": "fixture", "imgsz": 64, "single_class": single, "classes": classes}
+    rows = np.zeros((1, 36 + len(classes), 84), np.float32)
+    rows[0, :4, 0] = [32, 32, 16, 16]
+    rows[0, 3 + len(classes), 0] = 0.88
+    rows[0, 4 + len(classes), 0] = 1
+    proto = np.ones((1, 32, 16, 16), np.float32)
+    session = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="image")], run=lambda *_: [rows, proto]
+    )
+    models = SimpleNamespace(
+        runtime_stamp=lambda _: ("fixture",), load_runtime=lambda *_: (("fixture",), info, session)
+    )
+    engine = seg_runtime.Segmenter(models)
+    engine.prepare_loaded(("fixture",), info, session)
+    frame = np.full((64, 64, 3), (0, 150, 0), np.uint8)
+    assert engine.predict(frame, "fixture")[0]["color"] == (None if single else "obstacle")
+    assert engine.suggest(frame, "fixture")[0]["color"] == ("green" if single else "obstacle")
+
+
 def test_one_to_one_never_counts_merged_instances_twice():
     a = {"points": [[1, 2], [10, 2], [10, 11], [1, 11]], "color": "green"}
     b = {"points": [[11, 2], [20, 2], [20, 11], [11, 11]], "color": "red"}

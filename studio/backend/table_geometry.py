@@ -316,12 +316,90 @@ def _outline_hull(table: dict, item: dict, *, target: bool = False) -> np.ndarra
         padding = _radius(table["uncertainty_mm"]) + max(0.0, _radius(table["stone_radius_mm"]) - radius)
     except (KeyError, ValueError, TypeError, OverflowError, cv2.error):
         return None
+    return _expand_hull(hull, padding)
+
+
+def _expand_hull(hull: np.ndarray, padding: float) -> np.ndarray:
     # Minkowski sum with a circumscribed 24-gon. Padding by an additional
     # micron covers float32 conversion of board coordinates and mesh vertices.
     angles = np.arange(24) * (2 * math.pi / 24)
     disk = np.column_stack((np.cos(angles), np.sin(angles))) * ((padding + 0.001) / math.cos(math.pi / 24))
     expanded = np.float32((hull + disk).reshape(-1, 2))
     return cv2.convexHull(expanded)[:, 0]
+
+
+def _obstacle_hull(table: dict, item: dict) -> np.ndarray | None:
+    """Only a complete, consistent image contour can replace the old enclosing disk."""
+    explicit = item.get("obstacle") or item.get("color") == "obstacle"
+    if not explicit and (not item.get("unverified") or table.get("board_model") != "u_r1"):
+        return None
+    if explicit and (item.get("clipped") is not False or item.get("unverified") is not True):
+        raise ValueError("障碍物轮廓被裁切或未核实，请检查相机视野。")
+    if item.get("clipped") is not False:
+        # Keep the old diameter allowance for partial stones and legacy frames.
+        if item.get("clipped") and (
+            _radius(item["radius_mm"]) + _EDGE_EPS
+            < _radius(item.get("observed_radius_mm")) + 2 * _radius(table["stone_radius_mm"])
+        ):
+            raise ValueError("被裁切物体的遮挡余量不足。")
+        return None
+    points = item.get("outline_mm")
+    if not isinstance(points, (list, tuple)) or not 3 <= len(points) <= MAX_OUTLINE_POINTS:
+        raise ValueError("缺少完整的障碍物轮廓，请重新识别。")
+    vertices = np.float32([_vector(point, 2, "障碍物轮廓") for point in points])
+    hull = cv2.convexHull(vertices)
+    center, radius = cv2.minEnclosingCircle(hull)
+    if (
+        cv2.contourArea(hull) < 0.01
+        or math.dist(center, _vector(item["xy"], 2, "障碍物中心")) > 0.05
+        or abs(_radius(item.get("observed_radius_mm")) - radius) > 0.05
+        or min(_radius(item["radius_mm"]), _radius(item["outer_radius_mm"])) + 0.05 < radius
+    ):
+        raise ValueError("障碍物轮廓与观测位置或尺寸不一致。")
+    padding = _radius(table["uncertainty_mm"])
+    if not explicit:
+        # An undersized, unidentified stone may be partly obscured. Do not
+        # cut the survey allowance just because its visible patch is narrow.
+        padding += max(0.0, _radius(table["stone_radius_mm"]) - radius)
+    return _expand_hull(hull, padding)
+
+
+def obstacle_clear(table: dict, item: dict, xy: list | np.ndarray, radius: float) -> bool:
+    """Screen an observed circle against the same stationary envelope used by MuJoCo."""
+    try:
+        if isinstance(xy, np.ndarray):  # Live projection of the lifted claw.
+            xy = xy.tolist()
+        center, r = _vector(xy, 2, "目标中心"), _radius(radius)
+        hull = _obstacle_hull(table, item)
+        if hull is not None:
+            return cv2.pointPolygonTest(hull, center, True) < -r
+        return math.dist(center, _vector(item["xy"], 2, "物体中心")) > (
+            r + max(_radius(item["radius_mm"]), _radius(table["stone_radius_mm"])) + table["uncertainty_mm"]
+        )
+    except (ValueError, KeyError, TypeError, OverflowError, cv2.error):
+        return False
+
+
+def _check_obstacle_bounds(table: dict, polygon: np.ndarray, height: float) -> None:
+    """Keep the expanded footprint on board and out of the mount and surveyed solids."""
+    bounds = _expand_hull(polygon[:, None, :], _MARGIN)
+    if not on_board(table, bounds):
+        raise ValueError("障碍物轮廓过于靠近底板边界或卡口。")
+    surface = (table.get("corner") or {}).get("surface_z_mm", 0.0)
+
+    def intersects(x0, y0, x1, y1):
+        corners = np.float32([[x0, y0], [x0, y1], [x1, y0], [x1, y1]])
+        diff = cv2.convexHull((bounds[:, None] - corners).reshape(-1, 2))
+        return cv2.pointPolygonTest(diff, (0, 0), False) >= 0
+
+    if intersects(
+        -BASE_RIGHT_MID_X_MM - MOUNT_HALF_X_MM, -MOUNT_HALF_Y_MM,
+        -BASE_RIGHT_MID_X_MM + MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM,
+    ):
+        raise ValueError("障碍物过于靠近机械臂底座或固定座。")
+    for x0, y0, z0, x1, y1, z1 in table["obstacles"]:
+        if z1 > surface and z0 <= surface + height + _MARGIN and intersects(x0, y0, x1, y1):
+            raise ValueError("障碍物轮廓与固定障碍物重叠。")
 
 
 def can_check_pair(table: dict, stone: dict, other: dict) -> bool:
@@ -367,6 +445,8 @@ def stationary_stone_height(table: dict) -> float:
 def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> tuple:
     """Resolve stationary obstacles, preserving hashable geometry for reuse across plans."""
     stone, tray = scene["stone"], destination(scene)
+    if stone.get("unverified") or stone.get("obstacle") or stone.get("color") == "obstacle":
+        raise ValueError("障碍物或未核实轮廓不能作为抓取目标。")
     if bool(table.get("fixed_drop")) != (tray.get("kind") == "fixed"):
         raise ValueError("落点类型与当前任务不一致。")
     sr = _payload_radius(table, stone)
@@ -414,10 +494,14 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
             raise ValueError("存在未确认的桌面物体。")
         is_tray = kind == "tray"
         target = tray if is_tray else stone
-        if (
+        explicit = item.get("obstacle") or item.get("color") == "obstacle"
+        if not explicit and not item.get("unverified") and (
             item is target
             or (not competition and item.get("color") is not None and item["color"] == target.get("color"))
-            or (item.get("uv") is not None and item["uv"] == target.get("uv"))
+            or (
+                item.get("color") == target.get("color")
+                and item.get("uv") is not None and item["uv"] == target.get("uv")
+            )
         ):
             # A wrist correction can replace one selected record, never
             # silently discard another same-colour obstacle.
@@ -428,10 +512,26 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
         radius = _radius(item["outer_radius_mm"] if is_tray else item["radius_mm"])
         radius = max(radius, table["tray_radius_mm"] if is_tray else table["stone_radius_mm"])
         xy = item["xy"]
-        check_footprint(xy, radius, table, "邻近物体")
-        outline = _outline_hull(table, item) if use_outlines else None
+        # One overhead mask supplies a footprint, not a height measurement.
+        # A labelled obstacle spans the entire arm workspace, including transport.
+        height = 1000.0 if explicit else (table["rim_height_mm"] if is_tray else stone_height)
+        obstacle = _obstacle_hull(table, item)
+        if obstacle is not None:
+            _check_obstacle_bounds(table, obstacle, height)
+            outline = obstacle
+        else:
+            check_footprint(xy, radius, table, "邻近物体")
+            outline = _outline_hull(table, item) if use_outlines else None
         # Two neighbours may be touching each other without blocking this target.
         for index, (center, r) in enumerate(peers[:2] if competition else peers):
+            if obstacle is not None:
+                required = r + _MARGIN + table["uncertainty_mm"]
+                centers = [center]
+                if index == 0 and stone.get("observed_xy") is not None:
+                    centers.append(stone["observed_xy"])
+                if any(cv2.pointPolygonTest(obstacle, tuple(p), True) >= -required for p in centers):
+                    raise ValueError("障碍物与抓取点或落点间距不足。")
+                continue
             gap = math.dist(center, xy) - radius - r
             if index == 0 and outline is not None and gap <= _MARGIN + 2 * table["uncertainty_mm"]:
                 if not can_check_pair(table, stone, item):
@@ -439,7 +539,6 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
             elif gap <= _MARGIN:
                 raise ValueError("桌面物体间距不足。")
         peers.append((xy, radius))
-        height = table["rim_height_mm"] if is_tray else stone_height
         if outline is None:
             extras.append((*xy, radius, height))
         else:

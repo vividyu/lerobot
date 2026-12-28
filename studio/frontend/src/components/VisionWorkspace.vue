@@ -471,10 +471,11 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
           <template v-else-if="plan">
             <strong>{{ plan.state === 'planning' ? '正在规划' : '目标' }} · {{ destination }}</strong>
             <small v-if="plan.return_scene">{{ plan.return_scene }} · 空爪返程，取料区和落点按有料避让</small>
+            <small v-if="plan.elbow_departure" class="warn">请确认空爪且无阻挡。先单独抬肘，实测脱离折叠区后再去高位待命。</small>
             <small v-if="returning">J1–J6 · {{ plan.target_ticks.join(' / ') }}</small>
             <div class="stats" v-if="plan.trajectory">
               {{ plan.kind === 'direct' ? '直达' : '绕行' }} · {{ plan.length_mm }} mm ·
-              {{ plan.duration_s?.toFixed(2) }} s<br />净距 ≥ {{ plan.min_clearance_mm }} mm · 规划
+              {{ plan.duration_s?.toFixed(2) }} s<br />{{ plan.elbow_departure ? '脱离后净距' : '净距' }} ≥ {{ plan.min_clearance_mm }} mm · 规划
               {{ plan.planning_ms }} ms
             </div>
             <small v-if="plan.state === 'executing'" class="warn"

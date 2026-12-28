@@ -46,14 +46,20 @@ const scratch = computed(() => weight.value.endsWith('.yaml'))
 const disabled = computed(() => props.pending || props.training)
 const counts = computed(() => (Object.keys(splits) as Split[]).map(key => {
   const samples = props.samples.filter(s => s.split===key && s.reviewed)
+  const masks = samples.flatMap(s => s.polygons)
+  const obstacles = masks.filter(mask => mask.color === 'obstacle').length
   return {
     key, samples: samples.length, sessions: new Set(samples.map(s=>s.session)).size,
-    stones: samples.reduce((count,s) => count+s.polygons.length, 0),
+    stones: masks.length - obstacles, obstacles,
   }
 }))
+const hasObstacles = computed(() => counts.value.some(group => group.obstacles > 0))
+watch(hasObstacles, present => { if (present) single.value = false })
 const freezeReason = computed(() => {
   if (props.dirty) return '有标注尚未保存。请先保存或恢复已保存的版本。'
   if (!counts.value[0].stones || !counts.value[1].stones) return '训练集和验证集各需一张已审核且含玉石的照片。'
+  if (hasObstacles.value && (!counts.value[0].obstacles || !counts.value[1].obstacles))
+    return '四类训练需要训练集和验证集各含已审核的障碍物。'
   if (counts.value[2].samples && !counts.value[2].stones) return '留出场次至少需要一张已审核且含玉石的照片。'
   return ''
 })
@@ -83,7 +89,7 @@ watch(() => props.logs.at(-1), async () => {
 function freeze() {
   if (freezeReason.value) return
   void props.task('正在冻结已审核样本', async () => {
-    const next = await segmentation.freeze(single.value)
+    const next = await segmentation.freeze(single.value && !hasObstacles.value)
     await props.reload()
     version.value = next.id
     return '已冻结数据版本 · ' + versionLabel(next)
@@ -160,11 +166,13 @@ function train() {
       <section>
         <h3>数据快照 <small>仅收录已审核样本</small></h3>
         <div class="counts">
-          <div v-for="group of counts" :key="group.key" :title="group.stones+' 块玉石'">
-            <small>{{ splits[group.key] }}</small><b>{{ group.samples }} 张</b><small>{{ group.sessions }} 场 · {{ group.stones }} 块</small>
+          <div v-for="group of counts" :key="group.key" :title="group.sessions+' 场 · '+group.stones+' 块玉石 · '+group.obstacles+' 个障碍物'">
+            <small>{{ splits[group.key] }}</small><b>{{ group.samples }} 张</b><small v-if="hasObstacles">石 {{ group.stones }} · 障 {{ group.obstacles }}</small>
+            <small v-else>{{ group.sessions }} 场 · {{ group.stones }} 块</small>
           </div>
         </div>
-        <label class="jade-check"><input type="checkbox" v-model="single" data-testid="jade-single" :disabled="disabled"/>合并为玉石单类，颜色另行复核</label>
+        <label class="jade-check"><input type="checkbox" v-model="single" data-testid="jade-single" :disabled="disabled || hasObstacles"/>
+          {{ hasObstacles ? '三色玉石 + 障碍物，不能合并为单类' : '合并为玉石单类，颜色另行复核' }}</label>
         <p v-if="freezeReason" class="warn">{{ freezeReason }}</p>
         <p v-else-if="!counts[2].samples" class="muted">无留出场次，可训练，无法启用到分拣。</p>
         <div class="jade-pair">

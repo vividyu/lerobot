@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { CheckCircle2, RefreshCw, Square, X } from 'lucide-vue-next'
 import { studioApi } from '../../services/studioApi'
 import { segmentation, modelLabel, type Confirm, type Sample, type SegStatus, type Task, type Version } from '../../services/segmentation'
+import type { TableConfig } from '../../services/colorSort'
 import type { JobStatus, LogEntry } from '../../types/studio'
 import SamplePanel from './SamplePanel.vue'
 import TrainPanel from './TrainPanel.vue'
@@ -11,6 +12,7 @@ import './jade.css'
 
 const props = defineProps<{
   active: boolean
+  contestTable?: TableConfig | null
   autoRequest: number
   blocked: string
   job: JobStatus
@@ -157,7 +159,7 @@ async function stop() {
       <button v-if="problem" class="ml-auto" title="收起错误提示" @click="problem=''"><X/></button>
     </div>
     <SamplePanel v-show="editing" :active="active && editing" :annotating="step==='annotate'" :samples="samples" :models="status?.models ?? []"
-                 :auto-request="autoRequest"
+                 :auto-request="autoRequest" :contest-table="contestTable"
                  :pending="pending" :blocked="blocked" :locked="job.running" :task="task" :reload="reload" :confirm-control="confirmControl"
                  @saved="saved" @step="step=$event" @dirty="dirty=$event"/>
     <TrainPanel v-show="step==='train'" :samples="samples" :versions="versions" :status="status" :logs="logs"
@@ -168,7 +170,7 @@ async function stop() {
                  :samples="samples" :status="status" :pending="pending" :blocked="blocked" :task="task"
                  :confirm-control="confirmControl" :refresh-status="refreshStatus" @step="step=$event"/>
     <footer class="jade-row between">
-      <span class="jade-row"><i class="led" :class="{on:!!status && !statusError}"/>分拣使用中　<b>{{ statusError ? '状态待确认' : modelLabel(status?.active) }}</b></span>
+      <span class="jade-row"><i class="led" :class="{on:!!status && !statusError}"/>分拣使用中　<b>{{ statusError ? '状态待确认' : (contestTable ? '比赛用石 · ' : '') + modelLabel(status?.active) }}</b></span>
       <span role="status" :class="{warn:dirty&&!pending}">{{ taskLabel || (dirty?'有未保存的标注 · 切页保留，刷新浏览器前请保存':'训练结果保存为候选，需手动启用') }}</span>
       <span>{{ versions.length }} 个数据版本　·　{{ status?.models.length ?? '—' }} 个模型</span>
     </footer>

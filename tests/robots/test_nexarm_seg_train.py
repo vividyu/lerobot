@@ -218,6 +218,63 @@ def test_job_lifecycle_and_no_automatic_switch(store, api, ort):
     assert store.active() == "opencv"
 
 
+def test_worker_preserves_four_class_ids_and_rejects_invalid_label(store, tmp_path):
+    version = store.root / "versions" / _VERSION
+    manifest = seg._read(version / "manifest.json")
+    manifest["classes"] = ["green", "red", "brown", "obstacle"]
+    for row in manifest["samples"]:
+        path = version / "labels" / row["split"] / (row["id"] + ".txt")
+        labels = path.read_bytes() + b"3 0 0 0 0.5 1 0.5\\n"
+        path.write_bytes(labels)
+        row["label_sha256"] = seg._digest(labels)
+    seg._write(version / "manifest.json", manifest)
+    folder = Path(store.command(_PARAMS)[-1])
+    run = seg._read(folder / "run.json")
+    _, config = seg._stage(version, tmp_path / "stage", run)
+    assert yaml.safe_load(config.read_bytes())["names"] == manifest["classes"]
+    manifest["classes"] = list(seg.COLORS)
+    seg._write(version / "manifest.json", manifest)
+    run["dataset_sha256"] = seg._digest((version / "manifest.json").read_bytes())
+    with pytest.raises(ValueError, match="类别编号"):
+        seg._stage(version, tmp_path / "wrong", run)
+
+
+def test_worker_cannot_publish_a_three_class_model_for_a_four_class_snapshot(store, ort):
+    version = store.root / "versions" / _VERSION / "manifest.json"
+    seg._write(version, seg._read(version) | {"classes": list(seg.CLASSES)})
+    folder = Path(store.command(_PARAMS)[-1])
+    run = seg._read(folder / "run.json")
+    result = folder / "result"
+    result.mkdir()
+    seg._write(
+        result / "manifest.json", _model() | {"id": run["id"], "dataset_sha256": run["dataset_sha256"]}
+    )
+    (result / "best.pt").write_bytes(b"best")
+    (result / "model.onnx").write_bytes(_GRAPH)
+    store.finish(0, False)
+    status = store.status()
+    assert status["runs"][0]["status"] == "failed"
+    assert not status["models"] and status["active"] == "opencv"
+
+
+@pytest.mark.parametrize("names", [["stone"], ["green", "red", "brown", "obstacle"]])
+def test_onnx_registry_preserves_names_and_verifies_channels(api, store, ort, names):
+    model = _model() | {"classes": names, "single_class": len(names) == 1}
+    assert api.post("models/import", json=_body(_archive(model))).status_code == 422
+    ort.get_modelmeta().custom_metadata_map["names"] = str(dict(enumerate(names)))
+    assert api.post("models/import", json=_body(_archive(model))).status_code == 422
+    outputs = ort.get_outputs()
+    outputs[0].shape[1] = 36 + len(names)
+    ort.get_outputs = lambda: outputs
+    for wrong in ({"single_class": not model["single_class"]}, {"classes": ["obstacle", *seg.COLORS]}):
+        assert api.post("models/import", json=_body(_archive(model | wrong))).status_code == 422
+    model_id = api.post("models/import", json=_body(_archive(model))).json()["id"]
+    assert api.post("activate", json={"model_id": model_id}).status_code == 200
+    assert api.get("status").json()["models"][0]["classes"] == names
+    exported = api.get(f"models/{model_id}/export").content
+    assert store.import_model(exported)["classes"] == names
+
+
 def test_stopped_failed_interrupted_and_missing_results_are_never_published(store):
     for rc, stopped, state in ((0, True, "stopped"), (1, False, "failed"), (0, False, "failed")):
         store.command(_PARAMS)

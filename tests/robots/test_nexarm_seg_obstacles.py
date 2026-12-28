@@ -1,5 +1,7 @@
 """YOLO fusion on a simulated R1 table. No external camera or arm is opened."""
 
+from dataclasses import replace
+
 import cv2
 import numpy as np
 import pytest
@@ -62,10 +64,12 @@ def test_votes_require_the_latest_three_consecutive_exposures():
     with pytest.raises(table_vision.ExposureError, match="连续三帧"):
         preview(sample, cfg, "green", segmenter=alternating)
     blank = np.zeros_like(sample.frame)
-    burst = table_vision.sample_front(iter([sample.frame] * 3 + [blank, sample.frame]).__next__, cfg["table"])
-    assert len(burst.exposures) == 1
+    frames = [sample.frame] * 3 + [blank] + [sample.frame] * 3
+    burst = table_vision.sample_front(iter(frames).__next__, cfg["table"])
+    assert burst.total == 7 and len(burst.exposures) == 3
+    incomplete = replace(burst, exposures=burst.exposures[-1:])
     with pytest.raises(table_vision.ExposureError, match="至少三帧"):
-        preview(burst, cfg, "green", segmenter=Engine())
+        preview(incomplete, cfg, "green", segmenter=Engine())
 
 
 def test_unprojectable_remote_detection_is_skipped_but_straddling_the_pick_plane_stops(monkeypatch):

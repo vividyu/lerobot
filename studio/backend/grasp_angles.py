@@ -277,7 +277,9 @@ def choose(
         for score, width, offset in sorted(ranked, reverse=True):
             guard()
             private = planned_scene(scene, {"offset_mm": offset})
-            arm = ColorPlanner(original.cal, original.limits, None, local, reserve_mm=original.reserve)
+            arm = ColorPlanner(
+                original.cal, original.limits, None, local, reserve_mm=original.reserve, home=original.home,
+            )
             try:
                 departure = preflight(arm, local, start, private, guard, board=board)
                 neighbor = _neighbor_gap(arm, private["stone"])

@@ -123,6 +123,7 @@ class Automatic(StrictModel):
     seg_model_id: str | None = Field(default=None, pattern="^(opencv|[a-f0-9]{32})$")
     confirmed: bool
     confirmed_empty: bool = False
+    allow_folded_open: bool = Field(default=False, strict=True)
     calibration_id: str
 
 
@@ -138,6 +139,7 @@ class Start(StrictModel):
     plan_id: Id
     confirmed: bool
     confirmed_empty: bool = False
+    allow_folded_open: bool = Field(default=False, strict=True)
 
 
 @contextmanager
@@ -233,6 +235,8 @@ def _read_survey(saved: dict) -> tuple[dict, str]:
     if restore_r1(draft):
         return validate_config(SortConfig.model_validate(draft)), REVIEW_R1
     cfg = validate_config(parsed)
+    if cfg.get("table") and cfg["table"].get("contest_stones") and not cfg["table"]["surveyed"]:
+        return cfg, "已切换到 R1 比赛工位，请复核双摄、工位和抓放高度后保存。"
     return cfg, REVIEW_VISION if restore_fixed_vision(cfg) else ""
 
 
@@ -283,11 +287,14 @@ def _describe(frame, image, runtime, board, quality, color, *, stone=None, slots
             scene["occupied_slots"] = [
                 slot for slot in slots if slot["xy"] != target and (
                     slot["state"] == "occupied"
-                    or (cfg["table"].get("board_model") == "u_r1" and slot["state"] == "unknown")
+                    or (cfg["table"].get("board_model") == "u_r1" and slot["state"] == "unknown"
+                        and not fixed_vision.lighting_only(slot))
                 )
             ]
         if issue := fixed_vision.target_issue(cfg["table"], slots):
             scene["reason"] = issue
+        elif any(s["xy"] == target and fixed_vision.lighting_only(s) for s in slots):
+            scene["occlusion_note"] = "落点有反光或阴影，按编号坐标放置。松爪后由夹爪摄像头复核。"
     return scene, {
         "board": board,
         "quality": quality,
@@ -704,10 +711,13 @@ class ColorSort:
 
     def environment(self) -> dict:
         """Select the active collision environment and calibrated limits."""
+        config = qt.load_sorting_config(self.bus.config_path)
+        table = (self.state["config"] or {}).get("table")
         return {
             "cal": self.bus.get_calibration(),
-            "lamp": None if (self.state["config"] or {}).get("table") else self.bus.get_lightbox_config(),
-            "limits": v1_joint_limits(qt.load_sorting_config(self.bus.config_path)),
+            "lamp": None if table else self.bus.get_lightbox_config(),
+            "limits": v1_joint_limits(config),
+            "home": config["poses"].get("home") if table and table.get("board_model") == "u_r1" else None,
         }
 
     def _prepare_vision(self, cfg: dict) -> None:
@@ -816,6 +826,8 @@ class ColorSort:
     def require_saved(self, cfg):
         """Verify that the selected devices and zero calibration still match disk."""
         if self.state["needs_review"]:
+            if (self.state["config"].get("table") or {}).get("contest_stones"):
+                raise ValueError("请复核 R1 比赛工位、双摄和抓放高度后保存。")
             raise ValueError(REVIEW_R1 if self.state["config"]["table"].get("board_model") == "u_r1" else REVIEW_VISION)
         saved = read(self.path)
         if not saved or not cfg:
@@ -957,8 +969,11 @@ class ColorSort:
                 self.state.update(
                     phase="ready", plan_id=uuid4().hex,
                     grasp_plan=self.planner.grasp_plan,
-                    steps=[*table_unfold.STEPS, *FIXED_STEPS] if departure else _steps(config),
-                    message=("将先从左侧展开。" if departure else "") + "轨迹预检通过。请核对场景并在 60 秒内确认。",
+                    steps=[*departure.steps, *FIXED_STEPS] if departure else _steps(config),
+                    message=(
+                        "将先抬肘脱离，经高位待命再张爪。" if departure and departure.via_high
+                        else "将先从左侧展开。" if departure else ""
+                    ) + "轨迹预检通过。请核对场景并在 60 秒内确认。",
                 )
         except Exception as exc:
             if capture:
@@ -982,7 +997,7 @@ class ColorSort:
             self.validate()
             self._confirm_empty(req.confirmed_empty)
             self.state.update(phase="running", message="执行前重新核对双摄画面和起姿。", scan_id="", plan_id="")
-            return self._launch()
+            return self._launch(req.allow_folded_open)
 
     def auto(self, req: Automatic) -> dict:
         """Reserve the same exclusive PC worker for scanning, preflight and motion."""
@@ -1003,7 +1018,7 @@ class ColorSort:
                 if (not self.round or self.round.id != req.resume_id or self.state["phase"] != "completed"
                         or not req.confirmed_empty or self.state["possible_load"] or self.load_marker.exists()
                         or not req.colors or self.stamp != self.signature()):
-                    raise ValueError("请核对本轮记录、空爪、待命位与工位配置后再继续。")
+                    raise ValueError("请核对本轮记录、空爪与工位配置后再继续。")
                 batch = self.round.resume(req.colors)
             else:
                 batch = SortRound(cfg, req.colors) if req.colors is not None else None
@@ -1017,11 +1032,11 @@ class ColorSort:
             self.clear_observation("正在重新识别玉石和落点。", color=color)
             self.round = batch
             self.state.update(phase="planning", auto_run=True, batch=batch.snapshot() if batch else None)
-            return self._launch()
+            return self._launch(req.allow_folded_open)
 
-    def _launch(self) -> dict:
+    def _launch(self, allow_folded_open: bool) -> dict:
         try:
-            self.bus.launch_sort(self.source, self.cancel, self._run)
+            self.bus.launch_sort(self.source, self.cancel, lambda: self._run(allow_folded_open))
         except Exception as exc:
             self._failed(exc)
             raise
@@ -1046,7 +1061,14 @@ class ColorSort:
 
     def _wait_for_first_frames(self, front: Capture, wrist: Capture) -> None:
         """Give newly opened readers one shared startup window before the first fixed pick."""
-        deadline = time.perf_counter() + 4.0  # Same timeout as Capture.next_frame.
+        # DirectShow serializes device opens. A cold overhead camera may
+        # negotiate YUY2 and fall back before the wrist can start opening.
+        # Both readers share one deadline. Stale streams still fail immediately.
+        cold = [getattr(cam, "first_frame_timeout", 4.0) for cam in (front, wrist) if not cam.timestamp]
+        deadline = time.perf_counter() + max([4.0, *cold])
+        # Require progress on both USB streams after they coexist. The very
+        # first frames can come from a driver queue even on a saturated hub.
+        paired_at = None
         while True:
             self._guard_auto()
             pending = []
@@ -1055,9 +1077,16 @@ class ColorSort:
                 if camera.stopped.is_set() or (stamp and time.perf_counter() - stamp > 0.65):
                     raise RuntimeError(f"{name}摄像头画面已中断，停止分拣。")
                 if stamp == 0:
-                    pending.append(name)
+                    reason = getattr(camera, "error", "")
+                    pending.append(f"{name}（{reason}）" if reason else name)
             if not pending:
-                return
+                if not isinstance(front, Capture) or not isinstance(wrist, Capture):
+                    return
+                if paired_at is None:
+                    paired_at = time.perf_counter()
+                if min(front.timestamp, wrist.timestamp) >= paired_at + 0.25:
+                    return
+                pending.append("双路")
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 raise RuntimeError(f"{'、'.join(pending)}摄像头首帧等待超时，未启动抓放。")
@@ -1119,11 +1148,10 @@ class ColorSort:
 
     def _check_resume(self, front, capture) -> None:
         self._guard_auto()
-        home = qt.load_sorting_config(self.bus.config_path)["poses"].get("home")
         actual = self.bus.sort_read()
-        if (not isinstance(home, list) or len(home) != 6 or any(type(i) is not int for i in home)
-                or any(abs(actual[j] - home[j]) > 20 for j in range(5))):
-            raise ValueError("请在控制页复核已示教的待命位，确认空爪后再继续。")
+        # Only R1 rounds support resuming. _prepare_auto re-reads the arm and
+        # checks the entire departure and pick against the new scene.
+        self._planner(self.state["config"])._check_limits(actual)
         self._round_view(front, capture)
         self._guard_auto()
 
@@ -1204,7 +1232,10 @@ class ColorSort:
             return
         raise Unavailable(reason or "未找到可行的抓放路径。")
 
-    def _perform(self, front, wrist, capture, item=None, ranked: _RankedPick | None = None) -> None:
+    def _perform(
+        self, front, wrist, capture, item=None, ranked: _RankedPick | None = None,
+        *, allow_folded_open: bool = False,
+    ) -> None:
         color = self.state["color"]
         cfg = for_color(self.state["config"], color)
         if item:
@@ -1242,6 +1273,8 @@ class ColorSort:
             samples=self.samples, capture=capture,
             calibration_id=self.state.get("calibration_id", ""),
             round_info=round_info,
+            camera_log=self.logs.emit,
+            allow_folded_open=allow_folded_open,
         )
         cycle.segmenter = self.segmenter
         cycle.run(self.start_ticks)
@@ -1252,7 +1285,7 @@ class ColorSort:
             radius = max(table["stone_radius_mm"], cycle.reviewed["stone"]["radius_mm"])
             self.round.remember(slot, self.state["verification"], radius)
 
-    def _run(self) -> None:
+    def _run(self, allow_folded_open: bool = False) -> None:
         try:
             self._prepare_vision(self.state["config"])
             capture = self._capture_run(self.state["config"])
@@ -1273,14 +1306,15 @@ class ColorSort:
                     ranked = None
 
                     def perform(item):
-                        nonlocal ranked
+                        nonlocal ranked, allow_folded_open
                         current, ranked = ranked, None
-                        self._perform(front, wrist, capture, item, current)
+                        self._perform(front, wrist, capture, item, current, allow_folded_open=allow_folded_open)
+                        allow_folded_open = False
 
                     choose = None
                     cfg = self.state["config"]
                     if self.round.r1 and (
-                        cfg.get("adaptive_pick") or (self.segmenter and self.segmenter.active() != "opencv")
+                        cfg.get("adaptive_pick") or self._seg_model() != "opencv"
                     ):
                         def choose(pending):
                             nonlocal ranked
@@ -1292,7 +1326,7 @@ class ColorSort:
                         choose=choose,
                     )
                 else:
-                    self._perform(front, wrist, capture)
+                    self._perform(front, wrist, capture, allow_folded_open=allow_folded_open)
                     message = "已确认脱爪和落盘，请核对画面。" if table else "已完成单次抓放，检测到盘内变化，请核对画面。"
                     if table and table.get("fixed_drop"):
                         message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"

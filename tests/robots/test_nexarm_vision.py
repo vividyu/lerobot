@@ -679,8 +679,11 @@ def test_r1_return_guard_and_confirmed_execution(desktop, case):
     if case == "during":
         assert result["state"] == "failed" and len(dev.writes) == 1
     elif case == "end_bias":
-        assert result["state"] == "failed" and "20 ticks" in result["message"]
-        assert not bus.get_snapshot()["last_motion_report"]["precision_ok"]
+        assert result["state"] == "completed" and "从实测位置规划" in result["message"]
+        report = bus.get_snapshot()["last_motion_report"]
+        assert report["ok"] and not report["precision_ok"] and report["diffs"][0] == 80
+        assert report["actual"] == bus.get_snapshot()["follower_ticks"]
+        assert not report["failed_axes"] and dev.writes == plan["trajectory"]["sampled_ticks"][1:]
     else:
         assert result["state"] == "completed", result
         assert dev.writes == plan["trajectory"]["sampled_ticks"][1:]
@@ -723,6 +726,86 @@ def test_r1_return_from_each_simulated_drop(desktop, released):
     assert plan["trajectory"]["sampled_ticks"][0] == released
     assert plan["target_ticks"] == home[:5] + [released[5]]
     assert not dev.writes
+
+
+@engine
+@pytest.mark.parametrize("jammed", [False, True])
+def test_r1_high_home_from_deep_fold_has_a_measured_elbow_checkpoint(desktop, jammed):
+    api, bus, dev, _ = desktop
+    survey_r1(api)
+    set_home(bus, [968, 3045, 1071, 2073, 2050, 2599])
+    start = [1037, 3146, 1014, 2037, 2083, 2628]
+    dev.actual = start.copy()
+    assert plan_return(api, bus, "home")["state"] == "failed"
+    plan = plan_return(api, bus, "high_home")
+    assert plan["state"] == "ready" and plan["elbow_departure"], plan
+    assert plan["target_ticks"] == [968, 3045, 1231, 2073, 2050, 2628]
+    assert not dev.writes
+    if jammed:
+        dev.read_positions = lambda **kwargs: start.copy()
+    bus._snapshot.ts = time.time()
+    pid = plan["plan_id"]
+    assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 200
+    result = wait(api, pid)
+    assert dev.writes and all(q[5] == start[5] for q in dev.writes)
+    if jammed:
+        assert result["state"] == "failed"
+        assert all(q[:2] == start[:2] and q[3:] == start[3:] for q in dev.writes)
+    else:
+        assert result["state"] == "completed", result
+        assert dev.writes[-1] == plan["target_ticks"]
+        assert [1037, 3146, 1114, 2037, 2083, 2628] in dev.writes
+
+
+@engine
+def test_r1_high_home_replans_after_real_elbow_sag(desktop):
+    """Replay the measured arm coupling and gravity bias without retrying any step."""
+    api, bus, dev, _ = desktop
+    survey_r1(api)
+    home = [968, 3045, 1071, 2073, 2050, 2599]
+    set_home(bus, home)
+    start = [1037, 3146, 1014, 2037, 2083, 2627]
+    dev.actual = start.copy()
+    plan = plan_return(api, bus, "high_home")
+    assert plan["executable"] and plan["elbow_departure"]
+    lifted = [1037, 3144, 1080, 2044, 2083, 2627]
+    end = [972, 3051, 1192, 2072, 2055, 2627]
+    high = plan["target_ticks"]
+    write = dev.write_positions
+    # The end of the lift and the start of the next leg can round to the same
+    # tick. Use the leg's duration rather than searching for the last duplicate.
+    from backend import table_unfold
+
+    lift_goal = [*start[:2], start[2] + 100, *start[3:]]
+    prefix = table_unfold._interpolate(start, lift_goal)
+    first = len(prefix) - 1
+
+    def under_load(q):
+        write(q)
+        if len(dev.writes) <= first:
+            raised = max(0, q[2] - start[2] - 34)
+            dev.actual[1] -= round(2 * raised / 66)
+            dev.actual[2] = start[2] + raised
+            dev.actual[3] += round(7 * raised / 66)
+        else:
+            dev.actual[2] = max(lifted[2], q[2] - 39)
+            if q == high:
+                dev.actual = end.copy()
+
+    dev.write_positions = under_load
+    bus._snapshot.ts = time.time()
+    pid = plan["plan_id"]
+    assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 200
+    result = wait(api, pid)
+    assert result["state"] == "completed", result.get("message")
+    assert dev.writes[:first] == prefix[1:]
+    assert all(q[:2] == start[:2] and q[3:] == start[3:] for q in dev.writes[:first])
+    assert max(abs(a - b) for a, b in zip(dev.writes[first], lifted, strict=True)) <= 10
+    assert dev.writes[-1] == high and dev.actual == end
+    report = bus.get_snapshot()["last_motion_report"]
+    assert report["ok"] and not report["precision_ok"] and report["actual"] == end
+    assert report["diffs"][2] == -39 and not report["failed_axes"]
+    assert qt.load_sorting_config(bus.config_path)["poses"]["home"] == home
 
 
 @engine

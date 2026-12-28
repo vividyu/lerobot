@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, useId } from 'vue'
-import { colors } from '../services/colorSort'
+import { colorsFor } from '../services/colorSort'
 import type { TableConfig, Combination, BoardCheck, Context } from '../services/colorSort'
 import { BASE_RIGHT_MID_X_MM as base, MOUNT_HALF_X_MM as halfX, MOUNT_HALF_Y_MM as halfY, MOUNT_THICKNESS_MM } from '../utils/lightboxGeometry'
 import { FIXED_CLEARANCE_MM, dimensions, dropAllowed, isR1, onBoard, onRobot, outline, paperCorners, r1 } from '../utils/tableLayout'
@@ -18,6 +18,7 @@ const props = defineProps<{
   editNumber?: number
   trialPositions?: boolean
 }>()
+const colors = computed(() => colorsFor(props.table))
 const emit = defineEmits<{ pick: [point:number[]]; place: [pair:Combination]; drop:[point:number[]] }>()
 const gridId=useId()
 const cutId=useId()

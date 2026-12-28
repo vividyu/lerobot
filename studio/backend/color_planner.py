@@ -105,6 +105,7 @@ class ColorPlanner:
         *,
         reserve_mm: float = 0,
         guard: Callable[[], None] | None = None,
+        home: list[int] | None = None,
     ):
         """Choose the explicitly surveyed workspace; never fall back from a broken calibration."""
         self.table = cfg.get("table")
@@ -115,6 +116,7 @@ class ColorPlanner:
         elif not lamp or lamp.get("calibrated") is not True:
             raise ValueError("请先实测并保存灯箱边界。")
         self.cal = cal
+        self.home = home
         self.cfg = cfg
         self.guard = guard
         self.min_mm = math.inf
@@ -151,7 +153,8 @@ class ColorPlanner:
     def set_scene(self, scene: dict) -> None:
         """Bind only the observed scene. Corrected destinations remain separate."""
         if self.table:
-            geometry = scene_geometry(self.table, scene, use_outlines=bool(self.cfg.get("adaptive_pick")))
+            # The measured workspace is independent of optional grasp-angle search.
+            geometry = scene_geometry(self.table, scene, use_outlines=True)
             grasp_z = scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
             if self.world is None or self.world.shape != geometry or self.world.grasp_z != grasp_z:
                 self.world = TableWorld(self.cal, self.cfg, geometry, self.reserve, grasp_z=grasp_z)
@@ -215,7 +218,7 @@ class ColorPlanner:
                 grasp_command_xy=list(command),
                 carry_offset_mm=reach,
             )
-        scene_geometry(self.table, measured, use_outlines=bool(self.cfg.get("adaptive_pick")))
+        scene_geometry(self.table, measured, use_outlines=True)
         return measured
 
     def check_release_target(self, xy: list[float], scene: dict) -> None:
@@ -240,7 +243,7 @@ class ColorPlanner:
         # The pickup bounds constrain acquisition, not the lifted payload.
         # Keep the source point for further scene/occupancy checks.
         measured["stone"].setdefault("source_xy", list(stone["xy"]))
-        scene_geometry(self.table, measured, use_outlines=bool(self.cfg.get("adaptive_pick")))
+        scene_geometry(self.table, measured, use_outlines=True)
         return measured
 
     def validate_scene(
@@ -397,10 +400,13 @@ class ColorPlanner:
 
     def segment(
         self, start: list[int], xyz: list[float] | None, grip: int, *,
-        vertical: bool = False, step: str = "",
+        vertical: bool = False, step: str = "", replan: bool = False,
     ) -> list[list[int]]:
         """Recheck saved waypoints from real feedback before committing any frame."""
         self.step = step
+        if replan:
+            # A resumed transfer may already have passed an old detour.
+            self._routes.pop(step, None)
         if not self.table or xyz is None or step not in TRANSFERS:
             return self._direct(start, xyz, grip, vertical=vertical)
 

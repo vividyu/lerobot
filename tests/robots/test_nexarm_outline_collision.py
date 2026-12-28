@@ -140,3 +140,143 @@ def test_shape_identity_uses_the_actual_contour_and_preserves_mixed_unfold_obsta
     mesh_vertices_mm(departing, "邻近物体 2")
     for name in ("邻近物体 1", "邻近物体 3"):
         assert departing.model.geom(name).type[0] == physics.mj.mjtGeom.mjGEOM_CYLINDER
+
+
+def _obstacle(center=(264, -130), size=(4, 84), *, explicit=True):
+    x, y = center
+    a, b = size
+    radius = float(np.hypot(a, b))
+    return {
+        "kind": "stone", "color": "obstacle" if explicit else "unknown",
+        "xy": [x, y], "uv": [x + 320, 240 - y], "unverified": True, "obstacle": explicit,
+        "clipped": False, "observed_radius_mm": radius, "radius_mm": radius, "outer_radius_mm": radius,
+        "outline_mm": [[x - a, y - b], [x - a, y + b], [x + a, y + b], [x + a, y - b]],
+    }
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_long_obstacle_keeps_its_true_extremes_in_candidate_and_order_checks(explicit):
+    from studio.backend.round_order import plan_order
+    from studio.backend.sort_round import SortRound
+
+    sim, scene, _ = observe([234, -90])
+    stone = scene["stone"]
+    pending = SortRound(sim.cfg, ["green"]).items
+    scene["slots"] = [{**s, "state": "empty"} for s in sim.table["destinations"]]
+    clear = _obstacle(explicit=explicit)
+    blocked = _obstacle(size=(84, 4), explicit=explicit)
+    assert blocked["radius_mm"] == clear["radius_mm"]
+    assert np.linalg.norm(np.subtract(clear["xy"], stone["xy"])) < clear["radius_mm"]
+    for item, expected in ((clear, True), (blocked, False)):
+        scene["items"] = [stone, item]
+        assert geo.obstacle_clear(sim.table, item, stone["xy"], 45) is expected
+        assert geo.obstacle_clear(sim.table, item, np.asarray(stone["xy"]), 45) is expected
+        order = plan_order(pending, scene, sim.cfg)
+        assert order["feasible_count"] == int(expected)
+        if not expected:
+            with pytest.raises(ValueError, match="间距不足"):
+                geo.scene_geometry(sim.table, scene)
+            continue
+        shape = geo.scene_geometry(sim.table, scene)
+        assert shape == geo.scene_geometry(sim.table, scene, use_outlines=True)
+        polygon = np.asarray(shape[2][0][4])
+        angles = np.linspace(0, 2 * np.pi, 720)
+        axes = np.stack([np.cos(angles), np.sin(angles)])
+        measured = (np.asarray(item["outline_mm"]) @ axes).max(axis=0)
+        assert ((polygon @ axes).max(axis=0) - measured).min() >= sim.table["uncertainty_mm"]
+
+
+@pytest.mark.parametrize("fault", [
+    {"clipped": True}, {"clipped": None}, {"outline_mm": None}, {"outline_mm": [[0, 0]] * 3},
+    {"outline_mm": [[0, 0]] * 129}, {"outline_mm": [[0, 0], [0, 1], [2, float("nan")]]},
+    {"observed_radius_mm": 3}, {"xy": [290, -130]}, {"unverified": False},
+])
+def test_unknown_height_obstacle_never_disappears_even_on_target_pixel_or_bad_outline(fault):
+    sim, scene, _ = observe([234, -90])
+    stone = scene["stone"]
+    item = {**_obstacle(), "uv": stone["uv"], **fault}
+    scene["items"] = [stone, item]
+    assert not geo.obstacle_clear(sim.table, item, stone["xy"], 45)
+    with pytest.raises(ValueError, match="障碍物"):
+        geo.scene_geometry(sim.table, scene)
+
+
+def test_partial_stone_retains_full_diameter_and_malformed_obstacles_cannot_be_targets():
+    sim, scene, _ = observe([234, -90])
+    stone = scene["stone"]
+    item = _obstacle(explicit=False)
+    item.update(clipped=True, radius_mm=item["observed_radius_mm"] + 2 * sim.table["stone_radius_mm"])
+    assert not geo.obstacle_clear(sim.table, item, stone["xy"], 45)
+    with pytest.raises(ValueError, match="间距不足"):
+        geo.scene_geometry(sim.table, {**scene, "items": [stone, item]})
+    for field in ({"obstacle": True}, {"unverified": True}, {"color": "obstacle"}):
+        with pytest.raises(ValueError, match="不能作为抓取目标"):
+            geo.scene_geometry(sim.table, {**scene, "stone": {**stone, **field}})
+
+
+def test_physical_obstacles_include_drop_and_registered_solids_outside_pick_guide():
+    sim, scene, _ = observe([234, -90])
+    stone = scene["stone"]
+    for item, message in (
+        (_obstacle(scene["destination"]["xy"], (4, 20)), "落点间距不足"),
+        (_obstacle((25, -88), (6, 26)), "卡口"),
+        (_obstacle((578, -130), (4, 20)), "底板边界"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            geo.scene_geometry(sim.table, {**scene, "items": [stone, item]})
+    table = {**sim.table, "obstacles": [[263, -130, 90, 265, -120, 100]]}
+    with pytest.raises(ValueError, match="固定障碍物"):
+        geo.scene_geometry(table, {**scene, "items": [stone, _obstacle()]})
+
+
+@ENGINE
+@pytest.mark.parametrize("points", [37, 320])
+def test_rotated_mesh_after_projection_and_vertex_limit_encloses_every_input_point(points):
+    sim, scene, _ = observe([234, -90])
+    theta = np.arange(points) * (2 * np.pi / points)
+    raw = np.float32(np.column_stack([84 * np.cos(theta), 4 * np.sin(theta)]))[:, None, :]
+    transform = np.array([[0.8, 0.6, 296], [-0.6, 0.8, -248], [0, 0, 1]])
+    obstacle = color_vision._unverified_stone(raw, transform, "obstacle", sim.table, clipped=False)
+    assert len(obstacle["outline_mm"]) == (points if points < color_vision.MAX_OUTLINE_POINTS else 4)
+    arm = ColorPlanner(sim.cal, sim.limits, None, sim.cfg)
+    arm.set_scene({**scene, "items": [scene["stone"], obstacle]})
+    vertices = mesh_vertices_mm(arm.world, "邻近物体 1")
+    raw_mm = raw[:, 0] @ transform[:2, :2].T + transform[:2, 2]
+    angles = np.linspace(0, 2 * np.pi, 1440)
+    axes = np.stack([np.cos(angles), np.sin(angles)])
+    assert ((vertices[:, :2] @ axes).max(axis=0) - (raw_mm @ axes).max(axis=0)).min() >= sim.table["uncertainty_mm"]
+
+
+def test_all_numbered_slots_check_obstacle_against_selected_fixed_drop():
+    sim, scene, _ = observe([234, -90])
+    stone = scene["stone"]
+    for slot in sim.table["destinations"]:
+        local = {**sim.table, "fixed_drop": {"xy": slot["xy"]}}
+        item = _obstacle(slot["xy"], (6, 24))
+        scene["destination"]["xy"] = slot["xy"]
+        with pytest.raises(ValueError, match="落点间距不足"):
+            geo.scene_geometry(local, {**scene, "items": [stone, item]})
+
+
+@ENGINE
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_unknown_obstacle_height_protects_the_arm_above_pick_height(adaptive):
+    sim, scene, _ = observe([234, -90])
+    arm = ColorPlanner(sim.cal, sim.limits, None, {**sim.cfg, "adaptive_pick": adaptive})
+    stone = scene["stone"]
+    # A peer with valid geometry is a mesh even for a fixed J5 approach.
+    arm.set_scene(scene)
+    mesh_vertices_mm(arm.world, "邻近物体 1")
+    xyz = np.array([*stone["xy"], 90.0])
+    goal = arm._ik(xyz, np.pi / 2, 2048, sim.cfg["open_tick"], 0)
+    # Same footprint. A surveyed low stone clears the elbow, an obstacle of
+    # unknown height beneath the elbow must block even an empty-arm transfer.
+    scene["items"] = [stone, _obstacle((100, -65), (6, 26), explicit=False)]
+    arm.set_scene(scene)
+    arm.check(goal)
+    scene["items"] = [stone, _obstacle((100, -65), (6, 26))]
+    arm.set_scene(scene)
+    vertices = mesh_vertices_mm(arm.world, "邻近物体 1")
+    assert vertices[:, 2].max() == pytest.approx(1000)
+    with pytest.raises(ValueError, match="邻近物体"):
+        arm.check(goal)

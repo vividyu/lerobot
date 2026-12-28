@@ -43,6 +43,10 @@ _ID = re.compile("[a-f0-9]{32}")
 _WEIGHT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}\.pt")
 _METRICS = {"precision": "precision", "recall": "recall", "map50": "mAP50", "map": "mAP50-95"}
 _FORMAT = "nexarm-yolo26-seg-v1"
+# Keep label IDs stable. This worker also runs as a standalone script
+# in the training interpreter without access to other Studio modules.
+COLORS = ("green", "red", "brown")
+CLASSES = (*COLORS, "obstacle")
 
 
 def _now() -> str:
@@ -75,8 +79,31 @@ def _identifier(value: str) -> str:
     return value
 
 
-def _classes(single_class: bool) -> list[str]:
-    return ["stone"] if single_class else ["green", "red", "brown"]
+def class_names(single_class: bool, declared: list[str] | None = None) -> list[str]:
+    """Only pre-obstacle snapshots may omit class names."""
+    if type(single_class) is not bool:
+        raise ValueError("模型或数据版本缺少明确的单类设置。")
+    default = ["stone"] if single_class else list(COLORS)
+    if declared is None or declared == default:
+        return default
+    if not single_class and declared == list(CLASSES):
+        return list(CLASSES)
+    raise ValueError("模型或数据版本的类别编号与玉石、障碍物定义不符。")
+
+
+def dataset_classes(labels: dict[str, set[str]], single_class: bool, has_test: bool) -> list[str]:
+    """Derive the snapshot ABI from reviewed polygons, never from unreviewed drafts."""
+    obstacles = any("obstacle" in names for names in labels.values())
+    if obstacles and single_class:
+        raise ValueError("已审核的样本包含障碍物，请使用多类模式，避免把障碍物训练成玉石。")
+    for split in ("train", "val"):
+        if not labels[split].difference({"obstacle"}):
+            raise ValueError("训练集和验证集须各有一张已审核且含玉石的照片，请按不同场次分组。")
+        if obstacles and "obstacle" not in labels[split]:
+            raise ValueError("四类训练要求训练集和验证集均有已审核的障碍物标注。")
+    if has_test and not labels["test"].difference({"obstacle"}):
+        raise ValueError("启用测试集时，至少需要一张已审核且含玉石的测试照片。")
+    return list(CLASSES) if obstacles else class_names(single_class)
 
 
 def _offline(directory: Path) -> None:
@@ -136,12 +163,13 @@ def _stage(version: Path, work: Path, run: dict) -> tuple[dict, Path]:
     manifest = json.loads(raw)
     if manifest.get("id") != version.name or type(manifest.get("single_class")) is not bool:
         raise ValueError("冻结数据版本与训练任务不符。")
-    names = _classes(manifest["single_class"])
+    names = class_names(manifest["single_class"], manifest.get("classes"))
+    label_ids = {str(i).encode(): name for i, name in enumerate(names)}
     data = {"path": str(work), "names": names}
     counts = dict.fromkeys(("train", "val", "test"), 0)
     sessions: dict[str, str] = {}
     seen: set[str] = set()
-    positives: set[str] = set()
+    labels: dict[str, set[str]] = {split: set() for split in counts}
     for row in manifest["samples"]:
         split, key, file = row["split"], _identifier(row["id"]), row["file"]
         if row.get("reviewed") is not True or split not in counts or file not in (key + ".jpg", key + ".png"):
@@ -154,17 +182,21 @@ def _stage(version: Path, work: Path, run: dict) -> tuple[dict, Path]:
             content = src.read_bytes()
             if _digest(content) != row[digest]:
                 raise ValueError(f"{name} 内容与冻结版本不符。")
-            if kind == "labels" and content.strip():
-                positives.add(split)
+            if kind == "labels":
+                for line in content.splitlines():
+                    if line.strip():
+                        label = line.split(maxsplit=1)[0]
+                        if label not in label_ids:
+                            raise ValueError("标签的类别编号与冻结版本不符。")
+                        labels[split].add(label_ids[label])
             dest = work / kind / split / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(content)
         counts[split] += 1
         data[split] = f"images/{split}"
-    if counts != manifest["counts"] or not {"train", "val"}.issubset(positives):
-        raise ValueError("数据数量不符，或训练集、验证集缺少正样本。")
-    if counts["test"] and "test" not in positives:
-        raise ValueError("测试集没有正样本，无法评价分割效果。")
+    expected = dataset_classes(labels, manifest["single_class"], bool(counts["test"]))
+    if counts != manifest["counts"] or names != expected:
+        raise ValueError("数据数量或类别与冻结版本不符。")
     config = work / "data.yaml"
     config.write_text(yaml.safe_dump(data), encoding="utf-8")
     return manifest, config
@@ -273,7 +305,7 @@ def _train(folder: Path, run: dict, work: Path) -> None:
             "created": _now(),
             "version": run["version"],
             "single_class": manifest["single_class"],
-            "classes": _classes(manifest["single_class"]),
+            "classes": class_names(manifest["single_class"], manifest.get("classes")),
             "counts": manifest["counts"],
             "imgsz": run["imgsz"],
             "metrics": metrics,
@@ -342,7 +374,7 @@ def _verify(model: dict, raw: bytes) -> Any:
     counts, size, single = model.get("counts"), model.get("imgsz"), model.get("single_class")
     if (
         type(single) is not bool
-        or model.get("classes") != _classes(single)
+        or model.get("classes") != class_names(single, model.get("classes"))
         or type(size) is not int
         or not 64 <= size <= 1280
         or size % 32
@@ -500,8 +532,13 @@ class SegTrain:
                 try:
                     result = folder / "result"
                     model = _read(result / "manifest.json")
+                    version = _identifier(run["version"])
+                    snapshot = _read(self.root / "versions" / version / "manifest.json")
+                    names = class_names(snapshot.get("single_class"), snapshot.get("classes"))
                     if (
                         model.get("id") != folder.name
+                        or model.get("version") != version
+                        or model.get("classes") != names
                         or model.get("dataset_sha256") != run["dataset_sha256"]
                         or model.get("best_sha256") != _digest((result / "best.pt").read_bytes())
                     ):
@@ -599,13 +636,12 @@ class SegTrain:
                 if path.parent != self._pending and run["status"] == "running":
                     run.update(status="failed", message="训练已中断，未发布模型。")
                 runs.append(run)
+            fields = ("id", "created", "version", "single_class", "classes", "verified", "metrics")
             for path in (self.root / "models").glob("*/manifest.json"):
                 if not _ID.fullmatch(path.parent.name):
                     continue
                 model = self.info(path.parent.name)
-                models.append(
-                    {k: model[k] for k in ("id", "created", "version", "single_class", "verified", "metrics")}
-                )
+                models.append({k: model[k] for k in fields})
             return {
                 **self._selection(),
                 "available": bool(env["devices"]),

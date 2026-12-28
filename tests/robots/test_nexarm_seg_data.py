@@ -201,6 +201,47 @@ def test_versions_are_immutable_portable_and_reimport_as_drafts(tmp_path, store,
     assert api.get(f"versions/{version['id']}/export").status_code == 422
 
 
+def test_four_class_freeze_round_trip_cannot_merge_obstacles_into_stones(tmp_path, store, api):
+    stones = seg_data.suggest(_frame())
+    obstacle = {"color": "obstacle", "points": [[6, 2], [48, 2], [31, 20]]}
+    train = _scene(store)
+    val = _scene(store, 1, "B", "val")
+    assert _save(api, train, [*stones, obstacle]).status_code == 200
+    val = _save(api, val, stones).json()
+    for single in (True, False):
+        response = api.post("versions", json={"single_class": single})
+        assert response.status_code == 422 and "障碍物" in response.json()["detail"]
+    val = _save(api, val, [obstacle]).json()
+    assert api.post("versions", json={"single_class": False}).status_code == 422
+    assert _save(api, val, [*stones, obstacle]).status_code == 200
+    assert api.post("versions", json={"single_class": True}).status_code == 422
+    test = _scene(store, 2, "C", "test")
+    test = _save(api, test, [obstacle]).json()
+    assert api.post("versions", json={"single_class": False}).status_code == 422
+    assert _save(api, test, [*stones, obstacle]).status_code == 200
+    version = api.post("versions", json={"single_class": False}).json()
+    assert version["classes"] == ["green", "red", "brown", "obstacle"]
+    assert store.overview()["versions"] == [version]
+    download = api.get(f"versions/{version['id']}/export").content
+    with zipfile.ZipFile(io.BytesIO(download)) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+        assert yaml.safe_load(entries["data.yaml"])["names"] == version["classes"]
+        line = entries[f"labels/train/{train['id']}.txt"].splitlines()[-1]
+        assert line.split()[0] == b"3"
+    with _client(seg_data.SegData(tmp_path / "other")) as restored:
+        for wrong in (None, list(seg_data.COLORS), list(reversed(version["classes"]))):
+            manifest = json.loads(entries["manifest.json"])
+            manifest["classes"] = wrong
+            raw = io.BytesIO()
+            with zipfile.ZipFile(raw, "w") as archive:
+                for name, content in entries.items():
+                    archive.writestr(name, json.dumps(manifest) if name == "manifest.json" else content)
+            assert _upload(restored, raw.getvalue(), "wrong.zip").status_code == 422
+        assert not restored.get("samples").json()["samples"]
+        assert _upload(restored, download, "valid.zip").json()["imported"] == 3
+        assert all(s["polygons"][-1] == obstacle for s in restored.get("samples").json()["samples"])
+
+
 def test_zip_traversal_invalid_labels_and_config_are_transactional(tmp_path, store, api):
     version = _dataset(store, api)
     raw = api.get(f"versions/{version['id']}/export").content

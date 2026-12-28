@@ -2,7 +2,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ArrowRight, Download, Focus, Package, RotateCcw, ScanSearch, Upload } from 'lucide-vue-next'
 import {
-  fileData, localDate, metric, modelLabel, segmentation, shorten,
+  classLabel, fileData, localDate, metric, modelLabel, segmentation, shorten,
   type Confirm, type Sample, type SegStatus, type Suggestion, type Task,
 } from '../../services/segmentation'
 import MaskCanvas from './MaskCanvas.vue'
@@ -34,7 +34,7 @@ const table = computed(() => [
   { label:'检出', get:(value?: Suggestion) => value?.comparison?.found },
   { label:'漏检', get:(value?: Suggestion) => value?.comparison?.missing },
   { label:'多检', get:(value?: Suggestion) => value?.comparison?.extra },
-  { label:'错色', get:(value?: Suggestion) => value?.comparison?.wrong_color },
+  { label:'类别误判', get:(value?: Suggestion) => value?.comparison?.wrong_color },
   { label:'平均 IoU', get:(value?: Suggestion) => metric(value?.comparison?.mean_iou) },
   { label:'中心误差 (px)', get:(value?: Suggestion) => value?.comparison?.center_error_px?.toFixed(2) },
   { label:'中心误差 (mm)', get:(value?: Suggestion) => value?.comparison?.center_error_mm?.toFixed(2) },
@@ -75,7 +75,7 @@ async function activate(target: string, rollback = false) {
   if (!props.active || props.blocked || props.status?.active!==current) return
   await props.task('正在切换分拣模型', async () => {
     const fresh = await segmentation.status()
-    if (fresh.active !== current || (rollback && fresh.previous !== target)) {
+    if (props.blocked || fresh.active !== current || (rollback && fresh.previous !== target)) {
       await props.refreshStatus()
       throw new Error('当前分拣版本已变化，请重新核对。')
     }
@@ -158,7 +158,8 @@ async function upload(event: Event) {
           <h3>版本详情</h3>
           <template v-if="model">
             <p class="model-id">{{ model.id }}</p>
-            <p class="muted">{{ model.single_class ? '玉石单类 · 颜色另行复核' : '三色实例分割' }} · {{ model.verified ? 'ONNX 校验通过':'ONNX 待核验' }}</p>
+            <p class="muted">{{ classLabel(model) }}{{ model.single_class ? ' · 颜色另行复核' : '' }} · {{ model.verified ? 'ONNX 校验通过':'ONNX 待核验' }}</p>
+            <p v-if="!model.classes?.includes('obstacle')" class="muted">该模型只识别玉石。要单独识别障碍物，请使用含障碍物标注的四类模型。</p>
             <div class="comparison">
               <span>掩膜指标</span><span>验证</span><span>留出</span>
               <template v-for="(title,key) of {map50:'mAP50',map:'mAP50–95',precision:'精确率',recall:'召回率'}" :key="key">
@@ -184,7 +185,7 @@ async function upload(event: Event) {
           <h3>同图对照</h3>
           <select v-model="modelId" :disabled="pending" data-testid="jade-compare-model" aria-label="对照模型">
             <option disabled value="">暂无 YOLO 模型</option>
-            <option v-for="item in status?.models" :key="item.id" :value="item.id">{{ modelLabel(item.id) }} · {{ localDate(item.created) }}</option>
+            <option v-for="item in status?.models" :key="item.id" :value="item.id">{{ modelLabel(item.id) }} · {{ classLabel(item) }} · {{ localDate(item.created) }}</option>
           </select>
           <button class="jade-primary" data-testid="jade-compare" :disabled="pending || !sample" @click="compare"><ScanSearch/>{{ model?'对照 OpenCV 与 YOLO':'对照 OpenCV' }}</button>
           <small>以已审核标注为基准。仅原图具备投影标定时显示毫米误差。</small>

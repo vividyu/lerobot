@@ -7,6 +7,7 @@ export const shades = {
   green: { label: '绿色', ink: '#28efad' },
   red: { label: '红色', ink: '#ff6b75' },
   brown: { label: '棕色', ink: '#ffc163' },
+  obstacle: { label: '障碍物', ink: '#c79cff' },
 } as const
 export type Shade = keyof typeof shades
 export type Point = [number, number]
@@ -42,12 +43,14 @@ export interface Version {
   created: string
   counts: Record<Split, number>
   single_class: boolean
+  classes?: string[]
 }
 export interface Model {
   id: string
   created: string
   version: string
   single_class: boolean
+  classes?: string[]
   verified: boolean
   metrics: Record<string, number>
 }
@@ -87,7 +90,9 @@ export type Task = (label: string, operation: () => Promise<string | void>) => P
 export const metric = (value?: number) => Number.isFinite(value) ? value!.toFixed(3) : '—'
 export const shorten = (id: string) => id.length > 16 ? id.slice(0, 10) : id
 export const modelLabel = (id?: string) => id === 'opencv' ? 'OpenCV' : id ? 'YOLO ' + shorten(id) : '—'
-export const versionLabel = (version: Version) => shorten(version.id) + (version.single_class ? ' · 单类' : ' · 三色')
+export const classLabel = (item: Version | Model) =>
+  item.classes?.includes('obstacle') ? '三色玉石 + 障碍物' : item.single_class ? '玉石单类' : '三色玉石'
+export const versionLabel = (version: Version) => shorten(version.id) + ' · ' + classLabel(version)
 export const localDate = (date?: string) => date ? new Date(date).toLocaleString('zh-CN', { hour12: false }) : ''
 
 export function fileData(file: File) {

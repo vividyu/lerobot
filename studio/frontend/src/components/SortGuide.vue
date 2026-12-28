@@ -1,21 +1,33 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Camera, Check, Crosshair, Save, Settings2 } from 'lucide-vue-next'
-import { colorSort, colors, type Color, type NumberedDrop, type OpenConfig, type TableCheck } from '../services/colorSort'
+import { colorSort, colorsFor, contestColorsFor, usesContestStones, type Color, type OpenConfig, type TableCheck } from '../services/colorSort'
 import { dimensions, graspProblem, isR1, layoutProblem, onBoard, onRobot, r1 as slot } from '../utils/tableLayout'
-import { dropProblem, initialColors, initialDrops, withDrops } from '../utils/contestLayout'
+import { dropProblem, initialColors, initialDrops, setContestStones, withDrops } from '../utils/contestLayout'
 import TableBoard from './TableBoard.vue'
 import BoardMeasure from './BoardMeasure.vue'
 import BoardMarks from './BoardMarks.vue'
 
 const props=defineProps<{config:OpenConfig;disabled:boolean;cameras:string}>()
 const emit=defineEmits<{checking:[busy:boolean];save:[cfg:OpenConfig];advanced:[]}>()
-const table=computed(()=>props.config.table)
+// Keep the colour mode and assignments local until preview and confirmation.
+const table=ref({...props.config.table})
 const r1=computed(()=>isR1(table.value))
 const shape=computed(()=>dimensions(table.value))
 const step=ref(0)
 const steps=computed(()=>['核对底板和双摄',r1.value?'分配落点颜色':'设置编号落点','预览并保存'])
 const entries=ref(initialDrops(table.value))
+const contestStones=computed({
+  get:()=>usesContestStones(table.value),
+  set:(enabled:boolean)=>{
+    if(!r1.value)return
+    table.value.destinations=entries.value
+    setContestStones(table.value,enabled)
+    palette.value=entries.value.map(d=>d.color)
+  },
+})
+const colors=computed(()=>colorsFor(table.value))
+const options=computed(()=>contestStones.value?contestColorsFor(table.value):colors.value)
 // Preserve an imported numbering scheme, including sparse and single-item sets.
 const numbered=!!table.value.destinations?.length
 const palette=ref<Color[]>(numbered?entries.value.map(d=>d.color):[...initialColors])
@@ -68,7 +80,7 @@ function swapColor(i:number,event:Event){
 function draft():OpenConfig {
   return JSON.parse(JSON.stringify({...props.config,table:{...candidate.value,surveyed:false}}))
 }
-watch([entries,palette],()=>{report.value=undefined;confirmed.value=false;failure.value=''}, {deep:true})
+watch([entries,palette,contestStones,()=>table.value.contest_third],()=>{report.value=undefined;confirmed.value=false;failure.value=''}, {deep:true})
 watch(()=>props.cameras,()=>{
   pair.value=report.value=undefined
   checked.value=confirmed.value=false
@@ -166,6 +178,13 @@ function next(){
         </section>
         <section v-if="step===1">
           <h3>{{r1?'R1 实体板 · 核对颜色':'选择编号，再点图定位'}}</h3>
+          <label v-if="r1" class="confirm"><input type="checkbox" v-model="contestStones" :disabled="disabled" data-testid="guide-contest-stones">
+            使用比赛用石配色</label>
+          <label v-if="contestStones" class="entry"><span>第三块玉石</span>
+            <select v-model="table.contest_third" :disabled="disabled" data-testid="guide-contest-third">
+              <option :value="undefined">乳白</option><option value="taupe">灰棕</option>
+            </select>
+          </label>
           <p class="meta">{{r1?'落点按图纸固定。':table.destinations?.length?'已加载上次位置。':'1 号沿用旧 B 点作为参考。'}} 修改颜色时，已有的对应关系将互换。</p>
           <div class="entry" v-for="(color,i) in palette" :key="i">
             <button class="slot" :aria-pressed="active===ids[i]" :data-testid="'slot-'+ids[i]" :disabled="disabled" @click="active=ids[i]">
@@ -173,7 +192,7 @@ function next(){
               <small>{{r1?'印刷落点':entries.some(d=>d.id===ids[i])?'已定位':'待点选'}}</small>
             </button>
             <select :value="color" :aria-label="ids[i]+' 号玉石颜色'" :disabled="disabled" @change="swapColor(i,$event)">
-              <option v-for="(item,k) in colors" :key="k" :value="k">{{item.name}}</option>
+              <option v-for="(item,k) in options" :key="k" :value="k">{{item.name}}</option>
             </select>
           </div>
           <div v-if="r1" class="kv"><span>{{active}} 号向右 / 向下</span><strong data-testid="r1-slot-position">{{xy.join(' / ')}} mm</strong></div>

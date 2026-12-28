@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { Camera, Crosshair } from 'lucide-vue-next'
-import { colors, type FixedDestination, type SortItem, type SortState } from '../services/colorSort'
+import { colorsFor, type FixedDestination, type SceneItem, type SortState } from '../services/colorSort'
 import TableReadings from './TableReadings.vue'
 import BoardMarks from './BoardMarks.vue'
 import CameraStream from './CameraStream.vue'
@@ -54,11 +54,29 @@ watch([()=>props.state?.scan_id,phase],([id,current],[previous])=>{
   if(id!==previous||current==='planning')layer.value='识别'
 })
 const result=(n:number|null)=>n==null?'—':n.toFixed(2)+' mm'
-function matched(item: SortItem) {
+const ignored = computed(() => scene.value?.lighting_artifacts ?? [])
+const ignoredSummary = computed(() => {
+  const glare = ignored.value.filter(item => item.kind === 'glare').length
+  const shadow = ignored.value.length - glare
+  return [glare && `反光 ${glare} 处`, shadow && `阴影 ${shadow} 处`].filter(Boolean).join(' · ')
+})
+function matched(item: SceneItem) {
+  if (item.unverified) return false
   const match = item.kind === 'stone' ? target.value : tray.value
   return !!match && match.color === item.color && match.uv[0] === item.uv[0] && match.uv[1] === item.uv[1]
 }
-const name = (item: SortItem | FixedDestination) => item.kind==='fixed'?'指定位置':colors[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
+const colors = computed(() => colorsFor(props.state?.config?.table))
+function name(item: SceneItem | FixedDestination) {
+  if (item.kind === 'fixed') return '指定位置'
+  if (item.color === 'obstacle') return '障碍物'
+  if (item.color === 'unknown' || item.unverified) return '未确认物体'
+  return colors.value[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
+}
+function stroke(item: SceneItem) {
+  if (item.color === 'obstacle') return '#c79cff'
+  if (item.color === 'unknown' || item.unverified) return '#ffb857'
+  return colors.value[item.color].swatch
+}
 const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 
 </script>
@@ -79,9 +97,17 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <image :href="sources[layer] || state.image" width="640" height="480" />
               <BoardMarks v-if="(layer==='识别'||layer==='取料前')&&state.board&&state.config?.table" :board="state.board" :slots="state.all_slots" :table="state.config.table"/>
               <GrayProjection v-if="layer==='原图'" :quality="state.quality"/>
+              <g v-if="ignored.length && (layer==='识别'||layer==='取料前')" class="ignored">
+                <rect v-for="(artifact,i) in ignored" :key="i" :x="artifact.box[0]" :y="artifact.box[1]"
+                      :width="artifact.box[2]" :height="artifact.box[3]" data-testid="sort-lighting-artifact">
+                  <title>已忽略{{ artifact.kind==='glare'?'反光':'阴影' }}</title>
+                </rect>
+              </g>
               <g v-for="(item, i) in layer === '原图' ? [] : scene?.items" :key="i" :class="{ chosen: matched(item) }"
-                :style="{ '--target': colors[item.color].swatch }">
-                <rect :x="item.box[0]" :y="item.box[1]" :width="item.box[2]" :height="item.box[3]" rx="4" />
+                :style="{ '--target': stroke(item) }">
+                <polygon v-if="item.outline_uv && item.outline_uv.length>=3" :points="item.outline_uv.join(' ')"
+                         :data-testid="'sort-outline-'+item.color" />
+                <rect v-else :x="item.box[0]" :y="item.box[1]" :width="item.box[2]" :height="item.box[3]" rx="4" />
                 <text :x="Math.min(534, item.box[0]+1)" :y="item.box[1] > 22 ? item.box[1] - 6 : 18">
                   {{ matched(item) ? (fixed?'A · ':item.kind === 'stone' ? '取 · ' : '放 · ') : '' }}{{ name(item) }}
                 </text>
@@ -159,12 +185,16 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 </p>
               </details>
             </template>
-            <template v-if="compact">
-            <h3>{{activeTask?'当前任务':state?.review_reason?'请复核工位':state?.batch?'本轮结果':'比赛工位'}}</h3>
-            <div v-if="segmentation" :title="segmentation.model_id" data-testid="sort-seg-summary">
-              <span>YOLO · {{ segmentation.stable_frames }} 帧稳定</span>
+            <h3 v-if="compact">{{activeTask?'当前任务':state?.review_reason?'请复核工位':state?.batch?'本轮结果':'比赛工位'}}</h3>
+            <div v-if="compact && segmentation" :title="segmentation.model_id" data-testid="sort-seg-summary">
+              <span>{{ state?.seg_model_id && state.seg_model_id !== segmentation.model_id ? '上次快照 · ' : '' }}YOLO · {{ segmentation.stable_frames }} 帧稳定</span>
+              <span v-if="segmentation.obstacles">{{ segmentation.obstacles }} 个障碍物轮廓</span>
               <span :class="{warn:segmentation.unknown>0}">{{ segmentation.unknown ? segmentation.unknown+' 个未确认轮廓' : segmentation.elapsed_ms+' ms' }}</span>
             </div>
+            <div v-if="ignoredSummary" data-testid="sort-lighting-summary">
+              <span>已忽略</span><span>{{ ignoredSummary }}</span>
+            </div>
+            <template v-if="compact">
             <div v-if="state?.batch">
               <span>已放好</span><b>{{state.batch.items.filter(row=>row.state==='completed').length}} / {{state.batch.items.length}}</b>
             </div>
@@ -269,7 +299,9 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .empty > svg { width: 26px; height: 26px; }
 .empty button { color: #a0c5ff; background: #1e304c; }
 .canvas rect { stroke: white; stroke-width: 1.6; stroke-dasharray: 5 5; fill: transparent; }
-.canvas .chosen rect { stroke: var(--target); stroke-width: 3; stroke-dasharray: none; filter: drop-shadow(0 1px 2px #000); }
+.canvas .ignored rect { stroke: #65d9ed; stroke-width: 1.2; stroke-dasharray: 3 4; }
+.canvas polygon { fill: none; stroke: var(--target); stroke-width: 2; filter: drop-shadow(0 1px 1px #10151d); }
+.canvas .chosen polygon, .canvas .chosen rect { stroke: var(--target); stroke-width: 3; stroke-dasharray: none; filter: drop-shadow(0 1px 2px #000); }
 .canvas text { fill: white; paint-order: stroke; stroke: #131b25; stroke-width: 4px; font-size: 15px; }
 .canvas path { stroke: white; stroke-width: 2; filter: drop-shadow(0 1px 1px #000); }
 .side { min-height: 0; display: grid; grid-template-rows: minmax(145px,1.4fr) minmax(163px,1fr); gap: 12px; }

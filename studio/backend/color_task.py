@@ -15,14 +15,23 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from . import color_vision as vision
-from . import fixed_recovery, fixed_vision, grasp_angles, seg_perception, table_evidence, table_unfold, table_vision
+from . import (
+    color_vision as vision,
+    fixed_recovery,
+    fixed_vision,
+    grasp_angles,
+    seg_perception,
+    sort_camera,
+    table_evidence,
+    table_unfold,
+    table_vision,
+)
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
 from .grip_contact import EmptyGrip, close_until_contact
 from .motion_feedback import MotionFeedback
 from .sort_round import Unavailable
-from .table_geometry import DROP_RADIUS_MM, destination
+from .table_geometry import DROP_RADIUS_MM, destination, obstacle_clear
 from .table_release import measure_release
 from .wrist_clearance import check_roll_sweep
 
@@ -54,6 +63,12 @@ FIXED_STEPS = [
 ]
 
 
+_RESUME_EMPTY = {
+    *table_unfold.STEPS, table_unfold.HIGH_STEP, table_unfold.OPEN_STEP, "张开夹爪", "接近玉石", "移至预抓高度",
+}
+_RESUME_LOADED = {"提起核验", "搬运至 B 点", "释放前缓降", "下降至释放高度"}
+
+
 class NeighborChanged(ValueError):
     """The observation is valid but the object layout needs a fresh plan."""
 
@@ -68,7 +83,11 @@ def check_neighbors(reference: dict, measured: dict, cfg: dict | None = None) ->
             target = scene.get(item["kind"])
             if item.get("selected") or item is target:
                 continue
-            if target and item.get("uv") is not None and item["uv"] == target.get("uv"):
+            if (
+                target and not item.get("unverified") and not item.get("obstacle")
+                and item.get("color") == target.get("color")
+                and item.get("uv") is not None and item["uv"] == target.get("uv")
+            ):
                 continue
             yield item
 
@@ -76,9 +95,18 @@ def check_neighbors(reference: dict, measured: dict, cfg: dict | None = None) ->
         # An elongated neighbour may rotate into a jaw with no change in
         # centroid or enclosing radius. Keep its measured shape inside the
         # previously budgeted envelope throughout approach and carrying.
-        if not cfg or not cfg.get("adaptive_pick") or not before.get("outline_mm"):
+        if (
+            bool(before.get("obstacle")) != bool(after.get("obstacle"))
+            or bool(before.get("clipped")) != bool(after.get("clipped"))
+            or (not before.get("unverified") and after.get("unverified"))
+        ):
+            return False
+        table = (cfg or {}).get("table") or {}
+        if not cfg or not before.get("outline_mm") or not (
+            cfg.get("adaptive_pick") or table.get("board_model") == "u_r1"
+        ):
             return True
-        if not after.get("outline_mm") or after.get("unverified"):
+        if not after.get("outline_mm"):
             return False
         hull = cv2.convexHull(np.float32(before["outline_mm"]))
         return all(cv2.pointPolygonTest(hull, tuple(p), True) >= -cfg["table"]["uncertainty_mm"]
@@ -121,7 +149,10 @@ def fresh(camera: Any) -> np.ndarray:
     """Require a new exposure at the calibrated resolution."""
     after = time.perf_counter()
     stamp, frame = camera.next_frame(after)
-    if stamp <= after or not 0 <= time.perf_counter() - stamp < 0.4 or frame.shape != (480, 640, 3):
+    if (
+        stamp <= after or not 0 <= time.perf_counter() - stamp < 0.4
+        or not isinstance(frame, np.ndarray) or frame.shape != (480, 640, 3)
+    ):
         raise RuntimeError("摄像头画面过期或尺寸错误，请核对双路 640 × 480 标定。")
     return frame
 
@@ -179,9 +210,13 @@ def check_scene(scene: dict, reference: dict | None = None, *, cfg: dict | None 
     for item in scene["items"]:
         if (
             item["kind"] == "stone"
-            and item["uv"] != stone["uv"]
-            and math.dist(item["xy"], stone["xy"]) < 45 + item["radius_mm"]
-            and not grasp_angles.can_check_close_pair(cfg, stone, item)
+            and (item.get("unverified") or item["uv"] != stone["uv"])
+            and (
+                not obstacle_clear(cfg["table"], item, stone["xy"], 45)
+                if item.get("unverified") and cfg and cfg.get("table")
+                else math.dist(item["xy"], stone["xy"]) < 45 + item["radius_mm"]
+            )
+            and (item.get("unverified") or not grasp_angles.can_check_close_pair(cfg, stone, item))
         ):
             raise ValueError("玉石间距不足，请分开摆放，给两指留出空间。")
     if reference:
@@ -327,6 +362,8 @@ class ColorCycle:
         calibration_id: str = "",
         round_info: dict | None = None,
         capture: Callable | None = None,
+        allow_folded_open: bool = False,
+        camera_log: Callable[[str, str], Any] | None = None,
     ):
         """Keep the reviewed scene separate from later observed poses."""
         self.bus, self.planner, self.cfg = bus, planner, cfg
@@ -344,11 +381,14 @@ class ColorCycle:
         self._source_view: np.ndarray | None = None
         self.segmenter = None
         self.recovered = False
+        self._camera_pauses = 0
+        self.camera_log = camera_log
         self.motion_history: list[dict] = []
         self.samples = samples
         self._wrist_pair: str | None = None
         self.calibration_id = calibration_id
         self.round_info = round_info
+        self.allow_folded_open = allow_folded_open
         self.latest_wrist_raw: np.ndarray | None = None
         self.latest_wrist_quality: dict | None = None
         self.front_context: dict | None = None
@@ -454,7 +494,7 @@ class ColorCycle:
             return
         known = {slot["id"]: slot for slot in self.scene.get("occupied_slots", [])}
         for slot in observations:
-            if slot["xy"] == self.fixed["xy"]:
+            if slot["xy"] == self.fixed["xy"] or fixed_vision.lighting_only(slot):
                 continue
             if self.table.get("board_model") == "u_r1" and slot["state"] == "unknown":
                 known[slot["id"]] = slot
@@ -569,13 +609,73 @@ class ColorCycle:
         self.publish(wrist_quality=quality, wrist_image=encode(image), **reset)
         return image
 
-    def guard(self) -> None:
-        """Abort on cancellation, loss of control or a stalled camera."""
+    def _control(self) -> None:
+        """Cancellation, a stale lease or an emergency stop always end recovery."""
         if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
             raise RuntimeError("分拣已停止或电脑控制已失效。")
-        for camera in (self.front, self.wrist):
-            if camera.stopped.is_set() or time.perf_counter() - camera.timestamp > 0.65:
-                raise RuntimeError("双摄画面已中断，停止分拣。")
+
+    def guard(self) -> None:
+        """Unwind the stream before waiting, so old waypoints cannot be sent in a burst."""
+        self._control()
+        sort_camera.check_pair(self.front, self.wrist)
+
+    def _camera_message(self, message: str, *, details: str = "") -> None:
+        """Keep transient pause and replan messages in the gateway log after the step changes."""
+        self.publish(message=message)
+        if self.camera_log:
+            self.camera_log(f"按颜色分拣 · {message} {details}".rstrip(), "warn" if "暂停" in message else "info")
+
+    def _resume_leg(
+        self, step: str, goal: list[int], xyz: list | None, observe: Callable[[], list[int]],
+    ) -> list[list[int]]:
+        """Validate the current scene and rebuild only the interrupted leg, never a gripper event."""
+        self._control()
+        self.validate()
+        # Collision checks also call a guard. While parked, only the read-only
+        # pose observer may check geometry without requiring live video.
+        old_guard = self.planner.guard
+        self.planner.guard = self._control
+        try:
+            sort_camera.wait_for_pair(self.front, self.wrist, self.cancel, self._control, observe, self._camera_message)
+        finally:
+            self.planner.guard = old_guard
+        self.guard()
+        self.validate()
+        self._camera_message("双摄已恢复，正在复核工位和六轴实测姿态。")
+        loaded = step in _RESUME_LOADED
+        actual = observe()
+        # Let a one-off shift settle. Re-observe the scene from the new pose
+        # instead of comparing arrival error to the old paused command.
+        for _ in range(2):
+            if loaded:
+                self.verify_hold()
+            if step in ("释放前缓降", "下降至释放高度"):
+                self.tray_frame()
+                self.planner.check_release_target(self.planner.tcp(actual)[:2], self.scene)
+            else:
+                self.tray_frame(update=loaded, over_pick=actual)
+            self.guard()
+            self.validate()
+            start = observe()
+            if max(abs(a - b) for a, b in zip(start, actual, strict=True)) <= 6:
+                break
+            actual = self.settled_read(start)
+        else:
+            raise RuntimeError("双摄复核期间机械臂持续移动，已停止抓放。")
+        if step in table_unfold.STEPS or step == table_unfold.HIGH_STEP:
+            target = table_unfold.anchored_target(step, start, goal)
+            frames = table_unfold.segment(self.planner, start, target)
+        else:
+            if step not in ("张开夹爪", table_unfold.OPEN_STEP, "接近玉石") and self.planner.grasp_plan:
+                if abs(start[4] - self.planner.roll) > 20:
+                    raise RuntimeError("恢复时 J5 已偏离选定档位，已停止。")
+            grip = self.cfg["close_tick" if loaded else "open_tick"]
+            vertical = step not in ("接近玉石", "搬运至 B 点") and xyz is not None
+            frames = self.planner.segment(start, xyz, grip, vertical=vertical, step=step, replan=True)
+        self.guard()
+        self.validate()
+        self._camera_message(f"{step} · 已从实测姿态重新规划，继续抓放。", details=f"起点 {start}")
+        return frames
 
     def report(self, step: str, **data) -> None:
         """Publish a step only while the cycle still owns the arm."""
@@ -592,17 +692,32 @@ class ColorCycle:
 
     def execute_segment(
         self, step: str, frames: list[list[int]], xyz: list | None = None, *, unfolding: bool = False,
+        escape: table_unfold.ElbowEscape | None = None,
     ) -> list[int]:
         """Validate measured poses and the intervening sweep independently of setpoint error."""
         previous = frames[0]
-        rolls = [q[4] for q in frames]
-        check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
-        monitor = MotionFeedback(step, previous) if self.table else None
+        last_target = previous
 
         def measured(target: list[int], actual: list[int], *, final: bool = False) -> None:
-            nonlocal previous
+            nonlocal last_target
+            last_target = target
             self.guard()
-            self.feedback(target, actual)
+            assess(target, actual, final=final)
+
+        def observe() -> list[int]:
+            self._control()
+            actual = self.bus.sort_read()
+            self._control()
+            assess(last_target, actual)
+            return actual
+
+        def assess(target: list[int], actual: list[int], *, final: bool = False) -> None:
+            nonlocal previous
+            if escape is None:
+                self.feedback(target, actual)
+            else:
+                escape.check(actual, measured=True, final=final)
+                self.check_grip(actual)
             if final and self.planner.grasp_plan and abs(target[4] - actual[4]) > 20:
                 raise RuntimeError("J5 实测未到达核验档位，已停止。")
             if actual[4] != previous[4]:
@@ -610,7 +725,7 @@ class ColorCycle:
             if monitor:
                 if unfolding and abs(target[5] - actual[5]) > 20:
                     raise RuntimeError("展开时夹爪开度已变化，已停止。")
-                if actual != previous:
+                if escape is None and actual != previous:
                     self.planner._sweep(np.asarray(previous), np.asarray(actual))
                 try:
                     monitor.sample(target, actual, final=final)
@@ -619,11 +734,30 @@ class ColorCycle:
                     raise
             previous = list(actual)
 
-        self.bus.sort_segment(frames, self.guard, measured)
-        self.cancel.wait(0.18)
-        self.guard()
-        actual = self.bus.sort_read()
-        measured(frames[-1], actual, final=True)
+        while True:
+            rolls = [q[4] for q in frames]
+            check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
+            monitor = MotionFeedback(step, previous) if self.table else None
+            try:
+                self.bus.sort_segment(frames, self.guard, measured)
+                self.cancel.wait(0.18)
+                self.guard()
+                actual = self.bus.sort_read()
+                measured(frames[-1], actual, final=True)
+                break
+            except sort_camera.CameraGap as exc:
+                # Never restart an uncertain close, release, contact probe or
+                # the one-shot elbow escape. Preserve the possible-load marker.
+                resumable = _RESUME_LOADED if self.planner.contact else _RESUME_EMPTY
+                if not self.fixed or escape is not None or step not in resumable:
+                    raise RuntimeError(f"{step} · {exc}，当前阶段无法自动续跑。") from exc
+                if self._camera_pauses >= 2:
+                    raise RuntimeError(f"{step} · {exc}，同一块玉石已恢复两次，请检查相机连接。") from exc
+                self._control()
+                self._camera_pauses += 1
+                self._camera_message(f"{step} · {exc}，已暂停下发，等待双摄恢复。")
+                frames = self._resume_leg(step, frames[-1], xyz, observe)
+                last_target = frames[0]
         if monitor:
             report = monitor.report(frames[-1], actual)
             if xyz is not None:
@@ -763,7 +897,7 @@ class ColorCycle:
             pos = self.planner.tcp(actual)
             if abs(pos[2] - xyz[2]) > 9 or math.dist(pos[:2], xyz[:2]) > 16:
                 raise RuntimeError(f"{step}未到达预期范围，请检查载荷和关节。")
-        if grip == self.cfg["open_tick"] and abs(actual[5] - grip) > 65:
+        if grip == self.cfg["open_tick"] and abs(actual[5] - grip) > table_unfold.OPEN_TOLERANCE:
             raise RuntimeError("夹爪未打开至标定开度。")
         if grip == self.cfg["close_tick"] and actual[5] <= self.cfg["open_tick"] + 15:
             raise RuntimeError("夹爪未有效合拢，请检查夹持情况。")
@@ -1428,9 +1562,33 @@ class ColorCycle:
         self.verify_hold()
         return raised, original
 
+    def _via_high(self, departure: table_unfold.Departure) -> list[int]:
+        """Use fresh measured geometry at both handovers, with the jaws unchanged."""
+        if not self.allow_folded_open or self.planner.contact:
+            raise table_unfold.UnsafeStart("经高位待命展开前，请核实空爪后重新确认抓放。")
+        self.allow_folded_open = False
+        self.report(table_unfold.ESCAPE_STEP)
+        self.validate()
+        with departure.checking(self.planner, self.guard):
+            frames = table_unfold.escape_segment(self.planner, departure.start)
+            monitor = table_unfold.ElbowEscape(self.planner, departure.start)
+            self.guard()
+            self.validate()
+            lifted = self.execute_segment(table_unfold.ESCAPE_STEP, frames, unfolding=True, escape=monitor)
+            self.report(table_unfold.HIGH_STEP)
+            self.planner.step = table_unfold.HIGH_STEP
+            target = [*departure.targets[-1][:5], lifted[5]]
+            frames = table_unfold.segment(self.planner, lifted, target)
+            self.guard()
+            self.validate()
+            previous = self.execute_segment(table_unfold.HIGH_STEP, frames, unfolding=True)
+        self.guard()
+        self.validate()
+        self.planner.check(previous)
+        return previous
+
     def unfold(self, departure: table_unfold.Departure) -> None:
-        """Recheck every leg against live feedback. No unplanned return or gripper command."""
-        self.publish(steps=[*table_unfold.STEPS, *FIXED_STEPS])
+        """Recheck every leg against live feedback, including an approved J6-only opening."""
         previous = self.bus.sort_read()
         if previous != departure.start:
             # A different folded pose needs fresh elbow and shoulder targets.
@@ -1439,6 +1597,45 @@ class ColorCycle:
             )
             if departure is None:
                 return
+        self.publish(steps=[*departure.steps, *FIXED_STEPS])
+        approved = self.allow_folded_open
+        if departure.via_high:
+            # A loaded elbow can settle in the ordinary fold even after the
+            # high-home command. Recompute the departure, never repeat escape.
+            completed = departure.steps
+            previous = self._via_high(departure)
+            departure = preflight(
+                self.planner, self.cfg, previous, self.scene, self.guard, board=self.latest_board,
+            )
+            if departure is None:
+                self.tray_frame(over_pick=previous)
+                self.validate()
+                return
+            if departure.via_high:
+                raise table_unfold.UnsafeStart("高位段结束后仍未脱离折叠区，未重复抬肘。")
+            self.publish(steps=[*completed, *departure.steps, *FIXED_STEPS])
+        if departure.open_first:
+            if not approved:
+                raise table_unfold.UnsafeStart("待命位需要先张开夹爪，请核实空爪后重新确认抓放。")
+            self.allow_folded_open = False
+            self.report(table_unfold.OPEN_STEP)
+            self.validate()
+            with departure.checking(self.planner, self.guard):
+                frames = departure.opening(self.planner)
+                self.guard()
+                self.validate()
+                previous = self.execute_segment(table_unfold.OPEN_STEP, frames)
+            self.guard()
+            self.validate()
+            if abs(previous[5] - self.cfg["open_tick"]) > table_unfold.OPEN_TOLERANCE:
+                raise RuntimeError(f"待命位张爪未完成，J6 实测 {previous[5]}，已停止，未抬肘。")
+            # J6 may settle a few ticks short. Anchor the remaining five legs to
+            # that actual aperture. Do not repeat the opening on a failed check.
+            departure = preflight(
+                self.planner, self.cfg, previous, self.scene, self.guard, board=self.latest_board,
+            )
+            if departure is None or departure.open_first or departure.via_high:
+                raise RuntimeError("张爪后起姿已变化，未抬肘，请重新预检。")
         anchor = previous
         for i, target in enumerate(departure.targets):
             step = table_unfold.STEPS[i]
@@ -1449,13 +1646,7 @@ class ColorCycle:
                 start = previous if i == 0 else self.bus.sort_read()
                 # Anchor stationary joints to the latest sample before any write.
                 # Encoder jitter must not turn the elbow probe into a six-axis jog.
-                target = [*target[:5], anchor[5]]
-                if i < 4:
-                    target[3:5] = start[3:5]
-                if i < 2:
-                    target[0] = start[0]
-                if i == 0:
-                    target[1] = start[1]
+                target = table_unfold.anchored_target(step, start, [*target[:5], anchor[5]])
                 frames = table_unfold.segment(self.planner, start, target)
                 self.guard()
                 self.validate()
@@ -1514,7 +1705,18 @@ class ColorCycle:
         self._capture("after_pick", "front")
 
     def _run(self, start: list) -> None:
-        if self.fixed:
+        if self.fixed and self.table.get("board_model") == "u_r1":
+            # The parked wrist faces the room. Only an exposure taken over
+            # the stone in align() can validate the pickup lighting profile.
+            self.guard()
+            self._last_camera = "wrist"
+            raw = fresh(self.wrist)
+            table_vision._check_frame(raw)
+            self.latest_wrist_raw = raw
+            if np.all(raw == raw[0, 0]):
+                raise RuntimeError("夹爪摄像头画面为纯色，请检查视频信号。")
+            self.guard()
+        elif self.fixed:
             self.wrist_frame()
         elif self.capture is not None:
             self.latest_wrist_raw = fresh(self.wrist)

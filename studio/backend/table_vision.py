@@ -15,7 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import color_vision as vision
+from . import color_vision as vision, pick_lighting
 from .table_geometry import on_board
 
 _CENTRES = [
@@ -299,13 +299,23 @@ class MissingMarks(ValueError):
     """A fresh exposure may recover an obscured or out-of-focus tag."""
 
 
-def _read_marks(frame: np.ndarray) -> dict[int, np.ndarray]:
+def _read_marks(frame: np.ndarray, *, printed: bool = False) -> dict[int, np.ndarray]:
     if not hasattr(cv2, "aruco") or not hasattr(cv2.aruco, "ArucoDetector"):
         raise RuntimeError("请安装包含 ArUco 的 OpenCV 4.7 或更新版本")
     aruco = cv2.aruco
     params = aruco.DetectorParameters()
     params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
-    params.cornerRefinementWinSize = 3
+    params.cornerRefinementWinSize = 4 if printed else 3
+    if printed:
+        # Oblique 4x4 tags at the far edge sometimes lose a cell to border
+        # interpolation. At 8 samples per cell the default 13% margin
+        # excludes a whole pixel on each side, without relaxing bit checks.
+        params.perspectiveRemovePixelPerCell = 8
+    if printed and hasattr(params, "relativeCornerRefinmentWinSize"):
+        # On R1 the distant 4x4 tags can be only 20 px high. The OpenCV default
+        # (0.3 module) then uses a 1 px half-window, easily pulled by JPEG noise.
+        # Stay inside the printed black border and fit the two adjoining edges.
+        params.relativeCornerRefinmentWinSize = 0.75
     detector = aruco.ArucoDetector(aruco.getPredefinedDictionary(aruco.DICT_4X4_50), params)
     corners, ids, _ = detector.detectMarkers(frame)
     seen = {}
@@ -323,6 +333,12 @@ def _read_marks(frame: np.ndarray) -> dict[int, np.ndarray]:
     if absent:
         raise MissingMarks(f"缺少独立复核码 {absent}，已识别 {sorted(seen)}")
     return seen
+
+
+def _table_marks(frame: np.ndarray, table: dict) -> dict[int, np.ndarray]:
+    if table.get("board_model") == "u_r1":
+        return _read_marks(frame, printed=True)
+    return _read_marks(frame)
 
 
 def _spread(ids: list[int]) -> None:
@@ -374,6 +390,7 @@ def sample_front(
 ) -> FrontSample | np.ndarray:
     """Collect a short stationary burst, extending it only while the camera settles."""
     minimum = max(_profile(table, ctx)["min_sharpness"] for ctx in ("front_pick", "front_place"))
+    require_sequence = table.get("board_model") == "u_r1"
     recent: deque[tuple[int, float, dict[int, np.ndarray]]] = deque(maxlen=_BURST_SIZE)
     images: deque[tuple[int, dict, np.ndarray]] = deque(maxlen=_BURST_SIZE)
     reason = "画面模糊或缺少纹理"
@@ -391,7 +408,7 @@ def sample_front(
             reason = "画面模糊或缺少纹理"
             continue
         try:
-            latest = _read_marks(frame)
+            latest = _table_marks(frame, table)
             _spread(sorted(i for i in latest if i <= 6))
         except MissingMarks as exc:
             reason = str(exc)
@@ -400,7 +417,7 @@ def sample_front(
             raise ValueError("底板定位失败，请检查全景画面与内参") from exc
         focus = _marker_focus(frame, latest)
         recent.append((total, focus, latest))
-        if table.get("board_model") == "u_r1":
+        if require_sequence:
             images.append((total, latest, frame.copy()))
         if total < _BURST_SIZE:
             continue
@@ -421,7 +438,6 @@ def sample_front(
         else:
             reason = "对焦或定位码可见范围尚未稳定"
             continue
-        corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
         # Registration can combine the best tags in a burst. Motion perception
         # may only vote on the uninterrupted suffix ending at the current frame.
         consecutive = []
@@ -429,6 +445,10 @@ def sample_front(
             if index != total - len(consecutive) or not any(marks is current for current in group):
                 break
             consecutive.append(img)
+        if require_sequence and len(consecutive) < 3:
+            reason = "未取得连续三帧有效的 R1 画面"
+            continue
+        corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
         return FrontSample(frame, corners, latest, len(group), total, tuple(reversed(consecutive)))
     if allow_card:
         # A light-meter test can deliberately obscure the board. It never authorises a pick.
@@ -469,16 +489,26 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
     k, dist = _camera(table)
     marks = _marks(table)
     burst = frame if isinstance(frame, FrontSample) else None
-    seen = burst.corners if burst else _read_marks(frame)
+    seen = burst.corners if burst else _table_marks(frame, table)
     fit = sorted(i for i in seen if i <= 6)
     _spread(fit)
     undist = {i: cv2.undistortPoints(pts[:, None], k, dist, P=k)[:, 0] for i, pts in seen.items()}
     trial = table.get("trial_markers") is True
     if not trial:
-        # Standard surveys expect each corner at the exact measured orientation.
-        _, mask = cv2.findHomography(
-            np.vstack([marks[i - 1, :, :2] for i in fit]), np.vstack([undist[i] for i in fit]), cv2.RANSAC, 1.8
-        )
+        # A minimal RANSAC sample can discard a whole printed tag even when
+        # every corner fits the same plane. Verify full consensus first, using
+        # only 01–06. The independent 07–09 checks below must stay out of it.
+        src = np.vstack([marks[i - 1, :, :2] for i in fit])
+        dst = np.vstack([undist[i] for i in fit])
+        tolerance_px = 1.8
+        mask = None
+        if table.get("board_model") == "u_r1":
+            plane, _ = cv2.findHomography(src, dst, 0)
+            if plane is not None:
+                residual = cv2.perspectiveTransform(src[None], plane)[0] - dst
+                mask = np.linalg.norm(residual, axis=1) <= tolerance_px
+        if mask is None or not mask.all():
+            _, mask = cv2.findHomography(src, dst, cv2.RANSAC, tolerance_px)
         if mask is None:
             raise ValueError("底板标记无法拟合")
         fit = [i for i, valid in zip(fit, mask.reshape(-1, 4), strict=True) if valid.all()]
@@ -821,6 +851,179 @@ def _zone_view(
     return area, region
 
 
+def _reflection_edges(tile: np.ndarray, inside: np.ndarray | None = None) -> np.ndarray | None:
+    """Bound a narrow, uninterrupted specular band across a whole R1 landing tile."""
+    low = tile.min(axis=2)
+    # A white object, or a genuinely blown-out strip with no recoverable
+    # detail, cannot be distinguished from a covered destination.
+    if cv2.erode((low == 255).astype(np.uint8), None).any():
+        return None
+    # Use a median only to locate the edges. A JPEG ripple at a shoulder
+    # otherwise moves the apparent edge by several pixels. All occupancy,
+    # contrast and interruption tests below still use the original samples.
+    bright = cv2.morphologyEx(
+        (cv2.medianBlur(low, 3) >= 246).astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, 3), np.uint8)
+    ).astype(bool)
+    if not bright.any(axis=1).all():
+        return None
+    h, w = low.shape
+    left = bright.argmax(axis=1)
+    right = w - 1 - bright[:, ::-1].argmax(axis=1)
+    width = right - left + 1
+    # Both edges must continue beyond the reserved circle into the margins.
+    # Reject broad glare, curved blobs and a widening around a pale stone.
+    if left.min() < 2 or right.max() >= w - 2 or width.min() < 3 or width.max() > 0.30 * w:
+        return None
+    edges = np.column_stack((left, right))
+    lines = np.column_stack((np.arange(h), np.ones(h)))
+    fitted = lines @ np.linalg.lstsq(lines, edges, rcond=None)[0]
+    if np.abs(edges - fitted).max() > 2.5:
+        return None
+
+    # The printed circle is outside this footprint. Its interior must be
+    # neutral with soft shoulders, no colour, dark holes or sharp silhouettes.
+    y, x = np.ogrid[:h, :w]
+    if inside is None:
+        # Standalone tile checks without a survey. Production passes the
+        # projected 45 mm footprint below, including its subpixel origin.
+        inside = ((x - (w - 1) / 2) / w) ** 2 + ((y - (h - 1) / 2) / h) ** 2 <= 0.43**2
+    distance = np.maximum(left[:, None] - x, x - right[:, None])
+    core = inside & (distance < -2)
+    if not core.any() or (low[core] < 246).any() or (inside & (distance <= 0) & ~bright).any():
+        return None
+    # MJPEG can alternate complementary colours in neighbouring 2x2
+    # blocks. Check their local colour as well as the raw peak, keeping
+    # luminance, edge and hole tests on the unsmoothed image.
+    if np.ptp(tile[inside], axis=1).max() > 25:
+        return None
+    # A single interpolated pixel can cross the rounded colour limit by
+    # one level. A second pixel, a stronger peak or colour on the band is
+    # not a quantization speckle. Never relax the raw contrast checks.
+    local = cv2.GaussianBlur(tile.astype(np.float32), (5, 5), 0)
+    chroma = np.ptp(local, axis=2)
+    speckle = inside & (np.rint(chroma) > 12)
+    if speckle.any() and (
+        speckle.sum() > 1 or chroma[speckle].max() > 13 or distance[speckle].min() <= 2
+    ):
+        return None
+    # Check against the unlit substrate as well. A low-contrast white stone
+    # next to the band need not break the bright centre line.
+    bare = inside & (distance > 8)
+    if not bare.any():
+        return None
+    background = np.median(low[bare])
+    # A one-channel dip from chroma ringing is not a dark silhouette.
+    # Keep isolated luminance dips, deeper dips and connected shadows blocking.
+    dark = inside & (low < background - 13)
+    if dark.any() and (
+        dark.sum() > 3 or low[dark].min() < background - 16
+        or tile[dark].mean(axis=1).min() < background - 6
+    ):
+        return None
+    residual = bare & (np.abs(low - background) > 6)
+    if cv2.erode(residual.astype(np.uint8), None, iterations=2).any():
+        return None
+    if cv2.erode((core & (low < 250)).astype(np.uint8), None).any():
+        return None
+    levels = low.astype(np.int16)
+    # A long reflection is flat along its length. Across its width the
+    # shoulders can be steeper than the background, but only when rising
+    # into the light. A hard step cannot explain a gradual reflection.
+    if (inside[1:] & inside[:-1] & (np.abs(np.diff(levels, axis=0)) > 16)).any():
+        return None
+    step = np.diff(levels, axis=1)
+    strong = inside[:, 1:] & inside[:, :-1] & (np.abs(step) > 16)
+    if strong.any():
+        # A gradient spans two samples. It may enter the shoulder on the
+        # second one, especially if JPEG rounding delays the 246 crossing.
+        # Require the transition to reach the brighter half of the ramp.
+        shoulder = np.minimum(np.abs(distance[:, :-1]), np.abs(distance[:, 1:])) <= 2
+        toward_light = step * np.diff(distance, axis=1) < 0
+        contrast = np.median(low[core]) - background
+        shoulder &= np.maximum(levels[:, :-1], levels[:, 1:]) >= background + contrast / 2
+        gradual = 3 * np.abs(step) <= 2 * contrast
+        if (strong & ~(shoulder & toward_light & gradual)).any():
+            return None
+    return edges
+
+
+def _pale_object(region: np.ndarray, inside: np.ndarray) -> bool:
+    """Find enclosed pale patches on a bright strip before gain correction loses detail."""
+    low = region.min(axis=2)
+    # A stone on the light can be either brighter or darker than the strip.
+    # A level set crossing the tile is not a closed silhouette. RETR_LIST
+    # also finds holes, including the dim centre of a pale object on white.
+    for level in range(202, 256, 4):
+        contours = cv2.findContours((low > level).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]
+        for outline in contours:
+            area = cv2.contourArea(outline)
+            if area < 40:
+                continue
+            x, y, w, h = cv2.boundingRect(outline)
+            if x == 0 or y == 0 or x + w == low.shape[1] or y + h == low.shape[0]:
+                continue
+            if min(w, h) < 0.45 * max(w, h) or area < 0.48 * w * h:
+                continue
+            mask = cv2.drawContours(np.zeros_like(low), [outline], -1, 1, -1)
+            core = low[inside & (cv2.erode(mask, None, iterations=2) > 0)]
+            ring = low[cv2.dilate(mask, None, iterations=3) > cv2.dilate(mask, None)]
+            if not core.size or not ring.size:
+                continue
+            # Require consistent contrast around the outline. A highlight
+            # sliding across a soft ramp normally has a brighter side.
+            value = np.median(core)
+            contrast = 3 if value == 255 else 8 if value >= 246 else 5
+            if np.mean(ring <= value - contrast) >= 0.9 or np.mean(ring >= value + contrast) >= 0.9:
+                return True
+    return False
+
+
+def _review_reflection(
+    report: dict, sample: np.ndarray | FrontSample, table: dict, board: dict, points: np.ndarray,
+    z: float, region: np.ndarray,
+) -> dict:
+    """Resolve local lighting only. Retain pixels and the full independent vacancy check."""
+    if (
+        not report["local_clip_only"] or table.get("board_model") != "u_r1"
+    ):
+        return report
+    # boundingRect includes both end pixels. A fraction of the rounded
+    # tile width can include printed marks outside the reserved circle.
+    projection = _view(table)
+    uv = _project(points, projection)
+    cx, cy = uv[4] - np.rint(uv[:4]).min(axis=0)
+    radius = vision.DROP_RADIUS_MM * abs(projection[0, 0])
+    y, x = np.ogrid[:region.shape[0], :region.shape[1]]
+    inside = (x - cx) ** 2 + (y - cy) ** 2 <= radius**2
+    if inside.sum() < 200:
+        return report
+    if _pale_object(region, inside):
+        return {**report, "pale_obstruction": True}
+    if not isinstance(sample, FrontSample) or len(sample.exposures) < 3:
+        return report
+    transpose = not (region.min(axis=2) >= 246).any(axis=1).all()
+    if transpose:
+        inside = inside.T
+    current = _reflection_edges(region.swapaxes(0, 1) if transpose else region, inside)
+    if current is None:
+        return report
+    k, dist = _camera(table)
+    for exposure in sample.exposures[-3:-1]:
+        _, prior = _zone_view(cv2.undistort(exposure, k, dist), board, k, points, z, projection)
+        edges = _reflection_edges(prior.swapaxes(0, 1) if transpose else prior, inside)
+        if edges is None:
+            return report
+        # Interpolation may move a single edge sample by three pixels.
+        # Require both sides of the stripe to remain stationary as a whole.
+        delta = np.abs(current - edges)
+        if delta.max() > 3 or (delta > 2).mean() > 0.02:
+            return report
+    return {
+        **report, "ok": True, "local_clip_only": False, "exposure_only": False,
+        "reason": "", "reflection_verified": True,
+    }
+
+
 def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -> dict:
     """Read gray/colour references before a run. Never require colour cards during a pick."""
     region = board = None
@@ -842,7 +1045,10 @@ def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -
                 raw if direct else cv2.undistort(raw, k, dist), board, k, points, z, _view(table),
                 distortion=dist if direct else None, paper=_paper(_marks(table), table) if direct else None,
             )
-    return _lighting(raw, table, context, card=True, region=region, board=board)[1]
+    report = _lighting(raw, table, context, card=True, region=region, board=board)[1]
+    if board and context == "front_place":
+        report = _review_reflection(report, frame, table, board, points, z, region)
+    return report
 
 
 def corrected_preview(frame: np.ndarray, quality: dict) -> np.ndarray:
@@ -865,6 +1071,7 @@ def prepare_front(
     """Return a stable overhead view, using distinct Z planes for stones and tray rims."""
     table = cfg["table"]
     board = locate(frame, table, reference)
+    sample = frame
     frame = raw_frame(frame)
     k, dist = _camera(table)
     undistorted = cv2.undistort(frame, k, dist)
@@ -899,7 +1106,33 @@ def prepare_front(
             distortion=dist if direct else None, paper=paper if direct else None,
         )
         corrected, report = _lighting(frame, table, context, region=region, board=board)
+        if direct and table.get("board_model") == "u_r1" and isinstance(sample, FrontSample):
+            # Register only the two earlier pick crops. Never mix historical
+            # pixels into the current image, particularly after a pickup.
+            earlier = []
+            for prior in sample.exposures[-3:-1]:
+                _, crop = _zone_view(
+                    prior, board, k, points, z, projection, distortion=dist, paper=paper,
+                )
+                prior_image, prior_report = _lighting(prior, table, context, region=crop, board=board)
+                if prior_report["ok"]:
+                    earlier.append(prior_image)
+            runtime["_contest_history"] = area[1].start, area[0].start, earlier
+            if len(earlier) == 2 and np.count_nonzero(region.min(axis=2) >= 246) >= 60:
+                # Inspect across the pick-zone edge on the same plane. The
+                # surrounding preview has different Z and cannot be joined.
+                corners = points[:4]
+                wide = corners + np.sign(corners - corners.mean(axis=0)) * 80
+                tiles = []
+                for raw in sample.exposures[-3:]:
+                    expanded, tile = _zone_view(raw, board, k, wide, z, projection, distortion=dist)
+                    tiles.append(tile)
+                glare = pick_lighting.glare(tiles, area, expanded, view.shape[:2])
+                if glare is not None:
+                    runtime["_glare"] = glare
+                    pick_lighting.record(runtime, "glare", glare)
         if slot:
+            report = _review_reflection(report, sample, table, board, points, z, region)
             runtime["drop_quality"][slot["id"]] = report
         if key == "place" and table.get("fixed_drop") and report["local_clip_only"]:
             # A clipped patch belongs to that destination only. Never use its

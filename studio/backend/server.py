@@ -510,7 +510,10 @@ def create_app(
     if bus._log_cb is None:
         bus._log_cb = log_hub.emit
     shutdown_flag = threading.Event()
-    pool = CameraPool(lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"])
+    pool = CameraPool(
+        lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"],
+        read_hardware=lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
+    )
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
     sorting = ColorSort(
         bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub,

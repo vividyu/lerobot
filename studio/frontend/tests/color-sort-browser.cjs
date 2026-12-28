@@ -95,6 +95,8 @@ const state = {
   corrections:[], color:'green', step:'',
 }
 const stone = { kind:'stone', color:'green', uv:[154,221], xy:[183,-14], radius_mm:15, box:[137,204,34,34] }
+const unfoldSteps = ['展开 · 抬肘','展开 · 抬肩','展开 · 对正底座','展开 · 转入板内','展开 · 预定位']
+const unfoldWarning = /请确认夹爪空置.*先自动张开夹爪，再抬肘、抬肩展开/
 const fixedSteps = ['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降至观察高度','近距复核',
   '下降抓取','合爪前预检','合爪','试提核验','提起核验','搬运至 B 点','释放前缓降','下降至释放高度',
   '松爪前复核','松爪','夹爪复核落点','垂直撤离','确认脱爪','移出落点','复核落点']
@@ -250,7 +252,7 @@ async function mock(route) {
       const scene=fixedScene(body.config.table)
       const failure={occupied:'B 点有物体，未执行',blocked:'夹爪过早受阻',empty:'重抓后仍为空爪'}[body.scenario]
       const ok=!failure
-      const steps=body.scenario==='unfold'?['展开 · 抬肘','展开 · 抬肩','展开 · 对正底座','展开 · 转入板内','展开 · 预定位',...fixedSteps]:fixedSteps
+      const steps=body.scenario==='unfold'?[...unfoldSteps,...fixedSteps]:fixedSteps
       return json({...state,config:body.config,simulated:true,phase:ok?'completed':'error',steps,
         grasp_plan:body.scenario==='angle'?graspPlan:null,
         scene,initial:{scene,image},image,raw_image:image,mask_image:image,wrist_image:wrist,
@@ -569,6 +571,7 @@ async function run() {
     await id('sort-start').click()
     await id('confirm-action').waitFor()
     assert.equal(await page.getByText(/沿来路方向水平移开/).count(),0)
+    assert.equal(await page.getByText(unfoldWarning).count(),0)
     await id('cancel-action').click()
     assert.equal(writes.filter(w=>w.action==='start').length,0)
     await id('sort-start').click()
@@ -929,6 +932,7 @@ async function run() {
     telemetry.telemetry_stale=false
     await id('sort-auto').click()
     await page.getByText(/重新识别一块绿色玉石.*155.7.*235.*最多重抓一次/).waitFor()
+    await page.getByText(unfoldWarning).waitFor()
     await id('cancel-action').click()
     await id('sort-auto').click()
     await id('confirm-action').waitFor()
@@ -956,10 +960,15 @@ async function run() {
     await id('confirm-action').click()
     await id('sort-progress').filter({hasText:/一键抓放.*正在规划/}).waitFor()
     assert.deepEqual(writes.slice(beforeAuto).map(w=>w.action),['auto','stop','auto'])
-    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:'c'.repeat(32),confirmed:true})
+    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:'c'.repeat(32),confirmed:true,allow_folded_open:true})
     assert.equal(writes.at(-1).headers['x-nexarm-session'],String(telemetry.firmware.session))
     assert.equal(writes.at(-1).headers['x-nexarm-page'].length,32)
     Object.assign(telemetry,{state:'JOG_CONTROL',motion_label:'按颜色分拣'})
+    const opening='展开 · 张开夹爪'
+    Object.assign(state,{phase:'running',step:opening,steps:[opening,...unfoldSteps,...fixedSteps]})
+    await id('sort-progress').filter({hasText:opening}).waitFor()
+    assert.deepEqual((await page.locator('[aria-label="分拣步骤"] > span').allInnerTexts()).slice(0,6),
+      [opening,...unfoldSteps].map((step,i)=>(i+1)+' '+step))
     Object.assign(state,{phase:'running',step:'空夹撤离',message:'空夹撤离',recovery_message:'正在预检撤离路径。'})
     await id('sort-recovery').filter({hasText:/重抓 0 \/ 1 次.*正在预检撤离路径/}).waitFor()
     Object.assign(state,{phase:'running',scene:fixedScene(state.config.table),image,wrist_image:wrist,contact,...retry,
@@ -1032,6 +1041,7 @@ async function run() {
     await id('sim-outcome').waitFor()
     await page.getByText(/展开 · 抬肘/).waitFor()
     await page.getByText(/展开 · 对正底座/).waitFor()
+    assert.equal(await page.getByText(/展开 · 张开夹爪/).count(),0)
     assert.equal(writes.at(-1).body.scenario,'unfold')
     assert.equal(writes.at(-1).body.config.table.unfold,undefined)
     await id('table-setup').click()
@@ -1040,8 +1050,7 @@ async function run() {
     await id('table-check').click()
     await page.getByLabel(/已实测底板/).check()
     await id('table-save').click()
-    const unfoldWarning=/先抬肘、抬肩。请确认夹爪空置/
-    await page.getByText(unfoldWarning).waitFor()
+    await page.getByText(/请预留张爪、抬肘和抬肩的空间/).waitFor()
     await id('confirm-action').click()
     await id('saved-drop').waitFor()
     assert.equal(await id('survey-review').count(),0)
@@ -1053,8 +1062,13 @@ async function run() {
     await id('sort-plan').click()
     await id('sort-start').click()
     await page.getByText(unfoldWarning).waitFor()
-    await id('cancel-action').click()
     assert.deepEqual(writes.slice(beforeReview).map(w=>w.action),['simulate','board/check','calibrate','scan','plan'])
+    await id('confirm-action').click()
+    await id('sort-stop').waitFor()
+    assert.equal(writes.at(-1).action,'start')
+    assert.deepEqual(writes.at(-1).body,{plan_id:'b'.repeat(32),confirmed:true,allow_folded_open:true})
+    await id('sort-stop').click()
+    await id('sort-stop').waitFor({state:'hidden'})
     // Match the rectified open-table survey. Never reuse the tray scene as a numbered board.
     image=await page.evaluate(marks=>{
       const board=document.createElement('canvas')
@@ -1161,12 +1175,13 @@ async function run() {
     const previous=writes.length
     await shot('contest-ready')
     await id('start-batch').click()
+    await page.getByText(unfoldWarning).waitFor()
     await id('cancel-action').click()
     assert.equal(writes.length,previous)
     await id('start-batch').click()
     await id('confirm-action').click()
     await id('sort-stop').waitFor()
-    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,calibration_id:state.calibration_id})
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,allow_folded_open:true,calibration_id:state.calibration_id})
     state.batch.items[0].state='completed'
     state.batch.items[1].state='deferred'
     state.batch.items[1].reason='待复查 · 3 号被占用'
@@ -1196,18 +1211,20 @@ async function run() {
     await id('possible-load').waitFor()
     await id('start-batch').click()
     await page.getByText('请先核对上轮中断').waitFor()
+    assert.equal(await page.getByText(unfoldWarning).count(),0)
     await id('cancel-action').click()
     assert.equal(writes.length,previous+2)
     await id('start-batch').click()
     await btn('已处理，夹爪空置').click()
     await page.getByText(/请确认夹爪和所选落点空置、底板与底座未移动/).waitFor()
+    await page.getByText(unfoldWarning).waitFor()
     await id('cancel-action').click()
     assert.equal(writes.length,previous+2)
     await id('start-batch').click()
     await btn('已处理，夹爪空置').click()
     await btn('确认并开始').click()
     await id('sort-stop').waitFor()
-    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,calibration_id:state.calibration_id})
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,allow_folded_open:true,calibration_id:state.calibration_id})
     await id('sort-stop').click()
     await id('start-batch').waitFor()
     assert.deepEqual(writes.slice(previous).map(w=>w.action),['auto','stop','auto','stop'])
@@ -1230,12 +1247,13 @@ async function run() {
     await id('check-red').check()
     await id('resume-batch').click()
     await page.getByText(/确认玉石已人工分开、夹爪空置、从臂待命/).waitFor()
+    await page.getByText(unfoldWarning).waitFor()
     await id('cancel-action').click()
     assert.equal(writes.length,previous+4)
     await id('resume-batch').click()
     await id('confirm-action').click()
     await id('sort-stop').waitFor()
-    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,resume_id:'roundA',calibration_id:state.calibration_id})
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,allow_folded_open:true,resume_id:'roundA',calibration_id:state.calibration_id})
     await id('sort-stop').click()
     await id('start-batch').waitFor()
     // Manual unloading can be acknowledged without sending another motion.
@@ -1279,6 +1297,18 @@ async function run() {
     const prior=structuredClone(state.config)
     await id('open-r1').click()
     await id('r1-dimensions').waitFor()
+    assert.ok(!await id('table-contest-stones').isChecked())
+    await id('table-contest-stones').check()
+    assert.match(await id('table-contest-stones').locator('../..').innerText(),/1 号 · 浅绿/)
+    assert.match(await id('table-contest-stones').locator('../..').innerText(),/3 号 · 乳白/)
+    await id('table-contest-third').selectOption('taupe')
+    assert.match(await id('table-contest-stones').locator('../..').innerText(),/3 号 · 灰棕/)
+    await id('table-contest-stones').uncheck()
+    assert.equal(await id('table-contest-third').count(),0)
+    assert.match(await id('table-contest-stones').locator('../..').innerText(),/3 号 · 棕色/)
+    await id('table-contest-stones').check()
+    assert.match(await id('table-contest-stones').locator('../..').innerText(),/3 号 · 乳白/)
+    await id('table-contest-stones').uncheck()
     await click('标记与相机')
     assert.equal(await page.getByLabel('fx',{exact:true}).inputValue(),'300')
     await id('table-sim').click()
@@ -1301,6 +1331,13 @@ async function run() {
     assert.equal(await id('r1-slot-position').innerText(),'266 / 294 mm')
     await id('slot-2').click()
     assert.equal(await id('r1-slot-position').innerText(),'156 / 232 mm')
+    await id('guide-contest-stones').check()
+    assert.deepEqual(await page.getByLabel('1 号玉石颜色').locator('option').allTextContents(),['浅绿','玫紫','乳白'])
+    await id('guide-contest-third').selectOption('taupe')
+    assert.deepEqual(await page.getByLabel('1 号玉石颜色').locator('option').allTextContents(),['浅绿','玫紫','灰棕'])
+    await id('guide-contest-third').selectOption({label:'乳白'})
+    assert.equal(await page.getByLabel('3 号玉石颜色').locator('option:checked').innerText(),'乳白')
+    await id('guide-contest-third').selectOption('taupe')
     await page.getByLabel('1 号玉石颜色').selectOption('red')
     assert.equal(await page.getByLabel('2 号玉石颜色').inputValue(),'green')
     await shot('r1-guide')
@@ -1308,8 +1345,57 @@ async function run() {
     await id('guide-confirm').waitFor()
     assert.deepEqual(writes.slice(beforeR1).map(w=>w.action),['snapshot','snapshot','board/check'])
     const checked=writes.at(-1).body.config.table
+    assert.equal(checked.contest_stones,true)
+    assert.equal(checked.contest_third,'taupe')
+    assert.equal(installed.table.contest_stones,undefined)
     assert.deepEqual(checked.destinations.map(d=>d.xy),r1.table.destinations.map(d=>d.xy))
     assert.deepEqual(checked.destinations.map(d=>d.color),['red','green','brown'])
+    await id('guide-confirm').check()
+    await id('guide-next').click()
+    state.seg_model_id='opencv'
+    await id('confirm-action').click()
+    await id('contest').filter({hasText:'比赛用石 · OpenCV'}).waitFor()
+    assert.equal(writes.at(-1).action,'calibrate')
+    assert.equal(state.config.table.contest_stones,true)
+    assert.equal(state.config.table.contest_third,'taupe')
+    const obstacle={...stone,color:'obstacle',unverified:true,box:[200,125,39,35],
+      outline_uv:[[200,125],[239,130],[220,151],[210,160]]}
+    Object.assign(state,{seg_model_id:'d'.repeat(32),image,
+      quality:{segmentation:{model_id:'d'.repeat(32),stable_frames:3,instances:3,unknown:1,obstacles:1,elapsed_ms:104}},
+      scene:{
+      stone,items:[stone,obstacle,{...obstacle,color:'unknown',outline_uv:undefined,box:[300,140,30,40]}],
+      lighting_artifacts:[{kind:'glare',box:[103,250,10,83]},{kind:'shadow',box:[133,270,15,15]}],
+    }})
+    await page.reload()
+    await id('nav-sorting').click()
+    await id('contest').filter({hasText:'玫紫'}).waitFor()
+    await id('contest').filter({hasText:'比赛用石 · YOLO dddddd'}).waitFor()
+    assert.equal(await id('contest').locator('.engine').getAttribute('title'),state.seg_model_id)
+    await id('sort-seg-summary').filter({hasText:'1 个障碍物轮廓'}).waitFor()
+    assert.equal(await id('sort-outline-obstacle').getAttribute('points'),obstacle.outline_uv.join(' '))
+    await page.getByText('未确认物体',{exact:true}).waitFor()
+    assert.equal(await id('sort-lighting-artifact').count(),2)
+    assert.match(await id('sort-lighting-summary').innerText(),/反光 1 处 · 阴影 1 处/)
+    await shot('r1-segmentation')
+    Object.assign(state,{image:'',scene:null,quality:undefined,seg_model_id:'opencv'})
+    assert.match(await id('contest').innerText(),/灰棕/)
+    assert.doesNotMatch(await id('contest').innerText(),/乳白/)
+    assert.match(await id('only-scan').innerText(),/仅识别玫紫/)
+    await id('sort-guide-open').click()
+    await id('guide-snapshots').click()
+    await id('guide-checked').check()
+    await id('guide-next').click()
+    assert.equal(await id('guide-contest-third').inputValue(),'taupe')
+    await id('guide-contest-stones').uncheck()
+    await id('guide-next').click()
+    await id('guide-confirm').waitFor()
+    const regular=writes.at(-1).body.config.table
+    assert.ok(!('contest_stones' in regular)&&!('contest_third' in regular))
+    assert.deepEqual(regular.destinations,checked.destinations)
+    assert.equal(state.config.table.contest_third,'taupe')
+    surveys.set('r1-true',installed)
+    Object.assign(state,{config:installed})
+    Object.assign(health,{sort_table:installed.table})
     // The angle demo uses virtual angles only. It neither changes the survey nor authorizes a servo.
     const beforeAngle=writes.length
     await page.reload()
@@ -1372,10 +1458,15 @@ async function run() {
     assert.deepEqual(writes.slice(beforeAngle).map(w=>w.action),['simulate','calibrate'])
     assert.deepEqual(writes.at(-1).body.config.grasp_profiles,imported.grasp_profiles)
     assert.equal(writes.at(-1).body.config.adaptive_pick,true)
-    Object.assign(state,{phase:'completed',grasp_plan:graspPlan,order_plan:{order:[3,1,2],reason:'优先释放近邻抓取空间'}})
-    await id('grasp-plan').filter({hasText:'抓取选角'}).waitFor()
+    Object.assign(state,{phase:'running',batch:null,grasp_plan:graspPlan,order_plan:{order:[3,1,2],reason:'优先释放近邻抓取空间'}})
+    await id('sort-order').filter({hasText:'优先释放近邻抓取空间'}).waitFor()
+    assert.match(await id('sort-order').innerText(),/建议顺序/)
     assert.match(await id('sort-order').innerText(),/3 → 1 → 2/)
-    assert.match(await id('sort-order').innerText(),/优先释放近邻抓取空间/)
+    Object.assign(state,{phase:'completed'})
+    await id('sort-order').filter({hasText:'上次排序'}).waitFor()
+    assert.match(await id('sort-order').innerText(),/3 → 1 → 2/)
+    assert.doesNotMatch(await id('sort-order').innerText(),/优先释放近邻抓取空间/)
+    await id('grasp-plan').filter({hasText:'抓取选角'}).waitFor()
     const chosenPoint=await id('grasp-plan').locator('..').innerText()
     assert.match(chosenPoint,/1\.2 \/ -0\.9 mm/)
     assert.match(chosenPoint,/5 个/)
@@ -1561,6 +1652,22 @@ async function run() {
     assert.ok(await id('jade-empty').isChecked())
     assert.ok(writes.slice(beforeCapture).every(w=>['auto-capture','auto-capture/open'].includes(w.action)))
     assert.deepEqual(state.config,previousSurvey)
+    // A rectangular board with a fixed drop may use auto, but can't authorize folded opening.
+    const flatFixed=structuredClone(fixed)
+    delete flatFixed.table.corner
+    flatFixed.table.surveyed=true
+    Object.assign(health,{sort_table:flatFixed.table})
+    Object.assign(state,{config:flatFixed,phase:'idle',scene:null,batch:null,calibration_id:'e'.repeat(32)})
+    await page.reload()
+    await id('nav-sorting').click()
+    await id('sort-auto').click()
+    await id('confirm-action').waitFor()
+    assert.equal(await page.getByText(unfoldWarning).count(),0)
+    await id('confirm-action').click()
+    await id('sort-stop').waitFor()
+    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:state.calibration_id,confirmed:true})
+    await id('sort-stop').click()
+    await id('sort-stop').waitFor({state:'hidden'})
     assert.deepEqual(errors,[])
     console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {

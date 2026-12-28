@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, Download, Play, RotateCcw, Square } from 'lucide-vue-next'
 import {
-  colorSort, colors, stressScenes, type Color, type OpenConfig, type StressMode,
+  colorSort, colorsFor, stressScenes, type Color, type OpenConfig, type StressMode,
   type StressReport, type StressRequest, type StressRow, type StressScene,
 } from '../services/colorSort'
 import { StudioRequestError } from '../services/studioApi'
@@ -61,8 +61,9 @@ function elapsed(ms:number){
   return minutes<60?minutes+' 分 '+Math.floor(ms/1000)%60+' 秒':
     Math.floor(minutes/60)+' 时 '+minutes%60+' 分'
 }
-const colorName=(color:string)=>colors[color as Color]?.name??color
-const swatch=(color:string)=>colors[color as Color]?.swatch??'#b4becb'
+const colors=computed(()=>colorsFor(snapshot.value?.table??props.draft.table))
+const colorName=(color:string)=>colors.value[color as Color]?.name??color
+const swatch=(color:string)=>colors.value[color as Color]?.swatch??'#b4becb'
 const showOrder=(row:StressRow)=>row.order.join(' → ')||'—'
 const rateTitle=computed(()=>full.value?'三石分拣成功率':'三石筛查通过率')
 const metrics=computed(()=>{

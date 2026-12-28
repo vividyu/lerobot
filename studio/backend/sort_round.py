@@ -7,6 +7,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from uuid import uuid4
 
+from . import fixed_vision
 from .round_order import plan_order as plan_order
 
 
@@ -98,7 +99,7 @@ class SortRound:
                     self._overhead.setdefault(slot["id"], list(slot["observed_xy"]))
                 if slot["id"] not in known or slot.get("observed_xy"):
                     known[slot["id"]] = slot
-            elif self.r1 and slot["state"] == "unknown":
+            elif self.r1 and slot["state"] == "unknown" and not fixed_vision.lighting_only(slot):
                 # Model the entire obscured circle. Keep the original receipt
                 # independently in self.delivered for the next verification.
                 known[slot["id"]] = slot
@@ -109,7 +110,7 @@ class SortRound:
     def prefer(pending: list[dict], scene: dict) -> dict:
         """Rank only. The chosen target still needs a new observation and full preflight."""
         stones = [o for o in scene["items"] if o["kind"] == "stone"]
-        clear = {s["id"] for s in scene.get("slots", []) if s["state"] == "empty"}
+        clear = {s["id"] for s in scene.get("slots", []) if s["state"] == "empty" or fixed_vision.lighting_only(s)}
 
         def score(item):
             gaps = [

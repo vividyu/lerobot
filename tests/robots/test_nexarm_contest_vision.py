@@ -57,14 +57,14 @@ def test_r1_outline_projects_the_current_accepted_mask_only(segmented):
     check_scene(scene)
     if segmented:
         obstacle = next(item for item in scene["items"] if item.get("unverified"))
-        assert "outline_mm" not in obstacle
+        assert len(obstacle["outline_mm"]) == 4 and not obstacle["clipped"]
     # A candidate passed by a caller can identify a fresh item but never supply its geometry.
     vision.select_candidate(scene, {**scene["stone"], "outline_mm": [[123, 456]]})
     outline = scene["stone"]["outline_mm"]
     assert isinstance(outline, list) and 3 <= len(outline) <= 128 and np.isfinite(outline).all()
     np.testing.assert_array_equal(outline, expected)
     held = vision.scan(image, runtime, "red", held_projection=(scene["stone"]["xy"], 1.2))
-    assert held["stone"] and all("outline_mm" not in item for item in held["items"])
+    assert held["stone"] and "outline_mm" not in held["stone"]
 
 
 def test_r1_dense_outline_preserves_every_directional_extreme_or_abstains(monkeypatch):
@@ -102,7 +102,7 @@ def test_r1_opencv_rejected_green_outline_blocks_touching_red_but_not_free_brown
         scene = vision.scan(view, runtime, color)
         obstacle = next(item for item in scene["items"] if item.get("unverified"))
         assert obstacle["color"] == "green" and not obstacle.get("selected")
-        assert "outline_mm" not in obstacle
+        assert len(obstacle["outline_mm"]) >= 3
         assert obstacle not in scene["candidates"]
         with pytest.raises(ValueError, match="未核实轮廓"):
             vision.select_candidate(scene, obstacle)

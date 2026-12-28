@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { Camera, Download, Plus, Save, Trash2, Upload } from 'lucide-vue-next'
-import { colorSort, contexts, colors, type Color, type Context, type TableCheck, type OpenConfig } from '../services/colorSort'
+import { colorSort, contexts, colors, colorsFor, contestColors, usesContestStones, type Color, type Context, type TableCheck, type OpenConfig } from '../services/colorSort'
+import { setContestStones } from '../utils/contestLayout'
 import TableBoard from './TableBoard.vue'
 import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
@@ -17,6 +18,10 @@ const pages=['底板与区域','标记与相机','照明校色','抓取参数','
 const step=ref(0)
 const table=computed(()=>config.value.table)
 const r1=computed(()=>isR1(table.value))
+const contestStones=computed({
+  get:()=>usesContestStones(table.value),
+  set:(enabled:boolean)=>setContestStones(table.value,enabled),
+})
 const adaptivePick=computed({
   get:()=>config.value.adaptive_pick===true,
   set:(enabled:boolean)=>{
@@ -189,6 +194,11 @@ function checkShape(next:OpenConfig) {
   if(t.destinations && (!Array.isArray(t.destinations) || !t.fixed_drop ||
     !t.destinations.every(item=>item&&Number.isInteger(item.id)&&Object.hasOwn(colors,item.color)&&numeric(item.xy,2))))
     throw new Error('请核对编号、对应颜色及落点坐标。')
+  if(t.contest_stones!==undefined && (typeof t.contest_stones!=='boolean' ||
+    (t.contest_stones&&(!isR1(t)||!t.destinations?.every(d=>Object.hasOwn(contestColors,d.color))))))
+    throw new Error('比赛用石仅支持 R1 实体板。请选择浅绿、玫紫，第三块可选乳白或灰棕。')
+  if(t.contest_third!==undefined && (!usesContestStones(t)||t.contest_third!=='taupe'))
+    throw new Error('请先启用 R1 比赛用石，并选择乳白或灰棕作为第三块玉石。')
   const invalidProfile=graspProblem(next,false)
   if(invalidProfile)throw new Error(invalidProfile)
   if(!isR1(t)&&t.corner?.width_mm===slot.right&&t.corner.depth_mm===slot.depth&&
@@ -305,9 +315,16 @@ function save(){
             <button data-testid="mode-tray" :aria-pressed="!drop" :class="{active:!drop}" @click="emit('task',false)">{{r1?'同色盘分拣 · 切至旧板':'同色盘分拣'}}</button>
           </div>
           <div v-if="r1" class="destination">
+            <label class="check"><input type="checkbox" v-model="contestStones" data-testid="table-contest-stones">
+              使用比赛用石配色</label>
+            <label v-if="contestStones" class="spread">第三块玉石
+              <select v-model="table.contest_third" :disabled="locked" data-testid="table-contest-third">
+                <option :value="undefined">乳白</option><option value="taupe">灰棕</option>
+              </select>
+            </label>
             <h3>印刷落点 · 向右 / 向下（mm）</h3>
             <div v-for="d in table.destinations" :key="d.id" class="spread">
-              <span>{{d.id}} 号 · {{colors[d.color].name}}</span><b>{{onBoard(table,d.xy).join(' / ')}}</b>
+              <span>{{d.id}} 号 · {{colorsFor(table)[d.color].name}}</span><b>{{onBoard(table,d.xy).join(' / ')}}</b>
             </div>
             <p>可在设置向导交换颜色。圆心、取料区和九码坐标按 R1 图纸固定。</p>
           </div>
@@ -554,7 +571,7 @@ function save(){
         <section>
           <h3>标定检查</h3>
           <p v-if="props.needsReview" class="warn" data-testid="draft-review">
-            {{ r1?'已按 R1 图纸恢复左定位翼，请核对固定座位置和现场障碍。':'已用实测九码和内参更新旧示例草稿。' }}请在「标记与相机」核对参数，切换「实拍核对」复核底板，再确认并保存。
+            {{ r1?'请复核 R1 工位、相机和抓放参数。':'已用实测九码和内参更新旧示例草稿。' }}请在「标记与相机」核对参数，切换「实拍核对」复核底板，再确认并保存。
           </p>
           <div class="tabs">
             <button :class="{active:simulation}" :disabled="locked" @click="simulation=true">模拟样本</button>

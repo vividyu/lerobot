@@ -1679,7 +1679,8 @@ class NexArmBusManager:
     def launch_photo_motion(
         self, source: tuple[int, Any], frames: list[list[int]], fps: int,
         cancelled: threading.Event, validate: Callable[[], None], finish: Callable[[str], None],
-        *, destination: str = "拍照位", feedback: Callable[..., None] | None = None,
+        *, destination: str = "拍照位", feedback: Callable[..., list[list[int]] | None] | None = None,
+        checkpoint: int | None = None,
     ) -> None:
         generation, device = source
         gen = generation + 1
@@ -1707,6 +1708,8 @@ class NexArmBusManager:
                 # 合并为 20Hz 宏步长下发（每步 50ms / 约 10~12 ticks），避免 60Hz 逐帧微步抖动与逐帧串口回读阻塞
                 stride = max(1, int(round(fps / 20))) if fps > 20 else 1
                 exec_frames = frames[::stride]
+                if checkpoint is not None and (stride != 1 or not feedback or not 0 < checkpoint < len(frames)):
+                    raise RuntimeError("抬肘反馈检查点无效，已取消返程。")
                 if exec_frames[-1] != frames[-1]:
                     exec_frames.append(frames[-1])
                 step_dt = stride / fps
@@ -1714,7 +1717,10 @@ class NexArmBusManager:
                 read_every = 3 if feedback else 6
 
                 total_steps = max(1, len(exec_frames) - 1)
-                for i, target in enumerate(exec_frames[1:], 1):
+                i = 0
+                while i < len(exec_frames) - 1:
+                    i += 1
+                    target = exec_frames[i]
                     guard()
                     tick = time.perf_counter()
                     if not self._safe_write_positions(device, target, gen, cancelled):
@@ -1723,7 +1729,13 @@ class NexArmBusManager:
                         self._snapshot.ts = time.time()
                         self._refresh_commanded_unlocked(target)
                         self._snapshot.motion_progress = i / total_steps
-                    if i == 1 or i % read_every == 0:
+                    if i == checkpoint:
+                        # Hold J1/J2/J4/J5/J6 until measured clearance allows
+                        # the second leg. There is no blind timed handover.
+                        wait_until(tick + 0.18)
+                        guard()
+                        tick = time.perf_counter()
+                    if i == 1 or i % read_every == 0 or i == checkpoint:
                         with self._serial_lock:
                             sample = device.read_positions(retries=1)
                         if time.perf_counter() - tick > 0.3 or not qt.is_pose_sane(sample):
@@ -1733,7 +1745,15 @@ class NexArmBusManager:
                             self._snapshot.ts = time.time()
                             self._refresh_kinematics_unlocked(actual)
                         if feedback:
-                            feedback(target, actual)
+                            if i == checkpoint:
+                                remaining = feedback(target, actual, checkpoint=True)
+                                guard()
+                                if not remaining or remaining[0] != actual or remaining[-1] != frames[-1]:
+                                    raise RuntimeError("抬肘后未能从实测姿态规划至原目标，已停止。")
+                                exec_frames[i + 1:] = remaining[1:]
+                                total_steps = len(exec_frames) - 1
+                            else:
+                                feedback(target, actual)
                     wait_until(tick + step_dt)
 
                 guard()
@@ -1749,11 +1769,14 @@ class NexArmBusManager:
                         feedback(frames[-1], settled, final=True)
                     except Exception as exc:
                         error = str(exc) or "返程到位复核失败"
+                # Keep the original accuracy indicator for diagnostics only. Motion
+                # completion depends on measured progress and swept clearance.
+                precise = not error and (feedback is None or max(map(abs, diffs[:5])) <= 20)
                 report = {
                     "ok": not error,
                     "outcome": "failed" if error else "passed",
                     "responded": True,
-                    "precision_ok": not error,
+                    "precision_ok": precise,
                     "label": label,
                     "port": self._snapshot.follower_port,
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1764,7 +1787,7 @@ class NexArmBusManager:
                     "moved_axes": list(range(JOINT_COUNT)),
                     "failed_axes": [i for i, diff in enumerate(diffs) if error and abs(diff) > 20],
                     "feedback_samples": [],
-                    "reason": error or "OK",
+                    "reason": error or ("OK" if precise else "已记录实测姿态，后续动作从实测位置规划"),
                 }
                 with self._lock:
                     self._refresh_kinematics_unlocked(settled)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { colors } from '../services/colorSort'
+import { colorsFor } from '../services/colorSort'
 import { FIXED_CLEARANCE_MM, isR1 } from '../utils/tableLayout'
 import type { BoardCheck, TableConfig, TableCheck } from '../services/colorSort'
 
@@ -10,7 +10,7 @@ const printed=computed(()=>isR1(props.table))
 const drops=computed(()=>props.table.destinations?.map(({id,color,xy:[x,y]})=>{
   const [u,v]=props.board.preview?.origin??[240,240]
   const uv=props.slots?.find(slot=>slot.id===id)?.uv
-  return {id,color:colors[color].swatch,x:uv?.[0]??u+scale.value*x,y:uv?.[1]??v-scale.value*y}
+  return {id,color:colorsFor(props.table)[color].swatch,x:uv?.[0]??u+scale.value*x,y:uv?.[1]??v-scale.value*y}
 }))
 const half=computed(()=>props.table.marker_size_mm*scale.value/2+2)
 // Match the R1 legends. The three closely spaced lower tags have no room

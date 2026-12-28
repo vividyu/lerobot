@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Camera, Database, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert, ChartNoAxesColumn } from 'lucide-vue-next'
-import { colorSort, colors, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk } from '../services/colorSort'
+import { colorSort, colorsFor, usesContestStones, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk, type GrabConfirmation } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
 import { describeDrop, fixedDraft, graspProblem, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
 import SortGuide from './SortGuide.vue'
@@ -50,12 +50,19 @@ const selected = ref<Color>('green')
 const phase = computed(() => state.value?.phase ?? 'idle')
 const scene = computed(() => state.value?.scene)
 const color = computed(() => state.value?.color || selected.value)
+const contestStones = computed(() => usesContestStones(state.value?.config?.table))
+const colors = computed(() => colorsFor(state.value?.config?.table))
 const useSegmentation = computed(() => !!state.value?.seg_model_id && state.value.seg_model_id !== 'opencv')
+const engineLabel = computed(() => {
+  const id = state.value?.seg_model_id
+  if (!id) return '识别引擎待确认'
+  return (contestStones.value ? '比赛用石 · ' : '') + (id === 'opencv' ? 'OpenCV' : 'YOLO ' + id.slice(0, 6))
+})
 const rankBatch = computed(() => isR1(state.value?.config?.table) && (state.value?.config?.adaptive_pick||useSegmentation.value))
 const batchHint = computed(() => {
   if (!isR1(state.value?.config?.table)) return '确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'
   const order = rankBatch.value ? '优先评估整轮抓放顺序。' : '按编号抓放。'
-  return order + '落点被占用或看不清时先跳过，最后复查一次。'
+  return order + '落点反光或阴影不影响抓放。发现占用或障碍时先跳过，最后复查一次。'
 })
 const setup = ref(false)
 const pending = ref('')
@@ -143,7 +150,7 @@ const scanReason = computed(() => {
   if (props.locked) return '请先结束当前操作或任务。'
   if (state.value?.simulated) return '当前仅有演练数据，请重新读取实机标定。'
   if (needsReview.value) return isR1(state.value?.config?.table)
-    ? '旧 R1 草稿已恢复左定位翼。请复核固定座、双摄和抓放参数，保存后才能执行。'
+    ? '请复核 R1 工位、相机和抓放参数后保存。'
     : '请复核实测九码、全局摄像头内参和抓放参数，保存后才能执行。'
   if (unsavedFixed.value) return '定点抓放草稿尚未保存。请先复核并保存，或恢复已保存设置。'
   if (contest.value&&!slots.value.some(d=>d.color===selected.value))return '所选颜色尚未设置落点。'
@@ -173,7 +180,7 @@ const reason = computed(() => {
   return controlReason.value
 })
 
-const name = (item: SortItem) => colors[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
+const name = (item: SortItem) => colors.value[item.color].name + (item.kind === 'stone' ? '玉石' : '盘')
 function invalidate() {
   currentScan.value = ''
   plan.value = undefined
@@ -185,6 +192,7 @@ watch(activeTask, value => emit('busy', value))
 type Mode='live'|'map'|'table'|'simulate'|'guide'|'stress'
 const mode=ref<Mode>('live')
 const draft=ref<OpenConfig>()
+const draftColors=computed(()=>colorsFor(draft.value?.table))
 const stressAvailable=computed(()=>draft.value?isR1(draft.value.table):firstRun.value||isR1(state.value?.config?.table))
 const stressBusy=ref(false)
 // Mode and board changes never write a survey or overwrite another mode's draft.
@@ -257,7 +265,7 @@ const fixedExpectations:Partial<Record<Scenario,string>>={
   miss_once:'首次空抓后重新观察，复核通过后重抓一次，再放至 B 点。',
   empty:'重抓一次后仍为空爪，应停止，不向 B 点搬运。',
   blocked:'夹爪刚开始闭合就受阻，应停止，不能视为夹住玉石。',
-  unfold:'模拟先抬肘、再抬肩，检查展开和抓放路径。演练不会让机械臂动作。',
+  unfold:'模拟从折叠待命位展开。夹爪已张开时直接抬肘、抬肩。演练不会让机械臂动作。',
   angle:'用虚拟档位比较长条玉石的夹取宽度和全路径净距，无需录入备用档位。结果仅供演练。',
   outside:'玉石偏离指定位置，应提示核对 B 点。',
   covered:'松爪后全局画面中的 B 点被挡住。夹爪摄像头确认玉石落在 B 点并已脱爪后，抓放应正常完成。',
@@ -544,9 +552,6 @@ function openSetup() {
   setup.value = true
   emit('show-panel')
 }
-function unfoldNotice(table?:TableConfig){
-  return table?.corner?'折叠起姿会先抬肘、抬肩。请确认夹爪空置、周围无托盒承重或其他障碍。':''
-}
 async function save(config: SortConfig) {
   if (locked.value) return
   if (config.table ? !['table','guide'].includes(mode.value)||!config.table.surveyed : !calibrating.value)return
@@ -557,9 +562,9 @@ async function save(config: SortConfig) {
   }
   const source = cameras.value
   const text=config.table?.destinations?.length
-    ? '保存 '+config.table.destinations.map(d=>colors[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
+    ? '保存 '+config.table.destinations.map(d=>colorsFor(config.table)[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
     : config.table?.fixed_drop
-    ? '启用定点抓放，B 点'+describeDrop(config.table)+'。'+unfoldNotice(config.table)+'请确认已实测板面、双摄、指垫中心和高度。保存会使原方案失效，不移动机械臂。'
+    ? '启用定点抓放，B 点'+describeDrop(config.table)+'。'+(config.table.corner?'从折叠待命位起步时，请预留张爪、抬肘和抬肩的空间。':'')+'请确认已实测板面、双摄、指垫中心和高度。保存会使原方案失效，不移动机械臂。'
     : '请确认两台摄像头、两个工作面、夹爪映射与高度均已实测。保存会替换分拣标定并使原方案失效，不移动机械臂。'
   const ok = await props.confirmControl(text, '保存标定', '更新双摄标定？')
   await nextTick()
@@ -591,13 +596,18 @@ async function acknowledgeEmpty() {
   await send('confirm-empty', () => colorSort.confirmEmpty(id))
   if (!state.value?.possible_load && !problem.value) emit('notify', '已人工确认空爪，未启动运动。', 'ok')
 }
-// The acknowledgement belongs only to the pending operation, never to the device or page.
-async function confirmGrab(text:string, label:string, title:string) {
+// This permission applies only to the operation confirmed here. It is never saved in the survey.
+const foldedNotice=computed(()=>saved.value?.table.corner && saved.value.table.fixed_drop
+  ? '请确认夹爪空置、托盒不承重、展开路径无障碍。R1 起姿过于折叠时会先单独抬肘，经高位待命再张开夹爪。普通折叠待命位会先自动张开夹爪，再抬肘、抬肩展开。'
+  : '')
+async function confirmGrab(text:string, label:string, title:string):Promise<GrabConfirmation|null> {
   const previousRound=state.value?.batch?.id
   const loadId=state.value?.load_id
   const load=!!state.value?.possible_load
+  const notice=foldedNotice.value
   const current=()=>props.active&&live.value&&!locked.value&&
-    previousRound===state.value?.batch?.id&&load===!!state.value?.possible_load&&loadId===state.value?.load_id
+    notice===foldedNotice.value&&previousRound===state.value?.batch?.id&&
+    load===!!state.value?.possible_load&&loadId===state.value?.load_id
   if(load) {
     const resolved=await props.confirmControl(
       '上轮中断时夹爪可能仍夹有玉石。请确认已人工处理，夹爪确实空置，人员已离开运动范围。未确认请取消。',
@@ -605,14 +615,14 @@ async function confirmGrab(text:string, label:string, title:string) {
     await nextTick()
     if(!resolved||!current())return null
   }
-  const ok=await props.confirmControl(text,label,title)
+  const ok=await props.confirmControl(notice+text,label,title)
   await nextTick()
   if(!ok)return null
   if(!current()){
-    problem.value='任务或夹爪状态已变化，请核对后重新确认。'
+    problem.value='工位、任务或夹爪状态已变化，请核对后重新确认。'
     return null
   }
-  return {empty:load?true as const:undefined}
+  return {confirmed_empty:load?true:undefined,allow_folded_open:notice?true:undefined}
 }
 async function autoPick() {
   const config = saved.value
@@ -621,8 +631,8 @@ async function autoPick() {
   const source = session.value
   const devices = cameras.value
   const chosen = selected.value
-  const text = '将重新识别一块' + colors[chosen].name + '玉石，预检到 B 点（' + describeDrop(config.table) +
-    '）的路径。检查通过后从臂会直接运动，视觉纠偏后抓放。' + unfoldNotice(config.table) + fixedReview +
+  const text = '将重新识别一块' + colors.value[chosen].name + '玉石，预检到 B 点（' + describeDrop(config.table) +
+    '）的路径。检查通过后从臂会直接运动，视觉纠偏后抓放。' + fixedReview +
     '请确认夹爪和 B 点空置、路径无障碍、人员已离开运动范围，并准备随时急停。'
   const check = await confirmGrab(text, '确认并开始', '开始一键抓放？')
   if (!check) return
@@ -633,7 +643,7 @@ async function autoPick() {
     return
   }
   invalidate()
-  await send('auto', () => colorSort.auto(chosen, calibrationId, check.empty))
+  await send('auto', () => colorSort.auto(chosen, calibrationId, check))
 }
 async function runBatch(resume = false){
   const id=state.value?.calibration_id
@@ -645,13 +655,13 @@ async function runBatch(resume = false){
   const devices=cameras.value
   const selection = previous ? previous.items.map(item => item.color) : chosen.value.map(d=>d.color)
   const skipped = previous?.items.filter(item => item.state === 'skipped')
-    .map(item => colors[item.color].name + ' → ' + item.number + ' 号').join('、')
+    .map(item => colors.value[item.color].name + ' → ' + item.number + ' 号').join('、')
   const summary = previous
     ? '继续上轮，重新识别跳过项（' + skipped + '），保留已完成项。请确认玉石已人工分开、夹爪空置、从臂待命、待处理落点空置'
-    : chosen.value.map(d=>colors[d.color].name+' → '+d.id+' 号').join('、')
+    : chosen.value.map(d=>colors.value[d.color].name+' → '+d.id+' 号').join('、')
   const order = rankBatch.value ? '在每次抓取前按可抓数量和夹爪净距重新排序' : '按编号连续运动'
   const check=await confirmGrab(
-    summary+'。从臂将'+order+'，每色最多一块，跳过的目标最后复查一次。'+unfoldNotice(saved.value.table)+
+    summary+'。从臂将'+order+'，每色最多一块，跳过的目标最后复查一次。'+
     '松爪后由夹爪摄像头复核落点。请确认' + (previous ? '' : '夹爪和所选落点空置、') +
     '底板与底座未移动、人员已离开运动范围，并准备随时急停。',
     previous ? '已核对，继续本轮' : '确认并开始', previous ? '继续本轮抓放？' : '开始本轮抓放？')
@@ -665,7 +675,7 @@ async function runBatch(resume = false){
     return
   }
   invalidate()
-  await send('auto',()=>colorSort.batch(selection,id,previous ? true : check.empty,previous?.id,model))
+  await send('auto',()=>colorSort.batch(selection,id,previous ? {...check,confirmed_empty:true} : check,previous?.id,model))
 }
 async function start() {
   if (!live.value || locked.value || reason.value || !approved.value || phase.value !== 'ready') return
@@ -674,7 +684,7 @@ async function start() {
     ? '松爪并确认脱爪后，夹爪还会沿来路方向水平移开，复核玉石是否落在盘内。'
     : ''
   const action=fixed.value
-    ? unfoldNotice(saved.value?.table)+'从臂将全开夹爪，纠偏后合爪夹取 A 点'+name(target.value!)+'，放至 B 点（'+describeDrop(mappedTable()!)+'）。'
+    ? '从臂将全开夹爪，纠偏后合爪夹取 A 点'+name(target.value!)+'，放至 B 点（'+describeDrop(mappedTable()!)+'）。'
     : '从臂将张开夹爪，移动至' + name(target.value!) + '，进行视觉纠偏、夹取并放入' + name(tray.value!) + '。'
   const text = action + review + '请确认目标框和位置正确，' + (fixed.value?'夹爪和落点空置':'夹爪空置') +
     '、路径无障碍、人员已离开运动范围，并准备随时急停。'
@@ -686,7 +696,7 @@ async function start() {
     return
   }
   invalidate()
-  await send('start', () => colorSort.start(expected.id, check.empty))
+  await send('start', () => colorSort.start(expected.id, check))
 }
 function stop() {
   if (!activeTask.value || pending.value === 'stop') return
@@ -743,7 +753,7 @@ function stop() {
         <TableBoard :table="draft.table"/>
         <section>
           <h2>{{ simBusy?'正在模拟抓放…':availableScenarios[scenario] }}</h2>
-          <p v-if="simSlot">{{colors[simSlot.color].name}} → {{simSlot.id}} 号落点 · 从板左上角向右 / 向下 {{onBoard(draft.table,simSlot.xy).join(' / ')}} mm</p>
+          <p v-if="simSlot">{{draftColors[simSlot.color].name}} → {{simSlot.id}} 号落点 · 从板左上角向右 / 向下 {{onBoard(draft.table,simSlot.xy).join(' / ')}} mm</p>
           <p v-else-if="draftFixed">定点抓放 · B 点{{ describeDrop(draft.table) }}。按指垫中心定位，接触后停爪保持。</p>
           <p v-if="simulationError" class="warn">{{ simulationError }}</p>
           <p>用合成的底板和双摄图像验证识别、抓取与带载放置。查看每步是否通过，异常时检查停止原因。</p>
@@ -761,7 +771,7 @@ function stop() {
             </label>
             <p v-if="expectation" class="meta" data-testid="sim-expected">预期 · {{ expectation }}</p>
             <div class="palette">
-              <button v-for="(option,key) in colors" :key="key" :aria-pressed="simColor===key" :disabled="simBusy||(simSlots.length>0&&!simSlots.some(slot=>slot.color===key))"
+              <button v-for="(option,key) in draftColors" :key="key" :aria-pressed="simColor===key" :disabled="simBusy||(simSlots.length>0&&!simSlots.some(slot=>slot.color===key))"
                       :class="{ chosen:simColor===key }" @click="simColor=key">
                 <i :style="{background:option.swatch}"></i>{{ option.name }}
               </button>
@@ -819,7 +829,7 @@ function stop() {
             <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide">开始三步设置<ChevronRight/></button>
           </section>
           <section v-if="contest" data-testid="contest">
-            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small :title="state?.seg_model_id">{{ useSegmentation?'YOLO · '+state?.seg_model_id?.slice(0,8):rankBatch?'整轮顺序评估':activeTask?'按编号执行':'每种颜色只抓一块' }}</small></h3>
+            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small class="engine" :title="state?.seg_model_id">{{ isR1(state?.config?.table) ? engineLabel : activeTask ? '按编号执行' : '每种颜色只抓一块' }}</small></h3>
             <label class="choice" v-for="d in slots" :key="d.id" :class="{picked:checked.includes(d.color),running:slotResult(d.id)?.state==='running'}">
               <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked" :data-testid="'check-'+d.color"/>
               <i :style="{background:colors[d.color].swatch}"/>
@@ -851,7 +861,7 @@ function stop() {
               <MapPin />{{ needsReview?'复核定点标定':fixed?'调整 B 点':draftFixed?'继续设置定点抓放':'定点抓放 A → B' }}
             </button>
             <p v-if="needsReview" class="warn" role="status" data-testid="survey-review">
-              旧示例参数已替换为实测九码和全局摄像头内参草稿，请核对后保存。原标定文件未改动。
+              {{ isR1(state?.config?.table)?'请复核 R1 工位、相机和抓放参数后保存。':'旧示例参数已替换为实测九码和全局摄像头内参草稿，请核对后保存。原标定文件未改动。' }}
             </p>
             <p v-else-if="fixed&&saved&&!contest" class="meta" data-testid="saved-drop">
               已保存 B 点{{ describeDrop(saved.table) }}。<template v-if="!activeTask">开始前请确认落点空置。</template>
@@ -931,6 +941,7 @@ function stop() {
 .sim section { display:grid; gap:14px; font-size:14px; line-height:1.75; }
 .sim section p { color:var(--muted); }
 .sort-controls section { gap: 10px; }
+.sort-controls .engine { display: inline-block; }
 .sort-controls p { line-height: 1.5; font-size: 13px; }
 .palette { display: grid; grid-template-columns: repeat(3,1fr); gap: 6px; }
 .palette button { border: 1px solid var(--line); font-size: 13px; }

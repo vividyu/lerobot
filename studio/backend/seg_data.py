@@ -33,9 +33,9 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from .color_vision import _mask
+from .seg_train import CLASSES, COLORS, class_names, dataset_classes
 
 PREFIX = "/api/seg"
-COLORS = ("green", "red", "brown")
 SPLITS = ("train", "val", "test")
 MIB = 1024 * 1024
 MAX_IMAGE = 12 * MIB
@@ -65,7 +65,7 @@ class _Upload(_Group):
 
 
 class _Polygon(_Input):
-    color: Literal["green", "red", "brown"]
+    color: Literal["green", "red", "brown", "obstacle"]
     points: list[Point] = Field(min_length=3, max_length=256)
 
 
@@ -95,6 +95,8 @@ class _Record(_Group):
 
 
 class _Manifest(_Freeze):
+    # Legacy one/three-class archives did not store names.
+    classes: list[str] | None = Field(default=None, max_length=len(CLASSES))
     id: Identifier
     created: str = Field(max_length=64)
     counts: dict[Split, int]
@@ -221,14 +223,16 @@ def suggest(image: np.ndarray) -> list[dict]:
 def _yaml(version: dict) -> bytes:
     # No path or download directive. Ultralytics resolves these relative to data.yaml.
     lines = [f"{split}: images/{split}" for split in SPLITS if version["counts"][split]]
-    names = ["stone"] if version["single_class"] else list(COLORS)
+    names = class_names(version["single_class"], version.get("classes"))
     return ("\n".join([*lines, "names: " + _json(names), ""])).encode()
 
 
 def _labels(sample: dict, single: bool) -> bytes:
     lines = []
     for polygon in sample["polygons"]:
-        category = 0 if single else COLORS.index(polygon["color"])
+        if single and polygon["color"] == "obstacle":
+            raise ValueError("单类玉石版本不能合并障碍物。")
+        category = 0 if single else CLASSES.index(polygon["color"])
         coords = " ".join(
             f"{x / sample['width']:.8f} {y / sample['height']:.8f}" for x, y in polygon["points"]
         )
@@ -454,17 +458,17 @@ class SegData:
         """Atomically publish a new, independent tree of reviewed images and labels."""
         with self._database(write=True) as db:
             samples = [_sample(row) for row in db.execute(_LATEST + " AND reviewed=1 ORDER BY samples.rowid")]
-            for split in ("train", "val"):
-                if not any(item["split"] == split and item["polygons"] for item in samples):
-                    raise ValueError("训练集和验证集须各有一张已审核且含实例的照片，请按不同场次分组。")
-            tests = [item for item in samples if item["split"] == "test"]
-            if tests and not any(item["polygons"] for item in tests):
-                raise ValueError("启用测试集时，至少需要一张已审核且含实例的测试照片。")
+            labels_by_split: dict[str, set[str]] = {split: set() for split in SPLITS}
+            for item in samples:
+                labels_by_split[item["split"]].update(poly["color"] for poly in item["polygons"])
+            counts = {s: sum(item["split"] == s for item in samples) for s in SPLITS}
+            names = dataset_classes(labels_by_split, single_class, bool(counts["test"]))
             version = {
                 "id": uuid4().hex,
                 "created": _now(),
-                "counts": {s: sum(item["split"] == s for item in samples) for s in SPLITS},
+                "counts": counts,
                 "single_class": single_class,
+                "classes": names,
             }
             versions = self._path("versions")
             versions.mkdir(exist_ok=True)
@@ -574,12 +578,17 @@ class SegData:
             raise ValueError("请选择本软件导出的数据集压缩包，缺少有效的 manifest.json。")
         manifest = _Manifest.model_validate_json(archive.read("manifest.json"))
         expected = {"manifest.json", "data.yaml"}
+        labels_by_split: dict[str, set[str]] = {split: set() for split in SPLITS}
         for sample in manifest.samples:
             if not sample.reviewed or sample.file not in (f"{sample.id}.jpg", f"{sample.id}.png"):
                 raise ValueError("压缩包包含未审核记录或非法文件名。")
             expected.update(_paths(sample.model_dump()))
+            labels_by_split[sample.split].update(poly.color for poly in sample.polygons)
+        declared = class_names(manifest.single_class, manifest.classes)
+        classes = dataset_classes(labels_by_split, manifest.single_class, bool(manifest.counts.get("test")))
         if (
-            names != expected
+            declared != classes
+            or names != expected
             or len({s.id for s in manifest.samples}) != len(manifest.samples)
             or manifest.counts != {s: sum(item.split == s for item in manifest.samples) for s in SPLITS}
         ):

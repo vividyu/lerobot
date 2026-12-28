@@ -24,7 +24,8 @@ const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ')
     <section v-if="seg" data-testid="sort-segmentation">
       <strong>全景实例分割 <small :title="seg.model_id">{{ modelLabel(seg.model_id) }}</small></strong>
       <div>稳定帧 / 耗时 <b>{{ seg.stable_frames }} 帧 · {{ seg.elapsed_ms }} ms</b></div>
-      <div>检测实例 <b>{{ seg.instances }} 块</b></div>
+      <div>检测实例 <b>{{ seg.instances }} 个</b></div>
+      <div v-if="seg.obstacles">障碍物轮廓 <b>{{ seg.obstacles }} 个</b></div>
       <div :class="{warn:seg.unknown>0}">未确认轮廓 <b>{{ seg.unknown }} 个</b></div>
     </section>
     <section v-if="light" data-testid="sort-seg-light">

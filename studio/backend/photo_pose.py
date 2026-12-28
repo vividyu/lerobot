@@ -320,7 +320,9 @@ class PhotoService:
                 from .table_return import TableReturn
 
                 self.return_motion = TableReturn(env, env["survey"])
-                result = self.return_motion.plan(start, target, self.cancelled)
+                result = self.return_motion.plan(
+                    start, target, self.cancelled, high_home=self.plan["destination"] == "high_home",
+                )
             else:
                 world = physics.CollisionWorld(env["cal"], env["lamp"])
                 settings = MOTION_LIMITS if self.source is not None else DEMO_PROFILE
@@ -377,6 +379,8 @@ class PhotoService:
                 message = "已到达拍照位，请手动拍照" if self.plan["destination"] == "photo" else f"从臂已回到{label}"
                 report = self.bus.get_snapshot()["last_motion_report"]
                 if report and report.get("diffs"):
+                    if self.return_motion and not report.get("precision_ok"):
+                        message = f"{label}返程结束，后续从实测位置规划"
                     message += f" · 实测偏差 {report['diffs']} ticks"
             self.plan.update(state=state, message=message, executable=False)
             self.logs.emit(
@@ -421,6 +425,7 @@ class PhotoService:
                     self.finish,
                     destination=plan["destination_label"],
                     feedback=self.return_motion.feedback if self.return_motion else None,
+                    checkpoint=self.return_motion.lift_end if self.return_motion else None,
                 )
             except Exception as exc:
                 self.finish(str(exc))

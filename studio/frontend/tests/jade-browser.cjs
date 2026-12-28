@@ -64,7 +64,10 @@ async function mock(route) {
       return json(s)
     }
     if (s && url.endsWith('/suggest')) {
-      return json({polygons:[polygon],elapsed_ms:13.7,comparison:{expected:1,found:1,missing:0,extra:0,
+      const polygons=[polygon]
+      if(status.models.find(m=>m.id===body.model_id)?.classes?.includes('obstacle'))
+        polygons.push({color:'obstacle',points:[[401,45],[478,72],[462,100],[410,120]]})
+      return json({polygons,elapsed_ms:13.7,comparison:{expected:1,found:polygons.length,missing:0,extra:polygons.length-1,
         wrong_color:0,mean_iou:0.93,center_error_px:2.95,center_error_mm:null}})
     }
     if (url==='/api/seg/sessions/split') {
@@ -73,7 +76,12 @@ async function mock(route) {
     }
     if (url==='/api/seg/versions') {
       const counts = Object.fromEntries(['train','val','test'].map(key=>[key,samples.filter(s=>s.reviewed&&s.split===key).length]))
-      versions.unshift({...body,id:'a'.repeat(32),created:date,counts})
+      const classes=body.single_class ? ['stone'] : ['green','red','brown']
+      if(samples.some(item=>item.reviewed&&item.polygons.some(p=>p.color==='obstacle'))) {
+        assert.equal(body.single_class,false)
+        classes.push('obstacle')
+      }
+      versions.unshift({...body,id:(versions.length?'e':'a').repeat(32),created:date,counts,classes})
       return json(versions[0])
     }
     if (url==='/api/jobs/start') {
@@ -104,7 +112,11 @@ async function run() {
     const context = await browser.newContext({viewport:{width:1366,height:768}, serviceWorkers:'block'})
     await context.route('**/*',mock)
     await context.routeWebSocket('**/*', ws=>{
-      if (ws.url().includes('/ws/telemetry')) timer=setInterval(()=>ws.send(JSON.stringify(telemetry)),100)
+      if (!ws.url().includes('/ws/telemetry')) return
+      clearInterval(timer)
+      const current=setInterval(()=>ws.send(JSON.stringify(telemetry)),100)
+      timer=current
+      ws.onClose(()=>clearInterval(current))
     })
     page = await context.newPage()
     page.setDefaultTimeout(6000)
@@ -205,6 +217,28 @@ async function run() {
     await id('jade-export').waitFor()
     assert.deepEqual(versions[0].counts,{train:2,val:1,test:1})
     assert.ok(await id('jade-start').isDisabled())
+    assert.equal(await id('jade-single').isEnabled(),true)
+    await id('jade-single').check()
+    // A manually annotated obstacle must not be folded into a single-stone dataset.
+    for(const [index,split] of [[3,'train'],[1,'val']]) {
+      await click('jade-annotate')
+      await click('jade-sample-'+index)
+      assert.equal(samples[index].split,split)
+      await click('jade-draw')
+      await click('jade-color-obstacle')
+      for (const p of [[410,90],[470,90],[470,130],[410,130]]) await page.mouse.click(...point(...p))
+      await click('jade-close')
+      await click('jade-review')
+      await waitReady()
+      assert.equal(samples[index].polygons.at(-1).color,'obstacle')
+      await click('jade-train')
+      assert.ok(await id('jade-single').isDisabled())
+      assert.equal(await id('jade-single').isChecked(),false)
+      assert.equal(await id('jade-freeze').isDisabled(),split==='train')
+    }
+    await click('jade-freeze')
+    await waitReady()
+    assert.deepEqual(versions[0].classes,['green','red','brown','obstacle'])
     Object.assign(status,{available:true,devices:['cpu'],reason:''})
     await refresh()
     await id('jade-device').selectOption('cpu')
@@ -230,7 +264,9 @@ async function run() {
     assert.equal(telemetry.job.running,false)
     status.models=[0,0.27].map((test_map,i)=>({id:(i?'d':'c').repeat(32),version:versions[0].id,created:date,
       single_class:false,verified:true,metrics:{map:0.38,map50:0.6,test_map}}))
+    status.models[1].classes=versions[0].classes
     await click('jade-deploy')
+    await workspace.getByText(/该模型只识别玉石/).waitFor()
     await workspace.getByText('cccccccccc',{exact:true}).waitFor()
     assert.ok(await id('jade-activate').isDisabled())
     await click('jade-validate')
@@ -255,8 +291,48 @@ async function run() {
     await click('confirm-action')
     await waitReady()
     assert.equal(status.active,'opencv')
+    assert.notEqual(status.previous,'opencv')
+    const writeCount=writes.length
+    Object.assign(health,{scene_type:'open_table',sort_table:{
+      board_model:'u_r1',contest_stones:true,board_bounds:[-219.7,-540,580.3,60],
+      corner:{width_mm:248,depth_mm:120,surface_z_mm:0},obstacles:[],marker_xy:[],
+      pick_bounds:[130.3,-185,240.3,-70],place_bounds:[-72.7,-287,49.3,-169],
+    }})
+    await page.reload()
+    await click('nav-training')
+    await click('training-jade')
+    await waitReady()
+    await click('jade-deploy')
+    await workspace.getByText('比赛用石 · OpenCV').waitFor()
+    assert.ok(await id('jade-activate').isDisabled()) // missing held-out score
+    assert.equal(writes.length,writeCount)
+    await click('jade-rollback')
+    await click('confirm-action')
+    await waitReady()
+    assert.equal(status.active,status.models[1].id)
+    await workspace.getByText('比赛用石 · YOLO dddddddddd').waitFor()
+    await click('jade-opencv')
+    await click('confirm-action')
+    await waitReady()
+    await workspace.locator('.model-row').filter({hasText:'dddddddddd'}).click()
+    await workspace.getByText(/三色玉石 \+ 障碍物 · ONNX/).waitFor()
+    await click('jade-activate')
+    await click('confirm-action')
+    await waitReady()
+    assert.equal(status.active,status.models[1].id)
+    await click('jade-annotate')
+    await id('jade-color-red').filter({hasText:'玫紫'}).waitFor()
+    await id('jade-color-obstacle').filter({hasText:'障碍物'}).waitFor()
+    await page.getByLabel('预标注来源').selectOption(status.models[1].id)
+    await click('jade-suggest')
+    await waitReady()
+    assert.equal(writes.at(-1).body.model_id,status.models[1].id)
+    await workspace.locator('.mask-list').getByText(/障碍物/).waitFor()
+    assert.equal(await canvas.locator('polygon').count(),2)
+    await shot('obstacle')
+    await noOverflow()
     assert.deepEqual(errors,[])
-    console.log('PASS jade UI: offline import, resume drawing, edit, split, undo, save, review, sessions, freeze, job interlocks, comparison, activation and rollback')
+    console.log('PASS jade UI: offline import, resume drawing, edit, split, undo, save, review, sessions, four-class freeze, job interlocks, comparison, R1 activation and rollback')
   } catch(err) {
     console.error(errors, await page?.locator('body').innerText())
     throw err

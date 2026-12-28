@@ -8,6 +8,8 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 
+from . import contest_stones
+
 # OpenCV hue occupies [0, 179]. Leave uncertain orange, cyan and violet out of the bands.
 _HUE = {"red": (0, 9), "yellow": (20, 34), "green": (36, 85), "blue": (96, 133), "brown": (10, 19)}
 COLORS = (*_HUE, "white")
@@ -204,6 +206,17 @@ def _stone_masks(
     frame: np.ndarray, hsv: np.ndarray, color: str, cfg: dict | None, *, overhead: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Return the stone mask and the subset reconstructed from a shadowed green core."""
+    if contest_stones.enabled(cfg):
+        if color in ("green", "red", "brown"):
+            pigment = contest_stones.pigment(cfg, color)
+            pixels = contest_stones.mask(frame, hsv, pigment, overhead=overhead)
+            if overhead and pigment == "taupe" and cfg.get("_contest_history") is not None:
+                contest_stones.recover_taupe(frame, pixels, cfg["_contest_history"])
+            return pixels, None
+        if color == "white" and contest_stones.pigment(cfg, "brown") == "brown":
+            # An ivory specimen is not a second white obstacle. Neutral,
+            # bright foreign objects still participate in the scene check.
+            return _mask(hsv, color) & ~contest_stones.mask(frame, hsv, "brown", overhead=overhead), None
     mask = _mask(hsv, color)
     if color != "green" or not cfg or (cfg.get("table") or {}).get("fixed_drop") is None:
         return mask, None
@@ -354,6 +367,8 @@ def _item(
     held_projection: tuple[np.ndarray, float] | None = None,
     reference: dict | None = None,
     include_outline: bool = False,
+    contest_history: tuple | None = None,
+    contest_pigment: str | None = None,
 ) -> dict:
     shape = _project_contour(contour, transform)
     if not _compact(shape):
@@ -361,7 +376,10 @@ def _item(
     # The two-pixel reconstruction shifts the colour edge relative to the
     # luminance edge. Keep the same gradient requirements at that boundary.
     band = 3 if shadow_corrected else 1
-    if not _sharp(frame, contour, band=band, fixed_pick=fixed_pick):
+    if not _sharp(frame, contour, band=band, fixed_pick=fixed_pick) and not (
+        contest_history is not None
+        and contest_stones.supported(frame, contour, contest_pigment or color, contest_history)
+    ):
         raise ValueError("轮廓不清晰，请等对焦稳定并检查阴影")
     center = _centroid(shape)
     scale = 1.0
@@ -409,6 +427,7 @@ def _item(
         outline = shape if len(shape) <= MAX_OUTLINE_POINTS else cv2.convexHull(shape)
         if 3 <= len(outline) <= MAX_OUTLINE_POINTS:
             item["outline_mm"] = outline[:, 0, :].tolist()
+            item["outline_uv"] = cv2.perspectiveTransform(outline, np.linalg.inv(transform))[:, 0].tolist()
     return item
 
 
@@ -451,7 +470,9 @@ def select_candidate(scene: dict, candidate: dict) -> None:
 
 def _unverified_stone(contour, transform, color, table, *, clipped):
     """Keep an ungraspable silhouette in the physical obstacle list."""
-    shape = _project_contour(contour, transform)
+    shape = cv2.convexHull(_project_contour(contour, transform))
+    if len(shape) > MAX_OUTLINE_POINTS:
+        shape = cv2.boxPoints(cv2.minAreaRect(shape)).reshape(-1, 1, 2)
     center, radius = cv2.minEnclosingCircle(shape)
     uv = cv2.perspectiveTransform(np.float32([[center]]), np.linalg.inv(transform))[0, 0]
     # A partial silhouette can extend by up to one stone diameter beyond
@@ -460,7 +481,10 @@ def _unverified_stone(contour, transform, color, table, *, clipped):
     return {
         "kind": "stone", "color": color, "xy": list(center), "uv": uv.tolist(),
         "radius_mm": envelope, "outer_radius_mm": envelope, "box": list(cv2.boundingRect(contour)),
-        "unverified": True,
+        "unverified": True, "clipped": bool(clipped), "observed_radius_mm": radius,
+        "outline_mm": shape[:, 0, :].tolist(),
+        "outline_uv": cv2.perspectiveTransform(shape, np.linalg.inv(transform))[:, 0].tolist(),
+        "obstacle": color == "obstacle",
     }
 
 
@@ -514,6 +538,8 @@ def scan(
     masks = {hue: _stone_masks(frame, hsv, hue, cfg, overhead=True) for hue in COLORS}
     items: list[dict[str, Any]] = []
     result: dict[str, Any] = {"items": items}
+    if cfg.get("_lighting_artifacts"):
+        result["lighting_artifacts"] = list(cfg["_lighting_artifacts"])
     errors = []
     table = cfg.get("table") or {}
     fixed = table.get("fixed_drop") is not None
@@ -535,12 +561,32 @@ def scan(
         r1 = contest and table.get("board_model") == "u_r1"
         protect_all = segmented or r1
         layers = masks
+        if contest_stones.enabled(cfg) and not segmented:
+            # Keep saturated red and brown objects which the competition
+            # palette no longer selects as targets in the collision scene.
+            legacy = _mask(hsv, "red") | _mask(hsv, "brown") | _mask(hsv, "green")
+            recognized = masks["red"][0] | masks["brown"][0] | masks["green"][0]
+            foreign = region & legacy & ~cv2.dilate(recognized, _KERNEL)
+            for contour in cv2.findContours(foreign, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+                if cv2.contourArea(contour) >= 12:
+                    clipped = bool(np.any(edge[contour[:, 0, 1], contour[:, 0, 0]]))
+                    unverified.append(_unverified_stone(contour, transform, "unknown", table, clipped=clipped))
         if segmented:
             layers = {hue: (mask, None) for hue, mask in cfg["_seg_masks"].items()}
+            for obstacle in cfg.get("_seg_obstacles", ()):
+                item = _unverified_stone(
+                    obstacle["outline"], transform, "obstacle", table, clipped=obstacle["clipped"],
+                )
+                # Draw the detected boundary. Preserve the larger perspective
+                # envelope in millimetres for planning and occlusion tests.
+                item["outline_uv"] = obstacle["visible"]
+                unverified.append(item)
             for contour in cfg["_seg_unknown"]:
                 clipped = bool(np.any(edge[contour[:, 0, 1], contour[:, 0, 0]]))
                 unverified.append(_unverified_stone(contour, transform, "unknown", table, clipped=clipped))
         for hue, (mask, corrected) in layers.items():
+            if hue == "white" and hue != color and r1 and "_glare" in cfg:
+                mask = mask & ~cfg["_glare"]
             # Preserve nesting: a matching stone inside a colored rim is not
             # another plate. A two-level hierarchy would promote it to a root.
             contours, tree = cv2.findContours(region & mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
@@ -582,6 +628,8 @@ def scan(
                         held_projection=held_projection if fixed and hue == color else None,
                         reference=reference,
                         include_outline=r1,
+                        contest_history=cfg.get("_contest_history") if contest_stones.enabled(cfg) else None,
+                        contest_pigment=contest_stones.pigment(cfg, hue) if contest_stones.enabled(cfg) else None,
                     )
                     if kind == "stone" and not mask[round(item["uv"][1]), round(item["uv"][0])]:
                         raise ValueError("玉石中心不可见")
@@ -607,11 +655,10 @@ def scan(
             items.extend(unverified)
             eligible = _candidates(items, candidates, table, reference, held_projection)
             if unverified:
-                def clear(xy, radius):
-                    return all(
-                        math.dist(xy, obstacle["xy"]) > radius + obstacle["radius_mm"] + table["uncertainty_mm"]
-                        for obstacle in unverified
-                    )
+                from .table_geometry import obstacle_clear
+
+                def clear(xy, radius, obstacles=unverified):
+                    return all(obstacle_clear(table, obstacle, xy, radius) for obstacle in obstacles)
 
                 clear_candidates = [item for item in eligible if clear(item["xy"], item["radius_mm"])]
                 obstructed = bool(eligible and not clear_candidates)
@@ -664,6 +711,8 @@ def _wrist_layers(
     """Preserve direct evidence separately from the reconstructed wrist silhouette."""
     hsv = _image(frame, color)
     base = _stone_mask(frame, hsv, color, cfg)
+    if contest_stones.enabled(cfg) and color in ("green", "red", "brown"):
+        return base, base, None, None, contest_stones.direct(frame, hsv, contest_stones.pigment(cfg, color))
     direct = _direct_mask(hsv, color)
     if color != "green" or not cfg or not (cfg.get("table") or {}).get("fixed_drop"):
         return base, base, None, None, direct
@@ -826,6 +875,9 @@ def inspect_wrist(
         shadow = dark is not None and bool(dark[round(center[1]), round(center[0])])
         compact = _compact_metrics(contour)
         sharp = _sharp_metrics(frame, contour, band=6 if shadow else 1)
+        if not sharp["sharp_ok"] and contest_stones.enabled(cfg):
+            pigment = contest_stones.pigment(cfg, color)
+            sharp["sharp_ok"] = contest_stones.supported(frame, contour, pigment, None, wrist=True)
         center_filled = bool(mask[round(center[1]), round(center[0])])
         entry: dict[str, Any] = {
             "index": index,

@@ -7,6 +7,7 @@ import os
 from copy import deepcopy
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -166,16 +167,45 @@ def test_three_picks_with_profiles_keep_the_original_calibration(rig, fixed):  #
     assert result["config"] == original
 
 
-@pytest.mark.skipif(not os.getenv("NEXARM_TEST_SEG_PACKAGE"), reason="Requires a synthetic R1 model")
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
-def test_wrist_correction_cannot_consume_collision_margin(rig, fixed):  # noqa: F811
-    """The same scene without the wider approach must stop before closing the jaws."""
-    models = rig.task.segmenter.models
-    model = models.import_model(Path(os.environ["NEXARM_TEST_SEG_PACKAGE"]).read_bytes())
-    models.activate(model["id"])
-    fixed.cfg["grasp_profiles"] = profiles(1707, 1365)
+@pytest.mark.parametrize("segmented", [False, True], ids=["opencv", "onnx"])
+@pytest.mark.parametrize("shift_px", [0, 40], ids=["clear", "toward-neighbour"])
+def test_wrist_correction_cannot_consume_collision_margin(
+    rig,  # noqa: F811
+    fixed,  # noqa: F811
+    monkeypatch,
+    segmented: bool,
+    shift_px: int,
+) -> None:
+    """A wrist-only displacement must invalidate a formerly safe descent before closure."""
+    if segmented:
+        if not os.getenv("NEXARM_TEST_SEG_PACKAGE"):
+            pytest.skip("Requires the synthetic R1 model")
+        models = rig.task.segmenter.models
+        model = models.import_model(Path(os.environ["NEXARM_TEST_SEG_PACKAGE"]).read_bytes())
+        models.activate(model["id"])
+    # Leave one viable approach. A wider second roll could safely avoid the
+    # neighbour, hiding whether the correction itself was checked.
+    fixed.cfg["grasp_profiles"] = profiles(1707)
+    render = fixed.render_wrist
+
+    def wrist():
+        frame = render()
+        if fixed.result["step"] != "夹爪视觉纠偏" or not shift_px:
+            return frame
+        # Both stationary wrist frames shift 8 mm at 0.2 mm/px. The global
+        # image, neighbour, controller and collision model remain untouched.
+        transform = np.float32([[1, 0, shift_px], [0, 1, 0]])
+        return cv2.warpAffine(frame, transform, (640, 480), borderMode=cv2.BORDER_REPLICATE)
+
+    monkeypatch.setattr(fixed, "render_wrist", wrist)
     _approve(rig, fixed, [("green", [185, -130]), ("red", [234, -90])], ["green"])
     result = _wait(rig)
-    assert result["phase"] == "error" and "净距不足" in result["message"]
     assert result["grasp_plan"]["roll_tick"] == 1707
-    assert fixed.grasp_attempts == fixed.release_count == 0 and not result["possible_load"]
+    if shift_px:
+        assert result["phase"] == "error" and "净距不足" in result["message"], result["message"]
+        assert "邻近物体" in result["message"]
+        assert fixed.grasp_attempts == fixed.release_count == 0 and not result["possible_load"]
+    else:
+        assert result["phase"] == "completed" and result["corrections"], result["message"]
+        assert fixed.grasp_attempts == fixed.release_count == 1

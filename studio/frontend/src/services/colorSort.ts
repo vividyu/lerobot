@@ -10,6 +10,23 @@ export const colors = {
   white: { name: '白色', swatch: '#eef1f7' },
 } as const
 export type Color = keyof typeof colors
+// The R1 competition set keeps the original wire IDs and numbered destinations.
+export const contestColors = {
+  green: { name: '浅绿', swatch: '#9bdbaa' },
+  red: { name: '玫紫', swatch: '#dc73af' },
+  brown: { name: '乳白', swatch: '#fff1cd' },
+} as const
+const taupeColors = { ...contestColors, brown: { name: '灰棕', swatch: '#b19a87' } } as const
+const contestPalette = { ...colors, ...contestColors }
+const taupePalette = { ...colors, ...taupeColors }
+export const usesContestStones = (table?: TableConfig | null) =>
+  table?.board_model === 'u_r1' && table.contest_stones === true
+export const contestColorsFor = (table: TableConfig) =>
+  table.contest_third === 'taupe' ? taupeColors : contestColors
+export function colorsFor(table?: TableConfig | null) {
+  if (!usesContestStones(table)) return colors
+  return table?.contest_third === 'taupe' ? taupePalette : contestPalette
+}
 export type SceneType = 'lightbox' | 'open_table'
 type Plane = 'pick' | 'place'
 interface PlaneDraft {
@@ -64,6 +81,8 @@ export interface SortRisk {
 }
 export interface TableConfig {
   board_model?: 'u_r1'
+  contest_stones?: boolean
+  contest_third?: 'taupe'
   destinations?: NumberedDrop[]
   surveyed: boolean
   trial_markers?: boolean
@@ -129,7 +148,7 @@ interface LightZone {
   patches?: number
 }
 interface FrontQuality extends Partial<Record<Context, Quality>> {
-  segmentation?: {model_id: string; stable_frames: number; instances: number; unknown: number; elapsed_ms: number}
+  segmentation?: {model_id: string; stable_frames: number; instances: number; unknown: number; obstacles?: number; elapsed_ms: number}
   seg_light?: {ok: boolean; reason: string; zones: Record<string, LightZone>}
 }
 export function qualityReadings(report?: Quality | FrontQuality): Quality[] {
@@ -189,13 +208,21 @@ export interface SortConfig {
 }
 export type OpenConfig = SortConfig & { table:TableConfig }
 
-export interface SortItem {
+export interface SceneItem {
   kind: 'stone' | 'tray'
-  color: Color
+  color: Color | 'obstacle' | 'unknown'
+  unverified?: boolean
+  outline_uv?: [number, number][]
+  outline_mm?: [number, number][]
   uv: [number, number]
   xy: [number, number]
   radius_mm: number
   box: [number, number, number, number]
+}
+
+// Only a verified colour can be selected as a pick or placement target.
+export interface SortItem extends SceneItem {
+  color: Color
 }
 
 export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
@@ -231,7 +258,15 @@ export interface SortState extends TableCheck {
   color: Color | ''
   scan_id: string
   plan_id: string
-  scene: { stone: SortItem | null; tray: SortItem | null; destination?: FixedDestination | null; items: SortItem[]; reason: string; occlusion_note?: string } | null
+  scene: {
+    stone: SortItem | null
+    tray: SortItem | null
+    destination?: FixedDestination | null
+    items: SceneItem[]
+    reason: string
+    occlusion_note?: string
+    lighting_artifacts?: { kind: 'glare' | 'shadow'; box: [number, number, number, number] }[]
+  } | null
   wrist_image: string
   wrist_quality?: Quality
   verification?: { source?:'wrist'; empty_frames:number; tray_frames:number; cleared:boolean; landed_xy?:number[] }
@@ -340,6 +375,11 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
   return requestJson<T>(root + path, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(ms) })
 }
 
+export interface GrabConfirmation {
+  confirmed_empty?: true
+  allow_folded_open?: true
+}
+
 export const colorSort = {
   autoCapture: () => requestJson<AutoCaptureStatus>(root+'/auto-capture',{cache:'no-store',signal:AbortSignal.timeout(5000)}),
   setAutoCapture: (settings:AutoCaptureSettings) => post<AutoCaptureStatus>('/auto-capture',settings),
@@ -356,7 +396,7 @@ export const colorSort = {
     root+'/saved-layout?layout='+(corner?'corner':'rect')+'&fixed='+fixed,
     {cache:'no-store',signal:AbortSignal.timeout(5000)},
   ),
-  board: (config:OpenConfig, simulate:boolean) => post<TableCheck>('/board/check', {config,simulate}),
+  board: (config:OpenConfig, simulate:boolean) => post<TableCheck>('/board/check', {config,simulate}, 15000),
   light: (config:OpenConfig, simulate:boolean, context:Context) => post<TableCheck>('/lighting/check',{config,simulate,context}),
   simulate: (config:OpenConfig, color:Color, scenario:Scenario) => post<SortState>('/simulate',{config,color,scenario},30000),
   stress: (payload:StressRequest) => post<StressReport>('/stress',payload,30000),
@@ -370,14 +410,15 @@ export const colorSort = {
   status: () => requestJson<SortState>(root + '/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   loadPlane: (plane: Plane) => requestJson<PlaneDraft>(root + '/draft/' + plane, { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   savePlane: (plane: Plane, points: number[][]) => post<PlaneDraft>('/draft/' + plane, { points }),
-  snapshot: (camera: CameraName) => post<{ image: string }>('/snapshot', { camera }),
+  snapshot: (camera: CameraName) => post<{ image: string }>('/snapshot', { camera }, 15000),
   calibrate: (config: SortConfig) => post('/calibrate', { config, confirmed: true }),
   confirmEmpty: (load_id: string) => post('/confirm-empty', { load_id, confirmed_empty: true }),
   scan: (color: Color) => post('/scan', { color }),
   plan: (scan_id: string) => post('/plan', { scan_id }, 30000),
-  start: (plan_id: string, confirmed_empty?: true) => post('/start', { plan_id, confirmed: true, confirmed_empty }),
-  auto: (color: Color, calibration_id: string, confirmed_empty?: true) => post('/auto', { color, calibration_id, confirmed: true, confirmed_empty }),
-  batch: (colors: Color[], calibration_id: string, confirmed_empty?: true, resume_id?: string, seg_model_id?: string) =>
-    post('/auto', { colors, calibration_id, confirmed: true, confirmed_empty, resume_id, seg_model_id }),
+  start: (plan_id: string, confirmation: GrabConfirmation) => post('/start', { plan_id, confirmed: true, ...confirmation }),
+  auto: (color: Color, calibration_id: string, confirmation: GrabConfirmation) =>
+    post('/auto', { color, calibration_id, confirmed: true, ...confirmation }),
+  batch: (colors: Color[], calibration_id: string, confirmation: GrabConfirmation, resume_id?: string, seg_model_id?: string) =>
+    post('/auto', { colors, calibration_id, confirmed: true, ...confirmation, resume_id, seg_model_id }),
   stop: () => post('/stop', {}, 5000),
 }

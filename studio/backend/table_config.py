@@ -88,6 +88,8 @@ class OpenTable(StrictModel):
 
     surveyed: bool
     board_model: Literal["u_r1"] | None = None
+    contest_stones: Annotated[bool, Field(strict=True)] | None = None
+    contest_third: Literal["taupe"] | None = None
     fixed_drop: FixedDrop | None = None
     destinations: list[NumberedDrop] | None = Field(default=None, min_length=1, max_length=6)
     unfold: UnfoldSpace | None = None
@@ -350,6 +352,12 @@ def validate_open(cfg: dict) -> None:
     if table.get("unfold") and not (table.get("corner") and table.get("fixed_drop")):
         raise ValueError("折叠起姿展开仅适用于左上角开口底板的定点抓放。")
     slots = table.get("destinations") or []
+    if table.get("contest_third") and not table.get("contest_stones"):
+        raise ValueError("请启用 R1 比赛用石后再选择灰棕石。")
+    if table.get("contest_stones") and (
+        table.get("board_model") != "u_r1" or {slot["color"] for slot in slots} != {"green", "red", "brown"}
+    ):
+        raise ValueError("比赛用石仅适用于 R1 三色落点，请分别指定浅绿、玫紫和乳白。")
     if slots:
         if not table.get("fixed_drop") or table["fixed_drop"]["xy"] != slots[0]["xy"]:
             raise ValueError("编号落点需要定点模式，默认 B 点应为首个落点。")

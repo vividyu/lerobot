@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import { BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from './lightboxGeometry'
-import { colors, type TableConfig, type SortRisk } from '../services/colorSort'
+import { colorsFor, type TableConfig, type SortRisk } from '../services/colorSort'
 import { FIXED_CLEARANCE_MM, isR1, onRobot, outline } from './tableLayout'
 import r1Print from '../assets/board-r1.png'
 
@@ -96,7 +96,7 @@ export function buildTableScene(table: TableConfig, risk?:SortRisk) {
   if (!printed) region(table.place_bounds,table.corner?0xbb96ff:0xffbb66,z+.55,z+.8,.23)
   const destinations = table.destinations??(table.fixed_drop?[{xy:table.fixed_drop.xy,color:null}]:[])
   for(const {xy:[x,y],color} of destinations){
-    const swatch=color?new THREE.Color(colors[color].swatch).getHex():0x74e6ff
+    const swatch=color?new THREE.Color(colorsFor(table)[color].swatch).getHex():0x74e6ff
     if (printed) {
       const ring = new THREE.Mesh(
         new THREE.RingGeometry(FIXED_CLEARANCE_MM-2.5,FIXED_CLEARANCE_MM,64),

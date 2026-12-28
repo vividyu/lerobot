@@ -12,7 +12,7 @@ import numpy as np
 
 from . import fixed_vision, grasp_angles, photo_planner
 from .photo_pose import MOTION_LIMITS
-from .table_geometry import DROP_RADIUS_MM, scene_geometry
+from .table_geometry import DROP_RADIUS_MM, obstacle_clear, scene_geometry
 from .wrist_clearance import check_roll_sweep
 
 # Lower jaw sections of the supplied NexArm STL (up to 27 mm above the
@@ -108,17 +108,24 @@ def _room(observed, approaches, planner, cfg):
     stone, others = observed["stone"], observed["items"][1:]
     table = cfg["table"]
     for other in others:
+        if other.get("unverified") or other.get("obstacle"):
+            if not obstacle_clear(table, other, stone["xy"], DROP_RADIUS_MM):
+                raise ValueError("障碍物与抓取点间距不足")
+            continue
         if math.dist(stone["xy"], other["xy"]) < DROP_RADIUS_MM + other[
             "radius_mm"
         ] and not grasp_angles.can_check_close_pair(cfg, stone, other):
             raise ValueError("邻石间距不足")
     if planner is None:
         # No arm calibration was supplied. Do not guess a travel or a J5 angle.
-        scene_geometry(table, observed, use_outlines=bool(cfg.get("adaptive_pick")))
+        carried, _, extras = scene_geometry(table, observed, use_outlines=True)
         gap = min(
             (
-                math.dist(stone["xy"], o["xy"]) - stone["outer_radius_mm"] - o["outer_radius_mm"]
-                for o in others
+                (
+                    -cv2.pointPolygonTest(np.float32(poly[0]), tuple(stone["xy"]), True)
+                    if poly else math.dist(stone["xy"], (x, y)) - radius - table["uncertainty_mm"]
+                ) - carried
+                for x, y, radius, _, *poly in extras
             ),
             default=None,
         )
@@ -137,7 +144,7 @@ def _room(observed, approaches, planner, cfg):
         if key not in shapes:
             private = grasp_angles.planned_scene(observed, {"offset_mm": offset}) if any(offset) else observed
             try:
-                shapes[key] = scene_geometry(table, private, use_outlines=bool(cfg.get("adaptive_pick")))
+                shapes[key] = scene_geometry(table, private, use_outlines=True)
             except ValueError as exc:
                 reason = str(exc)
                 shapes[key] = None
@@ -209,7 +216,10 @@ def plan_order(
             reason = "未见可核实的对应玉石"
             choices = []
             for index, stone in enumerate(stones):
-                if index in removed or stone["color"] != slot["color"] or stone.get("unverified"):
+                if (
+                    index in removed or stone["color"] != slot["color"]
+                    or stone.get("unverified") or stone.get("obstacle")
+                ):
                     continue
                 others = [s for j, s in enumerate(stones) if j != index and j not in removed]
                 try:

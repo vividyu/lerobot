@@ -7,6 +7,7 @@ import threading
 import numpy as np
 
 from . import photo_planner
+from . import table_unfold
 from .color_planner import FPS, ColorPlanner
 from .motion_feedback import MotionFeedback
 from .photo_pose import MOTION_LIMITS
@@ -25,9 +26,37 @@ class TableReturn:
         self.world = TableWorld(env["cal"], cfg, shape, 0, returning=True)
         self.planner.world = self.world
         self.planner.step = "空爪返程"
+        self.lift_end: int | None = None
+        self.escape: table_unfold.ElbowEscape | None = None
 
-    def plan(self, start: list[int], target: list[int], cancel: threading.Event) -> dict:
-        """No nearby substitute for home, no self-collision exemption on departure."""
+    def plan(
+        self, start: list[int], target: list[int], cancel: threading.Event, *, high_home: bool = False,
+    ) -> dict:
+        """Only an explicit high-home request can start with a guarded elbow lift."""
+        self.lift_end = None
+        self.escape = None
+        if (high_home and table_unfold.candidate(self.planner, start)
+                and self.world.clearance(start)[0] * 1000 <= MOTION_LIMITS["margin_mm"]):
+            def guard():
+                if cancel.is_set():
+                    raise InterruptedError("规划已取消")
+
+            self.planner.guard = guard
+            try:
+                guard()
+                prefix = table_unfold.escape_segment(self.planner, start)
+                self.planner.step = table_unfold.HIGH_STEP
+                suffix = table_unfold.segment(self.planner, prefix[-1], target)
+            finally:
+                self.planner.guard = None
+            self.lift_end = len(prefix) - 1
+            frames = prefix + suffix[1:]
+            return {
+                "frames": frames, "fps": FPS, "kind": "direct",
+                "duration_s": (len(frames) - 1) / FPS,
+                "min_clearance_mm": int(self.planner.min_mm * 10) / 10,
+                "elbow_departure": True,
+            }
         self.planner.check(start)
         if cancel.is_set():
             raise InterruptedError("规划已取消")
@@ -50,20 +79,42 @@ class TableReturn:
         """Only allow encoder chatter and check the actual first swept interval."""
         if any(abs(a - b) > 3 for a, b in zip(actual, frames[0], strict=True)):
             raise RuntimeError("返程起姿或夹爪开度已改变，请重新规划。")
+        if self.lift_end is not None:
+            self.escape = table_unfold.ElbowEscape(self.planner, frames[0])
+            self.escape.check(actual, measured=True)
+            self.previous = list(actual)
+            self.monitor = MotionFeedback(table_unfold.ESCAPE_STEP, actual)
+            self.high_target = frames[-1].copy()
+            return
         self.planner.check(actual)
         check_roll_sweep(self.planner.cal, actual[4], frames[1][4])
         self.planner._sweep(np.asarray(actual), np.asarray(frames[1]))
         self.previous = list(actual)
         self.monitor = MotionFeedback(self.planner.step, actual)
 
-    def feedback(self, target: list[int], actual: list[int], *, final: bool = False) -> None:
-        """Check measured progress and the same home tolerance required to resume a round."""
+    def feedback(
+        self, target: list[int], actual: list[int], *, final: bool = False, checkpoint: bool = False,
+    ) -> list[list[int]] | None:
+        """Validate the actual sweep and replan from the measured elbow handover."""
         self.monitor.sample(target, actual, final=final)
         if abs(actual[5] - target[5]) > 20:
             raise RuntimeError("返程时夹爪开度已改变，已停止。")
+        if self.escape:
+            if final:
+                raise RuntimeError("未核验抬肘后的实测净距，已停止。")
+            check_roll_sweep(self.planner.cal, self.previous[4], actual[4])
+            self.escape.check(actual, measured=True, final=checkpoint)
+            self.previous = list(actual)
+            if checkpoint:
+                # Never bridge a gravity offset with the first frame of the old preview.
+                self.planner.step = table_unfold.HIGH_STEP
+                path = table_unfold.segment(self.planner, actual, self.high_target)
+                self.escape = None
+                self.monitor = MotionFeedback(table_unfold.HIGH_STEP, actual)
+                return path
+            return None
         self.planner.check(actual)
         check_roll_sweep(self.planner.cal, self.previous[4], actual[4])
         self.planner._sweep(np.asarray(self.previous), np.asarray(actual))
         self.previous = list(actual)
-        if final and any(abs(a - t) > 20 for a, t in zip(actual[:5], target[:5], strict=True)):
-            raise RuntimeError("返程实测偏差超过 20 ticks，未到达目标，请检查从臂。")
+        return None

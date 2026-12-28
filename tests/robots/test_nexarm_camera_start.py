@@ -79,6 +79,32 @@ def test_first_frame_deadline_does_not_extend_when_one_camera_opens(monkeypatch)
     assert now[0] == pytest.approx(5.0)
 
 
+@pytest.mark.parametrize("stall", [True, False])
+def test_warm_overhead_cold_wrist_must_keep_delivering_after_pairing(monkeypatch, stall):
+    now = [1.0]
+    # No device is constructed. Only the clock and the production reader's
+    # timestamp interface are needed for this test.
+    front, wrist = (object.__new__(color_sort.Capture) for _ in range(2))
+    front.timestamp, wrist.timestamp = now[0], 0.0
+    front.stopped, wrist.stopped = threading.Event(), threading.Event()
+    wrist.first_frame_timeout = 8.0
+
+    def wait(seconds):
+        now[0] += seconds
+        front.timestamp = now[0]
+        if now[0] > 6.0 and (not wrist.timestamp or not stall):
+            wrist.timestamp = now[0]
+
+    monkeypatch.setattr(color_sort, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    task = SimpleNamespace(cancel=SimpleNamespace(wait=wait), _guard_auto=lambda: None)
+    if stall:
+        with pytest.raises(RuntimeError, match="夹爪摄像头画面已中断"):
+            color_sort.ColorSort._wait_for_first_frames(task, front, wrist)
+    else:
+        color_sort.ColorSort._wait_for_first_frames(task, front, wrist)
+        assert 6.25 <= now[0] < 7.0
+
+
 def test_already_started_camera_gets_no_extra_frames_or_stall_grace():
     task = SimpleNamespace(cancel=SimpleNamespace(wait=lambda _: pytest.fail("unexpected wait")), _guard_auto=lambda: None)
     front = SimpleNamespace(timestamp=time.perf_counter(), stopped=threading.Event())
@@ -87,3 +113,32 @@ def test_already_started_camera_gets_no_extra_frames_or_stall_grace():
     wrist.timestamp -= 1.0
     with pytest.raises(RuntimeError, match="夹爪摄像头画面已中断"):
         color_sort.ColorSort._wait_for_first_frames(task, front, wrist)
+
+
+@pytest.mark.parametrize("case", ["cold", "stalled", "timeout", "cancel"])
+def test_yuy2_cold_start_budget_is_bounded_and_never_extends_running_grace(monkeypatch, case):
+    now = [1.0]
+    front = SimpleNamespace(timestamp=0.0, first_frame_timeout=10.0, stopped=threading.Event())
+    wrist = SimpleNamespace(timestamp=1.0, stopped=threading.Event())
+
+    def wait(seconds):
+        now[0] += seconds
+        if case != "stalled":
+            wrist.timestamp = now[0]
+        if case == "cold" and now[0] >= 8.55:
+            front.timestamp = now[0]
+
+    def guard():
+        if case == "cancel" and now[0] >= 2.0:
+            raise RuntimeError("取消")
+
+    monkeypatch.setattr(color_sort, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+    task = SimpleNamespace(cancel=SimpleNamespace(wait=wait), _guard_auto=guard)
+    if case == "cold":
+        color_sort.ColorSort._wait_for_first_frames(task, front, wrist)
+        assert 8.55 <= now[0] < 8.61
+    else:
+        label, elapsed = {"stalled": ("画面已中断", 0.65), "timeout": ("首帧等待超时", 10), "cancel": ("取消", 1)}[case]
+        with pytest.raises(RuntimeError, match=label):
+            color_sort.ColorSort._wait_for_first_frames(task, front, wrist)
+        assert now[0] - 1 == pytest.approx(elapsed, abs=0.051)
