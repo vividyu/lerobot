@@ -40,6 +40,12 @@ PAD_OFFSET = (*_GRIPPER_TIP_OFFSET[:2], _GRIPPER_TIP_OFFSET[2] + 0.0125)
 TIP_ABOVE_TCP_MM = 4.0
 
 
+def too_high_to_close(table: dict, z: float) -> bool:
+    """Even with height uncertainty, the open fingertips must overlap the stone."""
+    surface = (table.get("corner") or {}).get("surface_z_mm", 0.0)
+    return z - surface + TIP_ABOVE_TCP_MM + table["uncertainty_mm"] >= table["stone_height_mm"]
+
+
 def tool_offset(table: dict | None) -> tuple[float, float, float]:
     """Use the pad centre for fixed drops and the original TCP for tray transfers."""
     return PAD_OFFSET if table and table.get("fixed_drop") else _GRIPPER_TIP_OFFSET

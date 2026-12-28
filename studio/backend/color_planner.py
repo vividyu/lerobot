@@ -30,6 +30,7 @@ from .table_geometry import (
     release_target,
     scene_geometry,
     tool_offset,
+    too_high_to_close,
     validate_table_geometry,
     validate_targets,
 )
@@ -188,9 +189,7 @@ class ColorPlanner:
             raise ValueError(f"合爪前实测高度 {z:.1f} mm 异常，请复核板面和抓取高度。")
         if not self.fixed and z >= self.table["stone_height_mm"] + self.cfg["pick_z"]:
             raise ValueError("实测高度不足以接触目标。")
-        if self.fixed and (
-            z - surface + TIP_ABOVE_TCP_MM + self.table["uncertainty_mm"] >= self.table["stone_height_mm"]
-        ):
+        if self.fixed and too_high_to_close(self.table, z):
             raise ValueError("实测指尖过高，可能空夹，已停止合爪。")
         if require_open and abs(start[5] - self.cfg["open_tick"]) > 65:
             raise ValueError("合爪前夹爪开度发生变化，请重新定位。")

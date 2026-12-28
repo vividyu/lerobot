@@ -190,6 +190,9 @@ class TableSimulation:
         self.contact_tick = round(self.cal["gripper_closed_ticks"] - self.width_mm / gap * span)
         self.limits = v1_joint_limits({})
         self.shift = 16 if scenario == "shift" else 0
+        # Extra R1 descent-only camera bias in base XY. Positive X shifts
+        # the physical TCP used for rendering toward +X, never the stone.
+        self.wrist_bias_mm = [0.0, 0.0]
         self.pick = _mid(self.table["pick_bounds"])
         self.tray = None if self.fixed else _mid(self.table["place_bounds"])
         self.destination = np.array(self.fixed["xy"], dtype=float) if self.fixed else self.tray
@@ -359,28 +362,40 @@ class TableSimulation:
         pos = np.array([320, 240])
         scale = 0.2
         if hasattr(self, "planner"):
-            tcp = np.array(self.planner.tcp(self.q)[:2])
+            position = self.planner.tcp(self.q)
+            tcp = np.array(position[:2], dtype=float)
+            survey = self.cfg["pick_z"] + self.cfg["hover_mm"]
             yaw = ticks_to_urdf_joints(self.q, self.cal)["joint1"]
             c, s = math.cos(yaw), math.sin(yaw)
             rot = np.array([[c, -s], [s, c]])
             if self.fixed and self.drop is not None and step in {"夹爪复核落点", "确认脱爪"}:
                 # Project the simulated resting position, including sag or a missed drop.
                 # At transit height the same physical stone occupies fewer pixels.
-                height = self.planner.tcp(self.q)[2]
-                survey = self.cfg["pick_z"] + self.cfg["hover_mm"]
-                scale *= 1 + (height - survey) / 100
+                scale *= 1 + (position[2] - survey) / 100
                 uv = pos + rot @ (self.drop - tcp) / [scale, -scale]
                 axes = _point(np.array([self.table["stone_radius_mm"], self.width_mm / 2]) / scale)
                 cv2.ellipse(frame, _point(uv), axes, 0, 0, 360, self.paint, -1)
-            if step == "夹爪视觉纠偏":
+            descending = (
+                self.table.get("board_model") == "u_r1"
+                and step in {"下降至观察高度", "近距复核", "下降抓取"}
+            )
+            if step == "夹爪视觉纠偏" or descending:
+                physical = tcp + [-4, 2]
+                if descending:
+                    # A synthetic pinhole model independent of the estimated
+                    # wrist matrix. The nominal stone fits the FOV at pickup.
+                    scale *= 1 + (position[2] - survey) / 260
+                    physical += self.wrist_bias_mm
                 if self.stones and not self.grasped:
-                    # Select by physical proximity of the tool, never by task colour.
-                    self._focus(min(self.stones, key=lambda obj: math.dist(obj["xy"], tcp)))
+                    if not descending:
+                        # Bind only at hover. A neighbour cannot become the
+                        # active target just because the descending tool drifts.
+                        self._focus(min(self.stones, key=lambda obj: math.dist(obj["xy"], tcp)))
                     for stone in self.stones:
                         if stone is not self.active:
-                            uv = pos + rot @ (stone["xy"] - (tcp + [-4, 2])) / [scale, -scale]
+                            uv = pos + rot @ (stone["xy"] - physical) / [scale, -scale]
                             cv2.circle(frame, _point(uv), round(self.table["stone_radius_mm"] / scale), stone["paint"], -1)
-                pos = pos + rot @ (self.pick - (tcp + [-4, 2])) / [scale, -scale]
+                pos = pos + rot @ (self.pick - physical) / [scale, -scale]
             if self.tray is not None and step in ("带载视觉纠偏", "松爪前复核"):
                 scale = 0.25 if step == "带载视觉纠偏" else 0.2
                 uv = pos + rot @ (self.tray - (tcp + self.sag())) / [scale, -scale]

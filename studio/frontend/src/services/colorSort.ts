@@ -268,6 +268,15 @@ export interface SortState extends TableCheck {
     lighting_artifacts?: { kind: 'glare' | 'shadow'; box: [number, number, number, number] }[]
   } | null
   wrist_image: string
+  wrist_servo?: {
+    stage: string
+    state: 'observing' | 'retry' | 'correcting' | 'aligned' | 'blocked'
+    message: string
+    z_mm?: number
+    error_mm?: number
+    delta_mm?: number[]
+    attempt?: number
+  } | null
   wrist_quality?: Quality
   verification?: { source?:'wrist'; empty_frames:number; tray_frames:number; cleared:boolean; landed_xy?:number[] }
   alignment?: { error_mm: number; delta:number[]; stone_uv:number[]; tray_uv:number[]; stage:string; margin_mm?:number }

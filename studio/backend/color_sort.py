@@ -356,6 +356,7 @@ class ColorSort:
             "wrist_image": "",
             "steps": OPEN_STEPS if default_scene == "open_table" else STEPS,
             "corrections": [],
+            "wrist_servo": None,
             "auto_run": False,
             "possible_load": pending_load,
             "load_id": uuid4().hex if pending_load else "",
@@ -679,6 +680,7 @@ class ColorSort:
             alignment=None,
             verification=None,
             wrist_quality=None,
+            wrist_servo=None,
             drop_corrections=[],
             mask_image="",
             image="",
@@ -1242,7 +1244,7 @@ class ColorSort:
             self.publish(
                 phase="planning", step="轮末复查" if item["rechecks"] else "识别玉石与落点",
                 risk=None, scene=None, contact=None, verification=None, recovery_count=0, grasp_plan=None,
-                recovery_message="", drop_corrections=[], corrections=[], motion_feedback=None,
+                recovery_message="", drop_corrections=[], corrections=[], motion_feedback=None, wrist_servo=None,
                 steps=_steps(cfg), wrist_image="", message=f"正在核对 {item['number']} 号落点。",
             )
         if capture:

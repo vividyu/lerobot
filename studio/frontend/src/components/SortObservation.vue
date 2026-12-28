@@ -27,6 +27,10 @@ const dest=computed(()=>scene.value?.destination)
 const fixed=computed(()=>!!props.state?.config?.table?.fixed_drop||!!dest.value)
 const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scene?.stone:null),dest.value??tray.value])
 const alignment=computed(()=>props.state?.alignment)
+const servo = computed(() => props.state?.wrist_servo)
+const servoLabels = {
+  observing: '观察中', retry: '重新观察', correcting: '纠偏中', aligned: '已对准', blocked: '纠偏受阻',
+}
 const contact=computed(()=>props.state?.contact)
 const grasp=computed(()=>props.state?.grasp_plan)
 const order = computed(() => props.state?.order_plan)
@@ -248,10 +252,29 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
             <p v-if="scene?.occlusion_note" class="meta" data-testid="global-occlusion">{{ scene.occlusion_note }}</p>
             <h3>抓取纠偏 <small>ΔX / ΔY · mm</small></h3>
+            </template>
+            <section v-if="servo" class="wrist-servo" data-testid="sort-wrist-servo" role="status">
+              <div>
+                <strong>{{ servo.stage }}</strong>
+                <span :class="{ ok: servo.state==='aligned', warn: servo.state==='retry', err: servo.state==='blocked' }">
+                  {{ servoLabels[servo.state] }}
+                </span>
+              </div>
+              <div v-if="servo.z_mm!=null || servo.error_mm!=null || servo.attempt">
+                <span v-if="servo.z_mm!=null">高度 {{ servo.z_mm.toFixed(1) }} mm</span>
+                <span v-if="servo.error_mm!=null">偏差 {{ servo.error_mm.toFixed(1) }} mm</span>
+                <span v-if="servo.attempt">第 {{ servo.attempt }} 次</span>
+              </div>
+              <div v-if="servo.delta_mm?.length===2">
+                <span>本次 ΔX / ΔY</span><b>{{ xy(servo.delta_mm) }} mm</b>
+              </div>
+              <p v-if="servo.message" class="muted">{{ servo.message }}</p>
+            </section>
+            <template v-if="!compact">
             <div v-for="(d,i) in state?.corrections" :key="i">
               <span>第 {{ i+1 }} 次</span><b>{{ xy(d) }}</b>
             </div>
-            <p v-if="!state?.corrections?.length" class="meta">暂无纠偏记录</p>
+            <p v-if="!servo && !state?.corrections?.length" class="meta">暂无纠偏记录</p>
             <TableReadings v-if="state" :report="state" :wrist="state.wrist_quality" :fixed="fixed" compact />
             </template>
           </section>
@@ -309,6 +332,9 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .readings h3 { padding: 5px 0; }
 .readings > div { justify-content: space-between; font-size: 13px; padding: 3px 0; }
 .readings b { font: 14px var(--mono); color: #9dc8ff; }
+.wrist-servo { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.wrist-servo > div { display: flex; flex-wrap: wrap; gap: 0 8px; align-items: center; justify-content: space-between; }
+.compact .wrist-servo { order: -1; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
 .order-reason { width:100%; line-height:1.5; overflow-wrap:anywhere; }
 .alternatives { color:var(--muted); border-bottom:1px solid var(--line); padding:4px 0 8px; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
 .alternatives summary { cursor:pointer; color:#a9ceff; }

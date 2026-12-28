@@ -693,12 +693,18 @@ def _sample_card(
     return ref, quad.round(2).tolist(), bool(visible)
 
 
+class FocusError(ValueError):
+    """Only focus failed on an otherwise usable wrist image."""
+
+
 class ExposureError(ValueError):
     """Only exposure failed. The caller may take another frame while stationary."""
 
 
 def _require_quality(report: dict) -> None:
     if not report["ok"]:
+        if report.get("focus_only"):
+            raise FocusError(report["reason"])
         error = ExposureError if report.get("exposure_only") else ValueError
         raise error(report["reason"])
 
@@ -804,6 +810,7 @@ def _lighting(
     quality = {
         "context": context,
         "ok": not warnings,
+        "focus_only": context == "wrist_pick" and warnings == ["画面模糊或缺少纹理"],
         "local_clip_only": warnings == ["过曝"] and clipped <= profile["max_clip_pct"],
         "exposure_only": bool(warnings) and set(warnings) <= {"光照不足", "灰块过亮", "底板取样区过亮", "过曝"},
         "reason": _LABELS[context] + " · " + "、".join(warnings) if warnings else "",

@@ -1277,6 +1277,8 @@ async function run() {
     Object.assign(state, {
       phase: 'error',
       step: '夹爪视觉纠偏',
+      wrist_servo: {stage:'近距复核',state:'blocked',message:'无法确认夹持中心'},
+      corrections:[[1.6,-0.5]],
       message: '夹爪画面中目标轮廓完整度 77.8%，要求至少 82%',
       scene: {
         ...fixedScene(measured.table),
@@ -1289,6 +1291,11 @@ async function run() {
     await page.getByText('夹爪视觉纠偏 · 夹爪画面中目标轮廓完整度 77.8%，要求至少 82%').first().waitFor()
     await id('global-occlusion').filter({hasText:'全局视角受夹爪遮挡，已转夹爪复核'}).waitFor()
     assert.equal(await page.getByText('玉石区 · 未找到指定颜色').count(), 0)
+    const servo = id('sort-wrist-servo')
+    await servo.filter({hasText:'纠偏受阻'}).waitFor()
+    assert.match(await servo.innerText(),/无法确认夹持中心/)
+    await page.getByText('1.6 / -0.5',{exact:true}).waitFor()
+    Object.assign(state,{wrist_servo:null,corrections:[]})
     const beforeR1=writes.length
     const installed=structuredClone(r1)
     installed.table.surveyed=true
@@ -1377,7 +1384,30 @@ async function run() {
     assert.equal(await id('sort-lighting-artifact').count(),2)
     assert.match(await id('sort-lighting-summary').innerText(),/反光 1 处 · 阴影 1 处/)
     await shot('r1-segmentation')
-    Object.assign(state,{image:'',scene:null,quality:undefined,seg_model_id:'opencv'})
+    // Live R1 servo updates use the existing status poll. They never request motion.
+    assert.equal(await servo.count(),0)
+    const beforeServo = writes.length
+    Object.assign(state,{phase:'running',step:'夹爪视觉纠偏',wrist_image:wrist,
+      wrist_servo:{stage:'预抓观察',state:'observing',message:'等待稳定画面'}})
+    await servo.filter({hasText:'观察中'}).waitFor()
+    assert.doesNotMatch(await servo.innerText(),/NaN|undefined|偏差/)
+    state.wrist_servo={stage:'预抓观察',state:'retry',message:'画面模糊，等待对焦',attempt:2}
+    await servo.filter({hasText:'重新观察'}).waitFor()
+    assert.match(await servo.innerText(),/第 2 次/)
+    state.wrist_servo={stage:'近距复核',state:'correcting',message:'移向夹持中心',
+      z_mm:24.5,error_mm:3.1,delta_mm:[-2.5,0],attempt:1}
+    await servo.filter({hasText:'纠偏中'}).waitFor()
+    for(const metric of ['近距复核','高度 24.5 mm','偏差 3.1 mm','-2.5 / 0.0 mm'])
+      assert.ok((await servo.innerText()).includes(metric))
+    await shot('r1-wrist-servo')
+    state.wrist_servo={stage:'合爪前复核',state:'aligned',message:'中心已对准',error_mm:0}
+    await servo.filter({hasText:'已对准'}).waitFor()
+    assert.match(await servo.innerText(),/偏差 0.0 mm/)
+    assert.doesNotMatch(await servo.innerText(),/ΔX/)
+    assert.equal(await id('estop').isEnabled(),true)
+    Object.assign(state,{phase:'idle',step:'',wrist_servo:null,wrist_image:'',image:'',scene:null,quality:undefined,seg_model_id:'opencv'})
+    await servo.waitFor({state:'detached'})
+    assert.equal(writes.length,beforeServo)
     assert.match(await id('contest').innerText(),/灰棕/)
     assert.doesNotMatch(await id('contest').innerText(),/乳白/)
     assert.match(await id('only-scan').innerText(),/仅识别玫紫/)
@@ -1669,7 +1699,7 @@ async function run() {
     await id('sort-stop').click()
     await id('sort-stop').waitFor({state:'hidden'})
     assert.deepEqual(errors,[])
-    console.log('PASS color sorting UI: possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
+    console.log('PASS color sorting UI: wrist servo stages, possible load acknowledgement, three-step setup, mapping, batch selections, deferred recheck, read-only risk model, lightbox, open-table and fixed A-B transfers, isolated surveys, click-to-place, contact, retry, blocked, empty board, gated planning, one-click confirmation, session and survey change, stop, geometry, gray projection, lighting, map, simulations and release verification')
   } catch(e) {
     if (out && page) await page.screenshot({path:path.join(out,'failed.png')})
     console.error(errors)

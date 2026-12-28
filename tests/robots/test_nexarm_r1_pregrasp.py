@@ -59,7 +59,9 @@ def test_unreliable_r1_correction_never_descends(monkeypatch, pairs, moves, reas
     """Inject base-frame errors after detection and check actual simulated motion stages."""
     sim = TableSimulation(fixed_template("r1"))
     report = color_vision.correction_report
-    readings = iter(value for pair in pairs for value in pair)
+    # A moderate first disagreement now gets two fresh stationary pairs.
+    # Keep the disagreement present on every retry and still require zero further motion.
+    readings = iter(value for pair in [*pairs, pairs[-1], pairs[-1]] for value in pair)
     actuate = sim.sort_segment
     stages = []
 

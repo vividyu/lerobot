@@ -56,8 +56,10 @@ def test_aligned_shape_requires_more_than_identical_area_and_center():
 def _cycle():
     sim = TableSimulation(fixed_template("r1"))
     events = []
+    sim.q[5] = sim.cfg["open_tick"]
+    planner = SimpleNamespace(grasp_plan=None, contact=None, check=lambda q: None, tcp=lambda q: [185, -130, 45])
     cycle = ColorCycle(
-        sim, SimpleNamespace(grasp_plan=None), sim.cfg, {"stone": {"xy": list(sim.pick)}},
+        sim, planner, sim.cfg, {"stone": {"xy": list(sim.pick)}},
         "green", sim.cancel, sim.result.update, lambda: None, sim.front, sim.wrist,
         samples=SimpleNamespace(record_wrist=lambda **kwargs: events.append(kwargs)),
     )

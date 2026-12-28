@@ -852,9 +852,15 @@ def inspect_wrist(
     *,
     delivery: bool = False,
     pick_align: bool = False,
+    descent_reference_area: float | None = None,
 ) -> dict[str, Any]:
     """Inspect every wrist contour independently without short-circuiting shape vs sharpness."""
     use_pick = bool(pick_align and not delivery and box is None)
+    max_box = 640 * 480 / 4
+    if use_pick and descent_reference_area and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
+        # Only an already identified stone may grow in the near view. Edges,
+        # direct colour support and the scale-normalised reference still apply.
+        max_box = max(max_box, min(640 * 480 / 2, 3 * descent_reference_area))
     mask, base, dark, vein, direct = _wrist_layers(
         frame, color, cfg, pick_align=use_pick, transport=delivery or box is not None,
     )
@@ -917,7 +923,7 @@ def inspect_wrist(
                 entry.update(status="ignored", reject_code="small_in_box", reject_reason="夹持框内面积不足")
                 candidates.append(entry)
                 continue
-        if min(x, y, 640 - x - w, 480 - y - h) < 3 or w * h > 640 * 480 / 4:
+        if min(x, y, 640 - x - w, 480 - y - h) < 3 or w * h > max_box:
             entry["failed_checks"].append(("clipped_or_large", "夹爪画面中目标贴边、过大或背景同色"))
         if not compact["compact_ok"]:
             if not compact["solidity_ok"]:
