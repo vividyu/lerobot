@@ -21,9 +21,11 @@ def _outline(tile):
     return max(contours, key=cv2.contourArea)
 
 
-def _scan(tile, previous):
+def _scan(tile, previous, *, wide_left=False):
     cfg = table_config.r1_template()
     cfg["table"].update(contest_stones=True, contest_third="taupe", fixed_drop={"xy": [-69.7, -284]})
+    if wide_left:
+        cfg["table"]["camera"].update(wide_left=True, cx=416)
     # Registered plane centred on the taupe specimen, with an offset into the full frame.
     offsets = [(-50, -50), (50, -50), (50, 50), (-50, 50), (0, 0)]
     cfg["pick"] = [[300 + x, 180 + y, 159 + x, -170 - y] for x, y in offsets]
@@ -92,6 +94,35 @@ def _low_chroma(*, sigma=0.85, shift=0, paint=(75, 74, 78), board=(149, 148, 147
     # Three BGR levels of red cast over a slightly cool board. Absolute
     # hue wraps near zero and the direct pigment mask loses this silhouette.
     return _tile(sigma=sigma, shift=shift, bgr=paint, bg=board)
+
+
+def test_wide_taupe_needs_three_frames_with_two_independent_channel_steps():
+    tile = _low_chroma(paint=(74, 73, 76), board=144)
+    previous = [tile.copy(), tile.copy()]
+    assert not _scan(tile, previous)["stone"]
+    other = _low_chroma(paint=(72, 74, 76), board=144)
+    assert _scan(other, [tile, other], wide_left=True)["stone"]
+    result = _scan(tile, previous, wide_left=True)
+    assert result["stone"] and not result["reason"]
+    assert result["destination"]["xy"] == [-69.7, -284]
+    for bad in (
+        _low_chroma(paint=(74, 74, 74), board=144),
+        _low_chroma(paint=(74, 74, 76), board=144),
+        _low_chroma(paint=(67, 68, 70), board=144),
+        _low_chroma(paint=(72, 74, 76), board=(144, 148, 152)),
+        _low_chroma(paint=(74, 73, 76), board=(144, 143, 146)),
+        _low_chroma(paint=(74, 73, 76), board=144, shift=5),
+        _low_chroma(paint=(74, 73, 76), board=144, sigma=3.5),
+    ):
+        assert not _scan(tile, [bad, tile], wide_left=True)["stone"]
+        assert not _scan(bad, previous, wide_left=True)["stone"]
+
+
+def test_wide_shadow_passing_direct_taupe_mask_remains_an_unverified_obstacle():
+    tile = _low_chroma(paint=(72, 74, 76), board=(144, 148, 152))
+    scene = _scan(tile, [tile.copy(), tile.copy()], wide_left=True)
+    assert not scene["stone"] and "阴影" in scene["reason"]
+    assert len(scene["items"]) == 1 and scene["items"][0]["unverified"]
 
 
 def test_low_chroma_silhouette_requires_registered_local_contrast():

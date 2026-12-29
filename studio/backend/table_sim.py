@@ -16,8 +16,8 @@ import numpy as np
 from . import color_vision as vision, fixed_vision, seg_perception, table_vision
 from .bus_manager import default_urdf_calibration, qt, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
-from .grasp_angles import choose, closing_axis
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
+from .grasp_angles import choose, closing_axis
 from .table_geometry import R1_BOUNDS, R1_CUT, R1_RELIEF_MM, R1_WING_MM, TIP_ABOVE_TCP_MM
 
 PAINT = {
@@ -30,6 +30,11 @@ PAINT = {
 }
 CONTEST_PAINT = {"green": (124, 156, 119), "red": (102, 64, 123), "brown": (190, 215, 220)}
 _R1_HEIGHT = 392.0
+# (Principal x in the output frame, optical axis in mm from the print's left edge.)
+_R1_CENTRED = (320, 400)
+# Scale the [16, 976) sensor crop to 640x480. Aim 50 mm farther right to keep
+# the pick area clear of the reference patch, even in the shifted-camera trial.
+_R1_WIDE_LEFT = ((1280 / 2 - 16) * 640 / 960, 450)
 _WIDE_FOCAL = 272.18
 _WIDE_K1 = 0.010001
 
@@ -52,12 +57,19 @@ def _canvas(level: int = 100) -> np.ndarray:
     return np.full((480, 640, 3), level, np.uint8)
 
 
+def _r1_view(table: dict) -> tuple[float, float]:
+    if table.get("board_model") == "u_r1" and table.get("camera", {}).get("wide_left") is True:
+        return _R1_WIDE_LEFT
+    return _R1_CENTRED
+
+
 def _camera_pose(table: dict, focal: float) -> tuple[np.ndarray, float]:
     """Simulate the sight line independently of the operator's intrinsic calibration."""
     if table.get("corner") is None:
         return np.array([100, 0]), 650.0
     if table.get("board_model") == "u_r1":
-        return np.array([R1_BOUNDS[0] + 400, R1_BOUNDS[3] - 300]), _R1_HEIGHT
+        _, aim_x = _r1_view(table)
+        return np.array([R1_BOUNDS[0] + aim_x, R1_BOUNDS[3] - 300]), _R1_HEIGHT
     left, _, _, top = table["board_bounds"]
     centre = np.array([left + 280, top - 250])
     # A larger blank border needs no zoom. Allow for the shifted-camera test
@@ -71,7 +83,7 @@ def _camera_pose(table: dict, focal: float) -> tuple[np.ndarray, float]:
 
 
 @lru_cache(maxsize=4)
-def _r1_background(shift: float, missing: bool) -> np.ndarray:
+def _r1_background(shift: float, missing: bool, view: tuple[float, float] = _R1_CENTRED) -> np.ndarray:
     """Project the actual print, independently of the tag coordinates supplied for recognition."""
     frontend = Path(__file__).resolve().parents[1] / "frontend"
     path = frontend / "src/assets/board-r1.png"
@@ -83,14 +95,15 @@ def _r1_background(shift: float, missing: bool) -> np.ndarray:
     if art is None or art.shape[:2] != (1800, 2400):
         raise ValueError("R1 印刷底图应为 3 px/mm。")
     # Sub-pixel sampling retains the printed quiet zones and thin guide arcs.
+    principal_x, aim_x = view
     f = _WIDE_FOCAL
-    camera = np.array([[f, 0, 320], [0, f, 240], [0, 0, 1]])
+    camera = np.array([[f, 0, principal_x], [0, f, 240], [0, 0, 1]])
     y, x = np.indices((960, 1280), dtype=np.float32)
     pixels = np.stack((x, y), axis=-1) / 2 - 0.25
     rays = cv2.undistortPoints(
         pixels.reshape(-1, 1, 2), camera, np.array([_WIDE_K1, 0, 0, 0, 0])
     ).reshape(pixels.shape)
-    u = 400 + (rays[..., 0] - shift / f) * _R1_HEIGHT
+    u = aim_x + (rays[..., 0] - shift / f) * _R1_HEIGHT
     v = 300 + rays[..., 1] * _R1_HEIGHT
     frame = cv2.remap(art, u * 3 - 0.5, v * 3 - 0.5, cv2.INTER_LINEAR, borderValue=(88,) * 3)
     right, depth, _ = R1_CUT
@@ -269,17 +282,19 @@ class TableSimulation:
         # stay independent of the calibration under test, including in a bad survey.
         wide = self.fixed and self.table.get("corner")
         focal, k1 = (_WIDE_FOCAL, _WIDE_K1) if wide else (465, 0)
+        view = _r1_view(self.table)
+        principal_x, _ = view
         centre, height = _camera_pose(self.table, focal)
 
         def project(xy, z=0):
             uv = (xy - centre) * [1, -1] / (height - z)
             uv[..., 0] += self.shift / focal
-            return [320, 240] + focal * uv * (1 + k1 * np.sum(uv**2, axis=-1, keepdims=True))
+            return [principal_x, 240] + focal * uv * (1 + k1 * np.sum(uv**2, axis=-1, keepdims=True))
 
         corner = self.table.get("corner")
         printed = self.table.get("board_model") == "u_r1"
         if printed:
-            frame = _r1_background(self.shift, self.scenario == "occluded").copy()
+            frame = _r1_background(self.shift, self.scenario == "occluded", view).copy()
         elif corner is not None:
             left, bottom, right, top = self.table["board_bounds"]
             tip_x, tip_y = left + corner["width_mm"], top - corner["depth_mm"]

@@ -211,7 +211,10 @@ def _stone_masks(
             pigment = contest_stones.pigment(cfg, color)
             pixels = contest_stones.mask(frame, hsv, pigment, overhead=overhead)
             if overhead and pigment == "taupe" and cfg.get("_contest_history") is not None:
-                contest_stones.recover_taupe(frame, pixels, cfg["_contest_history"])
+                contest_stones.recover_taupe(
+                    frame, pixels, cfg["_contest_history"],
+                    wide_left=cfg["table"].get("camera", {}).get("wide_left") is True,
+                )
             return pixels, None
         if color == "white" and contest_stones.pigment(cfg, "brown") == "brown":
             # An ivory specimen is not a second white obstacle. Neutral,
@@ -619,6 +622,13 @@ def scan(
                         break
                     child = tree[0, child, 0]
                 try:
+                    if (
+                        kind == "stone" and not segmented and hue == "brown"
+                        and table.get("camera", {}).get("wide_left") is True
+                        and contest_stones.enabled(cfg) and contest_stones.pigment(cfg, hue) == "taupe"
+                        and contest_stones.same_board_tint(frame, contour)
+                    ):
+                        raise ValueError("灰棕色轮廓与周围底板色调相同，请检查阴影")
                     trimmed = corrected is not None and bool(
                         np.all(corrected[contour[:, 0, 1], contour[:, 0, 0]])
                     )

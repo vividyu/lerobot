@@ -58,6 +58,35 @@ def test_r1_short_edges_stay_registered_across_jpeg_bursts(tilted_board, monkeyp
         assert pose["drift_mm"] < 1.0
 
 
+def test_r1_oblique_view_preserves_ends_and_identifies_cropped_slots():
+    # Recorded 640x480 corner observations only. The initial fit misses one
+    # corner of 06, then RANSAC loses *both* tags on the left edge.
+    corners = np.array([
+        [[47.52, 123.44], [72.21, 108.48], [83.63, 125.65], [57.48, 140.8]],
+        [[116.8, 82.8], [140.63, 69.16], [153.59, 85.14], [129.36, 99.08]],
+        [[181.35, 45.97], [203.36, 33.37], [217.27, 48.23], [194.88, 61.11]],
+        [[322.6, 208.49], [347.38, 189.99], [368.81, 213.2], [343.5, 232.58]],
+        [[157.47, 331.42], [188.66, 308.05], [207.5, 337.49], [175.54, 362.46]],
+        [[37.48, 421.71], [72.14, 395.52], [88.19, 430.67], [53.34, 457.91]],
+        [[177.71, 222.22], [205.08, 203.26], [222.45, 226.38], [194.38, 246.35]],
+        [[98.43, 375.37], [132.5, 349.77], [150.29, 382.24], [115.35, 409.58]],
+        [[258.13, 134.43], [281.87, 118.58], [299.62, 137.69], [275.4, 153.87]],
+    ])
+    table = table_config.r1_template()["table"]
+    camera, dist = vision._camera(table)
+    src = vision._marks(table)[:6, :, :2].reshape(-1, 2)
+    dst = cv2.undistortPoints(corners[:6].reshape(-1, 1, 2), camera, dist, P=camera)[:, 0]
+    assert vision._printed_consensus(src, dst, 1.8)
+    assert not vision._printed_consensus(src, dst, 1.0)
+    marks = dict(enumerate(corners, 1))
+    frame = vision.FrontSample(np.zeros((480, 640, 3), dtype=np.uint8), marks, marks, 5, 5)
+    with pytest.raises(ValueError, match="2 号落点（左侧约 65 px）.*3 号落点（左侧约 42 px）"):
+        vision.locate(frame, table)
+    marks[9][:, 0] += 5
+    with pytest.raises(ValueError, match="标记 09 复核误差"):
+        vision.locate(frame, table)
+
+
 @pytest.mark.parametrize("fault", ["missing", "moved", "reordered", "witness", "latest"])
 def test_r1_printed_pose_rejects_invalid_evidence(tilted_board, fault):
     table, images = tilted_board

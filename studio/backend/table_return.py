@@ -35,8 +35,8 @@ class TableReturn:
         """Only an explicit high-home request can start with a guarded elbow lift."""
         self.lift_end = None
         self.escape = None
-        if (high_home and table_unfold.candidate(self.planner, start)
-                and self.world.clearance(start)[0] * 1000 <= MOTION_LIMITS["margin_mm"]):
+        via_high = table_unfold.needs_high(self.planner, start, self.world)
+        if high_home and via_high:
             def guard():
                 if cancel.is_set():
                     raise InterruptedError("规划已取消")
@@ -44,9 +44,7 @@ class TableReturn:
             self.planner.guard = guard
             try:
                 guard()
-                prefix = table_unfold.escape_segment(self.planner, start)
-                self.planner.step = table_unfold.HIGH_STEP
-                suffix = table_unfold.segment(self.planner, prefix[-1], target)
+                prefix, suffix = table_unfold.high_route(self.planner, start, target)
             finally:
                 self.planner.guard = None
             self.lift_end = len(prefix) - 1
@@ -80,11 +78,16 @@ class TableReturn:
         if any(abs(a - b) > 3 for a, b in zip(actual, frames[0], strict=True)):
             raise RuntimeError("返程起姿或夹爪开度已改变，请重新规划。")
         if self.lift_end is not None:
-            self.escape = table_unfold.ElbowEscape(self.planner, frames[0])
-            self.escape.check(actual, measured=True)
+            self.high_target = frames[-1].copy()
+            prefix, self.escape, suffix = table_unfold.anchor_lift(
+                self.planner, frames[:self.lift_end + 1], actual, self.high_target,
+            )
+            if suffix is not None:
+                # Replace the preview only after the complete new path passed.
+                frames[:] = prefix + suffix[1:]
+                self.lift_end = len(prefix) - 1
             self.previous = list(actual)
             self.monitor = MotionFeedback(table_unfold.ESCAPE_STEP, actual)
-            self.high_target = frames[-1].copy()
             return
         self.planner.check(actual)
         check_roll_sweep(self.planner.cal, actual[4], frames[1][4])
@@ -108,7 +111,8 @@ class TableReturn:
             if checkpoint:
                 # Never bridge a gravity offset with the first frame of the old preview.
                 self.planner.step = table_unfold.HIGH_STEP
-                path = table_unfold.segment(self.planner, actual, self.high_target)
+                target = table_unfold.anchored_target(table_unfold.HIGH_STEP, actual, self.high_target)
+                path = table_unfold.segment(self.planner, actual, target)
                 self.escape = None
                 self.monitor = MotionFeedback(table_unfold.HIGH_STEP, actual)
                 return path

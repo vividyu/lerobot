@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -456,12 +456,17 @@ class ColorSort:
                     return {"config": config}
         return {"config": None}
 
+    def _reader(self, index: int, name: str, table: dict | None):
+        if name == "front" and table and table.get("camera", {}).get("wide_left") is True:
+            return self.cameras.acquire(index, wide_left=True)
+        return self.cameras.acquire(index)
+
     def _test_frame(self, cfg: dict, simulate: bool, name: str, *, allow_card: bool = False):
         if simulate:
             sim = TableSimulation(cfg)
             frame = fresh_front(sim.front, cfg, allow_card=allow_card) if name == "front" else sim.render_wrist()
             return frame, {"mode": "simulated", "values": {}}
-        with self.cameras.acquire(self.indices()[name]) as cam:
+        with self._reader(self.indices()[name], name, cfg["table"]) as cam:
             controls = table_vision.configure_camera(cam, cfg["table"], name)
             frame = fresh_front(cam, cfg, allow_card=allow_card) if name == "front" else fresh(cam)
             return frame, controls
@@ -743,7 +748,8 @@ class ColorSort:
 
     def snapshot(self, req: Snapshot) -> dict:
         """Read one fresh frame from the shared camera pool."""
-        with checked(), self.cameras.acquire(self.indices()[req.camera]) as camera:
+        table = (self.state.get("config") or {}).get("table")
+        with checked(), self._reader(self.indices()[req.camera], req.camera, table) as camera:
             return {"image": encode(fresh(camera))}
 
     def _draft_context(self, plane: Plane) -> dict:
@@ -849,7 +855,8 @@ class ColorSort:
         device = str(hardware.front_cam)
         if not device.isdigit() or not getattr(hardware, "front_enabled", True):
             raise ValueError("请在设置中启用全景相机。")
-        with self.cameras.acquire(int(device)) as camera:
+        table = (self.state.get("config") or {}).get("table")
+        with self._reader(int(device), "front", table) as camera:
             return device, fresh(camera)
 
     def _capture_run(self, cfg: dict) -> CaptureRun | None:
@@ -864,7 +871,7 @@ class ColorSort:
 
     def capture_front(self, cfg, capture=None):
         """Apply table camera controls before sampling the overhead view."""
-        with self.cameras.acquire(self.indices()["front"]) as camera:
+        with self._reader(self.indices()["front"], "front", cfg.get("table")) as camera:
             if cfg.get("table"):
                 table_vision.configure_camera(camera, cfg["table"], "front")
             return fresh_front(camera, cfg, on_frame=capture.remember if capture else None)
@@ -1061,20 +1068,46 @@ class ColorSort:
         if not self.bus.pick_valid(self.cancel):
             raise RuntimeError("电脑控制已失效，已停止分拣。")
 
-    def _wait_for_first_frames(self, front: Capture, wrist: Capture) -> None:
-        """Give newly opened readers one shared startup window before the first fixed pick."""
-        # DirectShow serializes device opens. A cold overhead camera may
-        # negotiate YUY2 and fall back before the wrist can start opening.
-        # Both readers share one deadline. Stale streams still fail immediately.
-        cold = [getattr(cam, "first_frame_timeout", 4.0) for cam in (front, wrist) if not cam.timestamp]
-        deadline = time.perf_counter() + max([4.0, *cold])
+    @contextmanager
+    def _capture_pair(self, indices: dict[str, int], table: dict | None) -> Iterator[tuple[Capture, Capture]]:
+        """Keep the overhead reader alive while the wrist negotiates its transport."""
+        fixed = bool(table and table.get("fixed_drop"))
+        with self._reader(indices["front"], "front", table) as front:
+            if table:
+                table_vision.configure_camera(front, table, "front")
+            deadline = None
+            if fixed:
+                self._guard_auto()
+                # Wide MJPG has one fixed transport, so the wrist can wake
+                # while it warms up. The default YUY2 reader must establish
+                # its format before a raw wrist can trigger a fallback.
+                if not front.timestamp and not getattr(front, "wide_left", False):
+                    deadline = time.perf_counter() + getattr(front, "first_frame_timeout", 4.0)
+                    self._wait_for_first_frames(front, deadline=deadline)
+            with self.cameras.acquire(indices["wrist"]) as wrist:
+                if table:
+                    table_vision.configure_camera(wrist, table, "wrist")
+                if fixed:
+                    self._wait_for_first_frames(front, wrist, deadline=deadline)
+                yield front, wrist
+
+    def _wait_for_first_frames(
+        self, front: Capture, wrist: Capture | None = None, *, deadline: float | None = None,
+    ) -> None:
+        """Share the cold-start deadline across both opens, never extending the running-stream grace."""
+        readers = [("全局", front)]
+        if wrist is not None:
+            readers.append(("夹爪", wrist))
+        if deadline is None:
+            cold = [getattr(cam, "first_frame_timeout", 4.0) for _, cam in readers if not cam.timestamp]
+            deadline = time.perf_counter() + max([4.0, *cold])
         # Require progress on both USB streams after they coexist. The very
         # first frames can come from a driver queue even on a saturated hub.
         paired_at = None
         while True:
             self._guard_auto()
             pending = []
-            for name, camera in (("全局", front), ("夹爪", wrist)):
+            for name, camera in readers:
                 stamp = camera.timestamp
                 if camera.stopped.is_set() or (stamp and time.perf_counter() - stamp > 0.65):
                     raise RuntimeError(f"{name}摄像头画面已中断，停止分拣。")
@@ -1082,7 +1115,7 @@ class ColorSort:
                     reason = getattr(camera, "error", "")
                     pending.append(f"{name}（{reason}）" if reason else name)
             if not pending:
-                if not isinstance(front, Capture) or not isinstance(wrist, Capture):
+                if wrist is None or not isinstance(front, Capture) or not isinstance(wrist, Capture):
                     return
                 if paired_at is None:
                     paired_at = time.perf_counter()
@@ -1292,16 +1325,8 @@ class ColorSort:
             self._prepare_vision(self.state["config"])
             capture = self._capture_run(self.state["config"])
             indices = self.indices()
-            with (
-                self.cameras.acquire(indices["front"]) as front,
-                self.cameras.acquire(indices["wrist"]) as wrist,
-            ):
-                table = self.state["config"].get("table")
-                if table:
-                    table_vision.configure_camera(front, table, "front")
-                    table_vision.configure_camera(wrist, table, "wrist")
-                    if table.get("fixed_drop"):
-                        self._wait_for_first_frames(front, wrist)
+            table = self.state["config"].get("table")
+            with self._capture_pair(indices, table) as (front, wrist):
                 if self.round:
                     if self.round.resuming:
                         self._check_resume(front, capture)

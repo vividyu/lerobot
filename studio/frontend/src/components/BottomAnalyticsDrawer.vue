@@ -235,7 +235,7 @@ onBeforeUnmount(() => {
       </div>
       <template v-if="!presenting">
         <button :class="{ active: expanded && activeTab === 'logs' }" @click="toggle('logs')">
-          <Terminal />日志 {{ logs.length }}<span v-if="errors" class="warn">{{ errors }} 条异常</span>
+          <Terminal />日志 {{ logs.length }}<span v-if="errors" class="warn">{{ errors }} 条需注意</span>
         </button>
         <button :class="{ active: expanded && activeTab === 'chart' }" @click="toggle('chart')">
           <Activity />六轴示波器

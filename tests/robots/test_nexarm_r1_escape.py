@@ -216,6 +216,82 @@ def test_oem_blocked_or_insufficient_escape_cannot_start_high_or_open(
     assert not fixed.grasp_attempts and not fixed.release_count
 
 
+def test_oem_deep_clear_shoulder_reanchors_before_lift_and_delivers_both(
+    rig, fixed, departure, monkeypatch,  # noqa: F811
+):
+    """This deep shoulder used to start by opening the jaws because its meshes were clear."""
+    # Keep the actual wrist angle. Only the synthetic elbow starts farther out.
+    start = [1002, 3141, 1050, 1977, 2172, 2636]
+    settled = [1003, 3140, 1051, 1978, 2171, 2634]
+    fixed.q = start.copy()
+    fixed.set_stones([("green", [151.71, -153.82]), ("brown", [223.07, -98.76])])
+    rig.sim.step("POSE " + " ".join(map(str, start)))
+    read = rig.mgr.sort_read
+    moved = False
+
+    def settle_before_launch():
+        nonlocal moved
+        if not moved and rig.task.state["step"] == table_unfold.ESCAPE_STEP:
+            assert not departure
+            moved = True
+            fixed.q = settled.copy()
+            rig.sim.step("POSE " + " ".join(map(str, settled)))
+        return read()
+
+    monkeypatch.setattr(rig.mgr, "sort_read", settle_before_launch)
+    _start(rig)
+    status = _wait(rig)
+    assert moved and status["phase"] == "completed", status["message"]
+    first_high = next(i for i, (step, _, _) in enumerate(departure) if step == table_unfold.HIGH_STEP)
+    first_open = next(i for i, (step, _, _) in enumerate(departure) if step == "张开夹爪")
+    assert 0 < first_high < first_open
+    lift = departure[:first_high]
+    assert all(step == table_unfold.ESCAPE_STEP for step, _, _ in lift)
+    assert all(q[:2] == settled[:2] and q[3:] == settled[3:] for _, q, _ in lift)
+    elbow = [q[2] for _, q, _ in lift]
+    assert elbow == sorted(elbow) and elbow[-1] > settled[2]
+    assert departure[first_open - 1][1] == [*HIGH[:5], settled[5]]
+    assert all(q[5] == settled[5] for _, q, _ in departure[:first_open])
+    assert fixed.grasp_attempts == fixed.release_count == 2
+    assert [i["number"] for i in status["batch"]["items"] if i["state"] == "completed"] == [1, 3]
+
+
+def test_oem_missing_last_pose_before_lift_does_not_use_cached_preview(
+    rig, fixed, departure, monkeypatch,  # noqa: F811
+):
+    read = rig.mgr.sort_read
+
+    def disconnect_before_lift():
+        if rig.task.state["step"] == table_unfold.ESCAPE_STEP and not departure:
+            raise RuntimeError("抬肘前六轴回读超时")
+        return read()
+
+    monkeypatch.setattr(rig.mgr, "sort_read", disconnect_before_lift)
+    _start(rig)
+    state = _wait(rig)
+    assert state["phase"] == "error" and "抬肘前六轴回读超时" in state["message"]
+    assert not departure and CMD_WRITE_POS not in rig.sim.history
+    assert not fixed.grasp_attempts and not fixed.release_count
+
+
+def test_unrecognised_deep_fold_is_not_a_completed_round_with_two_skips(rig, fixed, departure):  # noqa: F811
+    """Replay the field readings and both observed targets on the OEM simulator."""
+    fixed.q = [1002, 3141, 999, 1977, 2172, 2636]
+    fixed.set_stones([("green", [151.71, -153.82]), ("brown", [223.07, -98.76])])
+    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+    _start(rig)
+    state = _wait(rig)
+    assert state["phase"] == "error", state["message"]
+    assert "从臂起姿" in state["message"] and "J5" in state["message"]
+    assert "模型净距" in state["message"] and "折叠范围" in state["message"]
+    assert "抬肘起姿下限 -2.50 mm" in state["message"]
+    risk = state["risk"]
+    assert risk["ticks"] == fixed.q and risk["distance_mm"] < 0
+    assert {risk["first"], risk["second"]} == {"link2", "link4"}
+    assert all(i["state"] == "interrupted" and not i["rechecks"] for i in state["batch"]["items"])
+    assert not departure and not fixed.grasp_attempts and not fixed.release_count
+
+
 def test_oem_estop_mid_escape_prevents_any_followup_write(rig, fixed, departure, monkeypatch):  # noqa: F811
     sim = rig.sim
     write = sim.write

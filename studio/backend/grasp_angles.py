@@ -287,6 +287,10 @@ def choose(
                 if not math.isfinite(gap) or gap <= MOTION_LIMITS["margin_mm"]:
                     raise ValueError("整段路径的净距不足")
             except table_unfold.UnsafeStart:
+                # A shared start failure ends all trials. Publish its geometry
+                # without surfacing transient risks from rejected grasp angles.
+                if arm.risk and original.on_risk:
+                    original.on_risk(arm.risk)
                 raise
             except ValueError as exc:
                 if not row["reason"]:

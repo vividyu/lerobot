@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import {
-  ArrowRight, Camera, CameraOff, Circle, Database, Layers, PanelRightOpen, Power, Save, Trash2, Upload, Video,
+  ArrowRight, Camera, CameraOff, Circle, Database, Layers, PanelRightOpen, Play, Power, Save, Square, Trash2, Upload, Video,
 } from 'lucide-vue-next'
 import { newControlId, studioApi } from '../services/studioApi'
 import CameraStream from './CameraStream.vue'
+import FastCameraPair from './FastCameraPair.vue'
 import {
   CAMERA_LABELS, JOINT_META, isFactoryControl,
   type CameraName, type HardwareYamlConfig, type JobStatus, type LocalDataset,
@@ -59,6 +60,11 @@ const labels: Record<PickStatus['phase'], string> = {
   saving: '正在保存', saved: '已保存', discarded: '已结束', error: '采集异常',
 }
 const status = shallowRef<PickStatus>()
+const fastMode = computed(() => status.value?.fast_mode === true)
+const elapsed = computed(() => {
+  const seconds = Math.floor(status.value?.elapsed_s ?? 0)
+  return [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':')
+})
 const phase = computed(() => status.value?.phase ?? 'idle')
 const followState = computed(() => status.value?.follow_state ?? (
   phase.value === 'recording' ? 'following'
@@ -82,7 +88,7 @@ const watchStatus = computed(() =>
 )
 const statusError = ref('')
 const actionError = ref('')
-const problem = computed(() => actionError.value || statusError.value || status.value?.storage_error || status.value?.error)
+const problem = computed(() => actionError.value || statusError.value || (!fastMode.value && status.value?.storage_error) || status.value?.error)
 
 const editedId = ref(false)
 const editingDetails = ref(false)
@@ -153,6 +159,7 @@ const exportableCount = computed(() => {
 // Only unlock the ACT training handoff when a verified export_receipt exists for an actual export.
 const savedDataset = computed<LocalDataset | undefined>(() => {
   const s = status.value
+  if (s?.fast_mode) return
   const receipt = s?.export_receipt
   if (receipt && receipt.episodes > 0 && receipt.root) {
     return {
@@ -223,8 +230,18 @@ function accept(next: PickStatus) {
   ) {
     return
   }
-  status.value = next
+  // Start and stop responses carry control state. Only GET status includes preview health.
+  status.value = next.fast_mode && previous?.fast_mode && !next.demo_streams
+    ? { ...next, demo_streams: previous.demo_streams } : next
   statusError.value = ''
+  if (next.fast_mode) {
+    if (previous?.phase !== next.phase) {
+      if (['discarded', 'error', 'stopping'].includes(next.phase)) preview.value = false
+      if (next.phase === 'error') emit('notify', next.error || next.message || '演示已中断', 'err')
+      if (next.phase === 'preparing' && props.active && !cameraBusy.value) preview.value = true
+    }
+    return
+  }
   if (next.repo_id && ((!previous && !editedId.value && !editingDetails.value) ||
       (next.recording_id !== previous?.recording_id && canStop.value))) {
     draft.repo_id = next.repo_id
@@ -266,7 +283,7 @@ async function refresh() {
     const next = await studioApi.pickStatus()
     if (current === revision) accept(next)
   } catch {
-    if (current === revision) statusError.value = '采集状态未更新，请检查网关。紧急情况请使用顶栏急停。'
+    if (current === revision) statusError.value = '示教状态未更新，请检查网关。紧急情况请使用顶栏急停。'
   } finally {
     if (current === revision) {
       const live = preview.value || busy.value || (status.value?.saving_segments ?? 0) > 0 || status.value?.exporting
@@ -303,10 +320,10 @@ async function send(action: () => Promise<PickStatus>, isSegment = false) {
   }
 }
 
-const reason = computed(() => {
+const controlReason = computed(() => {
   const t = props.telemetry
   if (busy.value) return ''
-  if (!status.value || statusError.value) return '等待网关确认采集状态。'
+  if (!status.value || statusError.value) return '等待网关确认示教状态。'
   if (props.job.running) return '请先结束当前任务。'
   if (!t.estop && isFactoryControl(t.firmware)) return '请先在控制页接管从臂并进入电脑控制。'
   if (t.estop || t.firmware?.mode === 'locked') return '已急停。请先检查设备，在控制页解除锁定。'
@@ -316,8 +333,12 @@ const reason = computed(() => {
   if (!props.fresh) return '从臂位置未更新，请先检查供电和连接。'
   if (!t.firmware.authorized || !t.torque_requested) return '请在控制页确认现场安全后，点击「全部上电」。'
   if (t.pulse_owner === false) return '请在持有控制权的窗口操作。'
-  if (props.yaml.front_cam === props.yaml.wrist_cam) return '请在设置中为全局和夹爪摄像头选择不同的设备。'
   if (!props.canOperate) return '请等待当前操作结束和控制连接恢复。'
+  return ''
+})
+const reason = computed(() => {
+  if (fastMode.value || busy.value || controlReason.value) return controlReason.value
+  if (props.yaml.front_cam === props.yaml.wrist_cam) return '请在设置中为全局和夹爪摄像头选择不同的设备。'
   if (!/^local\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(draft.repo_id.trim())) {
     return '请用 local/ 开头，后接 1～64 位字母、数字、短横线或下划线，首位为字母或数字。'
   }
@@ -328,31 +349,31 @@ const reason = computed(() => {
   }
   return ''
 })
-const followOnlyReason = computed(() => {
-  if (!reason.value) return ''
-  // R5d / R8: Follow-only bypasses camera config and existing dataset mismatches; retains control auth.
-  if (reason.value.includes('摄像头') || reason.value.includes('同名数据集')) return ''
-  return reason.value
-})
+const followOnlyReason = computed(() => controlReason.value ||
+  (reason.value.includes('摄像头') || reason.value.includes('同名数据集') ? '' : reason.value))
 
 async function start(followOnly = false) {
+  const fast = fastMode.value
   const session = props.telemetry.firmware?.session
   const blocked = followOnly ? followOnlyReason.value : reason.value
   if (blocked || busy.value || session === undefined) return
   const { leader_port, follower_port } = props.telemetry
-  const bodyText = followOnly
+  const bodyText = fast
+    ? `主臂 ${leader_port} 将卸力，从臂 ${follower_port} 将平滑对齐并持续跟随。本次不保存训练数据。画面中断时仍会跟随，请托稳主臂、确认活动范围已清空，并保持能直接观察机械臂。`
+    : followOnly
     ? `主臂 ${leader_port} 将卸力，从臂 ${follower_port} 将平滑对齐主臂并持续跟随。本次为「仅跟随」模式，不打开摄像头、不写入录制文件。请先托稳主臂并确认周围安全。`
     : `主臂 ${leader_port} 将卸力，从臂 ${follower_port} 将平滑对齐主臂并持续跟随（不限时长，默认 ${recordShapeText.value} · ${frequency.value} Hz 后台分片录制）。可随时点击「保存本段并继续」不停跟随切段，或点击「结束并保存」停止跟随。请先托稳主臂、对齐两臂和夹爪，确认周围无人且路径无障碍。`
   const confirmed = await props.confirmControl(
     bodyText,
-    followOnly ? '确认仅跟随' : '确认并开始',
-    followOnly ? '以仅跟随模式开始？' : '开始抓取示教？',
+    fast ? '确认并开始演示' : followOnly ? '确认仅跟随' : '确认并开始',
+    fast ? '开始比赛演示？' : followOnly ? '以仅跟随模式开始？' : '开始抓取示教？',
   )
   await nextTick()
   const token = props.telemetry.pulse_token
-  if (!confirmed || !props.active || busy.value || (followOnly ? followOnlyReason.value : reason.value) ||
+  if (!confirmed || fast !== fastMode.value || !props.active || busy.value || (followOnly ? followOnlyReason.value : reason.value) ||
       !token || session !== props.telemetry.firmware?.session ||
       leader_port !== props.telemetry.leader_port || follower_port !== props.telemetry.follower_port) return
+  if (fast) return send(() => studioApi.startPick({ fast_mode: true }, session, token))
   const config: PickConfig = {
     repo_id: draft.repo_id.trim(),
     task: task.value.trim(),
@@ -383,7 +404,12 @@ async function stop(save: boolean) {
   const id = status.value?.recording_id
   if (!id || !canStop.value || (save && !recording.value)) return
   // A failed telemetry lease or storage error must NEVER prevent the operator from stopping.
-  await send(() => studioApi.stopPick(id, save, status.value?.segment_id))
+  if (fastMode.value) {
+    preview.value = false
+    await send(() => studioApi.stopPick(id, false))
+  } else {
+    await send(() => studioApi.stopPick(id, save, status.value?.segment_id))
+  }
 }
 
 async function exportSegments(segmentId?: string) {
@@ -468,19 +494,24 @@ function dimensions(id: CameraName, event: Event) {
   const img = event.target as HTMLImageElement
   sizes[id] = img.naturalWidth + ' × ' + img.naturalHeight
 }
-watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
-  if (preview.value && (!shown || exclusive)) togglePreview()
+watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, , wasFast]) => {
+  if (preview.value && (!shown || exclusive || fast !== wasFast)) togglePreview()
+  if (shown && !exclusive && fast && !['discarded', 'error', 'stopping'].includes(phase.value)) {
+    preview.value = true
+    schedule(350)
+  }
 })
 </script>
 
 <template>
   <div v-if="active" class="pick-stage">
     <header class="pick-heading">
-      <span class="inline-flex items-center gap-2"><Video class="blue" />比赛连续采集与主从示教</span>
+      <span class="inline-flex items-center gap-2"><Video class="blue" />{{ fastMode ? '抓取示教' : '比赛连续采集与主从示教' }}</span>
+      <small v-if="fastMode" class="demo-mode" data-testid="pick-demo-mode">比赛快速模式 · 本次不保存</small>
       <span :class="{ ok: recording || phase === 'saved', err: phase === 'error' }" role="status" data-testid="pick-follow-badge">
         {{ followBadge }}
       </span>
-      <span
+      <span v-if="!fastMode"
         :class="{
           ok: recordState === 'recording' && recording,
           warn: recordState === 'degraded' || recordState === 'follow_only',
@@ -490,15 +521,23 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
       >
         {{ recordBadge }}
       </span>
-      <small class="meta" data-testid="pick-resolution">源 640 × 480 · 录制 {{ recordShapeText }}</small>
+      <small v-if="!fastMode" class="meta" data-testid="pick-resolution">源 640 × 480 · 录制 {{ recordShapeText }}</small>
       <button class="ml-auto" :class="{ active: preview }" :disabled="!!cameraBusy"
         :aria-pressed="preview" @click="togglePreview" data-testid="pick-preview">
         <Power />{{ preview ? '关闭预览' : '打开双路预览' }}
       </button>
-      <button v-if="!panel" @click="emit('show-panel')"><PanelRightOpen />采集设置</button>
+      <button v-if="!panel" @click="emit('show-panel')"><PanelRightOpen />{{ fastMode ? '演示控制' : '采集设置' }}</button>
     </header>
 
-    <div class="pick-metrics" v-if="status && phase !== 'idle'">
+    <div v-if="fastMode && preview" class="demo-preview">
+      <FastCameraPair :yaml="yaml" :streams="statusError ? undefined : status?.demo_streams" />
+    </div>
+    <div v-else-if="fastMode" class="pick-empty preview-off">
+      <CameraOff />
+      {{ cameraBusy ? '任务独占摄像头' : '双摄预览已关闭' }}
+      <button v-if="!cameraBusy" @click="togglePreview"><Camera />打开双路预览</button>
+    </div>
+    <div v-else-if="status && phase !== 'idle'" class="pick-metrics">
       <span>当前段 <b>第 {{ status.segment_index || 1 }} 段</b></span>
       <span>时长 <b>{{ status.elapsed_s.toFixed(1) }} s</b></span>
       <span data-testid="pick-control-rate">控制 <b>{{ status.control_fps?.toFixed(1) ?? '—' }} Hz</b></span>
@@ -518,7 +557,7 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
         已封存 <b>{{ status.sealed_count }} 段</b>
       </span>
     </div>
-    <div class="pick-cameras">
+    <div v-if="!fastMode" class="pick-cameras">
       <section v-for="{ camera, device, fps, format, historical, warning, age, blocked } in cameraViews" :key="camera">
         <h3>
           <Camera class="blue" />{{ CAMERA_LABELS[camera] }}
@@ -548,7 +587,13 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
         </div>
       </section>
     </div>
-    <div class="pick-joints">
+    <div v-if="fastMode" class="pick-metrics">
+      <span>演示时长 <b data-testid="pick-elapsed">{{ elapsed }}</b></span>
+      <span v-if="status?.control_fps" data-testid="pick-control-rate">控制 <b>{{ status.control_fps.toFixed(1) }} Hz</b></span>
+      <span v-if="!fresh" class="warn">未取得实时位置</span>
+      <span v-if="!panel && problem" class="warn">{{ problem }}</span>
+    </div>
+    <div v-else class="pick-joints">
       <h3>从臂六轴 <small>实时遥测 · ticks</small><small class="ml-auto" v-if="!fresh">未取得实时位置</small></h3>
       <table>
         <thead>
@@ -567,7 +612,32 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
       </table>
     </div>
     <Teleport to="#pick-tools">
-      <div class="tool-forms pick-panel">
+      <div v-if="fastMode" class="tool-forms pick-panel demo-panel">
+        <section>
+          <h3>演示控制</h3>
+          <div class="demo-pair">
+            <span>主臂 <b>{{ telemetry.leader_port || '未设置' }}</b></span>
+            <ArrowRight />
+            <span>从臂 <b>{{ telemetry.follower_port || '未设置' }}</b></span>
+          </div>
+          <p v-if="problem" class="err" role="alert">{{ problem }}</p>
+          <p v-else-if="reason" class="warn">{{ reason }}</p>
+          <p v-else-if="preparing" class="blue">保持主臂稳定，等显示「跟随中」后再示教。</p>
+          <p v-else-if="recording" class="ok">主从跟随中</p>
+          <p v-else-if="phase === 'discarded'" class="meta">演示已结束，本次未保存。</p>
+          <button v-if="canStop" class="btn-industrial caution" data-testid="pick-discard"
+            :disabled="pending" @click="stop(false)">
+            <Square class="fill-current" />{{ preparing ? '取消准备' : '结束演示' }}
+          </button>
+          <button v-else class="btn-industrial primary" data-testid="pick-start"
+            :disabled="busy || !!reason" @click="start()">
+            <Play class="fill-current" />{{ pending ? '正在请求…' : phase === 'stopping' ? '正在结束…' : '开始演示' }}
+          </button>
+          <p class="meta">画面中断时，只要控制通信正常，主从就会继续跟随。演示期间请直接观察机械臂。</p>
+          <p v-if="canStop" class="meta">结束演示后不会自动回位、松爪或卸力。</p>
+        </section>
+      </div>
+      <div v-else class="tool-forms pick-panel">
         <section>
           <h3>主从示教 <small>主臂 {{ telemetry.leader_port || '未设置' }} → 从臂 {{ telemetry.follower_port || '未设置' }}</small></h3>
           <p v-if="problem" class="err" role="alert">{{ problem }}</p>
@@ -672,12 +742,12 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
   </div>
 
   <div v-if="busy && (!active || !panel)" class="task-line pick-task">
-    <button @click="emit('show-pick')"><Video />示教 · {{ followBadge }} · {{ recordBadge }}</button>
-    <button v-if="recording && !status?.follow_only" :disabled="segmentPending || pending" @click="saveAndContinue">
+    <button @click="emit('show-pick')"><Video />{{ fastMode ? '比赛演示' : '示教' }} · {{ followBadge }} · {{ fastMode ? elapsed : recordBadge }}</button>
+    <button v-if="!fastMode && recording && !status?.follow_only" :disabled="segmentPending || pending" @click="saveAndContinue">
       保存本段并继续
     </button>
-    <button v-if="recording" :disabled="pending" @click="stop(true)">结束并保存</button>
-    <button v-if="canStop" :disabled="pending" @click="stop(false)">{{ preparing ? '取消准备' : '结束并舍弃本段' }}</button>
+    <button v-if="!fastMode && recording" :disabled="pending" @click="stop(true)">结束并保存</button>
+    <button v-if="canStop" :disabled="pending" @click="stop(false)">{{ preparing ? '取消准备' : fastMode ? '结束演示' : '结束并舍弃本段' }}</button>
   </div>
 </template>
 
@@ -698,6 +768,14 @@ watch([() => props.active, cameraBusy], ([shown, exclusive]) => {
 }
 .pick-heading { font-weight: 600; }
 .pick-heading button { background: var(--hover); }
+.demo-mode { padding: 4px 9px; border-radius: 5px; color: #b8d6ff; background: #213852; }
+.demo-pair { display: flex; align-items: center; gap: 10px; color: var(--muted); }
+.demo-pair b { color: #e2e8f0; }
+.demo-panel .btn-industrial { min-height: 42px; }
+.preview-off, .pick-stage > .demo-preview { flex: 1; min-height: 250px; }
+.preview-off { border-radius: 8px; border: 1px solid var(--line); background: var(--panel); }
+.preview-off button { display: flex; gap: 6px; color: #b8d6ff; align-items: center; }
+.preview-off button svg { width: 16px; height: 16px; }
 .pick-metrics { justify-content: space-between; color: var(--muted); row-gap: 4px; }
 .pick-metrics b { color: #e2e8f0; font: 14px var(--mono); }
 .pick-rate { color: #bcd9ff; font-variant-numeric: tabular-nums; }

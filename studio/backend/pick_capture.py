@@ -69,15 +69,25 @@ _DIAG_KEYS = (
 )
 
 
-class PickStart(BaseModel):
+class _PickAuthorization(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    repo_id: str = Field(pattern=r"^local/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-    task: str = Field(min_length=1, max_length=300)
-    fps: int = Field(strict=True)
     confirmed: bool = Field(strict=True)
     session: int = Field(strict=True, ge=0)
     page_id: str = Field(pattern=PAGE_ID_PATTERN)
     pulse_token: str = Field(min_length=1, max_length=64)
+
+
+class FastPickStart(_PickAuthorization):
+    """Explicitly opt into the no-recording contract. Never infer it from missing fields."""
+
+    fast_mode: Literal[True]
+
+
+class PickStart(_PickAuthorization):
+    repo_id: str = Field(pattern=r"^local/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    task: str = Field(min_length=1, max_length=300)
+    fps: int = Field(strict=True)
+    fast_mode: Literal[False] = False
     follow_only: bool = Field(default=False, strict=True)
     record_shape: tuple[int, int, int] | None = None
 
@@ -540,6 +550,7 @@ class PickRecorder:
         base_dir: Path,
         *,
         min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+        fast_mode: bool = False,
     ) -> None:
         self.bus = bus
         self.pool = pool
@@ -549,6 +560,8 @@ class PickRecorder:
         self.min_free_bytes = int(min_free_bytes)
         self.lock = threading.RLock()
         self.status = _idle()
+        self.fast_mode = fast_mode
+        self._demo_started: float | None = None
 
         # Active follow session state (separated from background sealing & export!).
         self.cancel = threading.Event()
@@ -570,16 +583,17 @@ class PickRecorder:
         self._capture_thread: threading.Thread | None = None
 
         # Background segment sealing and serialized LeRobot export.
-        self._sealer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pick-seal")
+        self._sealer = None if fast_mode else ThreadPoolExecutor(max_workers=1, thread_name_prefix="pick-seal")
         self._seal_futures: deque[Any] = deque()
         # Full chronological index kept separate from UI 30-row pagination window (R8).
         self._segments_by_id: dict[str, dict[str, Any]] = {}
         self._segment_order: list[str] = []
-        self._exporter = ExportQueue(self.base_dir, on_update=self._on_export_update)
+        self._exporter = None if fast_mode else ExportQueue(self.base_dir, on_update=self._on_export_update)
         self.saver: threading.Thread | None = None  # Kept for legacy attribute inspection only.
 
         # Recover any persisted/interrupted local recordings on startup without moving the arm.
-        self._load_recovered()
+        if not fast_mode:
+            self._load_recovered()
 
     def _load_recovered(self) -> None:
         try:
@@ -635,6 +649,8 @@ class PickRecorder:
         }
 
     def _refresh_segments_unlocked(self) -> None:
+        if self._exporter is None:
+            return
         items = [self._segments_by_id[sid] for sid in self._segment_order if sid in self._segments_by_id]
         saving = sum(1 for row in items if row["status"] == "saving")
         sealed = sum(
@@ -662,6 +678,11 @@ class PickRecorder:
         with self.lock:
             self._refresh_segments_unlocked()
             out = self.status.copy()
+            out["fast_mode"] = self.fast_mode
+            if self.fast_mode:
+                out["queue_capacity"] = 0
+                if self._demo_started is not None:
+                    out["elapsed_s"] = time.perf_counter() - self._demo_started
             out["segments"] = [dict(row) for row in self.status["segments"]]
             out["diagnostics"] = dict(self.status["diagnostics"])
             out["camera_health"] = {k: dict(v) for k, v in self.status["camera_health"].items()}
@@ -677,6 +698,8 @@ class PickRecorder:
             return self.status["phase"] in FOLLOW_BUSY
 
     def list_recordings(self) -> list[dict[str, Any]]:
+        if self.fast_mode:
+            return []
         return recover_recordings(self.recordings_dir, base_dir=self.base_dir)
 
     def _resolve_shape_and_repo(self, req: PickStart) -> tuple[tuple[int, int, int], str, dict[str, Any]]:
@@ -708,12 +731,18 @@ class PickRecorder:
         info = inspect_dataset(req.repo_id, req.task, req.fps, base_dir=self.base_dir, shape=target_shape)
         return target_shape, "", info
 
-    def start(self, req: PickStart) -> dict[str, Any]:
-        if not req.confirmed or req.fps not in FPS_CHOICES:
+    def start(self, req: PickStart | FastPickStart) -> dict[str, Any]:
+        if req.fast_mode != self.fast_mode:
+            raise RuntimeError("示教模式已变化，请刷新页面并核对是否保存数据")
+        if not req.confirmed:
+            raise ValueError("请确认示教动作")
+        if isinstance(req, PickStart) and req.fps not in FPS_CHOICES:
             raise ValueError("请确认示教动作并选择支持的采集频率")
         with self.lock:
             if self.status["phase"] in FOLLOW_BUSY:
                 raise RuntimeError("当前示教正在运行，请先结束本次跟随")
+            if isinstance(req, FastPickStart):
+                return self._start_demo(req)
             indices: tuple[int, int] | None = None
             if req.follow_only:
                 # R5d / R8: Follow-only bypasses both camera config and training dataset integrity checks.
@@ -777,8 +806,72 @@ class PickRecorder:
             self._refresh_segments_unlocked()
             return self.snapshot()
 
+    def _start_demo(self, req: FastPickStart) -> dict[str, Any]:
+        """Called under self.lock. Only the control worker owns this session."""
+        cancel = threading.Event()
+        session_id = uuid4().hex
+        self.bus.launch_pick(
+            req.session, req.page_id, req.pulse_token, cancel, lambda: self._run_demo(cancel)
+        )
+        self.cancel = cancel
+        self._active_session_id = session_id
+        self._stop_reason = "none"
+        self.status = {
+            **_idle(),
+            "phase": "preparing",
+            "follow_state": "preparing",
+            "follow_only": True,
+            "record_state": "follow_only",
+            "recording_id": session_id,
+            "message": "正在核对主臂并对齐，本次不保存",
+        }
+        return self.snapshot()
+
+    def _run_demo(self, cancel: threading.Event) -> None:
+        def ready() -> None:
+            with self.lock:
+                if cancel.is_set() or self.cancel is not cancel:
+                    return
+                self._demo_started = time.perf_counter()
+                self.status.update(phase="recording", follow_state="following", message="比赛演示中，本次不保存")
+
+        # Synchronize with launch and allow an immediate stop to cancel before alignment.
+        with self.lock:
+            run = self.cancel is cancel and not cancel.is_set()
+        failure: Exception | None = None
+        try:
+            if run:
+                self.bus.follow_pick(cancel, ready, None)
+        except Exception as exc:
+            # A stop racing with camera teardown must not mask a prior control fault.
+            if not cancel.is_set() or self._demo_started is not None:
+                failure = exc
+
+        # Invalidate old preview subscriptions before a new session can enter.
+        # Camera cleanup only signals cancellation. Never join a USB reader here.
+        try:
+            self.pool.stop_fast()
+        except Exception as exc:
+            self.bus._emit_log(f"演示预览清理失败 · {exc}", "warn")
+        with self.lock:
+            if self.cancel is not cancel:
+                return
+            if self._demo_started is not None:
+                self.status["elapsed_s"] = time.perf_counter() - self._demo_started
+                self._demo_started = None
+            if self._stop_reason == "shutdown":
+                message = "工控台正在关闭，演示已结束"
+            elif failure is None and cancel.is_set() and self._stop_reason == "user_discard" and self.bus.pick_valid(cancel):
+                message = "演示已结束，本次未保存"
+            else:
+                self._failure(failure or RuntimeError("急停、失联或控制中断，演示已停止"))
+                return
+            self.status.update(phase="discarded", follow_state="stopped", record_state="stopped", message=message)
+
     def segment(self, req: PickSegment) -> dict[str, Any]:
         """Cut and seal the current segment without stopping following or re-aligning."""
+        if self.fast_mode:
+            raise RuntimeError("比赛快速模式不录制，无法保存分段")
         with self.lock:
             if req.recording_id != self._active_session_id:
                 raise RuntimeError("本次示教已结束，不能切分其他会话")
@@ -860,6 +953,8 @@ class PickRecorder:
 
     def stop(self, req: PickStop) -> dict[str, Any]:
         """Explicitly stop following; validate session and active segment atomically before cancelling."""
+        if self.fast_mode and req.save:
+            raise RuntimeError("比赛快速模式未录制，请选择结束演示")
         with self.lock:
             if req.recording_id != self._active_session_id:
                 raise RuntimeError("本次示教已结束，不能停止其他回合")
@@ -879,12 +974,16 @@ class PickRecorder:
             self.update(
                 phase="stopping",
                 follow_state="stopping",
-                message="正在结束跟随并保存当前段" if req.save else "正在结束跟随并舍弃当前段",
+                message="正在结束演示" if self.fast_mode else (
+                    "正在结束跟随并保存当前段" if req.save else "正在结束跟随并舍弃当前段"
+                ),
             )
             return self.snapshot()
 
     def export_segments(self, req: PickExport | None = None) -> dict[str, Any]:
         """Trigger or retry deferred LeRobot v3 export across ALL sealed trainable segments on disk."""
+        if self._exporter is None:
+            raise RuntimeError("比赛快速模式不导出训练数据")
         with self.lock:
             if self.status["phase"] in FOLLOW_BUSY:
                 raise RuntimeError("跟随中暂不执行训练集导出，请在结束跟随后再导出")
@@ -928,8 +1027,10 @@ class PickRecorder:
                 fut.result(timeout=rem)
             except Exception:
                 pass
-        self._exporter.close(timeout=max(0.2, deadline - time.monotonic()))
-        self._sealer.shutdown(wait=False)
+        if self._exporter is not None:
+            self._exporter.close(timeout=max(0.2, deadline - time.monotonic()))
+        if self._sealer is not None:
+            self._sealer.shutdown(wait=False)
 
     def _failure(self, exc: Exception, *, can_follow_only: bool = False) -> None:
         detail = exc.detail if isinstance(exc, HTTPException) else str(exc) or type(exc).__name__
@@ -1020,6 +1121,7 @@ class PickRecorder:
             )
             return manifest
 
+        assert self._sealer is not None
         fut = self._sealer.submit(_do_seal)
         with self.lock:
             self._seal_futures.append(fut)
@@ -1153,6 +1255,7 @@ class PickRecorder:
             level,
         )
         if should_export:
+            assert self._exporter is not None
             self._exporter.submit(Path(manifest["root"]))
 
     def _on_export_update(self, manifest: dict[str, Any]) -> None:

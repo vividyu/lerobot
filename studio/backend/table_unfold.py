@@ -13,7 +13,7 @@ from . import photo_planner as physics
 from .bus_manager import TICKS_TO_RAD
 from .color_planner import FPS, ColorPlanner
 from .photo_pose import HIGH_HOME_J3_OFFSET, MOTION_LIMITS
-from .r1_escape import ElbowEscape, candidate
+from .r1_escape import ORDINARY_SHOULDER_MIN, ElbowEscape, blocked_fold, candidate, deep_shoulder
 from .table_geometry import TableWorld, stationary_stone_height
 from .wrist_clearance import check_roll_sweep
 
@@ -36,7 +36,11 @@ class Departure:
     targets: list[list[int]]
     world: TableWorld
     open_first: bool = False
-    via_high: bool = False
+    lift_frames: list[list[int]] | None = None
+
+    @property
+    def via_high(self) -> bool:
+        return self.lift_frames is not None
 
     @property
     def steps(self) -> tuple[str, ...]:
@@ -70,7 +74,7 @@ def folded(planner: ColorPlanner, start: list[int]) -> bool:
         return False
     planner._check_limits(start)
     angles = np.degrees(planner._angles(start))
-    return bool(-96 <= angles[1] <= -82 and -6 <= angles[2] <= 14)
+    return bool(ORDINARY_SHOULDER_MIN <= angles[1] <= -82 and -6 <= angles[2] <= 14)
 
 
 def _targets(planner: ColorPlanner, start: list[int], pick: list[float]) -> list[list[int]]:
@@ -97,6 +101,10 @@ def anchored_target(step: str, start: list[int], goal: list[int]) -> list[int]:
     """Hold stationary axes at the current encoder readings, including after a camera pause."""
     target = list(goal)
     if step == HIGH_STEP:
+        # A resumed empty-arm transfer must not restore the old jaw reading.
+        if abs(target[5] - start[5]) > 20:
+            raise RuntimeError("高位待命前夹爪开度已变化，请核实空爪。")
+        target[5] = start[5]
         return target
     index = STEPS.index(step)
     if index < 4:
@@ -151,6 +159,34 @@ def escape_segment(planner: ColorPlanner, start: list[int]) -> list[list[int]]:
     return frames
 
 
+def high_route(
+    planner: ColorPlanner, start: list[int], high: list[int],
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Check the complete two-leg exit with no change to the measured aperture."""
+    prefix = escape_segment(planner, start)
+    planner.step = HIGH_STEP
+    target = anchored_target(HIGH_STEP, start, high)
+    return prefix, segment(planner, prefix[-1], target)
+
+
+def anchor_lift(
+    planner: ColorPlanner, prefix: list[list[int]], actual: list[int], high: list[int],
+) -> tuple[list[list[int]], ElbowEscape, list[list[int]] | None]:
+    """Rebuild both legs only if the last encoder sample differs from preview."""
+    suffix = None
+    planner.step = ESCAPE_STEP
+    monitor = ElbowEscape(planner, prefix[0])
+    check_roll_sweep(planner.cal, prefix[0][4], actual[4])
+    monitor.check(actual, measured=True)
+    if actual != prefix[0]:
+        # Never translate an old path or its exemptions. Recheck both legs
+        # from scratch; only the measured handover may authorize the second.
+        prefix, suffix = high_route(planner, actual, high)
+        planner.step = ESCAPE_STEP
+        monitor = ElbowEscape(planner, actual)
+    return prefix, monitor, suffix
+
+
 def high_target(planner: ColorPlanner, grip: int) -> list[int]:
     """Use the saved home and the same J3 offset as the control panel."""
     home = planner.home
@@ -166,11 +202,29 @@ def high_target(planner: ColorPlanner, grip: int) -> list[int]:
     return target
 
 
+def check_fold_entry(planner: ColorPlanner, start: list[int]) -> bool:
+    """A self-collision at rest cannot be fixed by skipping to a different stone."""
+    if candidate(planner, start):
+        return True
+    reason = blocked_fold(planner, start)
+    if reason:
+        raise UnsafeStart(reason)
+    return False
+
+
+def needs_high(planner: ColorPlanner, start: list[int], world: TableWorld) -> bool:
+    """A tucked shoulder goes via high standby even when its initial gap is ample."""
+    tight = check_fold_entry(planner, start)
+    return deep_shoulder(planner, start) or (
+        tight and world.clearance(start)[0] * 1000 <= MOTION_LIMITS["margin_mm"]
+    )
+
+
 def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: Callable) -> Departure | None:
     """Recognise the measured joint configuration independently of any board perimeter."""
     ordinary = folded(planner, start)
-    tight = candidate(planner, start)
-    if not ordinary and not tight:
+    if not ordinary and not deep_shoulder(planner, start):
+        check_fold_entry(planner, start)
         return None
     guard()
     normal = planner.world
@@ -188,22 +242,18 @@ def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: 
     stone = (*scene["stone"]["xy"], sr, stationary_stone_height(planner.table))
     shape = (sr, tr, (*extras, stone))
     world = TableWorld(planner.cal, planner.cfg, shape, planner.reserve)
-    if tight and world.clearance(start)[0] * 1000 <= MOTION_LIMITS["margin_mm"]:
+    if needs_high(planner, start, world):
         # Preflight the complete onward route from high home. No opening or
         # base rotation is allowed until the measured elbow is clear.
         high = high_target(planner, start[5])
-        departure = Departure(list(start), [high], world, via_high=True)
+        departure = Departure(list(start), [high], world)
         with departure.checking(planner, guard):
             try:
-                lifted = escape_segment(planner, start)[-1]
-                planner.step = HIGH_STEP
-                segment(planner, lifted, high)
+                departure.lift_frames, _ = high_route(planner, start, high)
             except ValueError as exc:
                 raise UnsafeStart(f"{planner.step} · {exc}") from exc
         planner.check(high)
         return departure
-    if not ordinary:
-        return None
     targets = _targets(planner, ready, scene["stone"]["xy"])
     departure = Departure(list(start), targets, world, open_first)
     current = start

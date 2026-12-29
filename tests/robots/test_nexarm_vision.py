@@ -758,7 +758,8 @@ def test_r1_high_home_from_deep_fold_has_a_measured_elbow_checkpoint(desktop, ja
 
 
 @engine
-def test_r1_high_home_replans_after_real_elbow_sag(desktop):
+@pytest.mark.parametrize("jaw_drift", [0, -2])
+def test_r1_high_home_replans_after_real_elbow_sag(desktop, jaw_drift):
     """Replay the measured arm coupling and gravity bias without retrying any step."""
     api, bus, dev, _ = desktop
     survey_r1(api)
@@ -768,9 +769,9 @@ def test_r1_high_home_replans_after_real_elbow_sag(desktop):
     dev.actual = start.copy()
     plan = plan_return(api, bus, "high_home")
     assert plan["executable"] and plan["elbow_departure"]
-    lifted = [1037, 3144, 1080, 2044, 2083, 2627]
-    end = [972, 3051, 1192, 2072, 2055, 2627]
-    high = plan["target_ticks"]
+    lifted = [1037, 3144, 1080, 2044, 2083, 2627 + jaw_drift]
+    end = [972, 3051, 1192, 2072, 2055, 2627 + jaw_drift]
+    high = [*plan["target_ticks"][:5], lifted[5]]
     write = dev.write_positions
     # The end of the lift and the start of the next leg can round to the same
     # tick. Use the leg's duration rather than searching for the last duplicate.
@@ -787,6 +788,7 @@ def test_r1_high_home_replans_after_real_elbow_sag(desktop):
             dev.actual[1] -= round(2 * raised / 66)
             dev.actual[2] = start[2] + raised
             dev.actual[3] += round(7 * raised / 66)
+            dev.actual[5] += round(jaw_drift * raised / 66)
         else:
             dev.actual[2] = max(lifted[2], q[2] - 39)
             if q == high:
@@ -801,8 +803,10 @@ def test_r1_high_home_replans_after_real_elbow_sag(desktop):
     assert dev.writes[:first] == prefix[1:]
     assert all(q[:2] == start[:2] and q[3:] == start[3:] for q in dev.writes[:first])
     assert max(abs(a - b) for a, b in zip(dev.writes[first], lifted, strict=True)) <= 10
+    assert all(q[5] == lifted[5] for q in dev.writes[first:])
     assert dev.writes[-1] == high and dev.actual == end
     report = bus.get_snapshot()["last_motion_report"]
+    assert report["target"] == high and report["diffs"][5] == 0
     assert report["ok"] and not report["precision_ok"] and report["actual"] == end
     assert report["diffs"][2] == -39 and not report["failed_axes"]
     assert qt.load_sorting_config(bus.config_path)["poses"]["home"] == home

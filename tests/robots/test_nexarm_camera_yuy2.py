@@ -103,7 +103,8 @@ def test_native_yuy2_does_not_renegotiate_fourcc(devices):
         assert reader.format == "YUY2" and len(opened) == 1
 
 
-def test_single_cold_grab_timeout_does_not_discard_native_format(devices, monkeypatch):
+@pytest.mark.parametrize("misses", [1, 3])
+def test_cold_grab_timeouts_do_not_discard_native_format(devices, monkeypatch, misses):
     pool, opened, settings = devices
     settings.native = YUY2
     grab = vision._grab_frame
@@ -111,7 +112,7 @@ def test_single_cold_grab_timeout_does_not_discard_native_format(devices, monkey
 
     def waking(cap):
         calls.append(cap)
-        if len(calls) == 1:
+        if len(calls) <= misses:
             time.sleep(1.01)
             return None
         return grab(cap)
@@ -120,8 +121,27 @@ def test_single_cold_grab_timeout_does_not_discard_native_format(devices, monkey
     with pool.acquire(4) as reader:
         reader.next_frame(0)
         assert reader.first_frame_timeout == 10.0
-        assert calls[0] is calls[1] and len(opened) == 1
+        assert calls[0] is calls[misses] and len(opened) == 1
         assert reader.format == "YUY2" and not reader.error
+
+
+def test_persistent_native_timeouts_still_fall_back_before_deadline(devices, monkeypatch):
+    pool, opened, settings = devices
+    settings.native = YUY2
+    grab = vision._grab_frame
+
+    def stalled(cap):
+        if cap is opened[0]:
+            time.sleep(0.97)
+            return None
+        return grab(cap)
+
+    monkeypatch.setattr(vision, "_grab_frame", stalled)
+    with pool.acquire(4) as reader:
+        reader.next_frame(0)
+        assert len(opened) == 2 and opened[0].released
+        assert reader.format == "MJPG"
+        assert not reader.error
 
 
 @pytest.mark.parametrize("fault", ["ignored", "negotiate", "retrieve", "packed", "empty"])

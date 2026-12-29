@@ -327,6 +327,15 @@ export interface PickCameraStream {
   age_ms: number | null
 }
 
+export interface DemoStream extends PickCameraStream {
+  index?: number | null
+  state: 'connecting' | 'live' | 'recovering' | 'uncertain' | 'idle'
+  generation: number
+  seq: number
+  width: number
+  height: number
+}
+
 export interface PickExportReceipt {
   repo_id: string
   task: string
@@ -339,6 +348,8 @@ export interface PickExportReceipt {
 }
 
 export interface PickStatus extends PickConfig {
+  fast_mode?: boolean
+  demo_streams?: Partial<Record<CameraName, DemoStream>>
   phase: 'idle' | 'preparing' | 'recording' | 'stopping' | 'saving' | 'saved' | 'discarded' | 'error'
   follow_state?: 'idle' | 'preparing' | 'following' | 'stopping' | 'stopped' | 'error'
   record_state?: 'idle' | 'recording' | 'degraded' | 'follow_only' | 'storage_error' | 'saving' | 'saved' | 'discarded' | 'stopped' | 'error'

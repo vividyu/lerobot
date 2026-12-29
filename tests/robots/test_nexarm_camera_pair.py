@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import pytest
 
-from studio.backend import vision
+from studio.backend import color_sort, vision
 
 pytestmark = pytest.mark.base
 YUY2 = cv2.VideoWriter_fourcc(*"YUY2")
@@ -78,6 +78,20 @@ def camera_pair(monkeypatch):
     finally:
         pool.release()
         assert all(d.released for devices in settings.opened.values() for d in devices)
+
+
+def test_sorting_cold_start_establishes_yuy2_before_raw_wrist(camera_pair):
+    pool, settings = camera_pair
+    settings.fault = "raw"
+    task = object.__new__(color_sort.ColorSort)
+    task.cameras = pool
+    task._guard_auto = lambda: None
+    task.cancel = threading.Event()
+    with task._capture_pair({"front": 1, "wrist": 2}, {"fixed_drop": {"xy": [0, 0]}}) as (front, wrist):
+        assert front.format == wrist.format == "YUY2"
+        assert len(settings.opened[1]) == len(settings.opened[2]) == 1
+        for cam in (front, wrist):
+            assert cam.next_frame(cam.timestamp)[0] > 0
 
 
 def test_running_front_keeps_yuy2_while_wrist_verifies_compression_at_low_rate(camera_pair):

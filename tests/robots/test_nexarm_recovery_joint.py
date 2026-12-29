@@ -152,17 +152,22 @@ def test_oem_wrist_dropout(
     restart = len(sim.history)
     front.resumed = wrist.resumed = time.perf_counter()
     wrist.frozen = 0.0
-    result = _wait(rig)
+    # STOP revokes the page's heartbeat token before the motion worker
+    # necessarily publishes its terminal state. Never pulse a stopped session.
+    if outcome != "estop":
+        _wait(rig)
     worker = rig.mgr._motion_thread
     worker.join(5)
     assert not worker.is_alive()
+    result = rig.task.status()
 
     if outcome != "resume":
         assert result["phase"] in {"stopped", "error"}, result["message"]
         assert CMD_WRITE_POS not in sim.history[index + 1 :]
         assert not fixed.grasp_attempts and not fixed.release_count
         if outcome == "estop":
-            assert rig.mgr.get_snapshot()["estop"]
+            snapshot = rig.mgr.get_snapshot(rig.page)
+            assert snapshot["estop"] and "pulse_token" not in snapshot
         else:
             assert CMD_READ_POS in sim.history[restart:]
         return

@@ -87,7 +87,11 @@ def _camera(table: dict) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError("缺少全景相机内参")
     fx = _number(cam.get("fx"), 100, 5000, "全景焦距 fx")
     fy = _number(cam.get("fy"), 100, 5000, "全景焦距 fy")
+    if not isinstance(cam.get("wide_left", False), bool):
+        raise ValueError("全局摄像头宽幅取景参数无效")
     cx = _number(cam.get("cx"), 0, 639, "全景主点 cx")
+    if cam.get("wide_left") and (table.get("board_model") != "u_r1" or cx != 416):
+        raise ValueError("R1 宽幅取景需要匹配主点 cx=416 的标定")
     cy = _number(cam.get("cy"), 0, 479, "全景主点 cy")
     dist = _array(cam.get("dist"), (5,), "镜头畸变参数")
     if max(abs(dist)) > 5 or not 0.5 <= fx / fy <= 2:
@@ -485,6 +489,52 @@ def _sticker_rotation(expected: np.ndarray, measured: np.ndarray) -> tuple[np.nd
     return centre + a @ np.array([[c, s], [-s, c]]), float(np.degrees(angle))
 
 
+def _printed_consensus(src: np.ndarray, dst: np.ndarray, tolerance: float) -> bool:
+    """Test every printed corner before allowing RANSAC to discard a whole tag."""
+    plane, _ = cv2.findHomography(src, dst, 0)
+    if plane is None:
+        return False
+    # Least squares minimises average error. On a tilted board one near corner
+    # can miss the pixel bound even when a common plane fits *all* the corners.
+    # Give the worst residuals more weight for up to three further fits. This
+    # plane only selects the tags. PnP and metric checks use the original pixels.
+    xy1 = np.column_stack((src, np.ones(len(src))))
+    weights = np.ones(len(src))
+    for iteration in range(4):
+        depth = xy1 @ plane[2]
+        if not np.isfinite(depth).all() or np.any(depth <= 0):
+            return False
+        error = np.linalg.norm((xy1 @ plane[:2].T) / depth[:, None] - dst, axis=1)
+        if error.max() <= tolerance:
+            return True
+        if iteration == 3 or not np.isfinite(error).all():
+            break
+        if iteration == 0:
+            rows = np.zeros((len(src), 2, 8))
+            rows[:, 0, :3] = rows[:, 1, 3:6] = xy1
+            rows[:, :, 6:] = -dst[:, :, None] * src[:, None, :]
+        weights *= error / error.max()
+        scale = (np.sqrt(weights) / depth)[:, None]
+        coefficients, _, rank, _ = np.linalg.lstsq(
+            (rows * scale[:, :, None]).reshape(-1, 8), (dst * scale).ravel(), rcond=None
+        )
+        if rank != 8:
+            break
+        plane = np.append(coefficients, 1.0).reshape(3, 3)
+    return False
+
+
+def _frame_overflow(points: np.ndarray) -> str:
+    """Report the worst crop across the raw and rectified 640 × 480 views."""
+    u, v = points.min(axis=0)
+    right, bottom = points.max(axis=0) - [639, 479]
+    return "、".join(
+        f"{side}约 {int(np.ceil(amount))} px"
+        for side, amount in (("左侧", -u), ("右侧", right), ("上方", -v), ("下方", bottom))
+        if amount > 0
+    )
+
+
 def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) -> dict:
     k, dist = _camera(table)
     marks = _marks(table)
@@ -501,18 +551,12 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
         src = np.vstack([marks[i - 1, :, :2] for i in fit])
         dst = np.vstack([undist[i] for i in fit])
         tolerance_px = 1.8
-        mask = None
-        if table.get("board_model") == "u_r1":
-            plane, _ = cv2.findHomography(src, dst, 0)
-            if plane is not None:
-                residual = cv2.perspectiveTransform(src[None], plane)[0] - dst
-                mask = np.linalg.norm(residual, axis=1) <= tolerance_px
-        if mask is None or not mask.all():
+        if table.get("board_model") != "u_r1" or not _printed_consensus(src, dst, tolerance_px):
             _, mask = cv2.findHomography(src, dst, cv2.RANSAC, tolerance_px)
-        if mask is None:
-            raise ValueError("底板标记无法拟合")
-        fit = [i for i, valid in zip(fit, mask.reshape(-1, 4), strict=True) if valid.all()]
-        _spread(fit)
+            if mask is None:
+                raise ValueError("底板标记无法拟合")
+            fit = [i for i, valid in zip(fit, mask.reshape(-1, 4), strict=True) if valid.all()]
+            _spread(fit)
     world = np.vstack([marks[i - 1] for i in fit])
     active = np.vstack([table["pick_bounds"], table["place_bounds"]]).reshape(-1, 2)
     if np.any(world[:, :2].min(axis=0) > active.min(axis=0)) or np.any(
@@ -617,18 +661,27 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
         if reference is not None:
             moved = _project(card, np.linalg.inv(_homography(reference, k, 0)) @ _homography(board, k, 0))
             drift = max(drift, float(np.linalg.norm(moved - card, axis=1).max()))
-    for _, points, z in _zones(table):
+    cropped = []
+    slots = table.get("destinations")
+    for index, (key, points, z) in enumerate(_zones(table)):
         if camera[2, 0] <= z + 50:
             raise ValueError("全景相机低于工作面")
         raw = cv2.projectPoints(np.column_stack((points, np.full(5, z))), r, t, k, dist)[0][:, 0]
-        if not vision._in_frame(raw) or not vision._in_frame(_project(points, _homography(board, k, z))):
-            raise ValueError("取放搜索范围超出相机画面")
+        projected = np.vstack((raw, _project(points, _homography(board, k, z))))
+        if not vision._in_frame(projected):
+            area = "玉石区" if key == "pick" else "放置区"
+            if key == "place" and slots:
+                area = f"{slots[index - 1]['id']} 号落点"
+            cropped.append(f"{area}（{_frame_overflow(projected)}）")
+            continue
         for ctx, ref in gray_quads.items():
             if cv2.intersectConvexConvex(ref, raw[:4].astype("f"))[0] > 0:
                 raise ValueError(f"{_LABELS[ctx]}灰块与搜索区域重叠，请重新取样")
         if reference is not None:
             moved = _project(points, np.linalg.inv(_homography(reference, k, z)) @ _homography(board, k, z))
             drift = max(drift, float(np.linalg.norm(moved - points, axis=1).max()))
+    if cropped:
+        raise ValueError("取放搜索范围超出相机画面 · " + "、".join(cropped) + "。请调整全局摄像头取景。")
     if drift > table["drift_tol_mm"]:
         raise ValueError(f"全景相机已移动 {drift:.2f} mm，请重新识别")
     board["drift_mm"] = round(drift, 3)

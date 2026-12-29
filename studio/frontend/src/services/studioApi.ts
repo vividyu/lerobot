@@ -164,7 +164,7 @@ export const studioApi = {
   pickStatus: () => requestJson<PickStatus>('/api/pick/status', {
     cache: 'no-store', signal: AbortSignal.timeout(3000),
   }),
-  startPick: (config: PickConfig, session: number, pulseToken: string) =>
+  startPick: (config: PickConfig | { fast_mode: true }, session: number, pulseToken: string) =>
     requestJson<PickStatus>('/api/pick/start', {
       method: 'POST',
       body: JSON.stringify({ ...config, session, pulse_token: pulseToken, page_id: pageId, confirmed: true }),

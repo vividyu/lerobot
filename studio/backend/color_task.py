@@ -219,6 +219,8 @@ def check_scene(scene: dict, reference: dict | None = None, *, cfg: dict | None 
             )
             and (item.get("unverified") or not grasp_angles.can_check_close_pair(cfg, stone, item))
         ):
+            if item.get("unverified") and item.get("clipped") and item.get("color") == "white":
+                raise ValueError("夹指与未核实的白色轮廓间距不足。轮廓被取料区边缘截断，请检查反光或白色物体。")
             raise ValueError("玉石间距不足，请分开摆放，给两指留出空间。")
     if reference:
         if fixed != bool(reference.get("destination")) or (fixed and destination(reference)["xy"] != tray["xy"]):
@@ -1823,14 +1825,19 @@ class ColorCycle:
         self.report(table_unfold.ESCAPE_STEP)
         self.validate()
         with departure.checking(self.planner, self.guard):
-            frames = table_unfold.escape_segment(self.planner, departure.start)
-            monitor = table_unfold.ElbowEscape(self.planner, departure.start)
+            if not departure.lift_frames or departure.lift_frames[0] != departure.start:
+                raise table_unfold.UnsafeStart("缺少与起姿匹配的单轴抬肘预检。")
+            actual = self.bus.sort_read()
+            self.guard()
+            frames, monitor, _ = table_unfold.anchor_lift(
+                self.planner, departure.lift_frames, actual, departure.targets[-1],
+            )
             self.guard()
             self.validate()
             lifted = self.execute_segment(table_unfold.ESCAPE_STEP, frames, unfolding=True, escape=monitor)
             self.report(table_unfold.HIGH_STEP)
             self.planner.step = table_unfold.HIGH_STEP
-            target = [*departure.targets[-1][:5], lifted[5]]
+            target = table_unfold.anchored_target(table_unfold.HIGH_STEP, lifted, departure.targets[-1])
             frames = table_unfold.segment(self.planner, lifted, target)
             self.guard()
             self.validate()

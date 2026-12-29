@@ -31,7 +31,7 @@ from typing import Any, Callable
 
 import uvicorn
 from dotenv import dotenv_values
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -54,6 +54,7 @@ from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 from backend.pick_capture import (  # noqa: E402
     BUSY as PICK_BUSY,
+    FastPickStart,
     PickExport,
     PickRecorder,
     PickSegment,
@@ -470,6 +471,22 @@ def read_default_scene(logs: LogHub) -> SceneType | None:
     return None
 
 
+def read_teach_fast_mode(logs: LogHub) -> bool:
+    """A missing or invalid setting must never silently discard a demonstration."""
+    key = "NEXARM_TEACH_FAST_MODE"
+    value = os.environ.get(key)
+    if value is None:
+        try:
+            value = dotenv_values(PROJECT_ENV, encoding="utf-8-sig", interpolate=False).get(key)
+        except (OSError, UnicodeError):
+            logs.emit("无法读取 .env，抓取示教使用普通录制模式。", "warn")
+            return False
+    normalized = (value or "").strip().lower()
+    if normalized not in ("", "true", "false"):
+        logs.emit(f"{key} 应为 true 或 false，抓取示教使用普通录制模式。", "warn")
+    return normalized == "true"
+
+
 def create_app(
     bus_manager: NexArmBusManager | None = None,
     *,
@@ -510,9 +527,11 @@ def create_app(
     if bus._log_cb is None:
         bus._log_cb = log_hub.emit
     shutdown_flag = threading.Event()
+    teach_fast = read_teach_fast_mode(log_hub)
     pool = CameraPool(
         lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"],
         read_hardware=lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
+        teach_fast=teach_fast,
     )
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
     sorting = ColorSort(
@@ -528,7 +547,7 @@ def create_app(
                                   version_sha256=data.version_sha256)
     sorting.segmenter = seg_runtime.Segmenter(training)
     pick = PickRecorder(bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
-                        launcher_core.HF_LEROBOT_CACHE)
+                        launcher_core.HF_LEROBOT_CACHE, fast_mode=teach_fast)
     ws_state_lock = threading.Lock()
     ws_clients = {"telemetry": 0, "had_client": False}
     close_timer: dict[str, threading.Timer | None] = {"t": None}
@@ -578,6 +597,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
+        if teach_fast:
+            log_hub.emit("抓取示教已启用比赛快速模式，演示不保存训练数据。", "info")
         if auto_connect_on_startup:
             log_hub.emit("请先识别或连接从臂。", "info")
         try:
@@ -1149,18 +1170,29 @@ def create_app(
 
     @app.get("/api/pick/status")
     def api_pick_status() -> dict[str, Any]:
-        return {**pick.snapshot(), "streams": pool.stream_status()}
+        result = pick.snapshot()
+        result["streams"] = pool.stream_status()
+        if teach_fast:
+            result["demo_streams"] = pool.fast_status()
+        return result
 
     @app.get("/api/pick/recordings")
     def api_pick_recordings() -> dict[str, Any]:
         return {"recordings": pick.list_recordings()}
 
     @app.post("/api/pick/start")
-    def api_pick_start(req: PickStart) -> dict[str, Any]:
+    def api_pick_start(req: PickStart | FastPickStart, background_tasks: BackgroundTasks) -> dict[str, Any]:
         try:
             if photos.plan.get("state") in ("planning", "executing"):
                 raise RuntimeError("请先结束当前规划或运动")
             result = pick.start(req)
+            if isinstance(req, FastPickStart):
+                # Return the ID needed to stop following before audit disk I/O.
+                background_tasks.add_task(
+                    _record_audit, "/api/pick/start", "accepted",
+                    {"fast_mode": True, "follow_only": True}, "已受理比赛演示，本次不保存",
+                )
+                return result
             _record_audit(
                 "/api/pick/start",
                 "accepted",

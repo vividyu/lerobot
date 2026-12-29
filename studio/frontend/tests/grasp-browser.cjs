@@ -14,6 +14,7 @@ const savedTask = 'Pick up the white jade stone from the lightbox and release it
 const newTask = '把玉石放到固定的深色垫子上。'
 const starts = [], stops = [], segmentsReq = [], exportsReq = [], jobs = [], cameras = []
 let failNextSegmentOnce = false
+let failStatus = false
 
 const telemetry = {
   ts: 1, state: 'IDLE_MONITOR', sync_mode: 'pc', estop: false,
@@ -83,7 +84,7 @@ async function mock(route) {
   if (url === '/api/photo-pose') return json({ available: false })
   if (url === '/api/follower/pairing') return json({ mac: '' })
   if (url === '/api/follower/pulse') return json({ ok: true })
-  if (url === '/api/pick/status') return json(status)
+  if (url === '/api/pick/status') return failStatus ? json({}, 503) : json(status)
   if (url.startsWith('/api/cameras/')) {
     const stream = new URL(request.url())
     cameras.push(stream)
@@ -101,6 +102,11 @@ async function mock(route) {
     starts.push({ body, headers: request.headers() })
     telemetry.state = 'TELEOP_RECORD'
     const recId = 'test-' + starts.length
+    if (body.fast_mode) {
+      status = { ...status, recording_id: recId, segment_id: '', phase: 'preparing', follow_state: 'preparing',
+        follow_only: true, record_state: 'follow_only', elapsed_s: 0, frames: 0 }
+      return json(status)
+    }
     status = {
       ...status,
       repo_id: body.repo_id, task: body.task, fps: body.fps,
@@ -258,6 +264,210 @@ async function mock(route) {
   }
   if (url !== '/favicon.ico') errors.push('Unexpected request ' + url)
   return route.abort()
+}
+
+// Supply real JPEG bytes from two in-memory sources. Split each frame mid-header
+// and mid-JPEG to exercise the gateway's multipart contract, no camera or server.
+function mockDemoFeeds() {
+  const state = window.demo = { channels: {}, requests: { front: [], wrist: [] } }
+  const fetch = window.fetch.bind(window)
+  const canvas = document.createElement('canvas')
+  canvas.width = 320
+  canvas.height = 240
+  const ctx = canvas.getContext('2d')
+  state.frame = (role, { color, generation = 1, source = role, seq } = {}) => {
+    const feed = state.channels[role]
+    if (!feed) return
+    ctx.fillStyle = color ?? (role === 'front' ? '#e53528' : '#216fc9')
+    ctx.fillRect(0, 0, 320, 240)
+    ctx.fillStyle = 'white'
+    ctx.fillRect(100, 100, 100, 60)
+    const jpg = Uint8Array.from(atob(canvas.toDataURL('image/jpeg').split(',')[1]), c => c.charCodeAt(0))
+    const header = '--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + jpg.length +
+      '\r\nX-Role: ' + source + '\r\nX-Generation: ' + generation + '\r\nX-Seq: ' + (seq ?? ++feed.seq) + '\r\n\r\n'
+    const h = new TextEncoder().encode(header)
+    feed.writer.enqueue(h.slice(0, 28))
+    feed.writer.enqueue(new Uint8Array([...h.slice(28), ...jpg.slice(0, 333)]))
+    feed.writer.enqueue(new Uint8Array([...jpg.slice(333), 13, 10]))
+  }
+  state.setColor = (role, color) => { state.channels[role].color = color }
+  state.pause = role => { state.channels[role].paused = true }
+  state.resume = role => { state.channels[role].paused = false }
+  state.interrupt = role => { state.channels[role].writer.close() }
+  window.fetch = async (input, init) => {
+    const url = new URL(input, location.href)
+    if (!url.pathname.startsWith('/api/cameras/') || !url.searchParams.has('teach_fast')) return fetch(input, init)
+    const role = url.pathname.split('/')[3]
+    state.requests[role].push(url.href)
+    const stream = new ReadableStream({
+      start(writer) {
+        const feed = state.channels[role] = { writer, seq: 0, paused: false }
+        state.frame(role)
+        const timer = setInterval(() => {
+          if (!feed.paused) state.frame(role, { color: feed.color })
+        }, 110)
+        init.signal.addEventListener('abort', () => {
+          clearInterval(timer)
+          if (feed === state.channels[role]) delete state.channels[role]
+          if (writer.desiredSize != null && writer.desiredSize > 0) writer.error(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+      },
+    })
+    return new Response(stream, { headers: { 'Content-Type': 'multipart/x-mixed-replace; boundary=frame' } })
+  }
+}
+
+async function checkDemo({ page, id, click, shot, expectDisabled }) {
+  const previous = [starts.length, stops.length, segmentsReq.length, exportsReq.length]
+  const streams = {}
+  for (const role of ['front', 'wrist']) {
+    streams[role] = { fps: 15, age_ms: 31, state: 'live', generation: 1, seq: 1, index: role === 'wrist' ? 0 : 6, width: 320, height: 240, format: 'MJPG', error: '' }
+  }
+  await click('nav-control')
+  await page.evaluate(mockDemoFeeds)
+  Object.assign(status, { phase: 'idle', fast_mode: true, demo_streams: streams, elapsed_s: 0 })
+  await click('nav-pick')
+  await id('pick-demo-mode').filter({ hasText: '比赛快速模式 · 本次不保存' }).waitFor()
+  await id('pick-cam-rate-front').filter({ hasText: '15.0 FPS' }).waitFor()
+  await page.locator('.demo-grid').getByText('设备 6').waitFor()
+  await page.locator('.demo-grid').getByText('设备 0').waitFor()
+  const noTraining = async () => {
+    for (const key of ['repo', 'task', 'fps', 'record-badge', 'segment', 'save', 'export-all', 'train', 'pair-rate']) {
+      assert.equal(await id('pick-' + key).count(), 0, key)
+    }
+  }
+  const streamsOk = () => page.waitForFunction(() => {
+    const images = Array.from(document.querySelectorAll('.demo-feed canvas'))
+    if (images.length !== 2 || images.some(img => getComputedStyle(img).visibility !== 'visible')) return false
+    const [a,b] = images.map(img => img.getContext('2d').getImageData(0,0,1,1).data)
+    return a[0] > a[2] && b[2] > b[0]
+  })
+  const requests = () => page.evaluate(() => window.demo.requests)
+  const waiting = role => id('pick-cam-health-' + role).filter({ hasText: '正在恢复' }).waitFor()
+  await noTraining()
+  await streamsOk()
+  const first = await requests()
+  for (const role of ['front', 'wrist']) {
+    assert.equal(first[role].length, 1)
+    assert.equal(new URL(first[role][0]).searchParams.get('device'), health.yaml[role + '_cam'])
+  }
+  // Previews alone may never initiate control. Keep all existing arm/session checks.
+  telemetry.estop = true
+  await expectDisabled('pick-start', true)
+  telemetry.estop = false
+  await expectDisabled('pick-start', false)
+  await click('pick-start')
+  assert.match(await page.getByRole('dialog').innerText(), /不保存训练数据/)
+  await click('cancel-action')
+  assert.equal(starts.length, previous[0])
+  await click('pick-start')
+  await click('confirm-action')
+  await id('pick-discard').waitFor()
+  const body = starts.at(-1).body
+  assert.deepEqual(body, { fast_mode: true, session: 42, pulse_token: 'sim', page_id: starts.at(-1).headers['x-nexarm-page'], confirmed: true })
+  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 125.7 })
+  await id('pick-elapsed').filter({ hasText: '02:05' }).waitFor()
+  await id('pick-discard').filter({ hasText: '结束演示' }).waitFor()
+  await noTraining()
+  await shot('demo-follow')
+
+  failStatus = true
+  await page.getByRole('alert').filter({ hasText: '示教状态未更新' }).waitFor()
+  await streamsOk()
+  await expectDisabled('pick-discard', false)
+  failStatus = false
+  await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
+
+  streams.wrist.state = 'recovering'
+  await page.evaluate(() => demo.pause('wrist'))
+  await waiting('wrist')
+  assert.equal(await page.getByRole('img', { name: '全局摄像头' }).isVisible(), true)
+  await shot('demo-wrist-recovering')
+  // A stale "recovering" status must not keep hiding a healthy stream after status polling fails.
+  failStatus = true
+  await page.evaluate(() => demo.resume('wrist'))
+  await page.getByRole('alert').filter({ hasText: '示教状态未更新' }).waitFor()
+  await streamsOk()
+  failStatus = false
+  await page.evaluate(() => demo.pause('wrist'))
+  await waiting('wrist')
+  streams.front.state = 'recovering'
+  await page.evaluate(() => demo.pause('front'))
+  await waiting('front')
+  await page.waitForTimeout(1850)
+  assert.deepEqual(await requests(), first, 'capture recovery must not be interrupted by frontend')
+  streams.front.state = 'live'
+  await page.evaluate(() => demo.resume('front'))
+  await page.getByRole('img', { name: '全局摄像头' }).waitFor()
+  await waiting('wrist')
+  streams.wrist.state = 'live'
+  await page.evaluate(() => demo.resume('wrist'))
+  await streamsOk()
+  assert.deepEqual(await requests(), first)
+
+  await page.evaluate(() => demo.interrupt('wrist'))
+  await waiting('wrist')
+  await streamsOk()
+  const retry = await requests()
+  assert.deepEqual(retry.front, first.front)
+  assert.equal(retry.wrist.length, 2)
+  assert.notEqual(retry.wrist[0], retry.wrist[1])
+
+  // A late old frame cannot replace the new source. Wrong role triggers a fresh subscription.
+  await page.evaluate(() => {
+    demo.pause('wrist')
+    demo.frame('wrist', { color: '#00ff00', generation: 2, seq: 33 })
+    demo.frame('wrist', { color: '#ff0000', generation: 1, seq: 99 })
+    demo.frame('wrist', { color: '#ff0000', generation: 2, seq: 32 })
+  })
+  await page.waitForFunction(() => document.querySelectorAll('.demo-feed canvas')[1].getContext('2d').getImageData(0,0,1,1).data[1] > 230)
+  await page.evaluate(() => demo.frame('wrist', { source: 'front' }))
+  await id('pick-cam-health-wrist').filter({ hasText: '画面来源与窗口不符' }).waitFor()
+  await streamsOk()
+  // No draw events while the gateway reports live require a local retry, unlike a device outage.
+  await page.evaluate(() => demo.pause('wrist'))
+  await page.waitForFunction(() => demo.requests.wrist.length === 4)
+  await streamsOk()
+  assert.deepEqual((await requests()).front, first.front)
+  await page.evaluate(async () => {
+    for (const role of ['front', 'wrist']) demo.pause(role)
+    for (const color of ['#666a59', '#593159', '#ff1a00', '#aad113']) {
+      for (const role of ['front', 'wrist']) demo.frame(role, { color })
+      await new Promise(resolve => setTimeout(resolve, 110))
+    }
+  })
+  await page.getByText('双摄画面重复 · 来源待核实').first().waitFor()
+  await page.evaluate(() => { demo.resume('front'); demo.resume('wrist') })
+  await streamsOk()
+  assert.equal(starts.length, previous[0] + 1)
+  assert.equal(stops.length, previous[1])
+
+  await click('nav-control')
+  await page.locator('.pick-task').getByText('结束演示').waitFor()
+  assert.doesNotMatch(await page.locator('.pick-task').innerText(), /保存|舍弃/)
+  await page.waitForFunction(() => !Object.keys(demo.channels).length)
+  await click('nav-pick')
+  await streamsOk()
+  await page.evaluate(() => demo.interrupt('front'))
+  await waiting('front')
+  await click('pick-discard')
+  await page.waitForFunction(() => !Object.keys(demo.channels).length)
+  const stopped = await requests()
+  await page.waitForTimeout(850)
+  assert.deepEqual(await requests(), stopped)
+  assert.deepEqual(stops.at(-1), { recording_id: status.recording_id, save: false })
+  assert.deepEqual([starts.length, stops.length, segmentsReq.length, exportsReq.length],
+    [previous[0] + 1, previous[1] + 1, previous[2], previous[3]])
+  await click('pick-start')
+  await click('confirm-action')
+  await streamsOk()
+  Object.assign(status, { phase: 'error', follow_state: 'error', error: '控制心跳失联' })
+  await page.getByRole('alert').filter({ hasText: '控制心跳失联' }).waitFor()
+  await page.waitForFunction(() => !Object.keys(demo.channels).length)
+  await page.waitForTimeout(800)
+  assert.equal(starts.length, previous[0] + 2)
+  assert.equal(await page.locator('.demo-feed canvas').count(), 0)
+  console.log('PASS fast teaching UI: role-tagged MJPEG, independent reconnect, duplicate/old frame checks, stop and fault cleanup, no saves')
 }
 
 async function run() {
@@ -614,6 +824,8 @@ async function run() {
     await click('pick-discard')
     assert.deepEqual(errors, [])
     console.log('PASS grasp UI (O8): unlimited >60s, save-and-continue + retry idempotency, floating banner, degraded/disk-full/follow-only, deferred export, 640x480 legacy suggest, camera reload')
+    await checkDemo({ page, id, click, shot, expectDisabled })
+    assert.deepEqual(errors, [])
   } catch (e) {
     if (out && page) await page.screenshot({ path: path.join(out, 'failed.png') })
     console.error(errors)

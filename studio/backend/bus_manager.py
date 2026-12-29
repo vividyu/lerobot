@@ -1623,6 +1623,19 @@ class NexArmBusManager:
             self._snapshot.motion_progress = 0.0
             self._snapshot.error = ""
 
+        def _release_motion() -> None:
+            with self._lock:
+                if self._active_cancel_event is my_cancel:
+                    self._active_cancel_event = None
+                if my_gen != self._motion_gen:
+                    return
+                if not self._snapshot.estop:
+                    if self._snapshot.follower_connected and self._snapshot.state == state:
+                        self._snapshot.state = "IDLE_MONITOR"
+                    self._snapshot.motion_label = ""
+                    self._snapshot.motion_progress = 0.0
+                self._refresh_commanded_unlocked(None)
+
         def _wrapped() -> None:
             try:
                 worker()
@@ -1634,27 +1647,20 @@ class NexArmBusManager:
                         self._snapshot.error = device_error(exc)
                     self._emit_log(f"[运动异常] {label}: {device_error(exc)}", "err")
             finally:
-                with self._lock:
-                    if self._active_cancel_event is my_cancel:
-                        self._active_cancel_event = None
-                    if (
-                        my_gen == self._motion_gen
-                        and not self._snapshot.estop
-                        and self._snapshot.follower_connected
-                        and self._snapshot.state == state
-                    ):
-                        self._snapshot.state = "IDLE_MONITOR"
-                    if not self._snapshot.estop and my_gen == self._motion_gen:
-                        self._snapshot.motion_label = ""
-                        self._snapshot.motion_progress = 0.0
-                    if my_gen == self._motion_gen:
-                        self._refresh_commanded_unlocked(None)
+                _release_motion()
 
         with self._lock:
-            if not self._can_write_motion(my_gen, my_cancel):
-                raise RuntimeError("运动启动已取消")
-            self._motion_thread = threading.Thread(target=_wrapped, name=f"nexarm-{state.lower()}", daemon=True)
-            self._motion_thread.start()
+            try:
+                if not self._can_write_motion(my_gen, my_cancel):
+                    raise RuntimeError("运动启动已取消")
+                self._motion_thread = threading.Thread(target=_wrapped, name=f"nexarm-{state.lower()}", daemon=True)
+                self._motion_thread.start()
+            except Exception:
+                # A worker that never started cannot run its finally block.
+                if self._active_cancel_event is my_cancel:
+                    self._motion_thread = None
+                    _release_motion()
+                raise
 
     def photo_source(self) -> tuple[int, Any]:
         """Capture device identity and motion generation, never a preview pose."""
@@ -1748,8 +1754,13 @@ class NexArmBusManager:
                             if i == checkpoint:
                                 remaining = feedback(target, actual, checkpoint=True)
                                 guard()
-                                if not remaining or remaining[0] != actual or remaining[-1] != frames[-1]:
-                                    raise RuntimeError("抬肘后未能从实测姿态规划至原目标，已停止。")
+                                # J1–J5 must reach the approved high pose. Hold the measured
+                                # aperture throughout instead of driving J6 back to preview.
+                                if (not remaining or remaining[0] != actual
+                                        or remaining[-1][:5] != frames[-1][:5]
+                                        or abs(actual[5] - frames[-1][5]) > 20
+                                        or any(len(q) != JOINT_COUNT or q[5] != actual[5] for q in remaining)):
+                                    raise RuntimeError("抬肘后未能从实测姿态保持开度规划至原目标，已停止。")
                                 exec_frames[i + 1:] = remaining[1:]
                                 total_steps = len(exec_frames) - 1
                             else:
@@ -1762,11 +1773,11 @@ class NexArmBusManager:
                 with self._serial_lock:
                     settled = qt.read_verified_pose(device, warmup_discard=False)
                 guard()
-                diffs = [settled[j] - frames[-1][j] for j in range(JOINT_COUNT)]
+                diffs = [settled[j] - exec_frames[-1][j] for j in range(JOINT_COUNT)]
                 error = ""
                 if feedback:
                     try:
-                        feedback(frames[-1], settled, final=True)
+                        feedback(exec_frames[-1], settled, final=True)
                     except Exception as exc:
                         error = str(exc) or "返程到位复核失败"
                 # Keep the original accuracy indicator for diagnostics only. Motion
@@ -1781,7 +1792,7 @@ class NexArmBusManager:
                     "port": self._snapshot.follower_port,
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "start": list(frames[0]),
-                    "target": list(frames[-1]),
+                    "target": list(exec_frames[-1]),
                     "actual": list(settled),
                     "diffs": diffs,
                     "moved_axes": list(range(JOINT_COUNT)),
@@ -1850,6 +1861,10 @@ class NexArmBusManager:
                         with self._serial_lock:
                             if self._can_write_motion(gen, cancel_ev):
                                 act = bus.read_positions(retries=1)
+                            elif cancel_ev is not None and cancel_ev.is_set() and self._can_write_motion(gen, None):
+                                # A user stop between the write and the read skips feedback.
+                                # A read that was attempted and failed still goes through E1.
+                                return last
                     except Exception:
                         act = None
                     self._require_v1_feedback(act)
@@ -2692,7 +2707,7 @@ class NexArmBusManager:
         self,
         cancel: threading.Event,
         ready: Callable[[], None],
-        sample: Callable[..., tuple[int, float] | None],
+        sample: Callable[..., tuple[int, float] | None] | None,
     ) -> None:
         """Run wired teaching at control frequency. Record only completed host writes, never alignment.
 
@@ -2772,7 +2787,10 @@ class NexArmBusManager:
                     ticks = [int(v) for v in actual]
                     seq += 1
                     try:
-                        stats = sample(ticks, list(command), measured_at, sent_at, seq, session_id, gen)
+                        stats = (
+                            sample(ticks, list(command), measured_at, sent_at, seq, session_id, gen)
+                            if sample is not None else None
+                        )
                         if isinstance(stats, tuple) and len(stats) == 2:
                             last_frames, last_fps = int(stats[0]), float(stats[1])
                     except Exception as exc:

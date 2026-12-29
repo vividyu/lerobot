@@ -7,6 +7,8 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -126,8 +128,19 @@ class SyntheticCamera:
 
 @pytest.fixture
 def pair(monkeypatch, tmp_path):
+    with paired_studio(monkeypatch, tmp_path) as rig:
+        yield rig
+
+
+@contextmanager
+def paired_studio(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, fast: bool = False
+) -> Iterator[SimpleNamespace]:
+    """Isolate the gateway from the local .env and from physical camera enumeration."""
     if not v1.OEM_SIM.is_file():
         pytest.fail(f"OEM-compatible C++ follower simulator missing: {v1.OEM_SIM}")
+    monkeypatch.setenv("NEXARM_TEACH_FAST_MODE", "true" if fast else "false")
+    monkeypatch.setattr(vision, "_camera_paths", lambda: {1: "mockFront", 2: "mockWrist"}, raising=False)
     cameras: dict[int, SyntheticCamera] = {}
     cam_config: dict[int, dict] = {}
     hw = SimpleNamespace(front_cam="1", wrist_cam="2", follower_port="SIM", leader_port="LEADER", fps="30")
@@ -183,7 +196,8 @@ def pair(monkeypatch, tmp_path):
 
         def start(**overrides):
             phase_ref["phase"] = "preparing"
-            body = {**identity(), "confirmed": True, "repo_id": REPO, "fps": 10, "task": "夹起白玉并放到垫上"}
+            settings = {"fast_mode": True} if fast else {"repo_id": REPO, "fps": 10, "task": "夹起白玉并放到垫上"}
+            body = {**identity(), "confirmed": True, **settings}
             return api.post(START, json={**body, **overrides}, headers=headers())
 
         def segment(rid=None, seg_id=None, request_id=None):

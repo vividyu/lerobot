@@ -104,7 +104,7 @@ export interface TableConfig {
   start_ticks: number[]
   reserve_mm: number
   release: { hover: Optics; lower: Optics; yaw_deg: number; max_step_mm: number; max_total_mm: number; tolerance_mm: number; max_steps: number; external?:object|null }
-  camera: { fx: number; fy: number; cx: number; cy: number; dist: number[] }
+  camera: { fx: number; fy: number; cx: number; cy: number; dist: number[]; wide_left?: boolean }
   marker_xy: number[][]
   marker_corners?: number[][][]|null
   marker_size_mm: number

@@ -96,7 +96,8 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </template>
           </h3>
           <div class="canvas">
-            <CameraStream v-if="livePreview&&yaml&&!activeTask" camera="front" :yaml="yaml" alt="无法读取全局摄像头"/>
+            <CameraStream v-if="livePreview&&yaml&&!activeTask" camera="front" :yaml="yaml"
+              :wide-left="state?.config?.table?.camera.wide_left === true" alt="无法读取全局摄像头"/>
             <svg v-else-if="state?.image" viewBox="0 0 640 480" role="img" aria-label="全局识别框">
               <image :href="sources[layer] || state.image" width="640" height="480" />
               <BoardMarks v-if="(layer==='识别'||layer==='取料前')&&state.board&&state.config?.table" :board="state.board" :slots="state.all_slots" :table="state.config.table"/>

@@ -68,17 +68,29 @@ def _dark_shapes(tile: np.ndarray) -> np.ndarray:
     return cv2.morphologyEx(dark, cv2.MORPH_OPEN, _KERNEL)
 
 
-def _warm_step(tile: np.ndarray, core: np.ndarray, ring: np.ndarray) -> bool:
+def _warm_step(tile: np.ndarray, core: np.ndarray, ring: np.ndarray, *, wide_left: bool = False) -> bool:
     """Low saturation makes hue jump across 0/180. Compare signed channels locally."""
     b, g, r = cv2.split(tile.astype(np.int16))
     warmth = r - b
     center = np.median(warmth[core])
-    if center < 3 or np.median((r - g)[core]) < 3 or center - np.median(warmth[ring]) < 5:
-        return False
+    red_green = r - g
+    green_gap = np.median(red_green[core])
     gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
-    level = np.median(gray[core])
-    if not (52 <= level <= 96 and np.median(gray[ring]) - level >= 42):
+    level, surround = np.median(gray[core]), np.median(gray[ring])
+    if not (52 <= level <= 96 and surround - level >= 42):
         return False
+    board_cast = np.median(warmth[ring])
+    if center < 3 or green_gap < 3 or center - board_cast < 5:
+        # MJPG subsamples chroma. Compare both signed red gaps with the
+        # board cast scaled to the darker core's luminance. Equal tint on a
+        # shadow and the surrounding board is not evidence of a taupe stone.
+        if not wide_left or not (2 <= center <= 10 and 2 <= green_gap <= 12):
+            return False
+        scale = level / surround
+        blue_step = center - scale * board_cast
+        green_step = green_gap - scale * np.median(red_green[ring])
+        if (center < 4 and green_gap < 3) or min(blue_step, green_step) < 1.9 or blue_step + green_step < 5:
+            return False
     # Diffuse shadows can be stable over time. Require a steep dark edge
     # around the current core even in the two earlier exposures.
     dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, scale=1 / 8)
@@ -88,7 +100,7 @@ def _warm_step(tile: np.ndarray, core: np.ndarray, ring: np.ndarray) -> bool:
     return bool(np.median(cv2.dilate(cv2.magnitude(dx, dy), _KERNEL)[boundary]) >= 16)
 
 
-def recover_taupe(frame: np.ndarray, pixels: np.ndarray, history: tuple) -> None:
+def recover_taupe(frame: np.ndarray, pixels: np.ndarray, history: tuple, *, wide_left: bool = False) -> None:
     """Complete weak pigment only inside the registered overhead pick crop.
 
     Require a sharp, closed dark shape with local red contrast in all three
@@ -112,11 +124,16 @@ def recover_taupe(frame: np.ndarray, pixels: np.ndarray, history: tuple) -> None
         cv2.drawContours(shape, [contour], -1, 255, -1, offset=(5 - u, 5 - v))
         core = cv2.erode(shape, _KERNEL, iterations=2) != 0
         ring = (cv2.dilate(shape, _KERNEL, iterations=4) - cv2.dilate(shape, _KERNEL, iterations=2)) != 0
-        if not core.any() or not ring.any() or np.mean(target[region][core] != 0) >= 0.8:
+        if not core.any() or not ring.any():
+            continue
+        # In wide mode JPEG colour blocks may fill the centre but cut off
+        # one end. Only skip reconstruction if the silhouette is covered.
+        coverage = shape != 0 if wide_left else core
+        if np.mean(target[region][coverage] != 0) >= 0.8:
             continue
         for tile in (current, *previous):
             crop = tile[region]
-            if not _warm_step(crop, core, ring):
+            if not _warm_step(crop, core, ring, wide_left=wide_left):
                 break
             observed = _dark_shapes(crop)
             if not observed[core].all() or (
@@ -138,6 +155,38 @@ def _taupe_core(crop: np.ndarray, core: np.ndarray, ring: np.ndarray) -> bool:
     )
 
 
+def _neighbourhood(image: np.ndarray, contour: np.ndarray) -> tuple | None:
+    """Sample the eroded interior and a disjoint ring outside the silhouette."""
+    x, y, w, h = cv2.boundingRect(contour)
+    margin = 5
+    if min(x, y, image.shape[1] - x - w, image.shape[0] - y - h) < margin or min(w, h) < 9:
+        return None
+    left, top = x - margin, y - margin
+    crop = image[top:y + h + margin, left:x + w + margin]
+    shape = np.zeros(crop.shape[:2], np.uint8)
+    cv2.drawContours(shape, [contour], -1, 255, -1, offset=(-left, -top))
+    core = cv2.erode(shape, _KERNEL, iterations=2) != 0
+    ring = (cv2.dilate(shape, _KERNEL, iterations=4) - cv2.dilate(shape, _KERNEL, iterations=2)) != 0
+    if not core.any() or not ring.any():
+        return None
+    return crop, shape, core, ring, left, top
+
+
+def same_board_tint(image: np.ndarray, contour: np.ndarray) -> bool:
+    """Detect a brightness-only change even when a warm cast passes the direct HSV mask."""
+    region = _neighbourhood(image, contour)
+    if region is None:
+        return False
+    crop, _, core, ring, _, _ = region
+    inside = np.median(crop[core], axis=0)
+    outside = np.median(crop[ring], axis=0)
+    if outside.mean() <= inside.mean():
+        return False
+    # Compare all channel differences after matching the board's intensity.
+    # Allow for rounding to 8-bit MJPG samples.
+    return bool(np.ptp(inside - outside * (inside.mean() / outside.mean())) < 1.5)
+
+
 def supported(
     image: np.ndarray, contour: np.ndarray, color: str, history: tuple | None, *, wrist: bool = False,
 ) -> bool:
@@ -149,18 +198,10 @@ def supported(
     taupe = color == "taupe"
     if color not in ("green", "brown", "taupe") or (not wrist and history is None) or (taupe and wrist):
         return False
-    x, y, w, h = cv2.boundingRect(contour)
-    margin = 5
-    if min(x, y, image.shape[1] - x - w, image.shape[0] - y - h) < margin or min(w, h) < 9:
+    region = _neighbourhood(image, contour)
+    if region is None:
         return False
-    left, top = x - margin, y - margin
-    crop = image[top:y + h + margin, left:x + w + margin]
-    shape = np.zeros(crop.shape[:2], np.uint8)
-    cv2.drawContours(shape, [contour], -1, 255, -1, offset=(-left, -top))
-    core = cv2.erode(shape, _KERNEL, iterations=2) != 0
-    ring = (cv2.dilate(shape, _KERNEL, iterations=4) - cv2.dilate(shape, _KERNEL, iterations=2)) != 0
-    if not core.any() or not ring.any():
-        return False
+    crop, shape, core, ring, left, top = region
     if taupe:
         # MJPEG subsamples chroma. On a small dark stone, test the luminance
         # step independently from the original pigment in all three views.

@@ -170,6 +170,8 @@ async function mock(route) {
   if (url === '/api/follower/pairing') return json({mac:''})
   if (url === '/api/follower/pulse') return json({ok:true})
   if (url === '/api/pick/status') return json({phase:'idle'})
+  if (/^\/api\/cameras\/(front|wrist)\/stream$/.test(url))
+    return route.fulfill({body:Buffer.from(image.split(',')[1],'base64'),contentType:'image/png'})
   if(request.method()==='GET'&&url===root+'/auto-capture')return json(captureState)
   if(url==='/api/seg/status')return json({available:true,weights:[],devices:[],active:'opencv',previous:'opencv',models:[],runs:[]})
   if(url==='/api/seg/samples'&&request.method()==='GET'){
@@ -325,6 +327,15 @@ async function run() {
     const id = name => page.getByTestId(name)
     const btn = name => page.getByRole('button',{name,exact:true})
     const click = name => btn(name).click()
+    async function checkSortPreview(wide) {
+      const streams = ['front','wrist'].map(role =>
+        page.waitForRequest(request => new URL(request.url()).pathname === '/api/cameras/'+role+'/stream'))
+      await click('查看双摄')
+      const [front,wrist] = (await Promise.all(streams)).map(request => new URL(request.url()).searchParams)
+      assert.equal(front.get('wide_left'),wide ? 'true' : null)
+      assert.equal(wrist.has('wide_left'),false)
+      await click('退出双摄预览')
+    }
     const shot = async name => { if (out) await page.screenshot({path:path.join(out, name + '.png')}) }
     // A configured scene without a survey is a visual preview only. Visiting
     // classification and setup must keep the same preview without saving it.
@@ -1155,6 +1166,7 @@ async function run() {
     await id('nav-sorting').click()
     await id('contest').waitFor()
     await shot('contest-default')
+    await checkSortPreview(false)
     state.review_reason='零位校准已变化，请重新保存标定。'
     await id('batch-reason').filter({hasText:/零位校准已变化/}).waitFor()
     assert.ok(await id('start-batch').isDisabled())
@@ -1300,6 +1312,7 @@ async function run() {
     const installed=structuredClone(r1)
     installed.table.surveyed=true
     installed.table.camera.fx=300
+    installed.table.camera.wide_left=true
     surveys.set('r1-true',installed)
     const prior=structuredClone(state.config)
     await id('open-r1').click()
@@ -1354,6 +1367,7 @@ async function run() {
     const checked=writes.at(-1).body.config.table
     assert.equal(checked.contest_stones,true)
     assert.equal(checked.contest_third,'taupe')
+    assert.equal(checked.camera.wide_left,true)
     assert.equal(installed.table.contest_stones,undefined)
     assert.deepEqual(checked.destinations.map(d=>d.xy),r1.table.destinations.map(d=>d.xy))
     assert.deepEqual(checked.destinations.map(d=>d.color),['red','green','brown'])
@@ -1365,6 +1379,8 @@ async function run() {
     assert.equal(writes.at(-1).action,'calibrate')
     assert.equal(state.config.table.contest_stones,true)
     assert.equal(state.config.table.contest_third,'taupe')
+    assert.equal(state.config.table.camera.wide_left,true)
+    await checkSortPreview(true)
     const obstacle={...stone,color:'obstacle',unverified:true,box:[200,125,39,35],
       outline_uv:[[200,125],[239,130],[220,151],[210,160]]}
     Object.assign(state,{seg_model_id:'d'.repeat(32),image,

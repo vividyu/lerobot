@@ -8,6 +8,7 @@ import pytest
 from studio.backend import color_vision, photo_planner as physics, table_geometry as geo, table_vision
 from studio.backend.bus_manager import BASE_RIGHT_MID_X_MM
 from studio.backend.color_planner import ColorPlanner
+from studio.backend.color_task import check_scene
 from studio.backend.table_config import r1_template
 from studio.backend.table_sim import TableSimulation
 
@@ -25,6 +26,19 @@ def observe(neighbor):
     assert not scene["reason"]
     red = next(item for item in scene["items"] if item["color"] == "red")
     return sim, scene, red
+
+
+def test_partial_white_region_is_not_reported_as_two_stones_too_close():
+    sim, scene, _ = observe([185, -76])
+    scene["items"] = [
+        scene["stone"],
+        {
+            "kind": "stone", "color": "white", "unverified": True, "clipped": True,
+            "xy": [112, -146], "radius_mm": 73, "outer_radius_mm": 73, "observed_radius_mm": 27,
+        },
+    ]
+    with pytest.raises(ValueError, match="未核实的白色轮廓.*反光"):
+        check_scene(scene, cfg=sim.cfg)
 
 
 def test_only_spaced_contours_with_clear_payload_envelopes_reach_planning():
