@@ -1,15 +1,14 @@
 """Low-load MJPEG streams used only by the teaching demo.
 
 There is one capture thread per role, independent of the command stream. Only
-that thread opens, reads, encodes or closes the handle. Subscribers share a
-single latest JPEG. They never queue frames or reopen the driver themselves.
+that thread or its dedicated DirectShow process owns the handle. Subscribers
+share a single latest JPEG and never reopen the driver themselves.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import os
 import threading
 import time
@@ -18,24 +17,25 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import cv2
-import numpy as np
 
-from examples.nexarm import jade_sorting as jade
-
-from .camera_health import FrameHealth, UsbCounters, duplicate_frames, mjpeg_packet
+from . import fast_camera_worker as driver
+from .camera_health import UsbCounters, duplicate_frames, mjpeg_packet
 from .camera_identity import CameraIdentity
+from .fast_capture import PROFILES, images, negotiate
 
 _LOG = logging.getLogger(__name__)
 _STALE = 0.5
-_REOPEN = 1.0
 _STAGGER = 0.15
-_PROFILES = ((320, 240, 15, "MJPG"), (640, 480, 15, "MJPG"), (320, 240, 10, ""))
 _ROLES = ("front", "wrist")
+
+
+def _native_windows() -> bool:
+    return os.name == "nt" and getattr(cv2.VideoCapture, "__module__", "") == "cv2"
 
 
 def camera_paths() -> dict[int, str]:
     """Index to symbolic link. Simulation never opens the host device enumerator."""
-    if os.name != "nt" or getattr(cv2.VideoCapture, "__module__", "") != "cv2":
+    if not _native_windows():
         return {}
     from .dshow_paths import video_inputs
 
@@ -61,6 +61,7 @@ class FastPreview:
         self.generation = dict.fromkeys(_ROLES, 0)
         self.epoch = 0
         self.next_open = 0.0
+        self.profiles: dict[str, int] = {}
         self.duplicate = False
 
     def active(self) -> bool:
@@ -111,10 +112,10 @@ class FastPreview:
                 for role in _ROLES
             }
 
-    def resolve(self, reader: _Reader) -> int:
+    def resolve(self, reader: _Reader, paths: dict[int, str] | None = None) -> int:
         """Pin a known device across reconnects, even when DirectShow's order changes."""
         try:
-            index = self.identity.resolve(reader.role, reader.indices)
+            index = self.identity.resolve(reader.role, reader.indices, paths=paths)
         except RuntimeError as exc:
             raise _Ambiguous(str(exc)) from exc
         with self.lock:
@@ -122,7 +123,7 @@ class FastPreview:
             reader.open_index = index
             return index
 
-    def verify_duplicate(self, reader: _Reader) -> None:
+    def verify_duplicate(self, reader: _Reader, paths: dict[int, str] | None = None) -> None:
         with self.lock:
             reader.check()
             peer = self.readers.get("wrist" if reader.role == "front" else "front")
@@ -131,7 +132,7 @@ class FastPreview:
             current, other = reader.open_index, peer.open_index
         if current is None or other is None:
             return
-        if self.identity.moved(reader.role, current, other):
+        if self.identity.moved(reader.role, current, other, paths=paths):
             raise _Ambiguous("摄像头来源已改变，正在恢复原设备")
 
     def compare(self, reader: _Reader, now: float, signature: int | None) -> None:
@@ -164,8 +165,10 @@ class _Reader:
         self.state, self.error = "connecting", ""
         self.format = ""
         self.requested = ""
+        self.profile = 0
         self.driver_fps: float | None = None
         self.last_error = ""
+        self.last_check = 0.0
         self.retries = 0
         self.last_log = 0.0
         self.signatures: deque[tuple[float, int | None]] = deque(maxlen=24)
@@ -211,138 +214,130 @@ class _Reader:
             else:
                 await asyncio.sleep(0.02)
 
-    def negotiate(self, cap: cv2.VideoCapture, start: int) -> None:
-        for width, height, fps, fourcc in _PROFILES[start:]:
+    def _opened(
+        self, index: int, profile: int, fmt: str, fps: float | None, paths: dict[int, str] | None = None,
+    ) -> None:
+        try:
+            self.owner.identity.verify(self.role, self.indices, index, paths=paths)
+        except RuntimeError as exc:
+            raise _Ambiguous(str(exc)) from exc
+        verified = bool(self.owner.identity.label(self.role))
+        width, height, rate, fourcc = PROFILES[profile]
+        with self.owner.lock:
             self.check()
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            cap.set(cv2.CAP_PROP_FPS, fps)
-            if fourcc:
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
-            fmt = self.owner.video_format(cap)
-            actual = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
-            rate = cap.get(cv2.CAP_PROP_FPS)
-            if not fourcc or (fmt == fourcc and actual == (width, height) and 0 < rate <= fps + 1):
-                with self.owner.lock:
-                    self.requested = f"{width}x{height}@{fps} {fourcc or 'native'}"
-                    self.format = fmt
-                    self.driver_fps = rate if rate > 0 and math.isfinite(rate) else None
-                return
+            self.identity_verified = verified
+            self.profile, self.format, self.driver_fps = profile, fmt, fps
+            self.requested = f"{width}x{height}@{rate} {fourcc or 'native'}"
+            self.owner.generation[self.role] += 1
+            self.generation = self.owner.generation[self.role]
+            self.seq = self.width = self.height = 0
+            self.stamp = self.changed = 0.0
+            self.packet = b""
+            self.signatures.clear()
 
-    def open(self, start: int) -> cv2.VideoCapture:
-        with self.owner.negotiation(self.check):
-            self.stop.wait(max(0.0, self.owner.next_open - time.perf_counter()))
+    def _publish(self, stamp: float, width: int, height: int, signature: int | None, jpeg: bytes) -> bool:
+        """Return whether the source needs a fresh device enumeration."""
+        self.check()
+        if time.perf_counter() - stamp >= _STALE:
+            raise RuntimeError("画面传输滞后，正在单独重连")
+        packet = mjpeg_packet(self.role, self.generation, self.seq + 1, jpeg)
+        with self.owner.lock:
             self.check()
-            index = self.owner.resolve(self)
-            cap = cv2.VideoCapture(index, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
-            try:
+            self.height, self.width = height, width
+            self.seq += 1
+            self.stamp, self.packet = stamp, packet
+            self.state, self.error = "live", ""
+            if self.seq == 1:
+                # Only remember a negotiated profile after it has delivered a usable frame.
+                self.owner.profiles[self.role] = self.profile
+            if not self.signatures or self.signatures[-1][1] != signature:
+                self.changed = stamp
+            was_duplicate = self.owner.duplicate
+            self.owner.compare(self, stamp, signature)
+            newly_duplicate = self.owner.duplicate and not was_duplicate
+            verify = self.owner.duplicate and stamp - self.last_check > 1.0
+        if self.owner.duplicate:
+            self.owner.counters[self.role].gap("双摄动态画面重复")
+        else:
+            self.owner.counters[self.role].good()
+        if newly_duplicate:
+            _LOG.warning("快速示教双摄出现连续相同的动态画面，正在核对来源")
+        if verify:
+            self.last_check = stamp
+        if self.seq == 1:
+            _LOG.info("示教 %s #%s 连接 %d · %dx%d %s %s fps", self.role, self.open_index,
+                      self.generation, self.width, self.height, self.format, self.driver_fps)
+        return verify
+
+    def _in_process(self, profile: int) -> None:
+        # Non-Windows drivers and injected camera adapters retain thread affinity.
+        cap = None
+        try:
+            with self.owner.negotiation(self.check):
+                self.stop.wait(max(0.0, self.owner.next_open - time.perf_counter()))
                 self.check()
-                if not cap.isOpened():
-                    raise RuntimeError("摄像头不可用或已占用")
-                self.negotiate(cap, start)
-                # Detect unplug/reordering while the driver negotiated the stream.
+                index = self.owner.resolve(self)
                 try:
-                    self.owner.identity.verify(self.role, self.indices, index)
-                except RuntimeError as exc:
-                    raise _Ambiguous(str(exc)) from exc
-                # The publisher runs on the gateway event loop. Do not make
-                # it wait behind identity persistence or a second USB opener.
-                verified = bool(self.owner.identity.label(self.role))
-                with self.owner.lock:
-                    self.check()
-                    self.identity_verified = verified
-                    self.owner.generation[self.role] += 1
-                    self.generation = self.owner.generation[self.role]
-                    self.seq = 0
-                    self.width = self.height = 0
-                    self.stamp = 0.0
-                    self.changed = 0.0
-                    self.signatures.clear()
-                return cap
-            except Exception:
-                cap.release()
-                raise
-            finally:
-                self.owner.next_open = time.perf_counter() + _STAGGER
-
-    def read(self, cap: cv2.VideoCapture) -> None:
-        health = FrameHealth()
-        last_good = time.perf_counter()
-        valid = 0
-        last_check = 0.0
-        last_encode = 0.0
-        while not self.stop.is_set():
-            before = time.perf_counter()
-            frame = self.owner.grab(cap)
-            stamp = time.perf_counter()
-            self.check()
-            # A newly negotiated DirectShow graph can take several seconds
-            # to wake up. The shorter budget is for an established stream.
-            if stamp - last_good >= (_REOPEN if self.seq else 4.0):
-                raise RuntimeError((health.error or "画面超时") + "，正在重连")
-            if frame is None or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
-                valid = 0
-                self.stop.wait(0.02)
-                continue
-            # If the UVC driver ignores the requested FPS, drain its buffer
-            # promptly and encode only fresh frames at the preview rate.
-            if self.driver_fps and self.driver_fps > 16 and stamp - last_encode < 1 / 16:
-                self.stop.wait(max(0.0, 0.008 - (stamp - before)))
-                continue
-            if not health.usable(frame, stamp):
-                valid = 0
-                self.stop.wait(0.02)
-                continue
-            valid += 1
-            if valid >= 2 or self.seq:
-                last_good = last_encode = stamp
-                signature = health.signature
-                jpeg = jade.encode_jpeg_bgr(frame, 75)
-                packet = mjpeg_packet(self.role, self.generation, self.seq + 1, jpeg)
-                with self.owner.lock:
-                    self.check()
-                    self.height, self.width = frame.shape[:2]
-                    self.seq += 1
-                    self.stamp, self.packet = stamp, packet
-                    self.state, self.error = "live", ""
-                    if not self.signatures or self.signatures[-1][1] != signature:
-                        self.changed = stamp
-                    was_duplicate = self.owner.duplicate
-                    self.owner.compare(self, stamp, signature)
-                    newly_duplicate = self.owner.duplicate and not was_duplicate
-                    verify = self.owner.duplicate and stamp - last_check > 1.0
-                if self.owner.duplicate:
-                    self.owner.counters[self.role].gap("双摄动态画面重复")
-                else:
-                    self.owner.counters[self.role].good()
-                if newly_duplicate:
-                    _LOG.warning("快速示教双摄出现连续相同的动态画面，正在核对来源")
-                if verify:
-                    last_check = stamp
+                    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
+                    if not cap.isOpened():
+                        raise RuntimeError("摄像头不可用或已占用")
+                    self._opened(index, *negotiate(cap, profile, self.owner.video_format, self.check))
+                finally:
+                    self.owner.next_open = time.perf_counter() + _STAGGER
+            for frame in images(cap, self.owner.grab, self.stop, self.driver_fps):
+                if self._publish(*frame):
                     self.owner.verify_duplicate(self)
-                if self.seq == 1:
-                    _LOG.info("示教 %s #%s 连接 %d · %dx%d %s %s fps", self.role, self.open_index,
-                              self.generation, self.width, self.height, self.format, self.driver_fps)
-            delay = 0.008 if self.driver_fps and self.driver_fps > 16 else 1 / 15
-            self.stop.wait(max(0.0, delay - (time.perf_counter() - before)))
+        finally:
+            if cap is not None:
+                cap.release()
+
+    def _isolated(self, profile: int) -> None:
+        # No driver operation (including enumeration) holds the shared open lock.
+        with driver.isolated_camera(self.stop) as worker:
+            devices = worker.receive("设备识别", driver.OPEN_TIMEOUT)
+            self.check()
+            index = self.owner.resolve(self, {int(i): key for i, key in devices["paths"].items()})
+            with self.owner.negotiation(self.check):
+                self.stop.wait(max(0.0, self.owner.next_open - time.perf_counter()))
+                self.check()
+                self.owner.next_open = time.perf_counter() + _STAGGER
+            worker.select(index, profile)
+            stage = worker.receive("打开", driver.OPEN_TIMEOUT)
+            config = worker.receive(stage["stage"], driver.OPEN_TIMEOUT)
+            self._opened(
+                index, config["profile"], config["format"], config["fps"],
+                {int(i): key for i, key in config["paths"].items()},
+            )
+            while not self.stop.is_set():
+                if self.seq:
+                    frame = worker.receive("读取", driver.STREAM_TIMEOUT)
+                else:
+                    frame = worker.receive("首帧", driver.FIRST_FRAME_TIMEOUT)
+                if "paths" in frame:
+                    self.owner.verify_duplicate(self, {int(i): key for i, key in frame["paths"].items()})
+                if self._publish(frame["stamp"], frame["width"], frame["height"], frame["signature"], frame["jpeg"]):
+                    worker.request_paths()
 
     def run(self) -> None:
         attempt = 0
-        profile = 0
+        isolated = _native_windows()
+        profile = self.owner.profiles.get(self.role, 0) if isolated else 0
         while not self.stop.is_set():
-            cap = None
+            previous = self.generation
             try:
-                cap = self.open(profile)
-                self.read(cap)
+                if isolated:
+                    self._isolated(profile)
+                else:
+                    self._in_process(profile)
             except Exception as exc:
                 if self.stop.is_set():
                     break
                 self.owner.counters[self.role].gap(str(exc))
-                if cap is not None and self.seq:
+                if self.generation != previous and self.seq:
                     attempt = 0
-                    profile = 0
-                elif cap is not None or isinstance(exc, cv2.error):
-                    profile = (profile + 1) % len(_PROFILES)
+                    profile = self.owner.profiles.get(self.role, 0) if isolated else 0
+                elif self.generation != previous or isinstance(exc, (TimeoutError, cv2.error, driver.DriverError)):
+                    profile = (profile + 1) % len(PROFILES)
                 with self.owner.lock:
                     self.state = "uncertain" if isinstance(exc, _Ambiguous) else "recovering"
                     self.error, self.packet = str(exc), b""
@@ -354,11 +349,6 @@ class _Reader:
                     self.last_log = time.perf_counter()
                     _LOG.warning("示教 %s #%d · %s", self.role, self.index, exc)
             finally:
-                if cap is not None:
-                    try:
-                        cap.release()
-                    except cv2.error:
-                        _LOG.warning("示教 %s 释放旧连接失败", self.role, exc_info=True)
                 with self.owner.lock:
                     self.open_index = None
                     self.identity_verified = False

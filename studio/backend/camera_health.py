@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import zlib
 from collections import deque
@@ -9,6 +10,30 @@ from typing import Any
 
 import cv2
 import numpy as np
+
+
+def camera_format(cap: cv2.VideoCapture) -> str:
+    """Report the transport the driver actually selected, never the requested one."""
+    code = cap.get(cv2.CAP_PROP_FOURCC)
+    if math.isfinite(code) and 0 < code < 2**32:
+        raw = int(code).to_bytes(4, "little")
+        if all(32 <= b <= 126 for b in raw):
+            return raw.decode("ascii").strip()
+    return ""
+
+
+def grab_frame(cap: cv2.VideoCapture) -> np.ndarray | None:
+    """Never expose the allocated but unwritten buffer on a DSHOW timeout.
+
+    OpenCV VideoCapture.read() can report success based on !image.empty()
+    even when retrieveFrame() failed after allocating the output matrix.
+    """
+    if not cap.grab():
+        return None
+    ok, frame = cap.retrieve()
+    if not ok or frame is None or not frame.size:
+        return None
+    return frame
 
 
 class UsbCounters:

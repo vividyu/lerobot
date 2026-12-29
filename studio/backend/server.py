@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import secrets
 import signal
@@ -77,6 +78,12 @@ FRONTEND_DIST = STUDIO_ROOT / "frontend" / "dist"
 PROJECT_ENV = (FINSH_ROOT.parent.parent if FINSH_ROOT.parent.name == "robot" else FINSH_ROOT) / ".env"
 DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
 DEFAULT_PAIRING_PATH = STUDIO_ROOT / "data" / "follower_pairing.json"
+_LOG = logging.getLogger(__name__)
+
+
+def _gateway_notice(message: str) -> None:
+    """Keep lifecycle events visible after the window and its in-memory log are gone."""
+    _LOG.warning("%s [Studio 网关] %s", datetime.now().isoformat(timespec="milliseconds"), message)
 
 
 # ============================================================================
@@ -586,8 +593,9 @@ def create_app(
             if t is not None:
                 t.cancel()
                 close_timer["t"] = None
+                _gateway_notice("遥测连接已恢复，取消自动退出计时")
 
-    def _on_telemetry_ws_close() -> None:
+    def _on_telemetry_ws_close(reason: str) -> None:
         with ws_state_lock:
             ws_clients["telemetry"] = max(0, ws_clients["telemetry"] - 1)
             should_schedule = (
@@ -604,6 +612,7 @@ def create_app(
                 def _check_and_exit() -> None:
                     with ws_state_lock:
                         if ws_clients["telemetry"] == 0 and not shutdown_flag.is_set():
+                            _gateway_notice("自动退出 · 最后一路遥测连接断开 2 秒后仍未恢复")
                             _trigger_graceful_exit()
 
                 # 留 2.0s 缓冲以兼容 F5 刷新页面；真正关闭窗口后自动优雅退出释放串口
@@ -611,6 +620,7 @@ def create_app(
                 nt.daemon = True
                 close_timer["t"] = nt
                 nt.start()
+                _gateway_notice(f"最后一路遥测连接断开（{reason}），开始 2 秒退出计时")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1415,6 +1425,7 @@ def create_app(
     @app.post("/api/shutdown")
     def api_shutdown() -> dict[str, Any]:
         """供启动器交接或 Ctrl+C 时触发优雅停机。"""
+        _gateway_notice("收到显式退出请求 · POST /api/shutdown")
         shutdown_flag.set()
         bus.prepare_shutdown()
         jobs.stop()
@@ -1437,20 +1448,28 @@ def create_app(
             return
         page = bus.open_page(page_id) if page_id else None
         _on_telemetry_ws_open()
+        reason = "遥测服务结束"
         try:
             while not shutdown_flag.is_set():
                 payload = telemetry(page)
                 payload["job"] = jobs.status()
                 await ws.send_json(payload)
                 await asyncio.sleep(0.025)  # 40 Hz 稳定推送
-        except (WebSocketDisconnect, asyncio.CancelledError):
+        except WebSocketDisconnect as exc:
+            reason = f"WebSocket 断开码 {exc.code}"
             return
-        except Exception:
+        except asyncio.CancelledError:
+            reason = "遥测任务取消"
+            return
+        except Exception as exc:
+            # Do not log exception text, page IDs, query strings or control tokens.
+            reason = type(exc).__name__
+            _gateway_notice(f"遥测 WebSocket 中断 · {reason}")
             return
         finally:
             if page:
                 bus.close_page(page)
-            _on_telemetry_ws_close()
+            _on_telemetry_ws_close(reason)
 
     @app.websocket("/ws/logs")
     async def ws_logs(ws: WebSocket) -> None:
@@ -1473,7 +1492,8 @@ def create_app(
                 await asyncio.sleep(0.12)
         except (WebSocketDisconnect, asyncio.CancelledError):
             return
-        except Exception:
+        except Exception as exc:
+            _gateway_notice(f"日志 WebSocket 中断 · {type(exc).__name__}")
             return
 
     # ---- 托管前端生产构建产物 (SPA) ----

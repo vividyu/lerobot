@@ -110,11 +110,14 @@ class CameraIdentity:
         model, _, digest = key.rpartition("/")
         return f"{model.upper()} · {digest[:8]}" if model else digest[:8]
 
-    def _snapshot(self) -> tuple[int, dict[int, str]]:
+    def _snapshot(self, paths: dict[int, str] | None = None) -> tuple[int, dict[int, str]]:
         with self._lock:
             generation = self._generation
         try:
-            paths = self._enumerate() if self._enumerate else (video_inputs() if _directshow() else {})
+            # Isolated DirectShow workers enumerate before and after opening.
+            # Keep the same binding rules without enumerating in the gateway again.
+            if paths is None:
+                paths = self._enumerate() if self._enumerate else (video_inputs() if _directshow() else {})
             # Existing adapters/tests can supply opaque tokens or display names.
             keys = {i: s if _KEY.fullmatch(s) else device_key(s) for i, s in paths.items() if s}
             if len(paths) != len(keys) or (not keys and _directshow()):
@@ -150,11 +153,11 @@ class CameraIdentity:
         if pending != self._bindings:
             self._save(indices, pending, self._manual)
 
-    def resolve(self, role: str, indices: dict[str, int]) -> int:
+    def resolve(self, role: str, indices: dict[str, int], *, paths: dict[int, str] | None = None) -> int:
         _check_indices(indices)
         if role not in indices:
             raise RuntimeError("未配置该摄像头")
-        generation, paths = self._snapshot()
+        generation, paths = self._snapshot(paths)
         with self._lock:
             # An exclusive vision rehearsal can be the first reader in a child
             # process. Import its bindings before assigning an unbound slot.
@@ -174,9 +177,11 @@ class CameraIdentity:
                 raise RuntimeError(f"{_ROLES[role]}摄像头未找到或来源不唯一，正在重新识别")
             return matches[0]
 
-    def verify(self, role: str, indices: dict[str, int], opened_index: int) -> None:
+    def verify(
+        self, role: str, indices: dict[str, int], opened_index: int, *, paths: dict[int, str] | None = None,
+    ) -> None:
         """Discard a newly opened handle if devices were reordered during negotiation."""
-        generation, paths = self._snapshot()
+        generation, paths = self._snapshot(paths)
         with self._lock:
             expected = self._bindings.get(role)
             if generation == self._generation and not self._invalid:
@@ -189,10 +194,12 @@ class CameraIdentity:
                     return
             raise RuntimeError("打开期间摄像头编号已变化，正在重新识别")
 
-    def moved(self, role: str, opened_index: int, peer_open_index: int) -> bool:
+    def moved(
+        self, role: str, opened_index: int, peer_open_index: int, *, paths: dict[int, str] | None = None,
+    ) -> bool:
         """Only reset the changed stream when duplicate frames have an independent cause."""
         try:
-            generation, paths = self._snapshot()
+            generation, paths = self._snapshot(paths)
         except RuntimeError:
             return False
         peer = "wrist" if role == "front" else "front"

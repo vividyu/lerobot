@@ -29,6 +29,8 @@ from pydantic import BaseModel
 from examples.nexarm import jade_sorting as jade
 
 from .camera_health import FrameHealth, UsbCounters, duplicate_frames, mjpeg_packet
+from .camera_health import camera_format as _camera_format
+from .camera_health import grab_frame as _grab_frame
 from .camera_identity import CameraIdentity
 from .fast_preview import FastPreview
 from .fast_preview import camera_paths as _camera_paths
@@ -44,16 +46,6 @@ _REOPEN_STALE_S = 0.65
 _RAW_FORMATS = frozenset({"YUY2", "YUYV", "UYVY", "NV12", "I420"})
 _WARM_FRAMES = 5
 _GENERATIONS = count(1)
-
-
-def _camera_format(cap: cv2.VideoCapture) -> str:
-    """Report the transport the driver actually selected, never the requested one."""
-    code = cap.get(cv2.CAP_PROP_FOURCC)
-    if math.isfinite(code) and 0 < code < 2**32:
-        raw = int(code).to_bytes(4, "little")
-        if all(32 <= b <= 126 for b in raw):
-            return raw.decode("ascii").strip()
-    return ""
 
 
 @contextmanager
@@ -121,20 +113,6 @@ def _open_camera(
         except Exception:
             cap.release()
             raise
-
-
-def _grab_frame(cap: cv2.VideoCapture) -> np.ndarray | None:
-    """Never expose the allocated but unwritten buffer on a DSHOW timeout.
-
-    OpenCV VideoCapture.read() can report success based on !image.empty()
-    even when retrieveFrame() failed after allocating the output matrix.
-    """
-    if not cap.grab():
-        return None
-    ok, frame = cap.retrieve()
-    if not ok or frame is None or not frame.size:
-        return None
-    return frame
 
 
 _PROPERTIES = {
