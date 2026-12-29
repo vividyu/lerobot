@@ -556,12 +556,20 @@ class SegTrain:
 
     def _selection(self) -> dict:
         path = self.root / "selection.json"
-        return _read(path) if path.exists() else {"active": "opencv", "previous": "opencv"}
+        data = _read(path) if path.exists() else {}
+        return {
+            "active": data.get("active", "opencv"),
+            "previous": data.get("previous", "opencv"),
+            "wrist_active": data.get("wrist_active", "opencv"),
+            "wrist_previous": data.get("wrist_previous", "opencv"),
+        }
 
-    def active(self) -> str:
+    def active(self, target: str = "front") -> str:
         """Return the selection persisted by the last explicit activation."""
+        if target not in ("front", "wrist"):
+            raise ValueError("模型目标仅支持 front 或 wrist。")
         with self._lock:
-            return self._selection()["active"]
+            return self._selection()["wrist_active" if target == "wrist" else "active"]
 
     def info(self, model_id: str) -> dict:
         """Read model metadata without opening a checkpoint."""
@@ -613,8 +621,10 @@ class SegTrain:
             raise ValueError("加载期间模型发生变化，请重新选择。")
         return stamp, model, session
 
-    def activate(self, model_id: str, prepare: Callable | None = None) -> None:
+    def activate(self, model_id: str, prepare: Callable | None = None, *, target: str = "front") -> None:
         """Switch to a tested version or back to OpenCV while Studio is idle."""
+        if target not in ("front", "wrist"):
+            raise ValueError("模型目标仅支持 front 或 wrist。")
         with self._lock:
             if self._pending:
                 raise ValueError("训练中禁止切换模型。")
@@ -622,9 +632,14 @@ class SegTrain:
                 loaded = self.load_runtime(model_id, activating=True)
                 if prepare is not None:
                     prepare(*loaded)
-            previous = self.active()
+            sel = self._selection()
+            key = "wrist_active" if target == "wrist" else "active"
+            prev_key = "wrist_previous" if target == "wrist" else "previous"
+            previous = sel[key]
             if previous != model_id:
-                _write(self.root / "selection.json", {"active": model_id, "previous": previous})
+                sel[key] = model_id
+                sel[prev_key] = previous
+                _write(self.root / "selection.json", sel)
 
     def status(self) -> dict:
         """Report the training environment, runs and manually selected version."""
@@ -721,7 +736,9 @@ class SegTrain:
         return model
 
 
-def router(store: SegTrain, prepare: Callable | None = None) -> APIRouter:
+def router(
+    store: SegTrain, prepare: Callable | None = None, prepare_wrist: Callable | None = None
+) -> APIRouter:
     """Serve local model management. Studio's job manager owns training start/stop."""
     api = APIRouter(prefix="/api/seg")
 
@@ -758,7 +775,9 @@ def router(store: SegTrain, prepare: Callable | None = None) -> APIRouter:
 
     @api.post("/activate")
     def activate(body: dict) -> dict:
-        call(store.activate, body.get("model_id"), prepare)
+        target = body.get("target", "front")
+        loader = prepare_wrist if target == "wrist" else prepare
+        call(lambda m, p: store.activate(m, p, target=target), body.get("model_id"), loader)
         return {"ok": True}
 
     @api.post("/weights/import")

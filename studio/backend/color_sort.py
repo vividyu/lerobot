@@ -739,12 +739,29 @@ class ColorSort:
             return self.segmenter.active()
         return "opencv"
 
+    def _wrist_seg_model(self) -> str:
+        table = (self.state.get("config") or {}).get("table") or {}
+        if (
+            self.segmenter
+            and hasattr(self.segmenter, "active_wrist")
+            and table.get("board_model") == "u_r1"
+            and table.get("destinations")
+        ):
+            return self.segmenter.active_wrist()
+        return "opencv"
+
     def signature(self) -> str:
         """Bind the reviewed scene to its hardware and survey."""
-        return fingerprint(
-            {"devices": self.indices(), "environment": self.environment(), "saved": read(self.path),
-             "segmentation": self._seg_model()}
-        )
+        payload = {
+            "devices": self.indices(),
+            "environment": self.environment(),
+            "saved": read(self.path),
+            "segmentation": self._seg_model(),
+        }
+        wrist_model = self._wrist_seg_model()
+        if wrist_model != "opencv":
+            payload["wrist_segmentation"] = wrist_model
+        return fingerprint(payload)
 
     def snapshot(self, req: Snapshot) -> dict:
         """Read one fresh frame from the shared camera pool."""
@@ -849,15 +866,20 @@ class ColorSort:
         if saved.get("calibration") != fingerprint(self.bus.get_calibration()):
             raise ValueError("机械臂零位已改变，请复核底座和落点后保存标定。")
 
-    def seg_image(self):
-        """Capture a raw front sample without requiring a wrist camera or arm."""
+    def seg_image(self, camera: Literal["front", "wrist"] = "front"):
+        """Capture a raw front or wrist sample without requiring arm control."""
         hardware = self.hardware()
-        device = str(hardware.front_cam)
-        if not device.isdigit() or not getattr(hardware, "front_enabled", True):
-            raise ValueError("请在设置中启用全景相机。")
+        if camera == "wrist":
+            device = str(hardware.wrist_cam)
+            if not device.isdigit() or not getattr(hardware, "wrist_enabled", True):
+                raise ValueError("请在设置中启用夹爪相机。")
+        else:
+            device = str(hardware.front_cam)
+            if not device.isdigit() or not getattr(hardware, "front_enabled", True):
+                raise ValueError("请在设置中启用全景相机。")
         table = (self.state.get("config") or {}).get("table")
-        with self._reader(int(device), "front", table) as camera:
-            return device, fresh(camera)
+        with self._reader(int(device), camera, table) as cap:
+            return device, fresh(cap)
 
     def _capture_run(self, cfg: dict) -> CaptureRun | None:
         try:

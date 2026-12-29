@@ -48,6 +48,15 @@ const reason = computed(() => {
   if (!(model.value.metrics.test_map > 0)) return '缺少有效留出成绩。掩膜 mAP50–95 必须大于 0，当前仅可离线复核。'
   return ''
 })
+const wristActive = computed(() => props.status?.wrist_active ?? 'opencv')
+const wristReason = computed(() => {
+  if (props.blocked) return props.blocked
+  if (!model.value) return '尚无候选模型，请先完成训练或导入模型。'
+  if (wristActive.value === modelId.value) return '此模型已用于夹爪闭环识别。'
+  if (!model.value.verified) return 'ONNX 兼容性校验未通过。'
+  if (!(model.value.metrics.test_map > 0)) return '缺少有效留出成绩。掩膜 mAP50–95 必须大于 0，当前仅可离线复核。'
+  return ''
+})
 const key = computed(() => [sample.value?.id, sample.value?.revision, modelId.value].join('/'))
 watch(key, () => { cv.value = yolo.value = undefined; layer.value = 'truth' })
 function compare() {
@@ -66,23 +75,28 @@ function compare() {
   })
 }
 
-async function activate(target: string, rollback = false) {
-  const current = props.status?.active
+async function activate(target: string, rollback = false, camera: 'front' | 'wrist' = 'front') {
+  const current = camera === 'wrist' ? wristActive.value : props.status?.active
   if (!current || props.blocked || !target || target===current) return
   const command = rollback ? '确认回滚' : '确认启用'
-  if (!await props.confirmControl('分拣识别将从 ' + modelLabel(current) + ' 切换至 ' + modelLabel(target) +
-    '，下一轮生效。请先核对版本、留出表现和现场适用性。此操作不会启动抓放。', command, '切换分拣模型')) return
-  if (!props.active || props.blocked || props.status?.active!==current) return
-  await props.task('正在切换分拣模型', async () => {
+  const scope = camera === 'wrist' ? '夹爪闭环识别' : '全景分拣识别'
+  if (!await props.confirmControl(scope + '将从 ' + modelLabel(current) + ' 切换至 ' + modelLabel(target) +
+    '，下一轮生效。请先核对版本、留出表现和现场适用性。此操作不会启动抓放。', command, '切换' + scope + '模型')) return
+  const liveNow = camera === 'wrist' ? wristActive.value : props.status?.active
+  if (!props.active || props.blocked || liveNow !== current) return
+  await props.task('正在切换' + scope + '模型', async () => {
     const fresh = await segmentation.status()
-    if (props.blocked || fresh.active !== current || (rollback && fresh.previous !== target)) {
+    const freshActive = camera === 'wrist' ? (fresh.wrist_active ?? 'opencv') : fresh.active
+    const freshPrev = camera === 'wrist' ? (fresh.wrist_previous ?? 'opencv') : fresh.previous
+    if (props.blocked || freshActive !== current || (rollback && freshPrev !== target)) {
       await props.refreshStatus()
-      throw new Error('当前分拣版本已变化，请重新核对。')
+      throw new Error('当前版本已变化，请重新核对。')
     }
-    await segmentation.activate(target)
+    await segmentation.activate(target, camera)
     await props.refreshStatus()
-    if (props.status?.active !== target) throw new Error('尚未确认切换结果，请刷新状态。')
-    return '分拣已切换至 ' + modelLabel(target)
+    const after = camera === 'wrist' ? wristActive.value : props.status?.active
+    if (after !== target) throw new Error('尚未确认切换结果，请刷新状态。')
+    return scope + '已切换至 ' + modelLabel(target)
   })
 }
 async function upload(event: Event) {
@@ -109,10 +123,11 @@ async function upload(event: Event) {
         <input type="file" hidden accept=".zip" ref="fileInput" data-testid="jade-model-import" @change="upload"/>
       </div>
       <div class="selection jade-row between">
-        <div><small>当前生效</small><h3 class="jade-row" :title="status?.active"><i class="led" :class="{on:!!status}"/>{{ modelLabel(status?.active) }}</h3></div>
-        <div><small>上个版本</small><h3>{{ status?.active===status?.previous?'—':modelLabel(status?.previous) }}</h3></div>
+        <div><small>全景当前生效</small><h3 class="jade-row" :title="status?.active"><i class="led" :class="{on:!!status}"/>{{ modelLabel(status?.active) }}</h3></div>
+        <div><small>夹爪当前生效</small><h3 class="jade-row" :title="wristActive"><i class="led" :class="{on:!!status}"/>{{ modelLabel(wristActive) }}</h3></div>
+        <div><small>全景上个版本</small><h3>{{ status?.active===status?.previous?'—':modelLabel(status?.previous) }}</h3></div>
         <button class="jade-action" data-testid="jade-rollback" :disabled="pending || !!blocked || !status?.previous || status.previous===status.active"
-                @click="status && activate(status.previous,true)"><RotateCcw/>回滚上一版</button>
+                @click="status && activate(status.previous,true,'front')"><RotateCcw/>回滚全景</button>
       </div>
       <div v-if="status?.models.length" class="model-rows">
         <div class="model-row muted"><span>版本</span><span>数据快照</span><span>留出 mAP50–95</span><span>创建时间</span><span>状态</span></div>
@@ -175,9 +190,12 @@ async function upload(event: Event) {
         <section>
           <p v-if="reason" class="warn">{{ reason }}</p>
           <p v-else class="muted">请核对漏检、粘连与中心偏差。设备空闲时手动启用，下一轮分拣生效。</p>
-          <button class="jade-primary" data-testid="jade-activate" :disabled="pending || !!reason" @click="activate(modelId)">启用所选模型</button>
+          <button class="jade-primary" data-testid="jade-activate" :disabled="pending || !!reason" @click="activate(modelId, false, 'front')">启用为全景模型</button>
           <button v-if="status && status.active!=='opencv'" class="jade-action" :disabled="pending || !!blocked"
-                  data-testid="jade-opencv" @click="activate('opencv')">切回 OpenCV</button>
+                  data-testid="jade-opencv" @click="activate('opencv', false, 'front')">全景切回 OpenCV</button>
+          <button class="jade-action" data-testid="jade-activate-wrist" :disabled="pending || !!wristReason" @click="activate(modelId, false, 'wrist')">启用为夹爪模型</button>
+          <button v-if="status && wristActive!=='opencv'" class="jade-action" :disabled="pending || !!blocked"
+                  data-testid="jade-opencv-wrist" @click="activate('opencv', false, 'wrist')">夹爪切回 OpenCV</button>
         </section>
       </template>
       <template v-else>

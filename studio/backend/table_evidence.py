@@ -53,10 +53,26 @@ def check_pick_view(
     return False
 
 
-def require_empty_jaws(frame: np.ndarray, cfg: dict, color: str) -> None:
-    """Reject any substantial residual colour, including partial or clipped objects."""
+def require_empty_jaws(
+    frame: np.ndarray,
+    cfg: dict,
+    color: str,
+    *,
+    raw_frame: np.ndarray | None = None,
+    segmenter: object | None = None,
+) -> None:
+    """Reject any substantial residual colour or YOLO detection inside the holding region."""
     x, y, w, h = map(int, cfg["wrist"]["hold_box"])
     crop = frame[y : y + h, x : x + w]
+    if segmenter is not None:
+        from . import seg_wrist
+
+        if seg_wrist.active_model(segmenter) != "opencv":
+            rep = seg_wrist.inspect_wrist_yolo(
+                raw_frame, frame, color, np.asarray(cfg["wrist"]["hold_box"], float), cfg, segmenter,
+            )
+            if rep is not None and np.count_nonzero(rep["masks"]["merged"][y : y + h, x : x + w]) >= max(8, 0.005 * w * h):
+                raise ValueError("夹持区仍检测到目标，可能粘爪或视线受阻。")
     pixels, _ = vision.wrist_mask(frame, color, cfg)
     mask = pixels[y : y + h, x : x + w]
     if np.count_nonzero(mask) >= max(8, 0.005 * w * h):
@@ -68,7 +84,14 @@ def require_empty_jaws(frame: np.ndarray, cfg: dict, color: str) -> None:
 
 
 def wrist_landing(
-    frame: np.ndarray, cfg: dict, stone: dict, tcp: list, yaw_deg: float,
+    frame: np.ndarray,
+    cfg: dict,
+    stone: dict,
+    tcp: list,
+    yaw_deg: float,
+    *,
+    raw_frame: np.ndarray | None = None,
+    segmenter: object | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Use a positive wrist sighting at the pickup calibration height, not the release setpoint."""
     table = cfg["table"]
@@ -76,7 +99,9 @@ def wrist_landing(
     if not np.isfinite(tcp).all() or abs(tcp[2] - expected_z) > cfg["hover_mm"] / 4:
         raise ValueError("夹爪不在近照标定范围，无法换算 B 点坐标。")
     origin, matrix = vision.wrist_plane(cfg, yaw_deg)
-    uv, contour = vision.wrist_object(frame, stone["color"], cfg=cfg, delivery=True)
+    uv, contour = vision.wrist_object(
+        frame, stone["color"], cfg=cfg, delivery=True, raw_frame=raw_frame, segmenter=segmenter,
+    )
     xy = np.asarray(tcp[:2]) + matrix @ (uv - origin)
     edges = (contour[:, 0, :] - uv) @ matrix.T
     radius = float(np.linalg.norm(edges, axis=1).max())
@@ -90,9 +115,19 @@ def wrist_landing(
     return xy, contour
 
 
-def wrist_detached(frame: np.ndarray, cfg: dict, color: str, near_contour: np.ndarray) -> np.ndarray:
+def wrist_detached(
+    frame: np.ndarray,
+    cfg: dict,
+    color: str,
+    near_contour: np.ndarray,
+    *,
+    raw_frame: np.ndarray | None = None,
+    segmenter: object | None = None,
+) -> np.ndarray:
     """A released stone recedes during vertical withdrawal. A stuck one travels with the camera."""
-    uv, contour = vision.wrist_object(frame, color, cfg=cfg, delivery=True)
+    uv, contour = vision.wrist_object(
+        frame, color, cfg=cfg, delivery=True, raw_frame=raw_frame, segmenter=segmenter,
+    )
     # Compare in the image only. The hover calibration does not apply at transit height.
     if cv2.pointPolygonTest(near_contour, tuple(map(float, uv)), False) < 0:
         raise ValueError("抬高后同色目标已偏离近照轮廓，无法确认是同一块玉石。")

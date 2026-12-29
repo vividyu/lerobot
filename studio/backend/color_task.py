@@ -21,6 +21,7 @@ from . import (
     fixed_vision,
     grasp_angles,
     seg_perception,
+    seg_wrist,
     sort_camera,
     table_evidence,
     table_unfold,
@@ -605,7 +606,27 @@ class ColorCycle:
             try:
                 norm, quality = table_vision.prepare_wrist(raw, self.cfg, context)
                 return raw, norm, quality
-            except ValueError:
+            except ValueError as exc:
+                profile = self.table["profiles"][context]
+                if (
+                    context in ("wrist_pick", "wrist_place")
+                    and seg_wrist.active_model(self.segmenter) != "opencv"
+                    and profile.get("board_neutral")
+                    and not isinstance(exc, (table_vision.FocusError, table_vision.ExposureError))
+                    and table_vision._sharpness(raw) >= profile["min_sharpness"]
+                    and table_vision._clip_pct(raw) <= profile["max_clip_pct"]
+                    and float(raw.mean()) >= 20.0
+                ):
+                    quality = {
+                        "context": context,
+                        "ok": True,
+                        "reason": "",
+                        "reference_source": "wrist_yolo_raw",
+                        "bypass_reason": str(exc),
+                        "clip_pct": round(table_vision._clip_pct(raw), 3),
+                        "sharpness": round(table_vision._sharpness(raw), 2),
+                    }
+                    return raw, raw, quality
                 self.latest_wrist_quality = None
                 self.publish(wrist_quality=None, wrist_image=encode(raw), **reset)
                 raise
@@ -1030,6 +1051,7 @@ class ColorCycle:
             try:
                 obs, report = vision.correction_report(
                     image, self.cfg, self.color, yaw, pick_align=pick_align,
+                    raw_frame=first_raw, segmenter=self.segmenter,
                 )
             except vision.WristVisionError as exc:
                 self._record_wrist(
@@ -1093,6 +1115,7 @@ class ColorCycle:
                 try:
                     obs2, report2 = vision.correction_report(
                         confirm, self.cfg, self.color, yaw, pick_align=pick_align,
+                        raw_frame=confirm_raw, segmenter=self.segmenter,
                     )
                 except vision.WristVisionError as exc:
                     self._record_wrist(
@@ -1240,7 +1263,9 @@ class ColorCycle:
                 self.check_grip(self.bus.sort_read())
             frame = self.wrist_frame("wrist_place")
             self.publish(wrist_image=encode(frame))
-            held = vision.held_contour(frame, self.cfg, self.color)
+            held = vision.held_contour(
+                frame, self.cfg, self.color, raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
+            )
             if held is None:
                 raise RuntimeError("夹爪画面未确认夹住目标，已停止。请检查夹持情况。")
             if previous is not None and not vision.consistent_wrist_contours(previous, held, max_shift_px=6):
@@ -1393,7 +1418,9 @@ class ColorCycle:
                 )
             if self.fixed:
                 image = self.wrist_frame("wrist_place")
-                held = vision.held_contour(image, self.cfg, self.color)
+                held = vision.held_contour(
+                    image, self.cfg, self.color, raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
+                )
                 if held is None:
                     raise RuntimeError("B 点松爪前未确认持物，请检查夹爪。")
                 if previous is not None and not vision.consistent_wrist_contours(previous, held, max_shift_px=6):
@@ -1415,7 +1442,10 @@ class ColorCycle:
             )
             self.tray_frame()
             if self.fixed:
-                if not vision.holding(self.wrist_frame("wrist_place"), self.cfg, self.color):
+                if not vision.holding(
+                    self.wrist_frame("wrist_place"), self.cfg, self.color,
+                    raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
+                ):
                     raise RuntimeError("松爪前未确认持物，禁止松爪。")
             else:
                 result = self.measure("lower", actual)
@@ -1440,6 +1470,7 @@ class ColorCycle:
                 yaw = math.degrees(ticks_to_urdf_joints(actual, self.bus.get_calibration())["joint1"])
                 center, contour = table_evidence.wrist_landing(
                     image, self.cfg, original, self.planner.tcp(actual), yaw,
+                    raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
                 )
                 if centers and math.dist(centers[0], center) > self.table["drift_tol_mm"]:
                     raise ValueError("连续两帧的落点不稳定。")
@@ -1461,6 +1492,7 @@ class ColorCycle:
                 image = self.wrist_frame("wrist_place", released=True)
                 detached = table_evidence.wrist_detached(
                     image, self.cfg, self.color, min(contours, key=cv2.contourArea),
+                    raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
                 )
                 if previous is not None and not vision.consistent_wrist_contours(previous, detached, max_shift_px=6):
                     raise ValueError("撤离后两帧目标位置、尺寸或轮廓不稳定。")
@@ -1482,7 +1514,9 @@ class ColorCycle:
             self.guard()
             self.validate()
             image = self.wrist_frame("wrist_place", released=True)
-            table_evidence.require_empty_jaws(image, self.cfg, self.color)
+            table_evidence.require_empty_jaws(
+                image, self.cfg, self.color, raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
+            )
             proof["empty_frames"] = i + 1
             self.report("确认脱爪", verification=proof.copy())
 
@@ -1525,6 +1559,7 @@ class ColorCycle:
                 report = vision.inspect_wrist(
                     frame, self.color, cfg=self.cfg, pick_align=bool(self.fixed),
                     descent_reference_area=self._reference.area if self._reference else None,
+                    raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
                 )
                 if not report["ok"]:
                     code = report["reject_code"]
@@ -1741,7 +1776,10 @@ class ColorCycle:
         for _ in range(2):
             self.guard()
             self.validate()
-            table_evidence.require_empty_jaws(self.wrist_frame("wrist_place"), self.cfg, self.color)
+            table_evidence.require_empty_jaws(
+                self.wrist_frame("wrist_place"), self.cfg, self.color,
+                raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
+            )
             frame, scene = self.front_frame(before_pick=True)
             check_scene(scene, previous, cfg=self.cfg)
             grasp_angles.recheck(self.planner, scene["stone"])

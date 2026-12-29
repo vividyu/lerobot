@@ -151,13 +151,22 @@ class Segmenter:
         """Bind the model catalogue without importing any optional runtime yet."""
         self.models = models
         self._live_lock = threading.Lock()
+        self._wrist_lock = threading.Lock()
         self._review_lock = threading.Lock()
         self._live: _Runtime | None = None
+        self._wrist_live: _Runtime | None = None
         self._review: _Runtime | None = None
 
     def active(self) -> str:
-        """Read the operator's current selection."""
+        """Read the operator's current front-camera selection."""
         return self.models.active()
+
+    def active_wrist(self) -> str:
+        """Read the operator's current wrist-camera selection."""
+        try:
+            return self.models.active("wrist")
+        except TypeError:
+            return "opencv"
 
     def _warm(self, stamp: tuple, info: dict, session: Any) -> _Runtime:
         runtime = _Runtime(stamp, info["imgsz"], info["single_class"], session, info.get("classes"))
@@ -171,16 +180,32 @@ class Segmenter:
         with self._live_lock:
             self._live = self._warm(stamp, info, session)
 
+    def prepare_loaded_wrist(self, stamp: tuple, info: dict, session: Any) -> None:
+        """Complete a dry run before publishing an operator's new wrist selection."""
+        with self._wrist_lock:
+            self._wrist_live = self._warm(stamp, info, session)
+
     def prepare_active(self) -> None:
         """Warm persisted selections before acquiring any new camera exposures."""
         model_id = self.active()
+        if model_id != "opencv":
+            with self._live_lock:
+                if self._live is None or self._live.stamp != self.models.runtime_stamp(model_id):
+                    self._live = self._warm(*self.models.load_runtime(model_id, activating=True))
+            if model_id != self.active():
+                raise ValueError("预热期间识别版本已变化，请重新识别。")
+        self.prepare_active_wrist()
+
+    def prepare_active_wrist(self) -> None:
+        """Warm persisted wrist segmentation model before acquiring wrist exposures."""
+        model_id = self.active_wrist()
         if model_id == "opencv":
             return
-        with self._live_lock:
-            if self._live is None or self._live.stamp != self.models.runtime_stamp(model_id):
-                self._live = self._warm(*self.models.load_runtime(model_id, activating=True))
-        if model_id != self.active():
-            raise ValueError("预热期间识别版本已变化，请重新识别。")
+        with self._wrist_lock:
+            if self._wrist_live is None or self._wrist_live.stamp != self.models.runtime_stamp(model_id):
+                self._wrist_live = self._warm(*self.models.load_runtime(model_id, activating=True))
+        if model_id != self.active_wrist():
+            raise ValueError("预热期间夹爪识别版本已变化，请重新识别。")
 
     def predict(self, image: np.ndarray, model_id: str) -> list[dict]:
         """Reject a file swap during a burst instead of hot-swapping the active session."""
@@ -192,6 +217,18 @@ class Segmenter:
             result = self._live.infer(image)
             if self._live.stamp != self.models.runtime_stamp(model_id):
                 raise ValueError("视觉复核期间模型文件发生变化，已丢弃结果。")
+            return result
+
+    def predict_wrist(self, image: np.ndarray, model_id: str) -> list[dict]:
+        """Run isolated CPU ONNX inference for wrist eye-in-hand segmentation."""
+        with self._wrist_lock:
+            if self._wrist_live is None:
+                self._wrist_live = self._warm(*self.models.load_runtime(model_id, activating=True))
+            if self._wrist_live.stamp != self.models.runtime_stamp(model_id):
+                raise ValueError("夹爪识别模型文件已变化，请重新核验模型并重新识别。")
+            result = self._wrist_live.infer(image)
+            if self._wrist_live.stamp != self.models.runtime_stamp(model_id):
+                raise ValueError("夹爪视觉复核期间模型文件发生变化，已丢弃结果。")
             return result
 
     def suggest(self, image: np.ndarray, model_id: str) -> list[dict]:
@@ -287,6 +324,7 @@ class Capture(BaseModel, extra="forbid"):
 
     session: str = Field(min_length=1, max_length=64)
     split: Literal["train", "val", "test"]
+    camera: Literal["front", "wrist"] = "front"
 
 
 class Suggest(BaseModel, extra="forbid"):
@@ -302,10 +340,12 @@ def router(data: seg_data.SegData, sorting: Any) -> APIRouter:
     @api.post("/capture")
     def capture(body: Capture) -> dict:
         try:
-            device, image = sorting.seg_image()
+            device, image = (
+                sorting.seg_image() if body.camera == "front" else sorting.seg_image(body.camera)
+            )
             now = datetime.now().isoformat(timespec="milliseconds")
             meta = {
-                "camera": "front",
+                "camera": body.camera,
                 "device": device,
                 "captured": now,
                 "calibration_id": "",
@@ -313,7 +353,7 @@ def router(data: seg_data.SegData, sorting: Any) -> APIRouter:
             }
             cfg = sorting.state.get("config") or {}
             table = cfg.get("table") or {}
-            if table.get("board_model") == "u_r1" and table.get("surveyed"):
+            if body.camera == "front" and table.get("board_model") == "u_r1" and table.get("surveyed"):
                 try:
                     sorting.require_saved(cfg)
                     board = table_vision.locate(image, table)
@@ -327,7 +367,14 @@ def router(data: seg_data.SegData, sorting: Any) -> APIRouter:
                 except (KeyError, ValueError, cv2.error, np.linalg.LinAlgError) as exc:
                     # Marker failures are useful training samples too, but never yield mm metrics.
                     meta["registration_error"] = str(exc)[:240]
-            return data.add_image(image, body.session, body.split, f"front-{now.replace(':', '-')}.png", meta)
+            elif body.camera == "wrist" and table.get("surveyed"):
+                with contextlib.suppress(Exception):
+                    sorting.require_saved(cfg)
+                    meta["calibration_id"] = fingerprint(cfg)
+            prefix = "wrist" if body.camera == "wrist" else "front"
+            return data.add_image(
+                image, body.session, body.split, f"{prefix}-{now.replace(':', '-')}.png", meta
+            )
         except (ValueError, RuntimeError, OSError, TimeoutError) as exc:
             raise HTTPException(409, str(exc)) from exc
 

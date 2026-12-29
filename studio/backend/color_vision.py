@@ -715,6 +715,39 @@ class WristVisionError(ValueError):
         self.report = report
 
 
+def _contest_shadow_recover(
+    frame: np.ndarray, hsv: np.ndarray, pigment: str, base: np.ndarray
+) -> np.ndarray:
+    """Recover gripper-shadowed interior pixels strictly attached to confirmed contest pigment.
+
+    Prevents hollow or notched contours when descending without wrist LED lighting,
+    without ever admitting black fingers or pure neutral cast shadows.
+    """
+    if pigment not in ("green", "red", "taupe") or not base.any():
+        return np.zeros_like(base)
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    b, g, r = cv2.split(frame.astype(np.int16))
+    if pigment == "green":
+        low = cv2.inRange(hsv, (40, 18, 16), (88, 255, 42))
+        low[(lab[:, :, 1] > 125) | (g - r < 3)] = 0
+    elif pigment == "red":
+        low = cv2.inRange(hsv, (130, 40, 16), (179, 255, 40)) | cv2.inRange(hsv, (0, 40, 16), (10, 255, 40))
+        low[(lab[:, :, 1] < 135) | (r - g < 5)] = 0
+    else:  # taupe
+        low = cv2.inRange(hsv, (0, 8, 18), (28, 70, 46))
+        low[(lab[:, :, 1] < 125) | (lab[:, :, 1] > 137) | (lab[:, :, 2] < 128) | (lab[:, :, 2] > 142) | (r - b < 4)] = 0
+    if not low.any():
+        return np.zeros_like(base)
+    combined = cv2.morphologyEx(base | low, cv2.MORPH_CLOSE, _KERNEL, iterations=1)
+    combined = cv2.morphologyEx(combined, cv2.MORPH_OPEN, _KERNEL)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(combined)
+    supported = np.bincount(labels[(base != 0) & (combined != 0)], minlength=count)
+    keep = supported >= 0.45 * stats[:, cv2.CC_STAT_AREA]
+    keep[0] = False
+    kept = (keep.astype(np.uint8) * 255)[labels]
+    return kept & ~base
+
+
 def _wrist_layers(
     frame: np.ndarray, color: str, cfg: dict | None, *, pick_align: bool = False, transport: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
@@ -722,7 +755,16 @@ def _wrist_layers(
     hsv = _image(frame, color)
     base = _stone_mask(frame, hsv, color, cfg)
     if contest_stones.enabled(cfg) and color in ("green", "red", "brown"):
-        return base, base, None, None, contest_stones.direct(frame, hsv, contest_stones.pigment(cfg, color))
+        pigment = contest_stones.pigment(cfg, color)
+        raw_direct = contest_stones.direct(frame, hsv, pigment)
+        board_neutral = bool(
+            (cfg or {}).get("table", {}).get("profiles", {}).get("wrist_pick", {}).get("board_neutral")
+        )
+        if pick_align and not transport and board_neutral:
+            shaded = _contest_shadow_recover(frame, hsv, pigment, base)
+            if shaded.any():
+                return base | shaded, base, shaded, None, raw_direct | shaded
+        return base, base, None, None, raw_direct
     direct = _direct_mask(hsv, color)
     if color != "green" or not cfg or not (cfg.get("table") or {}).get("fixed_drop"):
         return base, base, None, None, direct
@@ -863,8 +905,19 @@ def inspect_wrist(
     delivery: bool = False,
     pick_align: bool = False,
     descent_reference_area: float | None = None,
+    raw_frame: np.ndarray | None = None,
+    segmenter: Any = None,
 ) -> dict[str, Any]:
     """Inspect every wrist contour independently without short-circuiting shape vs sharpness."""
+    if segmenter is not None:
+        from . import seg_wrist
+
+        yolo_report = seg_wrist.inspect_wrist_yolo(
+            raw_frame, frame, color, box, cfg, segmenter,
+            delivery=delivery, pick_align=pick_align, descent_reference_area=descent_reference_area,
+        )
+        if yolo_report is not None:
+            return yolo_report
     use_pick = bool(pick_align and not delivery and box is None)
     max_box = 640 * 480 / 4
     if use_pick and descent_reference_area and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
@@ -1006,9 +1059,14 @@ def wrist_object(
     *,
     delivery: bool = False,
     pick_align: bool = False,
+    raw_frame: np.ndarray | None = None,
+    segmenter: Any = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the measured centre and its own contour. Never focus away a missed drop."""
-    report = inspect_wrist(frame, color, box, cfg, delivery=delivery, pick_align=pick_align)
+    report = inspect_wrist(
+        frame, color, box, cfg, delivery=delivery, pick_align=pick_align,
+        raw_frame=raw_frame, segmenter=segmenter,
+    )
     if not report["ok"]:
         raise WristVisionError(report["error"], report)
     center, contour, _ = report["selected"]
@@ -1035,11 +1093,20 @@ def wrist_plane(cfg: dict, yaw_deg: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 def correction_report(
-    frame: np.ndarray, cfg: dict, color: str, yaw_deg: float, *, pick_align: bool = False,
+    frame: np.ndarray,
+    cfg: dict,
+    color: str,
+    yaw_deg: float,
+    *,
+    pick_align: bool = False,
+    raw_frame: np.ndarray | None = None,
+    segmenter: Any = None,
 ) -> tuple[dict, dict[str, Any]]:
     """Return both the base-frame residual and full wrist inspection diagnostics."""
     center, matrix = wrist_plane(cfg, yaw_deg)
-    report = inspect_wrist(frame, color, cfg=cfg, pick_align=pick_align)
+    report = inspect_wrist(
+        frame, color, cfg=cfg, pick_align=pick_align, raw_frame=raw_frame, segmenter=segmenter,
+    )
     if not report["ok"]:
         raise WristVisionError(report["error"], report)
     uv, _, _ = report["selected"]
@@ -1054,18 +1121,32 @@ def correction(
     return correction_report(frame, cfg, color, yaw_deg, pick_align=pick_align)[0]
 
 
-def held_contour(frame: np.ndarray, cfg: dict, color: str) -> np.ndarray | None:
+def held_contour(
+    frame: np.ndarray,
+    cfg: dict,
+    color: str,
+    *,
+    raw_frame: np.ndarray | None = None,
+    segmenter: Any = None,
+) -> np.ndarray | None:
     """Find one compact same-color patch strictly between the fingers after lifting."""
     _, _, _, box = _wrist(cfg)
     try:
-        return wrist_object(frame, color, box, cfg)[1]
+        return wrist_object(frame, color, box, cfg, raw_frame=raw_frame, segmenter=segmenter)[1]
     except ValueError:
         return None
 
 
-def holding(frame: np.ndarray, cfg: dict, color: str) -> bool:
+def holding(
+    frame: np.ndarray,
+    cfg: dict,
+    color: str,
+    *,
+    raw_frame: np.ndarray | None = None,
+    segmenter: Any = None,
+) -> bool:
     """Check the independently calibrated holding region."""
-    return held_contour(frame, cfg, color) is not None
+    return held_contour(frame, cfg, color, raw_frame=raw_frame, segmenter=segmenter) is not None
 
 
 def _neutral_background(bgr: np.ndarray, cfg: dict, context: str) -> bool:

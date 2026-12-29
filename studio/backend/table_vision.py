@@ -140,6 +140,8 @@ def _profile(table: dict, context: str) -> dict:
     gains = _array(profile.get("gain_bgr"), (3,), "蓝绿红增益")
     if min(gains) < 0.5 or max(gains) > 2:
         raise ValueError("各通道增益应在 0.5 至 2 之间")
+    if "board_neutral" in profile and type(profile["board_neutral"]) is not bool:
+        raise ValueError("板面自动白平衡开关须为布尔值")
     samples = profile.get("color_samples", {})
     if not isinstance(samples, dict) or not set(samples) <= set(vision.COLORS):
         raise ValueError("色卡仅支持红、黄、绿、蓝、白、棕的采样框")
@@ -649,6 +651,8 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
     for ctx in ("front_pick", "front_place"):
         card = _gray_card(table, ctx)
         if card is None:
+            if table["profiles"][ctx].get("board_neutral"):
+                continue
             u, v, w, h = table["profiles"][ctx]["gray_roi"]
             gray_quads[ctx] = np.float32([[u, v], [u + w, v], [u + w, v + h], [u, v + h]])
             continue
@@ -762,6 +766,159 @@ def _require_quality(report: dict) -> None:
         raise error(report["reason"])
 
 
+def _expand_poly(poly: np.ndarray, margin_mm: float) -> np.ndarray:
+    """Expand a convex board-plane polygon outward from its centroid."""
+    pts = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+    centre = pts.mean(axis=0)
+    delta = pts - centre
+    lengths = np.maximum(np.linalg.norm(delta, axis=1, keepdims=True), 1e-6)
+    return (pts + delta / lengths * margin_mm).astype(np.float32)
+
+
+def _front_board_sample(
+    frame: np.ndarray, table: dict, board: dict, profile: dict
+) -> tuple[np.ndarray | None, list | None, str]:
+    """Sample consistent blank neutral board patches using the live ArUco pose.
+
+    Independent of fixed pixel gray_roi so moving the global camera or a local
+    glare strip never breaks exposure and white-balance normalisation.
+    """
+    k, dist = _camera(table)
+    r = np.asarray(board["rvec"], dtype=float)
+    t = np.asarray(board["tvec"], dtype=float)
+    marks = _marks(table)
+    forbidden = [_expand_poly(poly, 10.0) for poly in _paper(marks, table)]
+    forbidden.extend(_expand_poly(zone[1][:4], 12.0) for zone in _zones(table))
+    centres = marks[:, :, :2].mean(axis=1)
+    x_min, y_min = centres.min(axis=0)
+    x_max, y_max = centres.max(axis=0)
+    half = 12.0
+    step = 30.0
+    along = np.linspace(0.0, 1.0, 8)[:, None]
+    target = profile["target_gray"]
+    gain_bgr = np.asarray(profile["gain_bgr"], dtype=float)
+    max_cast = profile["max_cast_pct"]
+    patches: list[tuple[np.ndarray, list]] = []
+    reasons: dict[str, int] = {"dark": 0, "bright": 0, "cast": 0, "uneven": 0}
+    seen_any = False
+
+    xs = np.arange(x_min + half, x_max - half + 1e-6, step)
+    ys = np.arange(y_min + half, y_max - half + 1e-6, step)
+    for cx in xs:
+        for cy in ys:
+            quad = np.array(
+                [
+                    [cx - half, cy + half],
+                    [cx + half, cy + half],
+                    [cx + half, cy - half],
+                    [cx - half, cy - half],
+                ],
+                dtype=np.float32,
+            )
+            if not on_board(table, quad):
+                continue
+            if any(cv2.intersectConvexConvex(quad, poly)[0] > 0 for poly in forbidden):
+                continue
+            grid = quad[0] + along * (quad[1] - quad[0]) + along[:, None] * (quad[3] - quad[0])
+            xy = grid.reshape(-1, 2)
+            uv = cv2.projectPoints(np.column_stack((xy, np.zeros(len(xy)))), r, t, k, dist)[0].reshape(8, 8, 2)
+            if np.any(uv < 6) or np.any(uv > [633, 473]):
+                continue
+            span = np.ptp(uv.reshape(-1, 2), axis=0)
+            if min(span) < 5.0:
+                continue
+            seen_any = True
+            patch = cv2.remap(frame, uv.astype("f"), None, cv2.INTER_LINEAR)
+            lo, gray, hi = np.percentile(patch, (10, 50, 90), axis=(0, 1))
+            if min(gray) < max(28.0, 0.55 * target):
+                reasons["dark"] += 1
+                continue
+            if max(hi) >= 250 or min(target * gain_bgr / np.maximum(gray, 1.0)) < 0.5:
+                reasons["bright"] += 1
+                continue
+            if max(hi - lo) > 32:
+                reasons["uneven"] += 1
+                continue
+            if 100.0 * float(np.ptp(gray)) > max_cast * max(float(gray.mean()), 1.0):
+                reasons["cast"] += 1
+                continue
+            corners_uv = uv[[0, 0, 7, 7], [0, 7, 7, 0]].round(2).tolist()
+            patches.append((patch, corners_uv))
+
+    if len(patches) < 3:
+        if not seen_any:
+            return None, None, "底板空白区未入画，请检查全局相机视野"
+        top = max(reasons, key=reasons.get)
+        mapping = {
+            "dark": "光照不足",
+            "bright": "底板取样区过亮",
+            "cast": "灰块偏色",
+            "uneven": "底板空白区不均匀或被遮挡",
+        }
+        return None, None, mapping[top] if reasons[top] > 0 else "底板空白区参考不足"
+
+    levels = np.median([p for p, _ in patches], axis=(1, 2))
+    distance = np.abs(levels - np.median(levels, axis=0)).max(axis=1)
+    if np.count_nonzero(distance <= 20) < 3:
+        return None, None, "底板空白区亮度或色偏不一致"
+    best = int(distance.argmin())
+    return patches[best][0], patches[best][1], ""
+
+
+def _wrist_adaptive_board_sample(frame: np.ndarray, profile: dict) -> tuple[np.ndarray | None, str]:
+    """Find consistent neutral white-board background across outer wrist margins.
+
+    Avoids the central target area and bottom gripper fingers so shadows,
+    arm pose shifts and ambient light changes without wrist LED remain balanced.
+    """
+    target = profile["target_gray"]
+    gain_bgr = np.asarray(profile["gain_bgr"], dtype=float)
+    max_cast = profile["max_cast_pct"]
+    w, h = 16, 16
+    sites: list[tuple[int, int]] = []
+    for y in (24, 56, 88):
+        for x in (40, 100, 160, 220, 280, 340, 400, 460, 520, 580):
+            sites.append((x, y))
+    for y in (128, 168, 208, 248, 280):
+        for x in (32, 80, 128, 496, 544, 592):
+            sites.append((x, y))
+
+    patches = []
+    reasons: dict[str, int] = {"dark": 0, "bright": 0, "cast": 0, "uneven": 0}
+    for x, y in sites:
+        patch = frame[y : y + h, x : x + w]
+        lo, gray, hi = np.percentile(patch, (10, 50, 90), axis=(0, 1))
+        if min(gray) < max(28.0, 0.45 * target):
+            reasons["dark"] += 1
+            continue
+        if max(hi) >= 250 or min(target * gain_bgr / np.maximum(gray, 1.0)) < 0.5:
+            reasons["bright"] += 1
+            continue
+        if max(hi - lo) > 35:
+            reasons["uneven"] += 1
+            continue
+        if 100.0 * float(np.ptp(gray)) > max_cast * max(float(gray.mean()), 1.0):
+            reasons["cast"] += 1
+            continue
+        patches.append(patch)
+
+    if len(patches) < 4:
+        top = max(reasons, key=reasons.get)
+        mapping = {
+            "dark": "光照不足",
+            "bright": "底板取样区过亮",
+            "cast": "灰块偏色",
+            "uneven": "灰块被遮挡或不均匀",
+        }
+        return None, mapping[top] if reasons[top] > 0 else "灰块被遮挡或不均匀"
+
+    levels = np.median(patches, axis=(1, 2))
+    distance = np.abs(levels - np.median(levels, axis=0)).max(axis=1)
+    if np.count_nonzero(distance <= 20) < 4:
+        return None, "灰块被遮挡或不均匀"
+    return patches[int(distance.argmin())], ""
+
+
 def _wrist_board_sample(frame: np.ndarray, profile: dict) -> np.ndarray | None:
     """Find consistent neutral background near a bright fixed-point wrist sample."""
     u, v, w, h = profile["gray_roi"]
@@ -804,12 +961,30 @@ def _lighting(
     gray_card = _gray_card(table, context)
     warnings = []
     quad = None
+    board_neutral = bool(profile.get("board_neutral"))
+    ref_source = None
     if gray_card is not None:
         if board is None:
             raise ValueError("无法定位板面灰块，请重新核对全景标记")
         ref, quad, visible = _sample_card(frame, table, board, gray_card)
         if not visible:
             warnings.append("灰块边缘不清、移位或被遮挡，请核对位置和背景对比度")
+    elif board_neutral and context in ("front_pick", "front_place") and board is not None:
+        sampled, quad, fail_reason = _front_board_sample(frame, table, board, profile)
+        if sampled is not None:
+            ref = sampled
+            ref_source = "front_board"
+        else:
+            ref = frame[_sample(profile["gray_roi"])]
+            warnings.append(fail_reason)
+    elif board_neutral and context in ("wrist_pick", "wrist_place"):
+        sampled, fail_reason = _wrist_adaptive_board_sample(frame, profile)
+        if sampled is not None:
+            ref = sampled
+            ref_source = "wrist_board_adaptive"
+        else:
+            ref = frame[_sample(profile["gray_roi"])]
+            warnings.append(fail_reason)
     else:
         ref = frame[_sample(profile["gray_roi"])]
     gray = np.median(ref, axis=(0, 1))
@@ -817,13 +992,19 @@ def _lighting(
     fixed_wrist = bool(table.get("fixed_drop")) and context in ("wrist_pick", "wrist_place")
     bright = max(gray) > 215 or max(gray) > 1.85 * target
     board_ref = None
-    if fixed_wrist and bright and 100 * np.ptp(gray) <= profile["max_cast_pct"] * gray.mean():
+    if (
+        ref_source is None
+        and fixed_wrist
+        and bright
+        and 100 * np.ptp(gray) <= profile["max_cast_pct"] * gray.mean()
+    ):
         # A white board is not a grey card. Cross-check neighbouring tiles
         # before deciding whether the exposure is usable for colour correction.
         board_ref = _wrist_board_sample(frame, profile)
         if board_ref is not None:
             ref = board_ref
             gray = np.median(ref, axis=(0, 1))
+            ref_source = "wrist_board"
     chroma = 100.0 * float(np.ptp(gray)) / max(float(np.mean(gray)), 1.0)
     gain = target / np.maximum(gray, 1.0) * profile["gain_bgr"]
     gain = np.clip(gain, 0.5, 2.0)
@@ -832,16 +1013,20 @@ def _lighting(
     clipped = _clip_pct(frame)
     local_clip = _clip_pct(region) if region is not None else clipped
     sharp = _sharpness(frame)
-    if min(gray) < 28 or min(gray) < 0.55 * target:
-        warnings.append("光照不足")
-    elif bright and board_ref is None:
+    min_ratio = 0.45 if ref_source == "wrist_board_adaptive" else 0.55
+    if min(gray) < 28 or min(gray) < min_ratio * target:
+        if "光照不足" not in warnings:
+            warnings.append("光照不足")
+    elif bright and ref_source is None:
         warnings.append("底板取样区过亮" if fixed_wrist else "灰块过亮")
     if max(clipped, local_clip) > profile["max_clip_pct"]:
         warnings.append("过曝")
     if chroma > profile["max_cast_pct"]:
-        warnings.append("灰块偏色")
+        if "灰块偏色" not in warnings:
+            warnings.append("灰块偏色")
     if np.ptp(np.percentile(ref, [10, 90], axis=(0, 1)), axis=0).max() > 35:
-        warnings.append("灰块被遮挡或不均匀")
+        if "灰块被遮挡或不均匀" not in warnings:
+            warnings.append("灰块被遮挡或不均匀")
     if sharp < profile["min_sharpness"]:
         warnings.append("画面模糊或缺少纹理")
     samples = {}
@@ -879,8 +1064,8 @@ def _lighting(
     }
     if quad is not None:
         quality["gray_quad_uv"] = quad
-    if board_ref is not None:
-        quality["reference_source"] = "wrist_board"
+    if ref_source is not None:
+        quality["reference_source"] = ref_source
     return corrected, quality
 
 

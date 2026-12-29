@@ -114,13 +114,14 @@ function showSample(id: string) {
   selected.value = id
 }
 
-function capture() {
+function capture(camera: 'front' | 'wrist' = 'front') {
   if (invalidSession.value || props.blocked) return
-  void props.task('正在采集全景原图', async () => {
-    const sample = await segmentation.capture(session.value.trim(), split.value)
+  const caption = camera === 'wrist' ? '夹爪原图' : '全景原图'
+  void props.task('正在采集' + caption, async () => {
+    const sample = await segmentation.capture(session.value.trim(), split.value, camera)
     await props.reload()
     showSample(sample.id)
-    return '已保存全景原图 · ' + sample.name
+    return '已保存' + caption + ' · ' + sample.name
   })
 }
 
@@ -236,7 +237,7 @@ async function discard() {
       <template v-else>
         <MaskCanvas :sample="current" :masks="[]"/>
         <div class="jade-row between under">
-          <small>{{ current.meta?.camera === 'front' ? '全局摄像头' : '离线导入' }} · {{ splits[current.split] }}
+          <small>{{ current.meta?.camera === 'front' ? '全局摄像头' : current.meta?.camera === 'wrist' ? '夹爪摄像头' : '离线导入' }} · {{ splits[current.split] }}
             <template v-if="current.meta?.captured"> · {{ current.meta.captured }}</template>
             <template v-if="current.meta?.calibration_id"> · 标定 <span :title="String(current.meta.calibration_id)">{{ String(current.meta.calibration_id).slice(0,10) }}</span></template>
             <template v-if="current.meta?.board_error_mm!=null"> · 误差 {{ Number(current.meta.board_error_mm).toFixed(2) }} mm</template>
@@ -258,9 +259,12 @@ async function discard() {
             </select>
           </label>
           <p class="muted">{{ invalidSession || (existing ? '已有场次沿用原划分。可在下方整场调整。' : '同一场次只进入一个集合，避免相似画面泄漏。') }}</p>
-          <button class="jade-primary" data-testid="jade-capture" :disabled="pending || !!blocked || !!invalidSession" @click="capture"><Camera/>采集全景原图</button>
+          <div class="jade-pair">
+            <button class="jade-primary" data-testid="jade-capture" :disabled="pending || !!blocked || !!invalidSession" @click="capture('front')"><Camera/>采集全景原图</button>
+            <button class="jade-action" data-testid="jade-capture-wrist" :disabled="pending || !!blocked || !!invalidSession" @click="capture('wrist')"><Camera/>采集夹爪原图</button>
+          </div>
           <p v-if="blocked" class="warn">{{ blocked }}</p>
-          <p v-else class="muted">仅读取全局摄像头的一帧，机械臂保持不动。</p>
+          <p v-else class="muted">仅读取所选摄像头的一帧，机械臂保持不动。夹爪样本可用于无补光环境训练。</p>
           <input ref="imageInput" type="file" accept="image/png,image/jpeg" multiple hidden data-testid="jade-import" @change="upload($event,false)"/>
           <input ref="archiveInput" type="file" accept=".zip" hidden data-testid="jade-zip" @change="upload($event,true)"/>
           <div class="jade-pair">

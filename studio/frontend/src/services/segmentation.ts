@@ -82,6 +82,8 @@ export interface SegStatus {
   devices: string[]
   active: string
   previous: string
+  wrist_active?: string
+  wrist_previous?: string
   models: Model[]
   runs: Run[]
 }
@@ -113,7 +115,8 @@ const sampleUrl = (id: string) => '/samples/' + idPath(id)
 export const segmentation = {
   samples: () => requestJson<{samples: Sample[]; versions: Version[]}>(base + '/samples', { cache: 'no-store' }),
   image: (id: string) => base + sampleUrl(id) + '/image',
-  capture: (session: string, split: Split) => post<Sample>('/capture', { session, split }),
+  capture: (session: string, split: Split, camera: 'front' | 'wrist' = 'front') =>
+    post<Sample>('/capture', { session, split, camera }),
   importSamples: (name: string, session: string, split: Split, data: string) =>
     post<{imported: number; skipped: number}>('/samples/import', { name, session, split, data }),
   split: (session: string, split: Split) => post('/sessions/split', { session, split }),
@@ -127,5 +130,5 @@ export const segmentation = {
   importWeight: (name: string, data: string) => post('/weights/import', { name, data }),
   importModel: (data: string) => post<Model>('/models/import', { data }),
   exportModel: (id: string) => base + '/models/' + idPath(id) + '/export',
-  activate: (model_id: string) => post('/activate', { model_id }),
+  activate: (model_id: string, target: 'front' | 'wrist' = 'front') => post('/activate', { model_id, target }),
 }

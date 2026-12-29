@@ -248,14 +248,51 @@ def _align_stone(mask: np.ndarray, pigment: np.ndarray, frame: np.ndarray, histo
     return union
 
 
+def _physical_stone_contrast(view: np.ndarray, mask: np.ndarray, region: np.ndarray) -> bool:
+    """Confirm a high-confidence multi-class mask is a real discrete object, not board or glare."""
+    inside = mask != 0
+    if not np.any(inside):
+        return False
+    ring = (cv2.dilate(mask, np.ones((11, 11), np.uint8)) > 0) & ~inside & (region != 0)
+    if np.count_nonzero(ring) < 16:
+        ring = (cv2.dilate(mask, np.ones((11, 11), np.uint8)) > 0) & ~inside
+    if np.count_nonzero(ring) < 16:
+        return False
+    in_bgr = np.median(view[inside], axis=0)
+    out_bgr = np.median(view[ring], axis=0)
+    lab = cv2.cvtColor(view, cv2.COLOR_BGR2LAB)
+    in_lab = np.median(lab[inside], axis=0).astype(float)
+    out_lab = np.median(lab[ring], axis=0).astype(float)
+    # Reject neutral bright highlights / specular glare patches.
+    if in_lab[0] > out_lab[0] + 15.0 and float(np.ptp(in_bgr)) < 10.0:
+        return False
+    chroma_step = math.hypot(float(in_lab[1] - out_lab[1]), float(in_lab[2] - out_lab[2]))
+    luma_step = abs(float(in_lab[0] - out_lab[0]))
+    if chroma_step < 4.0 and luma_step < 18.0:
+        return False
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return False
+    outline = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(outline)
+    pad = 2
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    crop = view[y0 : min(view.shape[0], y + h + pad), x0 : min(view.shape[1], x + w + pad)]
+    dx = cv2.Sobel(crop, cv2.CV_32F, 1, 0, scale=1 / 8)
+    dy = cv2.Sobel(crop, cv2.CV_32F, 0, 1, scale=1 / 8)
+    slope = cv2.dilate(np.hypot(dx, dy).max(axis=2), np.ones((3, 3), np.uint8))
+    return float(np.median(slope[outline[:, 0, 1] - y0, outline[:, 0, 0] - x0])) >= 10.0
+
+
 def _fuse(
     view: np.ndarray, runtime: dict, instances: list, region: np.ndarray, tool: np.ndarray | None = None,
 ) -> tuple[dict, list]:
-    """Require independent hue support. Keep unmatched silhouettes as obstacles, never as grasps."""
+    """Require independent hue support or high-confidence multi-class evidence without colour conflict."""
     hsv = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)
     evidence = {
         c: color_vision._stone_masks(view, hsv, c, runtime, overhead=True)[0] & region for c in COLORS
     }
+    foreign = (color_vision._mask(hsv, "yellow") | color_vision._mask(hsv, "blue")) & region
     # A trained class can be corroborated by raw pigment inside its own
     # outline even when the classical contour extractor cannot close a blob.
     votes_by_color = evidence
@@ -281,18 +318,29 @@ def _fuse(
         mask = item["mask"]
         n = cv2.countNonZero(mask)
         support = evidence if item["color"] is None else votes_by_color
-        votes = sorted((cv2.countNonZero(mask & m) / n, c) for c, m in support.items())
+        votes = sorted((cv2.countNonZero(mask & m) / max(1, n), c) for c, m in support.items())
         share, color = votes[-1]
-        if (
-            cv2.countNonZero(mask & obstacles)
-            or item["score"] < 0.50
-            or share < 0.25
-            or share < 1.5 * votes[-2][0]
-            or item["color"] not in (None, color)
-            or n < 40
-        ):
+        if cv2.countNonZero(mask & obstacles) or item["score"] < 0.50 or n < 40:
             unknown |= mask
             continue
+        hsv_ok = share >= 0.25 and share >= 1.5 * votes[-2][0] and item["color"] in (None, color)
+        if not hsv_ok:
+            model_color = item["color"]
+            other_share = max((s for s, c in votes if c != model_color), default=0.0)
+            foreign_share = cv2.countNonZero(mask & foreign) / max(1, n)
+            glare_hit = "_glare" in runtime and cv2.countNonZero(mask & runtime["_glare"]) > 0
+            yolo_lighting_ok = (
+                model_color in COLORS
+                and item["score"] >= 0.75
+                and other_share < 0.12
+                and foreign_share < 0.20
+                and not glare_hit
+                and _physical_stone_contrast(view, mask, region)
+            )
+            if not yolo_lighting_ok:
+                unknown |= mask
+                continue
+            color = model_color
         if competition:
             aligned = _align_stone(mask, evidence[color], view, runtime.get("_contest_history"))
             # Never resolve two touching instances by shrinking either mask,
@@ -411,9 +459,19 @@ def apply(
             exposures=sample.exposures[-3:-1], lighting=quality["front_pick"],
         )
     light = seg_light.calibrate(view, runtime, pick_occlusion=occlusion)
-    if not light["zones"]["pick"]["ok"]:
-        raise table_vision.ExposureError("取料区 " + light["zones"]["pick"]["reason"])
-    masks, unknown = _fuse(seg_light.corrected(view, light), runtime, latest, region, occlusion)
+    pick_light = light["zones"]["pick"]
+    if not pick_light["ok"]:
+        multi_class = bool(latest) and all(obj["color"] is not None for obj in latest)
+        soft_light_only = (
+            bool(table["profiles"]["front_pick"].get("board_neutral"))
+            and multi_class
+            and pick_light.get("clip_pct", 100) <= table["profiles"]["front_pick"]["max_clip_pct"]
+            and pick_light.get("reason") in ("分区亮度或色偏不均匀", "分区偏色超出微调范围")
+        )
+        if not soft_light_only:
+            raise table_vision.ExposureError("取料区 " + pick_light["reason"])
+    fused_view = seg_light.corrected(view, light) if pick_light["ok"] else view
+    masks, unknown = _fuse(fused_view, runtime, latest, region, occlusion)
     elapsed = time.monotonic() - start
     if elapsed > 0.65 or engine.active() != model_id:
         raise ValueError("视觉复核超时或模型变化，旧画面已作废。")
