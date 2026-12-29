@@ -694,7 +694,9 @@ def test_camera_settings_switch_live_mjpeg_after_save(camera_settings, monkeypat
         def retrieve(self):
             import numpy as np
 
-            return True, np.full((1, 1, 3), self.index, dtype=np.uint8)
+            pixels = np.full((480, 640, 3), 112, dtype=np.uint8)
+            pixels[0, 0] = self.index
+            return True, pixels
 
         def release(self):
             released.append(self.index)
@@ -712,19 +714,19 @@ def test_camera_settings_switch_live_mjpeg_after_save(camera_settings, monkeypat
 
     try:
         assert frame() == b"1"
-        # A separate subscriber on 2 must neither be stopped nor opened twice.
+        # A role swap retires both old handles before opening the new pair.
         with pool.acquire(2) as other:
             payload = {**OLD_PORTS, "front_cam": "2", "wrist_cam": "1"}
             assert api.post("/api/config/hardware", json=payload).status_code == 200
-            assert frame() == b"2"
-            assert released == [1] and not other.stopped.is_set()
-            assert opened == [1, 2]
+            assert other.stopped.is_set()
+        assert frame() == b"2"
+        assert sorted(released) == [1, 2] and opened == [1, 2, 2]
         assert api.post("/api/config/hardware", json=payload).status_code == 200
         assert frame() == b"2"
-        assert opened == [1, 2]
+        assert opened == [1, 2, 2]
         assert api.post("/api/config/hardware", json={**payload, "front_cam": "0"}).status_code == 200
         assert frame() == b"0"
-        assert released == [1, 2]
+        assert sorted(released) == [1, 2, 2]
     finally:
         api.portal.call(frames.aclose)
 

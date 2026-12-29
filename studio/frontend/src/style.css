@@ -778,7 +778,7 @@ svg.lucide {
   background: #181c22dd;
   padding: 7px;
 }
-.pip img {
+.pip .usb-feed {
   display: block;
   width: min(27vw, 460px);
   aspect-ratio: 4/3;

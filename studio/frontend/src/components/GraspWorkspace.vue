@@ -427,7 +427,6 @@ const cameras: CameraName[] = ['front', 'wrist']
 const preview = ref(false)
 const cameraBusy = computed(() => props.job.running && props.job.uses_camera)
 const sizes = reactive({ front: '', wrist: '' })
-const faults = reactive({ front: false, wrist: false })
 const streamSeen = reactive({ front: false, wrist: false })
 const gapReasons: Record<string, string> = {
   no_control_sample: '未收到控制数据',
@@ -458,7 +457,7 @@ const cameraViews = computed(() => cameras.map(camera => {
   // A pairing error can coexist with a fresh preview. Hide only a failed feed, keeping the MJPEG
   // subscription alive so the image can recover as soon as the next status confirms fresh frames.
   const disconnected = preview.value && streamSeen[camera] && s?.streams && !stream
-  const error = faults[camera] || disconnected ? '预览已中断，请检查设备后重新打开'
+  const error = disconnected ? '预览已中断，正在恢复连接'
     : preview.value && statusError.value ? '无法确认画面是否更新，请检查网关'
     : stream?.error || (!stream && followingBusy.value ? sampleError : '')
   const age = error && stream ? stream.age_ms : health?.age_ms
@@ -477,7 +476,6 @@ for (const camera of cameras) {
   })
   watch(() => props.yaml[`${camera}_cam`], () => {
     sizes[camera] = ''
-    faults[camera] = false
     streamSeen[camera] = false
   })
 }
@@ -486,13 +484,8 @@ function togglePreview() {
   if (preview.value) schedule(350)
   for (const id of cameras) {
     sizes[id] = ''
-    faults[id] = false
     streamSeen[id] = false
   }
-}
-function dimensions(id: CameraName, event: Event) {
-  const img = event.target as HTMLImageElement
-  sizes[id] = img.naturalWidth + ' × ' + img.naturalHeight
 }
 watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, , wasFast]) => {
   if (preview.value && (!shown || exclusive || fast !== wasFast)) togglePreview()
@@ -566,15 +559,15 @@ watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, 
             :class="fps != null && fps < (historical ? status?.fps ?? frequency : frequency) * 0.9 ? 'warn' : 'pick-rate'">
             {{ historical ? '上次采集' : '源' }} {{ fps?.toFixed(1) ?? '—' }} Hz<template v-if="format"> · {{ format }}</template>
           </small>
-          <small class="ml-auto" v-if="preview && !faults[camera]">{{ sizes[camera] || '连接中…' }}</small>
+          <small class="ml-auto" v-if="preview">{{ sizes[camera] || '连接中…' }}</small>
           <small v-if="warning && !blocked" class="warn" :data-testid="`pick-cam-health-${camera}`">
             {{ warning }}<template v-if="age != null"> · 帧龄 {{ age }} ms</template>
           </small>
         </h3>
         <div class="pick-feed">
-          <CameraStream v-if="preview && !faults[camera]" :alt="CAMERA_LABELS[camera]"
+          <CameraStream v-if="preview" :alt="CAMERA_LABELS[camera]"
             :camera="camera" :yaml="yaml" :class="{ obscured: blocked }"
-            @error="faults[camera] = true" @load="dimensions(camera, $event)" />
+            @dimensions="sizes[camera] = $event" />
           <div v-if="blocked" class="pick-empty warn" :data-testid="`pick-cam-health-${camera}`">
             <CameraOff />
             <span>{{ warning }}<template v-if="age != null"> · 上一帧距今 {{ age }} ms</template></span>
@@ -798,8 +791,8 @@ watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, 
 .pick-cameras h3 { gap: 4px 8px; }
 .pick-cameras small, .pick-empty { overflow-wrap: anywhere; }
 .pick-feed { position: relative; flex: 1; background: #0c1015; }
-.pick-feed img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-.pick-feed img.obscured { visibility: hidden; }
+.pick-feed .usb-feed { position: absolute; inset: 0; }
+.pick-feed .usb-feed.obscured { visibility: hidden; }
 .pick-empty {
   height: 100%;
   display: grid;

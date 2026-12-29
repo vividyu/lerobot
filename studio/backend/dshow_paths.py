@@ -1,7 +1,8 @@
 """DirectShow video-input monikers in the same order CAP_DSHOW uses.
 
 GetDisplayName reads the symbolic link without binding an input filter or
-starting a stream. Keep only a digest so USB paths never enter logs or HTTP.
+starting a stream. Keep only a model identifier and a digest so USB paths
+and serial numbers never enter logs, local configuration or HTTP.
 """
 
 from __future__ import annotations
@@ -9,7 +10,16 @@ from __future__ import annotations
 import ctypes as ct
 import hashlib
 import os
+import re
 from uuid import UUID
+
+
+def device_key(name: str) -> str:
+    """Canonical, non-reversible key for a DirectShow display name."""
+    name = name.casefold()
+    model = re.search(r"vid_([0-9a-f]{4})&pid_([0-9a-f]{4})", name)
+    prefix = f"{model[1]}:{model[2]}/" if model else ""
+    return prefix + hashlib.sha256(name.encode()).hexdigest()[:16]
 
 
 def _method(obj: ct.c_void_p, slot: int, *args: type):
@@ -62,8 +72,7 @@ def video_inputs() -> dict[int, str]:
                 display = _method(item, 20, ptr, ptr, out)  # IMoniker::GetDisplayName
                 if display(item, context, None, ct.byref(name)) != 0 or not name:
                     return {}  # Partial enumeration cannot establish the order.
-                path = ct.wstring_at(name).casefold().encode()
-                paths[len(paths)] = hashlib.sha256(path).hexdigest()[:16]
+                paths[len(paths)] = device_key(ct.wstring_at(name))
             finally:
                 if name:
                     ole.CoTaskMemFree(name)

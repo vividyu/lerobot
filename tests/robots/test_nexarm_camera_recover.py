@@ -229,7 +229,7 @@ def test_reopen_expires_while_other_camera_negotiates(
     assert len(hw.opened[2]) == 1 and hw.opened[2][0].released
 
 
-def test_no_implicit_reopen_on_cold_start_or_stalled_preview(
+def test_cold_start_waits_but_established_stall_discards_late_old_frame(
     camera_pair: tuple[vision.CameraPool, SimpleNamespace],
 ) -> None:
     pool, hw = camera_pair
@@ -248,5 +248,6 @@ def test_no_implicit_reopen_on_cold_start_or_stalled_preview(
             wrist.timestamp -= 1.0
         assert pool.stream_status()["2"]["error"]
         hw.resume.set()
-        assert int(wrist.next_frame(time.perf_counter())[1][0, 0, 0]) == 25
-    assert len(hw.opened[2]) == 1
+        assert int(wrist.next_frame(time.perf_counter())[1][0, 0, 0]) == 185
+        assert all(int(img[0, 0, 0]) == 185 for _, img in wrist.snapshot_recent()[0])
+    assert len(hw.opened[2]) == 2

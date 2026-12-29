@@ -17,7 +17,7 @@ import type {
 } from '../types/studio'
 
 // Keep the same identity through socket reconnects, never across page loads.
-const gatewayId = document.querySelector<HTMLMetaElement>('meta[name="nexarm-gateway"]')?.content
+export const gatewayId = document.querySelector<HTMLMetaElement>('meta[name="nexarm-gateway"]')?.content
 export const newControlId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
 const pageId = newControlId()
 let followerSession: number | undefined

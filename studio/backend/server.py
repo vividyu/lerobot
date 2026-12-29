@@ -471,6 +471,22 @@ def read_default_scene(logs: LogHub) -> SceneType | None:
     return None
 
 
+def _usb_models(logs: LogHub) -> dict[str, str]:
+    """Model hints apply only on initial setup. Physical identity wins on subsequent starts."""
+    try:
+        project = dotenv_values(PROJECT_ENV, encoding="utf-8-sig", interpolate=False)
+    except (OSError, UnicodeError):
+        logs.emit("无法读取 .env，请核对双摄设备绑定。", "warn")
+        project = {}
+    models = {}
+    for role in ("front", "wrist"):
+        key = f"NEXARM_{role.upper()}_USB_ID"
+        value = os.environ.get(key, project.get(key))
+        if value:
+            models[role] = value.strip()
+    return models
+
+
 def read_teach_fast_mode(logs: LogHub) -> bool:
     """A missing or invalid setting must never silently discard a demonstration."""
     key = "NEXARM_TEACH_FAST_MODE"
@@ -532,6 +548,8 @@ def create_app(
         lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"],
         read_hardware=lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
         teach_fast=teach_fast,
+        identity_path=STUDIO_ROOT / "data" / "camera_identity.json" if bus_manager is None else None,
+        preferred_usb=_usb_models(log_hub) if bus_manager is None else None,
     )
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
     sorting = ColorSort(
@@ -655,6 +673,11 @@ def create_app(
     async def guard_control(request, call_next):
         nonlocal writes, transitioning
         path = request.url.path.rstrip("/")
+        if path.startswith("/api/cameras/") and path.endswith("/stream"):
+            supplied = request.query_params.get("gateway_id", request.headers.get("X-NexArm-Gateway"))
+            legacy_browser = app.state.exit_on_window_close and "sec-fetch-site" in request.headers
+            if stale_window(request.headers, supplied) or (supplied is None and legacy_browser):
+                return JSONResponse({"detail": "网关已重启，请刷新页面后重新预览"}, status_code=410)
         if request.method in ("GET", "OPTIONS", "HEAD") or path in (
             "/api/motion/estop", "/api/jobs/stop",
         ):
@@ -692,7 +715,8 @@ def create_app(
         if pick.is_following_busy() and (
             sort_request
             or (path in session_paths and path != "/api/pick/segment")
-            or path in {"/api/jobs/start", "/api/config/hardware", "/api/trajectories/record/stop", "/api/pick/export"}
+            or path in {"/api/jobs/start", "/api/config/hardware", "/api/usb/rebind",
+                        "/api/trajectories/record/stop", "/api/pick/export"}
         ):
             return JSONResponse({"detail": "请先结束当前抓取示教"}, status_code=409)
         reset = path == "/api/motion/reset-estop"
@@ -723,7 +747,8 @@ def create_app(
         exclusive = (sort_request and not comparison) or path in {
             sample_path,
             "/api/connect", "/api/disconnect", "/api/follower/control", "/api/follower/preflight", "/api/ports/probe",
-            "/api/config/hardware", "/api/motion/torque", "/api/jobs/start", "/api/follower/pairing", "/api/pick/start",
+            "/api/usb/rebind", "/api/config/hardware", "/api/motion/torque", "/api/jobs/start",
+            "/api/follower/pairing", "/api/pick/start",
         } or reset
         if transitioning or (exclusive and writes):
             return JSONResponse({"detail": "串口交接或操作进行中，请等待完成"}, status_code=409)
@@ -877,6 +902,26 @@ def create_app(
         except (RuntimeError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
+    @app.get("/api/usb/diagnostics")
+    def usb_diagnostics() -> dict:
+        hw = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
+        return {"cameras": pool.diagnostics(hw), "serial": bus.usb_diagnostics()}
+
+    def rebind_cameras(front: str, wrist: str) -> None:
+        try:
+            pool.rebind({"front": int(front), "wrist": int(wrist)})
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        sorting.clear_observation("双摄绑定已更改，请复核双摄标定并重新识别。")
+
+    @app.post("/api/usb/rebind")
+    def usb_rebind() -> dict:
+        if bus.get_snapshot()["state"] not in ("DISCONNECTED", "IDLE_MONITOR", "ESTOP"):
+            raise HTTPException(409, "请先结束运动再重新绑定双摄。")
+        hw = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
+        rebind_cameras(camera_id(str(hw.front_cam), "全局"), camera_id(str(hw.wrist_cam), "夹爪"))
+        return {"ok": True, "message": "双摄将在下次预览时按已保存编号重新绑定，请核对两路取景。"}
+
     @app.post("/api/config/hardware")
     def api_save_hardware_config(req: HardwareConfigPayload) -> dict[str, Any]:
         prev = bus.get_snapshot()
@@ -890,6 +935,8 @@ def create_app(
             raise HTTPException(409, "请先断开机械臂再更换串口")
         front = camera_id(req.front_cam, "全局")
         wrist = camera_id(req.wrist_cam, "夹爪")
+        if front == wrist:
+            raise HTTPException(400, "请为全局和夹爪设置不同的摄像头编号。")
         previous = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
         updated = launcher_core.sync_hardware_to_all_yamls(
             follower_port=new_f,
@@ -899,12 +946,8 @@ def create_app(
             fps=req.fps,
         )
         saved = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
-        if previous.front_cam != saved.front_cam:
-            pool.rebind_preview("front")
-        if previous.wrist_cam != saved.wrist_cam:
-            pool.rebind_preview("wrist")
         if (previous.front_cam, previous.wrist_cam) != (saved.front_cam, saved.wrist_cam):
-            sorting.clear_observation("摄像头编号已更改，请复核双摄标定并重新识别。")
+            rebind_cameras(saved.front_cam, saved.wrist_cam)
         if (saved.front_cam, saved.wrist_cam) != (front, wrist):
             raise HTTPException(409, "摄像头 ID 写入后校验失败，请检查 teleoperate.yaml 的相机配置。")
         cfg = qt.load_sorting_config(bus.config_path)
@@ -1340,29 +1383,26 @@ def create_app(
             if kind == "check_backend":
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
                 return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "check-backend"])
-            if kind == "classify_once":
+            if kind in ("classify_once", "jade_sorting"):
+                if kind == "jade_sorting" and p.get("vision_only") is not True and p.get("dry_run") is not True:
+                    raise RuntimeError("比赛版分拣仅支持视觉演练，不能将串口交给外部任务")
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
-                cam = str(p.get("camera") or "wrist")
-                return jobs.start(
-                    kind,
-                    [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "classify-once", f"--camera={cam}"],
-                    uses_camera=True,
-                )
-            if kind == "jade_sorting":
-                url = str(p.get("backend_url") or "http://127.0.0.1:8000")
-                # 勾选“仅视觉演练”时严格走 --vision-only：不打开串口、不动臂、不加载 ACT、不上报台账
-                if p.get("vision_only") is True or p.get("dry_run") is True:
-                    cam = str(p.get("camera") or "wrist")
-                    cmd = [
-                        py,
-                        str(launcher_core.JADE_SORTING_SCRIPT),
-                        f"--backend-url={url}",
-                        "run",
-                        "--vision-only",
-                        f"--classify-camera={cam}",
-                    ]
-                    return jobs.start(kind, cmd, uses_camera=True, new_console=True)
-                raise RuntimeError("比赛版分拣仅支持视觉演练，不能将串口交给外部任务")
+                cam = p.get("camera", "wrist")
+                if cam not in ("front", "wrist"):
+                    raise ValueError("请选择全局或夹爪摄像头")
+                # The child resolves the physical role only after the camera
+                # handoff. Never pin a transient numeric index at job launch.
+                cmd = [
+                    py, "-m", "examples.nexarm.jade_sorting", f"--backend-url={url}",
+                    f"--inference-config={launcher_core.TELEOP_YAML}",
+                    f"--studio-camera-file={STUDIO_ROOT / 'data' / 'camera_identity.json'}",
+                ]
+                cmd.extend(f"--studio-{r}-usb={v}" for r, v in _usb_models(log_hub).items())
+                if kind == "classify_once":
+                    cmd.extend(["classify-once", f"--camera={cam}"])
+                    return jobs.start(kind, cmd, uses_camera=True)
+                cmd.extend(["run", "--vision-only", f"--classify-camera={cam}"])
+                return jobs.start(kind, cmd, uses_camera=True, new_console=True)
             raise ValueError(f"Unsupported job kind: {kind}")
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

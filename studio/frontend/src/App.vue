@@ -23,6 +23,7 @@ import {
 } from 'lucide-vue-next'
 import VisionWorkspace from './components/VisionWorkspace.vue'
 import CameraStream from './components/CameraStream.vue'
+import UsbDiagnostics from './components/UsbDiagnostics.vue'
 import GraspWorkspace from './components/GraspWorkspace.vue'
 import JadeWorkspace from './components/jade/JadeWorkspace.vue'
 import MechanicalWorkspace from './components/MechanicalWorkspace.vue'
@@ -634,6 +635,7 @@ const modules = [
   { id: 'settings', label: '设置', title: '系统设置', icon: Settings2 },
 ] as const
 const workspace = ref<Workspace>('control')
+const showUsb = ref(false)
 const mechanical = ref(false)
 const measuring = computed(() => mechanical.value && workspace.value === 'calibration' && !presenting.value)
 const sorting = computed(() => workspace.value === 'sorting' && !presenting.value)
@@ -867,6 +869,7 @@ watch([inControl, fresh, () => telemetry.value.estop], () => {
   if (!inControl.value || !fresh.value || telemetry.value.estop) ghostMode.value = 'preview'
 })
 function navigate(id: Workspace) {
+  showUsb.value = false
   answerControl(false)
   if (id !== workspace.value) arm.cancel()
   workspace.value = id
@@ -955,11 +958,16 @@ function onFullscreenChange() {
 }
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
+    if (showUsb.value && !question.value) {
+      showUsb.value = false
+      return
+    }
     answerControl(false)
     presenting.value = false
   }
 }
 watch(presenting, (show) => {
+  showUsb.value = false
   answerControl(false)
   pip.value = ''
   if (!show && document.fullscreenElement) void document.exitFullscreen()
@@ -1051,11 +1059,12 @@ onBeforeUnmount(() => {
         <strong>NexArm <span>Studio</span></strong>
       </div>
       <div class="links">
-        <span :class="wsConnected && !timedOut ? 'ok' : 'muted'">
+        <button :class="wsConnected && !timedOut ? 'ok' : 'muted'" title="USB 设备诊断"
+          class="px-0" data-testid="usb-toggle" :aria-expanded="showUsb" @click="showUsb = !showUsb">
           <component :is="wsConnected ? Wifi : WifiOff" />网关{{
             waiting ? '连接中' : !wsConnected ? '离线' : timedOut ? '超时' : '在线'
-          }}
-        </span>
+          }}<small>USB ▾</small>
+        </button>
         <span :class="{ warn: connected && !fresh }"
           ><i class="led" :class="{ on: fresh }" /> 从臂 {{ connection?.follower_port || '待识别' }}
           {{ fresh ? '在线' : !connected ? '离线' : isFactoryControl(firmware) ? '未接管' : '数据过期' }}
@@ -1241,6 +1250,11 @@ onBeforeUnmount(() => {
             @show-panel="panel = true"
           />
         </VisionWorkspace>
+        <UsbDiagnostics v-if="showUsb"
+          :yaml="yamlConfig" :confirm-control="confirmControl"
+          :locked="jobStatus.running || jadeBusy || busy || sortBusy || pickBusy || stopPending || probing || !!telemetry.handover_pending ||
+            !['DISCONNECTED', 'IDLE_MONITOR', 'ESTOP'].includes(telemetry.state)"
+          @close="showUsb = false" @notify="notify" />
         <div v-if="jobStatus.running && !jade" class="task-line">
           <Cpu />{{ jobNames[jobStatus.kind] || jobStatus.kind }} · PID {{ jobStatus.pid }}
           <button v-if="jobStatus.kind === 'yolo_train'" @click="openJade">查看进度</button>
@@ -1326,6 +1340,7 @@ onBeforeUnmount(() => {
             @cancel-return="visionRef?.cancel()"
           />
           <ControlSidebar ref="sidebar" v-show="!(sorting && sortingTools)"
+            @usb-diagnostics="showUsb = true"
             :paired-mac="pairedMac"
             :pairing-busy="pairingBusy"
             :can-pair="canPair"

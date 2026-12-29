@@ -317,7 +317,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .feed h3,.readings h3 { padding: 9px 12px; font-weight: 600; font-size: 14px; }
 .feed small, .readings small { margin-left: auto; font-weight: normal; }
 .canvas { flex: 1; min-height: 0; position: relative; background: #0d1014; }
-.canvas :is(svg:not(.lucide),img,.empty) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.canvas :is(svg:not(.lucide),.usb-feed,.empty) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .canvas .empty { display: flex; flex-direction: column; gap: 10px; justify-content: center; align-items: center; padding: 10px; text-align: center; color: var(--muted); font-size: 13px; }
 .empty strong { color: #e9f0fb; font-size: 17px; }
 .empty > svg { width: 26px; height: 26px; }

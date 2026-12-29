@@ -13,7 +13,6 @@ import math
 import os
 import threading
 import time
-import zlib
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -22,6 +21,9 @@ import cv2
 import numpy as np
 
 from examples.nexarm import jade_sorting as jade
+
+from .camera_health import FrameHealth, UsbCounters, duplicate_frames, mjpeg_packet
+from .camera_identity import CameraIdentity
 
 _LOG = logging.getLogger(__name__)
 _STALE = 0.5
@@ -46,15 +48,16 @@ class _Ambiguous(RuntimeError):
 
 class FastPreview:
     def __init__(
-        self, negotiation: Callable, grab: Callable, video_format: Callable, paths: Callable,
+        self, negotiation: Callable, grab: Callable, video_format: Callable, identity: CameraIdentity,
+        counters: dict[str, UsbCounters],
     ) -> None:
         self.negotiation = negotiation
         self.grab = grab
         self.video_format = video_format
-        self.paths = paths
+        self.identity = identity
+        self.counters = counters
         self.lock = threading.Lock()
         self.readers: dict[str, _Reader] = {}
-        self.bindings: dict[str, str] = {}
         self.generation = dict.fromkeys(_ROLES, 0)
         self.epoch = 0
         self.next_open = 0.0
@@ -87,7 +90,6 @@ class FastPreview:
     def stop(self) -> None:
         with self.lock:
             self.epoch += 1
-            self.bindings.clear()
             self.duplicate = False
             for reader in self.readers.values():
                 reader.stop.set()
@@ -111,56 +113,26 @@ class FastPreview:
 
     def resolve(self, reader: _Reader) -> int:
         """Pin a known device across reconnects, even when DirectShow's order changes."""
-        paths = self.paths()
+        try:
+            index = self.identity.resolve(reader.role, reader.indices)
+        except RuntimeError as exc:
+            raise _Ambiguous(str(exc)) from exc
         with self.lock:
             reader.check()
-            if paths and len(self.bindings) < 2 and all(
-                paths.get(reader.indices[role]) == expected for role, expected in self.bindings.items()
-            ):
-                # DirectShow may renumber both devices between the two opens.
-                # Bind the complete pair from one enumeration, never two snapshots.
-                # A missing role can join later only if the known role did not move.
-                self.bindings = {role: paths[i] for role, i in reader.indices.items() if i in paths}
-            identity = self.bindings.get(reader.role)
-            if identity:
-                matches = [i for i, name in paths.items() if name == identity]
-                if len(matches) != 1:
-                    raise _Ambiguous("原摄像头尚未找到，正在核对设备来源")
-                index = matches[0]
-            elif paths or self.bindings:
-                raise _Ambiguous("摄像头编号已变化，正在核对设备来源")
-            else:
-                index = reader.index
-            for role, other in self.readers.items():
-                if role == reader.role or not other.thread.is_alive() or other.open_index is None:
-                    continue
-                # A live handle keeps its physical device if another USB camera
-                # is unplugged and the enumeration order shifts underneath it.
-                same = self.bindings.get(role) == identity if identity else other.open_index == index
-                if same:
-                    raise _Ambiguous("两路摄像头来源冲突，正在核对设备")
             reader.open_index = index
             return index
 
     def verify_duplicate(self, reader: _Reader) -> None:
-        """Check only a proven index change, never reconnect on pixel evidence alone."""
-        try:
-            paths = self.paths()
-        except Exception:
-            # Failing to read metadata is not evidence against a healthy reader.
-            return
         with self.lock:
             reader.check()
             peer = self.readers.get("wrist" if reader.role == "front" else "front")
-            if not self.duplicate or not peer or peer.stop.is_set() or len(self.bindings) != 2:
+            if not self.duplicate or not peer or peer.stop.is_set():
                 return
-            expected = self.bindings[reader.role]
-            if (
-                paths and peer.open_index is not None and reader.open_index is not None
-                and paths.get(peer.open_index) == self.bindings[peer.role]
-                and paths.get(reader.open_index) != expected
-            ):
-                raise _Ambiguous("摄像头来源已改变，正在恢复原设备")
+            current, other = reader.open_index, peer.open_index
+        if current is None or other is None:
+            return
+        if self.identity.moved(reader.role, current, other):
+            raise _Ambiguous("摄像头来源已改变，正在恢复原设备")
 
     def compare(self, reader: _Reader, now: float, signature: int | None) -> None:
         """Call under lock. Only multiple *different* common frames indicate replication.
@@ -172,12 +144,7 @@ class FastPreview:
         if not peer or peer.stop.is_set() or now - peer.stamp > _STALE:
             self.duplicate = False
             return
-        keys = {value for t, value in peer.signatures if value is not None and now - t < 1.4}
-        common = {value for t, value in reader.signatures if value in keys and now - t < 1.4}
-        if len(common) >= 3:
-            self.duplicate = True
-        elif not common:
-            self.duplicate = False
+        self.duplicate = duplicate_frames(reader.signatures, peer.signatures, now, self.duplicate)
 
 
 class _Reader:
@@ -186,6 +153,7 @@ class _Reader:
         self.role, self.indices, self.epoch = role, indices, epoch
         self.index = indices[role]
         self.open_index: int | None = None
+        self.identity_verified = False
         self.stop = threading.Event()
         self.users = 0
         self.thread = threading.Thread(target=self.run, name=f"teach-camera-{role}", daemon=True)
@@ -224,7 +192,7 @@ class _Reader:
             fps=fps, format=self.format, width=self.width, height=self.height,
             requested=self.requested, driver_fps=self.driver_fps, generation=self.generation,
             seq=self.seq, index=self.open_index, last_frame_monotonic=self.stamp or None,
-            identity_verified=self.role in self.owner.bindings and self.open_index is not None,
+            identity_verified=self.identity_verified and self.open_index is not None,
             signature=self.signatures[-1][1] if self.signatures else None,
             unchanged_ms=round(1000 * (self.stamp - self.changed)) if self.changed else 0,
             retries=self.retries, last_error=self.last_error,
@@ -273,12 +241,16 @@ class _Reader:
                     raise RuntimeError("摄像头不可用或已占用")
                 self.negotiate(cap, start)
                 # Detect unplug/reordering while the driver negotiated the stream.
-                with self.owner.lock:
-                    expected = self.owner.bindings.get(self.role)
-                if expected and self.owner.paths().get(index) != expected:
-                    raise _Ambiguous("摄像头编号已变化，正在核对设备来源")
+                try:
+                    self.owner.identity.verify(self.role, self.indices, index)
+                except RuntimeError as exc:
+                    raise _Ambiguous(str(exc)) from exc
+                # The publisher runs on the gateway event loop. Do not make
+                # it wait behind identity persistence or a second USB opener.
+                verified = bool(self.owner.identity.label(self.role))
                 with self.owner.lock:
                     self.check()
+                    self.identity_verified = verified
                     self.owner.generation[self.role] += 1
                     self.generation = self.owner.generation[self.role]
                     self.seq = 0
@@ -294,6 +266,7 @@ class _Reader:
                 self.owner.next_open = time.perf_counter() + _STAGGER
 
     def read(self, cap: cv2.VideoCapture) -> None:
+        health = FrameHealth()
         last_good = time.perf_counter()
         valid = 0
         last_check = 0.0
@@ -306,7 +279,7 @@ class _Reader:
             # A newly negotiated DirectShow graph can take several seconds
             # to wake up. The shorter budget is for an established stream.
             if stamp - last_good >= (_REOPEN if self.seq else 4.0):
-                raise RuntimeError("画面超时，正在重连")
+                raise RuntimeError((health.error or "画面超时") + "，正在重连")
             if frame is None or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
                 valid = 0
                 self.stop.wait(0.02)
@@ -316,22 +289,16 @@ class _Reader:
             if self.driver_fps and self.driver_fps > 16 and stamp - last_encode < 1 / 16:
                 self.stop.wait(max(0.0, 0.008 - (stamp - before)))
                 continue
-            thumb = cv2.resize(frame, (48, 36), interpolation=cv2.INTER_AREA)
-            if thumb.max() <= 5:
+            if not health.usable(frame, stamp):
                 valid = 0
                 self.stop.wait(0.02)
                 continue
             valid += 1
             if valid >= 2 or self.seq:
                 last_good = last_encode = stamp
-                informative = np.ptp(cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)) > 12
-                signature = zlib.crc32(thumb.tobytes()) if informative else None
+                signature = health.signature
                 jpeg = jade.encode_jpeg_bgr(frame, 75)
-                header = (
-                    f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n"
-                    f"X-Role: {self.role}\r\nX-Generation: {self.generation}\r\nX-Seq: {self.seq + 1}\r\n\r\n"
-                ).encode("ascii")
-                packet = header + jpeg + b"\r\n"
+                packet = mjpeg_packet(self.role, self.generation, self.seq + 1, jpeg)
                 with self.owner.lock:
                     self.check()
                     self.height, self.width = frame.shape[:2]
@@ -344,6 +311,10 @@ class _Reader:
                     self.owner.compare(self, stamp, signature)
                     newly_duplicate = self.owner.duplicate and not was_duplicate
                     verify = self.owner.duplicate and stamp - last_check > 1.0
+                if self.owner.duplicate:
+                    self.owner.counters[self.role].gap("双摄动态画面重复")
+                else:
+                    self.owner.counters[self.role].good()
                 if newly_duplicate:
                     _LOG.warning("快速示教双摄出现连续相同的动态画面，正在核对来源")
                 if verify:
@@ -366,6 +337,7 @@ class _Reader:
             except Exception as exc:
                 if self.stop.is_set():
                     break
+                self.owner.counters[self.role].gap(str(exc))
                 if cap is not None and self.seq:
                     attempt = 0
                     profile = 0
@@ -389,5 +361,6 @@ class _Reader:
                         _LOG.warning("示教 %s 释放旧连接失败", self.role, exc_info=True)
                 with self.owner.lock:
                     self.open_index = None
+                    self.identity_verified = False
             self.stop.wait(min(5.0, 0.25 * 2 ** min(attempt, 5)))
             attempt += 1

@@ -2,6 +2,7 @@
 // node tests/grasp-browser.cjs [dist] [optional-screenshot-folder]
 // All HTTP and WebSocket traffic is fulfilled in memory. No gateway or USB devices.
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
 const path = require('node:path')
 const { chromium } = require('playwright')
 const dist = path.resolve(process.argv[2] || 'dist')
@@ -13,6 +14,7 @@ const defaultTask = '从灯箱里夹起白色玉石，移到灯箱外的固定�
 const savedTask = 'Pick up the white jade stone from the lightbox and release it onto the fixed pad outside.'
 const newTask = '把玉石放到固定的深色垫子上。'
 const starts = [], stops = [], segmentsReq = [], exportsReq = [], jobs = [], cameras = []
+let diagnostics = 0, rebind = 0
 let failNextSegmentOnce = false
 let failStatus = false
 
@@ -68,8 +70,12 @@ async function mock(route) {
   const { hostname, pathname: url } = new URL(request.url())
   if (hostname !== 'studio.invalid') return route.abort()
   const json = (data, statusCode = 200) => route.fulfill({ status: statusCode, json: data })
-  if (url === '/' || url.startsWith('/assets/')) {
-    return route.fulfill({ path: path.join(dist, url === '/' ? 'index.html' : url) })
+  if (url === '/') {
+    const html = fs.readFileSync(path.join(dist, 'index.html'), 'utf8')
+    return route.fulfill({ contentType: 'text/html', body: html.replace('<head>', '<head><meta name="nexarm-gateway" content="offline-session">') })
+  }
+  if (url.startsWith('/assets/')) {
+    return route.fulfill({ path: path.join(dist, url) })
   }
   if (url === '/urdf/nexarm.urdf') {
     return route.fulfill({ contentType: 'text/xml', body: '<robot name="sim"><link name="base_link"/></robot>' })
@@ -85,17 +91,25 @@ async function mock(route) {
   if (url === '/api/follower/pairing') return json({ mac: '' })
   if (url === '/api/follower/pulse') return json({ ok: true })
   if (url === '/api/pick/status') return failStatus ? json({}, 503) : json(status)
-  if (url.startsWith('/api/cameras/')) {
-    const stream = new URL(request.url())
-    cameras.push(stream)
-    const role = url.split('/')[3]
-    if (stream.searchParams.get('device') !== health.yaml[role + '_cam']) {
-      errors.push('Preview does not match saved device: ' + stream.href)
-    }
-    return route.fulfill({
-      contentType: 'image/svg+xml',
-      body: '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#264159"/><text x="58" y="226" font-size="22" fill="white">' + url + '</text></svg>',
+  if (url === '/api/usb/diagnostics') {
+    diagnostics++
+    const info = { width: 640, height: 480, format: 'MJPG', age_ms: 56, fps: 14.9, profile: '普通预览', reconnects: 1, interruptions: 2 }
+    return json({
+      cameras: {
+        front: { ...info, state: 'online', device: 1, index: 3, identity: '2K · 2BDF:029A', last_error: '传输超时' },
+        wrist: { ...info, state: 'recovering', device: 2, identity: 'icspring · 32E6:9005', error: '恢复夹爪摄像头中' },
+      },
+      serial: {
+        leader: { state: 'stale', port: 'SIM_L', connected: false, age_ms: 4376, disconnects: 2 },
+        follower: { state: 'online', port: 'SIM_F', connected: true, age_ms: 12, disconnects: 0 },
+      },
     })
+  }
+  if (url === '/api/usb/rebind') {
+    assert.equal(request.method(), 'POST')
+    assert.equal(request.headers()['x-nexarm-gateway'], 'offline-session')
+    rebind++
+    return json({ ok: true })
   }
   if (url === '/api/pick/start') {
     const body = request.postDataJSON()
@@ -268,18 +282,18 @@ async function mock(route) {
 
 // Supply real JPEG bytes from two in-memory sources. Split each frame mid-header
 // and mid-JPEG to exercise the gateway's multipart contract, no camera or server.
-function mockDemoFeeds() {
-  const state = window.demo = { channels: {}, requests: { front: [], wrist: [] } }
+function mockDemoFeeds(standard = false) {
+  const state = window[standard ? 'ordinary' : 'demo'] = { channels: {}, requests: { front: [], wrist: [] } }
   const fetch = window.fetch.bind(window)
   const canvas = document.createElement('canvas')
-  canvas.width = 320
-  canvas.height = 240
+  canvas.width = standard ? 640 : 320
+  canvas.height = standard ? 480 : 240
   const ctx = canvas.getContext('2d')
   state.frame = (role, { color, generation = 1, source = role, seq } = {}) => {
     const feed = state.channels[role]
     if (!feed) return
     ctx.fillStyle = color ?? (role === 'front' ? '#e53528' : '#216fc9')
-    ctx.fillRect(0, 0, 320, 240)
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
     ctx.fillStyle = 'white'
     ctx.fillRect(100, 100, 100, 60)
     const jpg = Uint8Array.from(atob(canvas.toDataURL('image/jpeg').split(',')[1]), c => c.charCodeAt(0))
@@ -296,9 +310,12 @@ function mockDemoFeeds() {
   state.interrupt = role => { state.channels[role].writer.close() }
   window.fetch = async (input, init) => {
     const url = new URL(input, location.href)
-    if (!url.pathname.startsWith('/api/cameras/') || !url.searchParams.has('teach_fast')) return fetch(input, init)
+    if (!url.pathname.startsWith('/api/cameras/') || url.searchParams.has('teach_fast') === standard) return fetch(input, init)
     const role = url.pathname.split('/')[3]
     state.requests[role].push(url.href)
+    if (standard) await window.recordOrdinary(url.href)
+    if (state.expired) return new Response('', { status: 410 })
+    if (init.signal.aborted) throw new DOMException('Aborted', 'AbortError')
     const stream = new ReadableStream({
       start(writer) {
         const feed = state.channels[role] = { writer, seq: 0, paused: false }
@@ -350,6 +367,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   for (const role of ['front', 'wrist']) {
     assert.equal(first[role].length, 1)
     assert.equal(new URL(first[role][0]).searchParams.get('device'), health.yaml[role + '_cam'])
+    assert.equal(new URL(first[role][0]).searchParams.get('gateway_id'), 'offline-session')
   }
   // Previews alone may never initiate control. Keep all existing arm/session checks.
   telemetry.estop = true
@@ -494,6 +512,16 @@ async function run() {
       page.locator('[data-testid="' + name + '"]:' + (disabled ? 'disabled' : 'enabled')).waitFor()
 
     await page.goto('https://studio.invalid/')
+    await page.exposeFunction('recordOrdinary', href => {
+      const request = new URL(href)
+      cameras.push(request)
+      const role = request.pathname.split('/')[3]
+      if (request.searchParams.get('device') !== health.yaml[role + '_cam'] ||
+          request.searchParams.get('framed') !== 'true' || request.searchParams.get('gateway_id') !== 'offline-session') {
+        errors.push('Preview does not match saved device, framing or gateway: ' + href)
+      }
+    })
+    await page.evaluate(mockDemoFeeds, true)
     assert.equal(await id('nav-trajectory').count(), 0)
     await click('nav-pick')
     assert.equal(await id('pick-task').inputValue(), defaultTask)
@@ -535,22 +563,45 @@ async function run() {
     }
     Object.assign(status, { phase: 'idle', streams })
     await click('pick-preview')
-    await page.getByText('640 × 480').nth(1).waitFor()
+    await page.locator('.pick-cameras').getByText('640 × 480').nth(1).waitFor()
     assert.deepEqual(cameras.map(stream => stream.pathname).sort(), ['/api/cameras/front/stream', '/api/cameras/wrist/stream'])
     await id('pick-cam-rate-front').filter({ hasText: '源 29.8 Hz · MJPG' }).waitFor()
     await id('pick-cam-rate-wrist').filter({ hasText: '源 15.0 Hz · YUY2' }).waitFor()
-    const wristPreview = page.locator('.pick-feed').getByAltText('夹爪摄像头')
+    const wristPreview = page.locator('.pick-feed [aria-label="夹爪摄像头"]')
     status.streams = { ...streams, '2': { fps: 0, format: 'YUY2', age_ms: 956, error: '取帧超时' } }
     await id('pick-cam-health-wrist').filter({ hasText: /取帧超时.*956 ms/ }).waitFor()
     assert.equal(await wristPreview.count(), 1)
     assert.equal(await wristPreview.isVisible(), false)
-    assert.equal(await page.locator('.pick-feed').getByAltText('全局摄像头').isVisible(), true)
+    assert.equal(await page.locator('.pick-feed [aria-label="全局摄像头"]').isVisible(), true)
     status.streams = { '1': streams['1'] }
     await id('pick-cam-health-wrist').filter({ hasText: '预览已中断' }).waitFor()
     assert.equal(await wristPreview.isVisible(), false)
     status.streams = streams
     await wristPreview.waitFor()
     assert.equal(cameras.length, 2)
+    assert.equal(diagnostics, 0)
+    await click('usb-toggle')
+    await id('usb-leader').filter({ hasText: /反馈过期.*4.4 秒前/ }).waitFor()
+    await id('usb-front').filter({ hasText: /配置 1.*实际 3.*2K.*MJPG.*14.9 FPS.*传输超时/ }).waitFor()
+    await id('usb-wrist').filter({ hasText: /恢复夹爪摄像头中/ }).waitFor()
+    await shot('usb-live')
+    await click('usb-toggle')
+    const before = diagnostics
+    await page.evaluate(() => ordinary.interrupt('wrist'))
+    await wristPreview.getByText(/正在恢复/).waitFor()
+    await wristPreview.locator('canvas').waitFor()
+    assert.equal(cameras.length, 3)
+    assert.equal(cameras.at(-1).pathname, '/api/cameras/wrist/stream')
+    await page.evaluate(() => ordinary.frame('wrist', { source: 'front' }))
+    await wristPreview.getByText(/画面来源与窗口不符/).waitFor()
+    await wristPreview.locator('canvas').waitFor()
+    assert.equal(cameras.length, 4)
+    await page.evaluate(() => ordinary.pause('wrist'))
+    await wristPreview.getByText(/正在等待新画面/).waitFor()
+    await wristPreview.locator('canvas').waitFor()
+    assert.equal(cameras.length, 5)
+    assert.equal(cameras.filter(url => url.pathname.includes('front')).length, 1)
+    assert.equal(diagnostics, before)
     await page.locator('.pick-joints').getByText('1612').waitFor()
     await page.locator('.pick-joints').getByText('1601').waitFor()
     await shot('setup')
@@ -765,7 +816,7 @@ async function run() {
     // Reopening the same preview must not reuse a previous MJPEG request.
     await click('nav-vision')
     const frontToggle = page.getByRole('button', { name: '全局摄像头开关' })
-    const frontImage = page.getByAltText('全局摄像头')
+    const frontImage = page.locator('.vision-stage .usb-feed[aria-label="全局摄像头"]')
     const openFront = async () => {
       const count = cameras.length
       await frontToggle.click()
@@ -773,24 +824,41 @@ async function run() {
       assert.equal(cameras.length, count + 1)
       const stream = cameras[count]
       assert.equal(stream.pathname, '/api/cameras/front/stream')
-      assert.equal(await frontImage.evaluate(img => img.src), stream.href)
+      await frontImage.locator('canvas').waitFor()
+      assert.equal(await page.evaluate(() => ordinary.requests.front.at(-1)), stream.href)
       return stream
     }
     const first = await openFront()
-    const oldImage = await frontImage.elementHandle()
     await frontToggle.click()
     await frontImage.waitFor({ state: 'detached' })
-    assert.notEqual(await oldImage.evaluate(img => img.src), first.href)
-    await oldImage.dispose()
+    await page.waitForFunction(() => !ordinary.channels.front)
     const reopened = await openFront()
     assert.notEqual(reopened.href, first.href)
     assert.equal(reopened.searchParams.get('device'), '1')
+    await page.evaluate(() => { ordinary.expired = true; ordinary.interrupt('front') })
+    await frontImage.getByText('网关已重启，请刷新此页面').waitFor()
+    const staleCount = cameras.length
+    await page.waitForTimeout(1300)
+    assert.equal(cameras.length, staleCount)
+    await page.evaluate(() => { ordinary.expired = false })
 
     // Swap the two physical cameras without a page reload or a gateway restart.
     await click('nav-settings')
+    await click('open-usb-diagnostics')
+    await id('usb-follower').filter({ hasText: /SIM_F.*正常/ }).waitFor()
+    await click('usb-rebind')
+    assert.equal(rebind, 0)
+    await click('confirm-action')
+    await page.getByRole('status').filter({ hasText: /双摄绑定已更新/ }).waitFor()
+    assert.equal(rebind, 1)
+    await page.getByTitle('关闭 USB 诊断').click()
+    const save = page.getByRole('button', { name: '保存并同步硬件配置' })
+    await page.getByLabel('全局摄像头', { exact: true }).fill('02')
+    assert.equal(await save.isDisabled(), true)
+    await page.getByRole('alert').filter({ hasText: /不能使用同一编号/ }).waitFor()
+    console.log('PASS USB diagnostics, ID validation, explicit rebind, per-feed retries, stale gateway and source checks')
     await page.getByLabel('全局摄像头', { exact: true }).fill('2')
     await page.getByLabel('夹爪摄像头', { exact: true }).fill('1')
-    const save = page.getByRole('button', { name: '保存并同步硬件配置' })
     await Promise.all([page.waitForResponse('**/api/config/hardware'), save.click()])
     await page.getByRole('status').filter({ hasText: /已保存.*硬件配置/ }).waitFor()
     assert.equal(health.yaml.front_cam, '2')

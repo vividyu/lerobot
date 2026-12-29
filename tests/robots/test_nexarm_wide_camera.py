@@ -172,6 +172,19 @@ def test_running_driver_repeats_do_not_refresh_history(wide_camera):
         assert sequence == sorted(set(sequence))
 
 
+def test_calibrated_wide_request_can_retire_only_a_display_owner(wide_camera):
+    pool, hw = wide_camera
+    with pool.acquire(1, preview=True) as pip:
+        pip.next_frame(0)
+        with pool.acquire(1, wide_left=True) as calibrated:
+            assert pip.stopped.is_set() and hw.opened[1][0].released
+            assert len(hw.opened[1]) == 2
+            _check_crop(calibrated.next_frame(0)[1], hw)
+            with pytest.raises(HTTPException), pool.acquire(1, preview=True):
+                pytest.fail("A display request must not change the view of a calibrated task")
+            assert not calibrated.stopped.is_set()
+
+
 @pytest.mark.parametrize("reopen_fault", ["", "size"])
 def test_wide_recovery_discards_stale_handle_and_preserves_crop(wide_camera, reopen_fault):
     pool, hw = wide_camera

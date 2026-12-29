@@ -70,7 +70,6 @@ const backendUrl = defineModel<string>('backendUrl', { required: true })
 const active = computed(() => props.workspace === 'vision' && !props.presenting)
 const zoom = ref(0)
 const streams = reactive({ wrist: false, front: false })
-const faults = reactive({ wrist: false, front: false })
 const sizes = reactive({ wrist: '', front: '' })
 const source = ref<CameraName>('wrist')
 const locked = computed(() => props.job.running && props.job.uses_camera)
@@ -86,7 +85,6 @@ const deviceId = (id: CameraName) => props.yaml[`${id}_cam`]
 for (const id of Object.keys(CAMERA_LABELS) as CameraName[]) {
   watch(() => deviceId(id), () => {
     sizes[id] = ''
-    faults[id] = false
     if (result.value?.camera === id) result.value = undefined
   })
 }
@@ -120,17 +118,8 @@ onBeforeUnmount(() => {
   window.clearTimeout(timer)
 })
 function toggle(id: CameraName) {
-  faults[id] = false
   sizes[id] = ''
   streams[id] = !streams[id]
-}
-function failed(id: CameraName) {
-  faults[id] = true
-  streams[id] = false
-}
-function dimensionsOf(id: CameraName, e: Event) {
-  const img = e.target as HTMLImageElement
-  sizes[id] = img.naturalWidth + ' × ' + img.naturalHeight
 }
 function reviewed() {
   if (armVisible.value && plan.value?.state === 'ready') reviewedId.value = plan.value.plan_id
@@ -350,14 +339,11 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
               :camera="id"
               :yaml="yaml"
               :alt="label"
-              @error="failed(id)"
-              @load="dimensionsOf(id, $event)"
-            /><small>{{ sizes[id] || '正在连接摄像头…' }}</small></template
+              @dimensions="sizes[id] = $event"
+            /><small v-if="sizes[id]">{{ sizes[id] }}</small></template
           >
           <div v-else class="empty">
-            <CameraOff /><span :class="{ warn: faults[id] }">{{
-              locked ? '任务独占摄像头' : faults[id] ? '未获取到画面，请检查设备或占用状态' : '预览已关闭'
-            }}</span>
+            <CameraOff /><span>{{ locked ? '任务独占摄像头' : '预览已关闭' }}</span>
           </div>
         </div>
       </div>
@@ -593,7 +579,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
 .feed {
   background: #101317;
 }
-.feed img {
+.feed .usb-feed {
   position: absolute;
   width: 100%;
   height: 100%;

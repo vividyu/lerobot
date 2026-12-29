@@ -150,14 +150,18 @@ def test_running_reader_never_switches_format_on_fault(camera_pair):
         front.next_frame(0)
         wrist.next_frame(0)
         settings.fault = "stalled"
-        assert wrist.stopped.wait(2)
-        with pytest.raises(vision.HTTPException) as exc:
+        deadline = time.perf_counter() + 2
+        while len(settings.opened[2]) < 2:
+            assert time.perf_counter() < deadline
+            time.sleep(0.01)
+        assert "设备已停流" in wrist.error and wrist.timestamp == 0 and not wrist.recent
+        with pool.acquire(2) as shared:
+            assert shared is wrist
+            settings.fault = ""
             wrist.next_frame(time.perf_counter())
-        assert "设备已停流" in exc.value.detail
-        with pytest.raises(vision.HTTPException) as busy, pool.acquire(2):
-            pytest.fail("an existing owner was replaced")
-        assert busy.value.status_code == 409
-        assert len(settings.opened[2]) == 1
+            assert wrist.format == "MJPG" and not wrist.error
+        assert all(device.released for device in settings.opened[2][:-1])
+        assert len(settings.opened[1]) == 1
         assert not front.stopped.is_set()
 
 

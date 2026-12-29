@@ -13,6 +13,8 @@ from concurrent.futures import Future
 from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
+from itertools import count
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -26,6 +28,8 @@ from pydantic import BaseModel
 
 from examples.nexarm import jade_sorting as jade
 
+from .camera_health import FrameHealth, UsbCounters, duplicate_frames, mjpeg_packet
+from .camera_identity import CameraIdentity
 from .fast_preview import FastPreview
 from .fast_preview import camera_paths as _camera_paths
 
@@ -39,6 +43,7 @@ _PREVIEW_STALE_S = 0.5
 _REOPEN_STALE_S = 0.65
 _RAW_FORMATS = frozenset({"YUY2", "YUYV", "UYVY", "NV12", "I420"})
 _WARM_FRAMES = 5
+_GENERATIONS = count(1)
 
 
 def _camera_format(cap: cv2.VideoCapture) -> str:
@@ -85,7 +90,7 @@ def _open_camera(
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
                 size = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
                 if size != (1280, 720) or _camera_format(cap) != "MJPG":
-                    raise RuntimeError("全局摄像头未能启用 1280 × 720 MJPG，无法使用 R1 宽幅取景。")
+                    raise _IncompatibleCamera("全局摄像头未能启用 1280 × 720 MJPG，无法使用 R1 宽幅取景。")
                 return cap, "MJPG"
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -180,15 +185,33 @@ def _manual_settings(cap: cv2.VideoCapture, requested: dict[str, float]) -> dict
     return result
 
 
+class _IncompatibleCamera(RuntimeError):
+    """A previously validated optical profile can no longer be guaranteed."""
+
+
 class Capture:
     """A single reader owns the device. Consumers never queue stale frames."""
 
     def __init__(
         self, index: int, *, prefer_yuy2: bool = False, peer: Callable[[], Capture | None] | None = None,
-        wide_left: bool = False,
+        wide_left: bool = False, preview: bool = False, identity: CameraIdentity | None = None,
+        role: str = "", indices: dict[str, int] | None = None, counters: UsbCounters | None = None,
     ) -> None:
         """Start the sole reader for an open device."""
         self.index = index
+        self.open_index: int | None = None
+        self.role, self.indices, self.identity = role, indices or {}, identity
+        self.counters = counters or UsbCounters()
+        self.preview = preview
+        self.generation = 0
+        self.signatures: deque[tuple[float, int | None]] = deque(maxlen=32)
+        self.duplicate = False
+        self.last_check = 0.0
+        self.width = self.height = 0
+        self._manual: dict[str, float] = {}
+        self._established_mode: str | None = None
+        self._jpeg_lock = threading.Lock()
+        self._jpeg: tuple[float, bytes] = (0.0, b"")
         self.prefer_yuy2 = prefer_yuy2
         self.wide_left = wide_left
         self._peer = peer
@@ -198,6 +221,7 @@ class Capture:
         self.cv = threading.Condition()
         self.stopped = threading.Event()
         self.users = 0
+        self.preview_users = 0
         self.error = ""
         self.format = ""
         self._requested: tuple[dict[str, float], Future[dict[str, float]]] | None = None
@@ -227,6 +251,7 @@ class Capture:
                 or now - self.timestamp < _REOPEN_STALE_S
             ):
                 return False
+            self.counters.gap(self.error or "画面停滞")
             self._reopen_deadline = now + self.first_frame_timeout
             self.error = f"相机 {self.index} 画面已中断，正在重新取帧"
             self.frame = None
@@ -239,19 +264,100 @@ class Capture:
         if self.stopped.is_set() or time.perf_counter() >= self._reopen_deadline:
             raise RuntimeError(f"相机 {self.index} 恢复已取消或超时")
 
+    def _open(self, mode: str, check: Callable[[], None] | None = None) -> tuple[cv2.VideoCapture, str]:
+        index = self.identity.resolve(self.role, self.indices) if self.identity else self.index
+        if self.stopped.is_set():
+            raise RuntimeError("预览已结束")
+        cap, actual = _open_camera(index, mode=mode, check=check)
+        try:
+            if self.identity:
+                self.identity.verify(self.role, self.indices, index)
+            if self.stopped.is_set():
+                raise RuntimeError("预览已结束")
+        except Exception:
+            cap.release()
+            raise
+        self.open_index = index
+        self.generation = next(_GENERATIONS)
+        self.signatures.clear()
+        self.duplicate = False
+        return cap, actual
+
+    def _same_source(self, stamp: float, signature: int | None) -> bool:
+        self.signatures.append((stamp, signature))
+        peer = self._companion()
+        if peer is None:
+            self.duplicate = False
+        else:
+            self.duplicate = duplicate_frames(self.signatures, peer.signatures.copy(), stamp, self.duplicate)
+            if (self.duplicate and self.identity and self.open_index is not None
+                    and peer.open_index is not None and stamp - self.last_check > 1):
+                self.last_check = stamp
+                if self.identity.moved(self.role, self.open_index, peer.open_index):
+                    raise RuntimeError("摄像头来源已变化，正在恢复原设备")
+        return self.duplicate
+
+    def jpeg(self, stamp: float, frame: np.ndarray) -> bytes:
+        """Subscribers at the same sequence share one encode, outside the camera lock."""
+        with self._jpeg_lock:
+            if self._jpeg[0] != stamp:
+                self._jpeg = stamp, jade.encode_jpeg_bgr(frame, 78)
+            return self._jpeg[1]
+
     def _read(self) -> None:
+        """Retry only on this reader thread. Never create a second handle behind a blocked driver."""
+        attempt = 0
+        try:
+            while not self.stopped.is_set():
+                try:
+                    self._session()
+                    break
+                except Exception as exc:
+                    if self.stopped.is_set():
+                        break
+                    with self.cv:
+                        if self.timestamp:
+                            attempt = 0
+                        self.error = str(exc)
+                        self.counters.gap(self.error)
+                        self.frame, self.timestamp = None, 0.0
+                        self.recent.clear()
+                        self.cv.notify_all()
+                    # An incompatible transport or failed calibration must never
+                    # replace a reviewed frame. Sorting also has its own deadline.
+                    delay = min(2.0, 0.25 * 2 ** min(attempt, 3))
+                    if not self.identity or isinstance(exc, _IncompatibleCamera):
+                        break
+                    if self._reopen_deadline and time.perf_counter() + delay >= self._reopen_deadline:
+                        break
+                    if self._established_mode is None and not self.preview:
+                        break
+                    self.stopped.wait(delay)
+                    attempt += 1
+        finally:
+            self.stop()
+
+    def _session(self) -> None:
         cap = None
-        manual: dict[str, float] = {}
-        recovering = False
+        manual = self._manual
+        recovering = self._established_mode is not None
+        health = FrameHealth()
         try:
             modes = ["MJPG", ""] if _DSHOW else [""]
             if self.wide_left:
                 modes = ["R1_MJPG"]
+            elif self.preview and _DSHOW:
+                modes = ["MJPG15", ""]
             elif _DSHOW and self.prefer_yuy2:
                 modes.insert(0, "YUY2")
             previous_wide = None
-            established = False
-            mode = ""
+            established = recovering
+            mode = self._established_mode or ""
+            if recovering:
+                cap = self._restore(mode)
+                warm = slow = 0
+                last = 0.0
+                started = time.perf_counter()
             settling = 0
             while not self.stopped.is_set():
                 if self._reopen_deadline:
@@ -263,15 +369,10 @@ class Capture:
                         assert cap is not None
                         cap.release()
                         cap = None
-                        # The wrist may have silently ignored MJPG and stayed
-                        # in native YUY2. Request the working transport directly.
-                        reopen_mode = "YUY2" if self.format == "YUY2" and mode else mode
-                        cap, actual = _open_camera(self.index, mode=reopen_mode, check=self._check_reopen)
-                        self._check_reopen()
-                        if actual != self.format:
-                            raise RuntimeError(f"相机 {self.index} 重连后传输格式已改变，请复核相机")
-                        if manual:
-                            _manual_settings(cap, manual)
+                        cap = self._restore(mode)
+                        health = FrameHealth()
+                        previous_wide = None
+                        started = time.perf_counter()
                         warm = slow = settling = 0
                         last = 0.0
                 if cap is None:
@@ -285,7 +386,7 @@ class Capture:
                         modes.pop(0)
                     mode = modes.pop(0)
                     try:
-                        cap, self.format = _open_camera(self.index, mode=mode)
+                        cap, self.format = self._open(mode)
                     except cv2.error:
                         if not modes:
                             raise
@@ -341,15 +442,18 @@ class Capture:
                     break
                 if self.wide_left and frame is not None:
                     if frame.shape != (720, 1280, 3) or frame.dtype != np.uint8:
-                        raise RuntimeError("全局摄像头宽幅画面尺寸或格式已改变，请检查取景。")
+                        raise _IncompatibleCamera("全局摄像头宽幅画面尺寸或格式已改变，请检查取景。")
                     # Crop the real left margin and resample isotropically. The
                     # optical axis is now at u=416 instead of 320. DirectShow
                     # may repeat an old frame while the new graph is waking.
                     frame = cv2.resize(frame[:, 16:976], (640, 480), interpolation=cv2.INTER_AREA)
                     if previous_wide is not None and np.array_equal(previous_wide, frame):
-                        self.stopped.wait(0.01)
-                        continue
-                    previous_wide = frame
+                        if stamp - (self.timestamp or started) < 1:
+                            self.stopped.wait(0.01)
+                            continue
+                        frame = None
+                    else:
+                        previous_wide = frame
                 if (
                     frame is not None
                     and (frame.shape != (480, 640, 3) or (recovering and frame.dtype != np.uint8))
@@ -358,6 +462,17 @@ class Capture:
                     # Never feed an unconverted YUV buffer or a different
                     # resolution into the calibrated overhead projection.
                     frame = None
+                reason = ""
+                if frame is not None and self.identity:
+                    if not health.usable(frame, stamp):
+                        reason = health.error
+                        frame = None
+                    elif self._same_source(stamp, health.signature):
+                        reason = "双摄动态画面重复，正在核对设备来源"
+                        frame = None
+                    elif established and not recovering and self.timestamp and stamp - self.timestamp > 1.0:
+                        # Discard late returns from before the USB dropout.
+                        raise RuntimeError("画面停滞，正在清除旧帧")
                 if frame is None:
                     warm = 0
                     slow = 0
@@ -368,6 +483,13 @@ class Capture:
                     peer = self._companion()
                     if peer and self.format in _RAW_FORMATS and peer.format in _RAW_FORMATS:
                         self.error = f"相机 {self.index} {failure}，双摄均未压缩，请检查 USB 带宽或分开连接"
+                    if reason:
+                        self.error = reason
+                    if self.identity and (
+                        (established and not recovering and stamp - (self.timestamp or started) >= 1.0)
+                        or ((recovering or not modes) and stamp - started >= 4.0)
+                    ):
+                        raise RuntimeError(self.error)
                     # After idle, DirectShow can time out three times before
                     # the first valid native frame. Reopening at 2 s restarts
                     # the wake-up. Use only the existing startup budget, and
@@ -413,7 +535,10 @@ class Capture:
                             continue  # An old-handle grab finished after request_reopen().
                         self._check_reopen()
                         self._reopen_deadline = 0.0
-                        recovering = False
+                    recovering = False
+                    self._established_mode = mode
+                    self.counters.good()
+                    self.height, self.width = (720, 1280) if self.wide_left else frame.shape[:2]
                     self.error = ""
                     self.frame = frame
                     self.timestamp = stamp
@@ -422,12 +547,26 @@ class Capture:
                 # Prevent a busy loop for non-blocking drivers without adding
                 # a fixed delay to every real, blocking camera read.
                 self.stopped.wait(max(0.0, 0.008 - (stamp - before)))
-        except Exception as exc:
-            self.error = str(exc)
         finally:
-            self.stop()
+            self.open_index = None
             if cap is not None:
                 cap.release()
+
+    def _restore(self, mode: str) -> cv2.VideoCapture:
+        reopen_mode = "YUY2" if self.format == "YUY2" and mode else mode
+        cap, actual = self._open(reopen_mode, self._check_reopen if self._reopen_deadline else None)
+        try:
+            if actual != self.format:
+                raise _IncompatibleCamera(f"相机 {self.index} 重连后传输格式已改变，请复核相机")
+            if self._manual:
+                try:
+                    _manual_settings(cap, self._manual)
+                except (cv2.error, RuntimeError) as exc:
+                    raise _IncompatibleCamera(str(exc)) from exc
+            return cap
+        except Exception:
+            cap.release()
+            raise
 
     def stop(self) -> None:
         """Wake all consumers and request device release."""
@@ -503,18 +642,21 @@ class Capture:
 
 
 class CameraPool:
-    """Coordinate preview and snapshot ownership by physical device index."""
+    """Share a configured role's reader even when its physical USB index changes."""
 
     def __init__(
         self, reserved: Callable[[], bool], *, read_hardware: Callable | None = None, teach_fast: bool = False,
+        identity_path: Path | None = None, preferred_usb: dict[str, str] | None = None,
     ) -> None:
         """Use a reservation predicate shared with exclusive external jobs."""
         self.devices: dict[int, Capture] = {}
         self.lock = threading.Lock()
         self.reserved = reserved
         self.read_hardware = read_hardware
+        self.identity = CameraIdentity(identity_path, lambda: _camera_paths(), preferred_usb=preferred_usb)
+        self.counters = {role: UsbCounters() for role in ("front", "wrist")}
         self.fast = (
-            FastPreview(_negotiation_lock, _grab_frame, _camera_format, lambda: _camera_paths())
+            FastPreview(_negotiation_lock, _grab_frame, _camera_format, self.identity, self.counters)
             if teach_fast else None
         )
         # Existing MJPEG requests outlive the settings page. Only re-read YAML
@@ -526,6 +668,52 @@ class CameraPool:
         with self.lock:
             self.preview_revision[camera] += 1
             self.stop_fast()
+
+    def rebind(self, indices: dict[str, int]) -> None:
+        """Invalidate both subscriptions together. Never reinterpret an old handle as the opposite role."""
+        with self.lock:
+            self.stop_fast()
+            for cap in self.devices.values():
+                cap.stop()
+            for role in self.preview_revision:
+                self.preview_revision[role] += 1
+            self.identity.reset(indices)
+
+    def diagnostics(self, hardware: Any) -> dict[str, dict[str, Any]]:
+        """Snapshots only. No camera/driver calls from the diagnostic API."""
+        now = time.perf_counter()
+        fast = self.fast_status()
+        with self.lock:
+            devices = dict(self.devices)
+        result = {}
+        for role, totals in self.counters.items():
+            value = getattr(hardware, f"{role}_cam", None)
+            device = int(value) if str(value).isdigit() else None
+            item = dict(device=device, identity=self.identity.label(role), state="idle", profile="未采集",
+                        age_ms=None, fps=None, format="", width=0, height=0, error="", index=None, **totals.status())
+            quick = fast.get(role)
+            cap = devices.get(device)
+            if quick and quick["state"] != "idle":
+                item.update({k: quick.get(k) for k in ("age_ms", "fps", "format", "width", "height", "error", "index")})
+                item["profile"] = "快速示教"
+                item["state"] = {"live": "online", "connecting": "starting"}.get(quick["state"], "recovering")
+            elif cap and cap.users:
+                with cap.cv:
+                    age = now - cap.timestamp if cap.timestamp else None
+                    state = "online"
+                    if cap.stopped.is_set():
+                        state = "error"
+                    elif cap.error or (age is not None and age > _PREVIEW_STALE_S):
+                        state = "recovering"
+                    elif age is None:
+                        state = "starting"
+                    item.update(profile="R1 宽幅" if cap.wide_left else ("低负载预览" if cap.preview else "标准采集"),
+                                width=cap.width, height=cap.height, format=cap.format, index=cap.open_index,
+                                age_ms=round(max(0, age) * 1000) if age is not None else None,
+                                state=state, fps=camera_fps(cap, now), error=cap.error or (
+                                    "连接停滞，等待新帧" if state == "recovering" else ""))
+            result[role] = item
+        return result
 
     def fast_status(self) -> dict[str, dict[str, Any]]:
         """Only snapshots. Neither status requests nor motion workers touch a video driver."""
@@ -557,13 +745,18 @@ class CameraPool:
         return result
 
     @contextmanager
-    def acquire(self, index: int, *, wide_left: bool = False) -> Iterator[Capture]:
+    def acquire(self, index: int, *, wide_left: bool = False, preview: bool = False) -> Iterator[Capture]:
         """Share the reader until the last consumer leaves."""
         # A stopped DirectShow reader can still be unwinding a blocking grab.
         # Wait outside the pool lock, then recheck reservation and ownership.
         with self.lock:
             retiring = self.devices.get(index)
-            if not retiring or retiring.users or not retiring.stopped.is_set() or self.reserved():
+            if (retiring and not preview and retiring.wide_left != wide_left
+                    and retiring.users == retiring.preview_users and not self.reserved()):
+                # A calibrated acquisition may retire a display-only stream,
+                # never another calibration, sorter, classifier or recorder.
+                retiring.stop()
+            elif not retiring or retiring.users or not retiring.stopped.is_set() or self.reserved():
                 retiring = None
         if retiring and retiring.thread.is_alive():
             retiring.thread.join(2)
@@ -574,7 +767,7 @@ class CameraPool:
                 raise HTTPException(409, "快速示教正在使用摄像头，请先关闭示教预览。")
             cap = self.devices.get(index)
             if cap and cap.stopped.is_set():
-                if cap.users or cap.thread.is_alive():
+                if cap.users != cap.preview_users or cap.thread.is_alive():
                     raise HTTPException(409, "相机正在释放，请稍后重试")
                 cap = None
             if cap is not None and cap.wide_left != wide_left:
@@ -582,12 +775,18 @@ class CameraPool:
             if cap is None:
                 # Resolve the role only on opening. Preview, sorting and
                 # teaching share the same reader, even after a USB rebind.
-                hardware = self.read_hardware() if _DSHOW and self.read_hardware else None
+                hardware = self.read_hardware() if self.read_hardware else None
                 front = getattr(hardware, "front_cam", None)
                 prefer_yuy2 = str(front).isdigit() and int(front) == index
-                if wide_left and not prefer_yuy2:
+                if wide_left and not (_DSHOW and prefer_yuy2):
                     raise HTTPException(409, "R1 宽幅取景仅支持当前全局摄像头的 DirectShow 采集。")
                 wrist = getattr(hardware, "wrist_cam", None)
+                if str(front).isdigit() and str(wrist).isdigit() and int(front) == int(wrist):
+                    raise HTTPException(409, "请为全局和夹爪设置不同的摄像头编号。")
+                indices = {r: int(v) for r, v in (("front", front), ("wrist", wrist)) if str(v).isdigit()}
+                role = next((r for r, i in indices.items() if i == index), "")
+                if indices and not role:
+                    raise HTTPException(409, "双摄配置已更新，请刷新预览。")
                 other = wrist if prefer_yuy2 else front
                 peer = None
                 if (
@@ -597,14 +796,17 @@ class CameraPool:
                     # Readers never take the pool lock (release joins them).
                     peer = partial(self.devices.get, int(other))
                 cap = self.devices[index] = Capture(
-                    index, prefer_yuy2=prefer_yuy2, peer=peer, wide_left=wide_left
+                    index, prefer_yuy2=prefer_yuy2, peer=peer, wide_left=wide_left, preview=preview,
+                    identity=self.identity if role else None, role=role, indices=indices, counters=self.counters.get(role),
                 )
             cap.users += 1
+            cap.preview_users += int(preview)
         try:
             yield cap
         finally:
             with self.lock:
                 cap.users -= 1
+                cap.preview_users -= int(preview)
                 if not cap.users:
                     cap.stop()
             if cap.stopped.is_set():
@@ -644,7 +846,9 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
         return int(idx)
 
     @router.get("/api/cameras/{cam_name}/stream")
-    def stream(cam_name: Camera, wide_left: bool = False, teach_fast: bool = False) -> StreamingResponse:
+    def stream(
+        cam_name: Camera, wide_left: bool = False, teach_fast: bool = False, framed: bool = False,
+    ) -> StreamingResponse:
         if teach_fast:
             fast = pool.fast
             if not fast or wide_left:
@@ -696,16 +900,27 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                     if version != pool.preview_revision[cam_name]:
                         version = pool.preview_revision[cam_name]
                         current = device(cam_name)
-                    reader = pool.acquire(current, wide_left=True) if wide_left else pool.acquire(current)
+                    reader = pool.acquire(current, wide_left=wide_left, preview=True)
                     with reader as cap:
                         stamp = time.perf_counter()
+                        seq = 0
+                        last_sent = 0.0
                         while version == pool.preview_revision[cam_name]:
                             if cap.stopped.is_set():
                                 return
                             stamp, frame = cap.next_frame(stamp)
-                            jpeg = jade.encode_jpeg_bgr(frame, 78)
-                            if version == pool.preview_revision[cam_name]:
-                                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                            if stamp - last_sent < 1 / 16:
+                                continue
+                            last_sent = stamp
+                            generation = cap.generation
+                            jpeg = cap.jpeg(stamp, frame)
+                            if (version == pool.preview_revision[cam_name] and generation == cap.generation
+                                    and not cap.stopped.is_set() and cap.timestamp and not cap.duplicate):
+                                seq += 1
+                                if framed:
+                                    yield mjpeg_packet(cam_name, generation, seq, jpeg)
+                                else:
+                                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
                 except HTTPException as exc:
                     # The old USB camera may have gone away while waiting for it.
                     if version == pool.preview_revision[cam_name]:

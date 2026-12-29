@@ -18,6 +18,7 @@ import json
 import math
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -322,7 +323,9 @@ def report_sorting_completion(
 # ============================================================================
 
 
-def capture_camera_frame(camera_index: int | str, width: int = 640, height: int = 480) -> np.ndarray:
+def capture_camera_frame(
+    camera_index: int | str, width: int = 640, height: int = 480, *, verify: Callable[[], None] | None = None,
+) -> np.ndarray:
     cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW) if isinstance(camera_index, int) else cv2.VideoCapture(camera_index)
     if not cap.isOpened():
         cap.release()
@@ -330,17 +333,54 @@ def capture_camera_frame(camera_index: int | str, width: int = 640, height: int 
     try:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        if verify:
+            cap.set(cv2.CAP_PROP_FPS, 15)
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            verify()
         frame = None
         for _ in range(12):
             ok, img = cap.read()
             if ok and img is not None:
                 frame = img
             time.sleep(0.03)
+        if verify:
+            verify()
+            if not ok or img is None or not img.size or img.max() <= 5:
+                raise RuntimeError("摄像头画面已中断或全黑，本次未判类")
         if frame is None:
             raise RuntimeError(f"摄像头 {camera_index} 读取画面失败")
         return frame
     finally:
         cap.release()
+
+
+def _frame_source(
+    args: argparse.Namespace, hw: dict[str, Any], role: str, target: int | str,
+) -> Callable[[], np.ndarray]:
+    """Standalone CLI keeps its numeric target. Studio rechecks the role on every capture."""
+    if not getattr(args, "studio_camera_file", None):
+        return lambda: capture_camera_frame(target)
+
+    from studio.backend.camera_identity import CameraIdentity
+
+    pair = {
+        name: int(i)
+        for name, i in hw["cameras"].items()
+        if name in ("front", "wrist") and str(i).isdigit()
+    }
+    if role not in pair or role not in hw["camera_specs"]:
+        raise RuntimeError("未配置该摄像头，请在工控台核对设备")
+    identity = CameraIdentity(
+        args.studio_camera_file, preferred_usb={"front": args.studio_front_usb, "wrist": args.studio_wrist_usb},
+    )
+
+    def capture() -> np.ndarray:
+        index = identity.resolve(role, pair)
+        frame = capture_camera_frame(index, verify=lambda: identity.verify(role, pair, index))
+        print(f"已核对摄像头来源 · 当前编号 {index} · {identity.label(role)}")
+        return frame
+
+    return capture
 
 
 def encode_jpeg_bgr(frame_bgr: np.ndarray, quality: int = 92) -> bytes:
@@ -419,8 +459,8 @@ def cmd_classify_once(args: argparse.Namespace) -> int:
         cam_idx = hw["cameras"].get(cam_choice, 2 if cam_choice == "wrist" else 1)
 
     roi = parse_roi(args.roi if args.roi is not None else cfg.get("classify_roi"))
-    print(f"正在从摄像头 `{cam_choice}` (索引={cam_idx}) 抓拍图像 (ROI={roi or '全图'})...")
-    frame = capture_camera_frame(cam_idx)
+    print(f"正在从摄像头 `{cam_choice}` (配置编号={cam_idx}) 抓拍图像 (ROI={roi or '全图'})...")
+    frame = _frame_source(args, hw, cam_choice, cam_idx)()
     cropped = crop_roi(frame, roi)
 
     OUTPUT_SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -714,7 +754,8 @@ def _run_vision_only_loop(
     else:
         raise ValueError(f"未找到摄像头 `{classify_camera}`，可用摄像头: {list(hw['cameras'].keys())}")
 
-    print(f"[纯视觉演练模式] 不连接机械臂、不加载 ACT 策略、不上报分拣台账（摄像头: {classify_camera} -> {cam_target}）")
+    print(f"[纯视觉演练模式] 不连接机械臂、不加载 ACT 策略、不上报分拣台账（摄像头 {classify_camera} 配置编号 {cam_target}）")
+    capture = _frame_source(args, hw, classify_camera, cam_target)
     cycle = 0
     while True:
         cycle += 1
@@ -723,7 +764,13 @@ def _run_vision_only_loop(
             ans = input("按 [回车] 抓拍判类，输入 [q] 退出: ").strip().lower()
             if ans == "q":
                 break
-        frame_bgr = capture_camera_frame(cam_target)
+        try:
+            frame_bgr = capture()
+        except (RuntimeError, cv2.error) as exc:
+            if args.once or not getattr(args, "studio_camera_file", None):
+                raise
+            print(f"[视觉演练] {exc}，请检查摄像头后重新抓拍。")
+            continue
         cropped = crop_roi(frame_bgr, roi)
         OUTPUT_SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(OUTPUT_SNAPSHOT_DIR / "last_classify.jpg"), cropped)
@@ -939,6 +986,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--inference-config", type=Path, default=DEFAULT_INFERENCE_YAML, help="inference.yaml 路径")
     parser.add_argument("--teleop-config", type=Path, default=DEFAULT_TELEOP_YAML, help="teleoperate.yaml 路径")
     parser.add_argument("--backend-url", default=None, help="gem-ai 后端地址（默认取 sorting_bins.json）")
+    parser.add_argument("--studio-camera-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--studio-front-usb", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--studio-wrist-usb", default="", help=argparse.SUPPRESS)
 
     sub = parser.add_subparsers(dest="subcommand", required=True)
 

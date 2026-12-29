@@ -19,7 +19,8 @@ FPS, FOURCC = cv2.CAP_PROP_FPS, cv2.CAP_PROP_FOURCC
 def devices(monkeypatch):
     opened = []
     settings = SimpleNamespace(front_cam="4", wrist_cam="0", native=0, fault="")
-    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    # A black buffer is now a failed camera, not a successful transport.
+    frame = np.full((480, 640, 3), 107, dtype=np.uint8)
 
     class Device:
         def __init__(self, index, backend):

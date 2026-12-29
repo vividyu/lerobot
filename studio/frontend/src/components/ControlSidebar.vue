@@ -12,6 +12,7 @@ import {
   Search,
   Sparkles,
   Unplug,
+  Usb,
 } from 'lucide-vue-next'
 import {
   CAMERA_LABELS,
@@ -66,6 +67,7 @@ const emit = defineEmits<{
   (e: 'connect', connectLeader: boolean, manual?: ArmConnection): void
   (e: 'disconnect'): void
   (e: 'probe-ports'): void
+  (e: 'usb-diagnostics'): void
   (e: 'save-pairing', mac: string): void
   (
     e: 'save-hardware',
@@ -158,6 +160,11 @@ const hwFollowerPort = ref(props.yamlConfig.follower_port)
 const hwLeaderPort = ref(props.yamlConfig.leader_port)
 const hwFrontCam = ref(props.yamlConfig.front_cam || '0')
 const hwWristCam = ref(props.yamlConfig.wrist_cam || '1')
+const cameraIssue = computed(() => {
+  if (![hwFrontCam.value, hwWristCam.value].every(id => /^\d+$/.test(id))) return '摄像头编号需要填写非负整数'
+  if (Number(hwFrontCam.value) === Number(hwWristCam.value)) return '全局和夹爪摄像头不能使用同一编号'
+  return ''
+})
 const hwFps = ref(props.yamlConfig.fps || 30)
 const hwId2Limit = ref(props.id2MaxLimit || 4095)
 const hwOpenGripper = ref(props.openGripperVal || 1550)
@@ -410,6 +417,9 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
       </section>
     </details>
     <template v-if="workspace === 'settings'">
+      <button class="btn-industrial w-full mt-3" data-testid="open-usb-diagnostics" @click="emit('usb-diagnostics')">
+        <Usb />USB 诊断与双摄绑定
+      </button>
       <section aria-label="主臂配对">
         <h3 class="flex items-center justify-between">
           主臂配对
@@ -556,9 +566,10 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
             />
           </label>
         </div>
+        <p v-if="cameraIssue" class="warn" role="alert">{{ cameraIssue }}</p>
         <button
           class="btn-industrial w-full primary"
-          :disabled="busy || telemetry.follower_connected || telemetry.leader_connected"
+          :disabled="!!cameraIssue || busy || telemetry.follower_connected || telemetry.leader_connected"
           @click="
             emit('save-hardware', {
               follower_port: hwFollowerPort,

@@ -1,5 +1,5 @@
 import type { CameraName, DemoStream } from '../types/studio'
-import { newControlId } from './studioApi'
+import { gatewayId, newControlId } from './studioApi'
 
 interface Frame {
   generation: number
@@ -7,8 +7,8 @@ interface Frame {
   jpeg: Uint8Array<ArrayBuffer>
 }
 
-// Only the gateway's fast MJPEG stream has per-frame provenance. HTTP chunks can
-// split the header/JPEG or contain several frames. Never queue decoded pictures.
+// Both profiles use role-tagged MJPEG. HTTP chunks can split the header/JPEG
+// or contain several frames. Never queue decoded pictures.
 async function readFrames(body: ReadableStream<Uint8Array>, camera: CameraName, onFrame: (frame: Frame) => void) {
   const reader = body.getReader()
   const decoder = new TextDecoder()
@@ -57,6 +57,7 @@ async function readFrames(body: ReadableStream<Uint8Array>, camera: CameraName, 
 export function previewFeed(
   camera: CameraName, device: string, canvas: HTMLCanvasElement, health: () => DemoStream | undefined,
   report: (problem: string) => void, sample: (jpeg: Uint8Array) => void,
+  standard?: { wideLeft?: boolean },
 ) {
   const context = canvas.getContext('2d')!
   let closed = false
@@ -83,7 +84,7 @@ export function previewFeed(
         return
       }
       if (age > 550) report('正在等待新画面')
-      if (age > (state === 'live' ? 1600 : 4000)) {
+      if (age > (state === 'live' ? 1600 : standard && generation < 0 ? 12000 : 4000)) {
         reason = '视频传输超时'
         control.abort()
       }
@@ -119,10 +120,18 @@ export function previewFeed(
     }
 
     try {
-      const query = new URLSearchParams({ teach_fast: 'true', device, preview: newControlId() })
+      const query = new URLSearchParams({ device, preview: newControlId(), framed: 'true' })
+      if (!standard) query.set('teach_fast', 'true')
+      if (standard?.wideLeft && camera === 'front') query.set('wide_left', 'true')
+      if (gatewayId) query.set('gateway_id', gatewayId)
       const response = await fetch('/api/cameras/' + camera + '/stream?' + query, {
         cache: 'no-store', signal: control.signal,
       })
+      if (response.status === 410) {
+        if (!closed) report('网关已重启，请刷新此页面')
+        closed = true
+        return
+      }
       if (!response.ok || !response.body) {
         const detail = await response.json().catch(() => null)
         throw Error(typeof detail?.detail === 'string' ? detail.detail : '无法订阅视频流')
