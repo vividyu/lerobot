@@ -46,6 +46,19 @@ def mask(frame: np.ndarray, hsv: np.ndarray, color: str, *, overhead: bool) -> n
     pixels = direct(frame, hsv, color)
     pixels = cv2.morphologyEx(pixels, cv2.MORPH_CLOSE, _KERNEL, iterations=2 if overhead else 1)
     pixels = cv2.morphologyEx(pixels, cv2.MORPH_OPEN, _KERNEL)
+    if color == "green" and overhead and pixels.any():
+        # Heal narrow pale-green mineral vein notches strictly inside a single
+        # stone without bridging neutral board pixels between separate stones.
+        closed = cv2.morphologyEx(
+            pixels, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=1
+        )
+        gap = (closed > 0) & (pixels == 0)
+        if gap.any():
+            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            b, g, r = cv2.split(frame.astype(np.int16))
+            vein = (lab[:, :, 1] <= 125) & (g - r >= 3) & (hsv[:, :, 2] < 135)
+            pixels = pixels.copy()
+            pixels[gap & vein] = 255
     if color not in ("brown", "taupe"):
         return pixels
     # A hard brightness cut at the edge would slice the shadowed side off

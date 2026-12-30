@@ -46,9 +46,138 @@ def _neutral(image: np.ndarray, area: np.ndarray, cfg: dict) -> np.ndarray:
     return background
 
 
+def _colored_trays_enabled(cfg: dict) -> bool:
+    table = cfg.get("table") or {}
+    return table.get("board_model") == "u_r1" and bool(table.get("colored_trays"))
+
+
+def _tray_inner_area(cfg: dict, *, geometry_only: bool = False) -> tuple[dict, np.ndarray, np.ndarray, np.ndarray]:
+    """Return destination, pixel->mm transform, inner tray bottom mask and outer annulus mask."""
+    destination, transform, _ = _area(cfg, geometry_only=geometry_only)
+    table = cfg["table"]
+    inner_r = min(float(table.get("inner_radius_mm", 35.0)) - 7.0, 28.0)
+    inner_r = max(inner_r, 18.0)
+    x, y, w, h = destination["box"]
+    uv = np.indices((h, w), dtype=np.float32)[::-1].transpose(1, 2, 0) + np.float32([x, y])
+    xy = cv2.perspectiveTransform(uv, transform)
+    distance = np.linalg.norm(xy - destination["xy"], axis=2)
+    inner = np.zeros((480, 640), np.uint8)
+    inner[y : y + h, x : x + w] = distance <= inner_r
+    ring = np.zeros((480, 640), np.uint8)
+    ring[y : y + h, x : x + w] = (distance >= max(14.0, inner_r - 10.0)) & (distance <= inner_r)
+    return destination, transform, inner.astype(bool), ring.astype(bool)
+
+
+def _tray_luminance_residual(lab: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Remove smooth directional shading across a concave bowl interior."""
+    yy, xx = np.nonzero(mask)
+    design = np.column_stack((xx.astype(np.float32), yy.astype(np.float32), np.ones(len(xx), np.float32)))
+    coef, *_ = np.linalg.lstsq(design, lab[yy, xx, 0], rcond=None)
+    resid = np.zeros(mask.shape, np.float32)
+    resid[yy, xx] = np.abs(lab[yy, xx, 0] - design @ coef)
+    return resid
+
+
+def _colored_tray_empty(image: np.ndarray, area: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Verify a coloured physical bowl interior is uniformly empty without requiring neutral grey."""
+    values = image[area].astype(np.float32)
+    if len(values) < 200:
+        raise ValueError("实体盘内部区域不足，无法检查遮挡")
+    med_bgr = np.median(values, axis=0)
+    if min(med_bgr) < 28 or max(med_bgr) > 240:
+        raise ValueError("实体盘过暗或过曝，无法确认空盘")
+    x, y, w, h = cv2.boundingRect(area.astype(np.uint8))
+    tile = image[y : y + h, x : x + w]
+    mask = area[y : y + h, x : x + w]
+    lab = cv2.cvtColor(tile, cv2.COLOR_BGR2LAB).astype(np.float32)
+    med_lab = np.median(lab[mask], axis=0)
+    if med_lab[0] < 40:
+        raise ValueError("实体盘过暗，无法确认空盘")
+    de_ab = np.hypot(lab[:, :, 1] - med_lab[1], lab[:, :, 2] - med_lab[2])
+    resid_l = _tray_luminance_residual(lab, mask)
+    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+    edge = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    eroded = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+    chroma_bad = (mask & (de_ab > 10.0)).astype(np.uint8)
+    _, _, c_stats, _ = cv2.connectedComponentsWithStats(chroma_bad)
+    if float(chroma_bad[mask].mean()) > 0.025 or np.any(c_stats[1:, cv2.CC_STAT_AREA] >= 30):
+        raise ValueError("实体盘内有物体或异色遮挡")
+
+    sharp_bad = (
+        (mask & ((de_ab > 10.0) | (resid_l > 22.0))) | (eroded & (edge > 22))
+    ).astype(np.uint8)
+    _, _, s_stats, _ = cv2.connectedComponentsWithStats(sharp_bad)
+    if float(sharp_bad[mask].mean()) > 0.035 or np.any(s_stats[1:, cv2.CC_STAT_AREA] >= 35):
+        raise ValueError("实体盘内有物体、阴影或遮挡")
+    return med_bgr, med_lab
+
+
+def _colored_tray_objects(
+    image: np.ndarray, area: np.ndarray, ring: np.ndarray, transform: np.ndarray, cfg: dict,
+) -> list[dict]:
+    """Segment discrete stones resting inside a coloured physical tray."""
+    x, y, w, h = cv2.boundingRect(area.astype(np.uint8))
+    tile = image[y : y + h, x : x + w]
+    mask = area[y : y + h, x : x + w]
+    ring_m = ring[y : y + h, x : x + w]
+    if mask.sum() < 200:
+        return []
+    lab = cv2.cvtColor(tile, cv2.COLOR_BGR2LAB).astype(np.float32)
+    ref_pixels = lab[ring_m] if ring_m.sum() >= 120 else lab[mask]
+    bowl_lab = np.median(ref_pixels, axis=0)
+    de_ab = np.hypot(lab[:, :, 1] - bowl_lab[1], lab[:, :, 2] - bowl_lab[2])
+    de_lab = np.linalg.norm(lab - bowl_lab, axis=2)
+    fg = (mask & ((de_ab > 10.0) | (de_lab > 28.0))).astype(np.uint8) * 255
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, vision._KERNEL)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, vision._KERNEL, iterations=2)
+
+    full_fg = np.zeros(area.shape, np.uint8)
+    full_fg[y : y + h, x : x + w] = fg
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    color_masks = {
+        c: vision._stone_masks(image, hsv, c, cfg, overhead=True)[0]
+        for c in ("green", "red", "brown")
+    }
+    found = []
+    for contour in cv2.findContours(full_fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+        c_area = cv2.contourArea(contour)
+        if c_area < 40:
+            continue
+        region = cv2.drawContours(np.zeros_like(full_fg), [contour], -1, 255, -1)
+        votes = sorted((cv2.countNonZero(region & m) / max(1, cv2.countNonZero(region)), c) for c, m in color_masks.items())
+        best_share, best_color = votes[-1]
+        color = best_color if best_share >= 0.35 else "neutral"
+        try:
+            shape = vision._project_contour(contour, transform)
+            center = vision._centroid(shape)
+            radius = float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max())
+            if not 4 <= radius <= 27.5 or not vision._compact(shape):
+                continue
+            rem = area & ~cv2.dilate(region, vision._KERNEL, iterations=3).astype(bool)
+            if rem.sum() >= 200:
+                _colored_tray_empty(image, rem)
+        except ValueError:
+            continue
+        uv = cv2.perspectiveTransform(np.float32([[center]]), np.linalg.inv(transform))[0, 0]
+        found.append({
+            "kind": "stone",
+            "color": color,
+            "uv": uv.tolist(),
+            "xy": list(center),
+            "radius_mm": radius,
+            "outer_radius_mm": radius,
+        })
+    return found
+
+
 def require_empty(image: np.ndarray, cfg: dict) -> None:
     """Check the entire reserved footprint before authorising a pickup or transfer."""
     vision._check_frame(image)
+    if _colored_trays_enabled(cfg):
+        _, _, inner, _ = _tray_inner_area(cfg)
+        _colored_tray_empty(image, inner)
+        return
     _, _, area = _area(cfg)
     _neutral(image, area, cfg)
 
@@ -168,12 +297,42 @@ def _inspect_slots(image: np.ndarray, runtime_cfg: dict, *, pre_pick: bool) -> l
         if plane is None:
             continue
         cfg = {**runtime_cfg, "place": plane, "table": {**table, "fixed_drop": {"xy": slot["xy"]}}}
-        _, transform, area = _area(cfg, geometry_only=check_obstacles)
+        colored_trays = _colored_trays_enabled(cfg)
+        if colored_trays:
+            _, transform, inner, ring = _tray_inner_area(cfg, geometry_only=check_obstacles)
+            area = inner
+        else:
+            _, transform, area = _area(cfg, geometry_only=check_obstacles)
+            ring = area
         if reason:
             # Even on a locally overexposed tile, check for a real obstruction.
             # Never infer vacancy or a successful deposit from clipped pixels.
             quality = runtime_cfg.get("drop_quality", {}).get(slot["id"], {})
-            row["obstruction"] = bool(quality.get("pale_obstruction")) or _visible_obstruction(image, area, cfg)
+            if colored_trays:
+                try:
+                    _colored_tray_empty(image, area)
+                    row["obstruction"] = bool(quality.get("pale_obstruction"))
+                except ValueError:
+                    row["obstruction"] = True
+            else:
+                row["obstruction"] = bool(quality.get("pale_obstruction")) or _visible_obstruction(image, area, cfg)
+            continue
+        if colored_trays:
+            try:
+                _colored_tray_empty(image, area)
+            except ValueError:
+                pass
+            else:
+                row["state"] = "empty"
+                continue
+            found = _colored_tray_objects(image, area, ring, transform, cfg)
+            if len(found) == 1:
+                item = found[0]
+                row.update(state="occupied", observed_xy=item["xy"], radius_mm=item["radius_mm"])
+                if item["color"] in vision.COLORS:
+                    row["color"] = item["color"]
+            elif check_obstacles:
+                row["obstruction"] = True
             continue
         try:
             _neutral(image, area, cfg)
@@ -204,8 +363,13 @@ def landed_center(before: np.ndarray, after: np.ndarray, cfg: dict, original_sto
     color = original_stone["color"]
     vision._check_frame(before)
     mask = vision.target_pixels(after, color, cfg)
-    destination, transform, area = _area(cfg)
-    old = _neutral(before, area, cfg)
+    colored_trays = _colored_trays_enabled(cfg)
+    if colored_trays:
+        destination, transform, area, _ = _tray_inner_area(cfg)
+        old = _colored_tray_empty(before, area)[0]
+    else:
+        destination, transform, area = _area(cfg)
+        old = _neutral(before, area, cfg)
     changed = np.max(cv2.absdiff(before, after), axis=2) > 20
     # Include the edge band around B. Pixels outside the rectified placement tile
     # may be on a different exposure, including a white board around the tile.
@@ -235,7 +399,7 @@ def landed_center(before: np.ndarray, after: np.ndarray, cfg: dict, original_sto
     if error + landed["radius_mm"] + cfg["table"]["uncertainty_mm"] >= destination["radius_mm"]:
         raise ValueError(f"玉石偏离 B 点 {error:.1f} mm，超出落点范围")
     free = area & ~cv2.dilate(region, vision._KERNEL, iterations=3).astype(bool)
-    new = _neutral(after, free, cfg)
+    new = _colored_tray_empty(after, free)[0] if colored_trays else _neutral(after, free, cfg)
     if max(np.abs(old - new)) > 20:
         raise ValueError("B 点背景变化过大，无法核实落点")
     return landed["xy"]

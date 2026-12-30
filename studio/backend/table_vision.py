@@ -1269,9 +1269,65 @@ def _review_reflection(
     }
 
 
+def _review_pick_glare(
+    report: dict,
+    sample: np.ndarray | FrontSample,
+    table: dict,
+    board: dict,
+    points: np.ndarray,
+    z: float,
+    area: tuple[slice, slice],
+    region: np.ndarray,
+    view_shape: tuple[int, int],
+) -> tuple[dict, np.ndarray | None]:
+    """Verify a stationary overhead reflection strip crossing out of the R1 pick zone.
+
+    Only clears local_clip_only when the unglared remainder stays within max_clip_pct.
+    Retains the glare mask so no stone or vacancy is ever inferred inside clipped pixels.
+    """
+    if (
+        table.get("board_model") != "u_r1"
+        or not isinstance(sample, FrontSample)
+        or len(sample.exposures) < 3
+        or np.count_nonzero(region.min(axis=2) >= 246) < 60
+    ):
+        return report, None
+    k, dist = _camera(table)
+    projection = _view(table)
+    corners = points[:4]
+    wide = corners + np.sign(corners - corners.mean(axis=0)) * 80
+    tiles = []
+    expanded = area
+    for raw in sample.exposures[-3:]:
+        expanded, tile = _zone_view(raw, board, k, wide, z, projection, distortion=dist)
+        tiles.append(tile)
+    glare = pick_lighting.glare(tiles, area, expanded, view_shape)
+    if glare is None:
+        return report, None
+    if report.get("local_clip_only"):
+        non_glare = glare[area] == 0
+        if np.any(non_glare):
+            white = cv2.inRange(region, (250, 250, 250), (255, 255, 255))
+            rest_clip = 100.0 * float(np.count_nonzero(white & non_glare.astype(np.uint8))) / float(
+                region.shape[0] * region.shape[1]
+            )
+            if rest_clip <= table["profiles"]["front_pick"]["max_clip_pct"]:
+                report = {
+                    **report,
+                    "ok": True,
+                    "local_clip_only": False,
+                    "exposure_only": False,
+                    "reason": "",
+                    "reflection_verified": True,
+                    "glare_excluded_clip_pct": round(rest_clip, 3),
+                }
+    return report, glare
+
+
 def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -> dict:
     """Read gray/colour references before a run. Never require colour cards during a pick."""
     region = board = None
+    area = points = z = None
     raw = raw_frame(frame)
     if context in ("front_pick", "front_place"):
         try:
@@ -1286,13 +1342,15 @@ def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -
             k, dist = _camera(table)
             _, points, z = _zones(table)[0 if context == "front_pick" else 1]
             direct = context == "front_pick" and bool(table.get("fixed_drop"))
-            _, region = _zone_view(
+            area, region = _zone_view(
                 raw if direct else cv2.undistort(raw, k, dist), board, k, points, z, _view(table),
                 distortion=dist if direct else None, paper=_paper(_marks(table), table) if direct else None,
             )
     report = _lighting(raw, table, context, card=True, region=region, board=board)[1]
     if board and context == "front_place":
         report = _review_reflection(report, frame, table, board, points, z, region)
+    elif board and context == "front_pick" and area is not None and region is not None:
+        report, _ = _review_pick_glare(report, frame, table, board, points, z, area, region, (_SIZE[1], _SIZE[0]))
     return report
 
 
@@ -1352,6 +1410,14 @@ def prepare_front(
         )
         corrected, report = _lighting(frame, table, context, region=region, board=board)
         if direct and table.get("board_model") == "u_r1" and isinstance(sample, FrontSample):
+            # Verify any stationary overhead glare crossing out of the pick zone
+            # before building the 3-frame history and running exposure gates.
+            report, glare = _review_pick_glare(
+                report, sample, table, board, points, z, area, region, view.shape[:2]
+            )
+            if glare is not None:
+                runtime["_glare"] = glare
+                pick_lighting.record(runtime, "glare", glare)
             # Register only the two earlier pick crops. Never mix historical
             # pixels into the current image, particularly after a pickup.
             earlier = []
@@ -1360,22 +1426,9 @@ def prepare_front(
                     prior, board, k, points, z, projection, distortion=dist, paper=paper,
                 )
                 prior_image, prior_report = _lighting(prior, table, context, region=crop, board=board)
-                if prior_report["ok"]:
+                if prior_report["ok"] or (glare is not None and prior_report.get("local_clip_only")):
                     earlier.append(prior_image)
             runtime["_contest_history"] = area[1].start, area[0].start, earlier
-            if len(earlier) == 2 and np.count_nonzero(region.min(axis=2) >= 246) >= 60:
-                # Inspect across the pick-zone edge on the same plane. The
-                # surrounding preview has different Z and cannot be joined.
-                corners = points[:4]
-                wide = corners + np.sign(corners - corners.mean(axis=0)) * 80
-                tiles = []
-                for raw in sample.exposures[-3:]:
-                    expanded, tile = _zone_view(raw, board, k, wide, z, projection, distortion=dist)
-                    tiles.append(tile)
-                glare = pick_lighting.glare(tiles, area, expanded, view.shape[:2])
-                if glare is not None:
-                    runtime["_glare"] = glare
-                    pick_lighting.record(runtime, "glare", glare)
         if slot:
             report = _review_reflection(report, sample, table, board, points, z, region)
             runtime["drop_quality"][slot["id"]] = report

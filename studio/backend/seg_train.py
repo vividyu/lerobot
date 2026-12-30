@@ -776,8 +776,10 @@ def router(
     @api.post("/activate")
     def activate(body: dict) -> dict:
         target = body.get("target", "front")
-        loader = prepare_wrist if target == "wrist" else prepare
-        call(lambda m, p: store.activate(m, p, target=target), body.get("model_id"), loader)
+        if target == "wrist":
+            call(lambda m, p: store.activate(m, p, target="wrist"), body.get("model_id"), prepare_wrist)
+        else:
+            call(store.activate, body.get("model_id"), prepare)
         return {"ok": True}
 
     @api.post("/weights/import")

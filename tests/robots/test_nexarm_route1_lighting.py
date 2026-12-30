@@ -399,3 +399,100 @@ def test_real_color_sort_config_is_valid_and_passes_real_r1_photo() -> None:
         _, _, board, quality = table_vision.prepare_front(raw, validated)
         assert board["max_error_mm"] <= validated["table"]["board_tol_mm"]
         assert quality["front_pick"]["ok"] and quality["front_pick"]["reference_source"] == "front_board"
+
+
+def test_real_20261230_glare_and_colored_trays_pass_with_default_7pct_clip_limit() -> None:
+    """Replay the real 2026-12-30 live field captures (18% pick glare + 3 colored bowls)."""
+    from studio.backend import fixed_vision, seg_light
+
+    studio = Path(__file__).resolve().parents[2] / "studio"
+    cfg_path = studio / "data" / "color_sort.json"
+    f1 = studio / "data" / "auto_capture" / "2026-12-30" / "front" / "085654_130303_failure_7287119d.png"
+    f2 = studio / "data" / "auto_capture" / "2026-12-30" / "front" / "085758_087362_failure_7a51c910.png"
+    if not (cfg_path.exists() and f1.exists() and f2.exists()):
+        pytest.skip("2026-12-30 live field captures not present")
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = color_sort.validate_config(color_sort.SortConfig.model_validate(saved["config"]))
+    assert cfg["table"]["profiles"]["front_pick"]["max_clip_pct"] == 7
+    assert cfg["table"].get("colored_trays") is True
+
+    imgs = [cv2.imread(str(f1)), cv2.imread(str(f2))]
+    for seq in ([imgs[0]] * 5, [imgs[1]] * 5, [imgs[0], imgs[1], imgs[0], imgs[1], imgs[1]]):
+        sample = table_vision.sample_front(iter(seq).__next__, cfg["table"])
+        view, rt, board, quality = table_vision.prepare_front(sample, cfg)
+        assert board["max_error_mm"] <= cfg["table"]["board_tol_mm"]
+        assert quality["front_pick"]["ok"] and quality["front_pick"]["reflection_verified"]
+        assert quality["front_pick"]["glare_excluded_clip_pct"] <= 1.0
+        assert "_glare" in rt and cv2.countNonZero(rt["_glare"]) > 2000
+
+        # seg_light must also pass with verified glare excluded so YOLO-Seg is never blocked.
+        light = seg_light.calibrate(view, rt)
+        assert light["ok"], light["reason"]
+        assert light["zones"]["pick"]["ok"] and light["zones"]["pick"]["clip_pct"] == 0.0
+
+        # Slots 1 (purple) and 2 (pink) are empty bowls; slot 3 (green bowl) holds the rose-purple stone.
+        slots = fixed_vision.observed_slots(view, rt)
+        assert [s["state"] for s in slots] == ["empty", "empty", "occupied"]
+        assert slots[2]["color"] == "red"
+
+        # Both green and taupe (brown) stones in the pick zone are detected cleanly on every burst!
+        green_scene, _ = color_sort.preview(sample, cfg, "green")
+        assert not green_scene["reason"] and green_scene["stone"] is not None
+        assert green_scene["stone"]["xy"] == pytest.approx([161.2, -162.5], abs=2.5)
+
+        brown_scene, _ = color_sort.preview(sample, cfg, "brown")
+        assert brown_scene["stone"] is not None
+        assert brown_scene["stone"]["xy"] == pytest.approx([207.2, -115.0], abs=2.5)
+        assert "落点已被占用" in brown_scene["reason"]
+
+
+def test_colored_trays_detect_empty_occupied_same_color_and_obstruction() -> None:
+    """Synthetic colored trays must allow empty bowls and reject stones, covers, or dark lenses."""
+    from studio.backend import fixed_vision
+
+    cfg = _r1_neutral_cfg()
+    cfg["table"]["colored_trays"] = True
+    sim = table_sim.TableSimulation(cfg)
+    sim.set_stones([("green", [185, -130])])
+    raw = sim.render_front()
+    view, rt, _, _ = table_vision.prepare_front(raw, cfg)
+
+    # Paint three colored matte bowls onto slots 1, 2, 3 (purple with shading, pink, light green).
+    tray_colors = {1: (116, 98, 111), 2: (106, 112, 133), 3: (96, 114, 105)}
+    slot_centers = {}
+    for slot in rt["table"]["destinations"]:
+        sid = slot["id"]
+        scfg = {**rt, "place": rt["drop_zones"][sid], "table": {**rt["table"], "fixed_drop": {"xy": slot["xy"]}}}
+        dest, _, area = fixed_vision._area(scfg, geometry_only=True)
+        cx, cy = map(int, np.rint(dest["uv"]))
+        slot_centers[sid] = (cx, cy)
+        cv2.circle(view, (cx, cy), 34, tray_colors[sid], -1)
+    # Add realistic directional shading tilt across slot 1 bowl.
+    cx1, cy1 = slot_centers[1]
+    yy, xx = np.mgrid[cy1 - 32 : cy1 + 32, cx1 - 32 : cx1 + 32]
+    ramp = np.clip((xx - cx1) * 0.45, -14, 14).astype(np.int16)
+    patch = view[cy1 - 32 : cy1 + 32, cx1 - 32 : cx1 + 32].astype(np.int16)
+    disk = (xx - cx1) ** 2 + (yy - cy1) ** 2 <= 30 ** 2
+    patch[disk] = np.clip(patch[disk] + ramp[disk, None], 0, 255)
+    view[cy1 - 32 : cy1 + 32, cx1 - 32 : cx1 + 32] = patch.astype(np.uint8)
+
+    # All three empty colored bowls pass!
+    slots = fixed_vision.observed_slots(view, rt)
+    assert [s["state"] for s in slots] == ["empty", "empty", "empty"]
+    fixed_vision.require_empty(view, rt)
+
+    # Placing a dark stone inside the green bowl (slot 3) marks it occupied.
+    cx3, cy3 = slot_centers[3]
+    occupied = view.copy()
+    cv2.circle(occupied, (cx3 + 3, cy3 - 2), 11, (72, 47, 86), -1)
+    slots_occ = fixed_vision.observed_slots(occupied, rt)
+    assert [s["state"] for s in slots_occ] == ["empty", "empty", "occupied"]
+    assert slots_occ[2]["color"] == "red"
+
+    # Covering slot 1 with a dark object or big foreign stripe rejects it cleanly.
+    covered = view.copy()
+    cv2.rectangle(covered, (cx1 - 24, cy1 - 24), (cx1 + 24, cy1 + 24), (18, 18, 18), -1)
+    assert fixed_vision.observed_slots(covered, rt)[0]["obstruction"] is True
+    with pytest.raises(ValueError, match="实体盘"):
+        fixed_vision.require_empty(covered, rt)
+

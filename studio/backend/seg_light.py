@@ -10,7 +10,12 @@ from . import color_vision, table_vision
 _IDENTITY = [1.0, 1.0, 1.0]
 
 
-def _measure(tile: np.ndarray, profile: dict, occlusion: np.ndarray | None = None) -> dict:
+def _measure(
+    tile: np.ndarray,
+    profile: dict,
+    occlusion: np.ndarray | None = None,
+    glare: np.ndarray | None = None,
+) -> dict:
     # prepare_front has already normalised exposure and applied the operator's
     # manual channel gains. Remove those gains for *measurement* only.
     expected = np.asarray(profile["gain_bgr"], dtype=np.float32)
@@ -27,6 +32,8 @@ def _measure(tile: np.ndarray, profile: dict, occlusion: np.ndarray | None = Non
         & (100 * np.ptp(balanced, axis=2) <= min(profile["max_cast_pct"], 20) * level)
     )
     visible = np.ones_like(neutral) if occlusion is None else occlusion == 0
+    if glare is not None:
+        visible &= glare == 0
     neutral &= visible
     height, width = level.shape
     patches = []
@@ -38,7 +45,11 @@ def _measure(tile: np.ndarray, profile: dict, occlusion: np.ndarray | None = Non
             valid = neutral[area]
             if visible[area].mean() >= 0.35 and valid.sum() >= 0.35 * visible[area].sum():
                 patches.append(np.median(balanced[area][valid], axis=0))
-    clip = table_vision._clip_pct(tile)
+    if glare is not None and np.any(glare != 0):
+        white = cv2.inRange(tile, (250, 250, 250), (255, 255, 255)) & (glare == 0).astype(np.uint8)
+        clip = 100.0 * float(np.count_nonzero(white)) / float(tile.shape[0] * tile.shape[1])
+    else:
+        clip = table_vision._clip_pct(tile)
     report = {
         "ok": False,
         "gain_bgr": _IDENTITY.copy(),
@@ -104,8 +115,18 @@ def calibrate(view: np.ndarray, runtime: dict, *, pick_occlusion: np.ndarray | N
             continue
         context = "front_place" if index else "front_pick"
         area = np.s_[y : y + h, x : x + w]
+        if index and table.get("colored_trays"):
+            zones[name] = {
+                "ok": True,
+                "reason": "",
+                "gain_bgr": _IDENTITY.copy(),
+                "colored_tray": True,
+                "box": [x, y, w, h],
+            }
+            continue
         occlusion = pick_occlusion[area] if not index and pick_occlusion is not None else None
-        report = _measure(view[area], table["profiles"][context], occlusion)
+        glare = runtime["_glare"][area] if (not index and "_glare" in runtime) else None
+        report = _measure(view[area], table["profiles"][context], occlusion, glare)
         zones[name] = {**report, "box": [x, y, w, h]}
     problems = [f"{key} · {zone['reason']}" for key, zone in zones.items() if not zone["ok"]]
     return {"ok": not problems, "reason": "、".join(problems), "zones": zones}

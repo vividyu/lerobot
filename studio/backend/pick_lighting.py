@@ -18,7 +18,8 @@ def _bands(tile: np.ndarray, inside: np.ndarray) -> np.ndarray:
             continue
         component = cv2.drawContours(np.zeros_like(core), [contour], -1, 255, -1)
         n = cv2.countNonZero(component)
-        if not 60 <= cv2.countNonZero(component & inside) <= n * 0.55:
+        n_in = cv2.countNonZero(component & inside)
+        if not (60 <= n_in <= n * 0.90 and n - n_in >= 120):
             continue
         # Compare the two shoulders of the *uncropped* band. A hard-edged
         # strip, a saturated plateau without detail or an interrupted core
@@ -44,7 +45,12 @@ def _bands(tile: np.ndarray, inside: np.ndarray) -> np.ndarray:
         sides = line[rows[:, None, None], edges[:, :, None] + np.arange(-6, 7)]
         gradient = np.max(np.abs(np.diff(sides.astype(np.int16), axis=2)), axis=(1, 2))
         baseline = np.column_stack((sides[:, 0, 0], sides[:, 1, -1]))
-        if np.median(gradient) > 14 or np.percentile(gradient, 95) > 21 or np.median(baseline) > 236:
+        if (
+            np.median(gradient) > 14
+            or np.percentile(gradient, 90) > 21
+            or np.percentile(gradient, 95) > 32
+            or np.median(baseline) > 236
+        ):
             continue
         result |= rim & inside & cv2.inRange(low, 230, 255)
     return result
