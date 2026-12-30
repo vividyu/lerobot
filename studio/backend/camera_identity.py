@@ -166,7 +166,7 @@ class CameraIdentity:
             if self._invalid:
                 raise RuntimeError("摄像头绑定记录损坏，请在设置中重新绑定双摄")
             if self._generation != generation or (self._indices and self._indices != indices):
-                raise RuntimeError("双摄配置已变更，请重新核对设备")
+                raise RuntimeError("双摄配置已变更，请在「USB 诊断」中点击重新绑定双摄并重新核对设备")
             if not paths and not self._bindings and not _directshow():
                 return indices[role]  # No DirectShow on this platform or simulated device.
             if len(self._bindings) < len(indices):
@@ -174,7 +174,9 @@ class CameraIdentity:
             expected = self._bindings.get(role)
             matches = [i for i, key in paths.items() if key == expected]
             if len(matches) != 1:
-                raise RuntimeError(f"{_ROLES[role]}摄像头未找到或来源不唯一，正在重新识别")
+                raise RuntimeError(
+                    f"{_ROLES[role]}摄像头未找到或来源不唯一，若更换了 USB 接口请在「USB 诊断」中点击重新绑定"
+                )
             return matches[0]
 
     def verify(

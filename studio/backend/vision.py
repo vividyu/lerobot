@@ -725,8 +725,9 @@ class CameraPool:
     @contextmanager
     def acquire(self, index: int, *, wide_left: bool = False, preview: bool = False) -> Iterator[Capture]:
         """Share the reader until the last consumer leaves."""
-        # A stopped DirectShow reader can still be unwinding a blocking grab.
-        # Wait outside the pool lock, then recheck reservation and ownership.
+        # A stopped DirectShow reader (or fast-teaching reader winding down on page exit)
+        # can still be unwinding a blocking grab. Wait outside the pool lock, then recheck
+        # reservation and ownership.
         with self.lock:
             retiring = self.devices.get(index)
             if (retiring and not preview and retiring.wide_left != wide_left
@@ -736,13 +737,21 @@ class CameraPool:
                 retiring.stop()
             elif not retiring or retiring.users or not retiring.stopped.is_set() or self.reserved():
                 retiring = None
+            wait_fast = bool(self.fast and not self.reserved() and not self.fast.has_subscribers())
         if retiring and retiring.thread.is_alive():
             retiring.thread.join(2)
+        if wait_fast and self.fast:
+            self.fast.wait_retiring(1.5)
         with self.lock:
             if self.reserved():
                 raise HTTPException(409, "采集或推理任务正在独占相机")
             if self.fast and self.fast.active():
-                raise HTTPException(409, "快速示教正在使用摄像头，请先关闭示教预览。")
+                detail = (
+                    "快速示教正在使用摄像头，请先关闭示教预览。"
+                    if self.fast.has_subscribers()
+                    else "快速示教摄像头正在释放，请稍后重试。"
+                )
+                raise HTTPException(409, detail)
             cap = self.devices.get(index)
             if cap and cap.stopped.is_set():
                 if cap.users != cap.preview_users or cap.thread.is_alive():
@@ -841,16 +850,34 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
             async def fast_images() -> AsyncIterator[bytes]:
                 # Never block FastAPI's event loop (and its control pulse) on a
                 # camera being retired by a different consumer.
-                while not pool.lock.acquire(blocking=False):
-                    if token != fast.epoch:
+                deadline = time.perf_counter() + 1.5
+                reader = None
+                while True:
+                    while not pool.lock.acquire(blocking=False):
+                        if token != fast.epoch:
+                            return
+                        await asyncio.sleep(0.02)
+                    try:
+                        if token != fast.epoch or pool.reserved():
+                            return
+                        active_standard = any(
+                            c.users or (c.thread.is_alive() and not c.stopped.is_set())
+                            for c in pool.devices.values()
+                        )
+                        if active_standard:
+                            return
+                        retiring_standard = any(
+                            c.thread.is_alive() and c.stopped.is_set()
+                            for c in pool.devices.values()
+                        )
+                        if not retiring_standard:
+                            reader = fast.subscribe(cam_name, pair, token)
+                            break
+                    finally:
+                        pool.lock.release()
+                    if time.perf_counter() >= deadline:
                         return
-                    await asyncio.sleep(0.02)
-                try:
-                    if pool.reserved() or any(c.users or c.thread.is_alive() for c in pool.devices.values()):
-                        return
-                    reader = fast.subscribe(cam_name, pair, token)
-                finally:
-                    pool.lock.release()
+                    await asyncio.sleep(0.03)
                 if reader is None:
                     return
                 try:
@@ -871,38 +898,80 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
         index = device(cam_name)
         if pool.reserved():
             raise HTTPException(409, "相机正被独占")
+        with pool.lock:
+            if pool.fast and pool.fast.has_subscribers():
+                raise HTTPException(409, "快速示教正在使用摄像头，请先关闭示教预览。")
+            existing = pool.devices.get(index)
+            if existing and existing.users and not existing.stopped.is_set() and existing.wide_left != wide_left:
+                raise HTTPException(409, "全局摄像头正在使用另一种取景，请关闭其他预览后再试。")
 
-        def images(current: int, version: int) -> Iterator[bytes]:
+        async def _acquire_cap(target_index: int) -> tuple[Any, Capture]:
+            cm = pool.acquire(target_index, wide_left=wide_left, preview=True)
+            task = asyncio.ensure_future(asyncio.to_thread(cm.__enter__))
+            try:
+                cap = await asyncio.shield(task)
+            except BaseException:
+                def _release_late(done: asyncio.Future) -> None:
+                    if not done.cancelled() and done.exception() is None:
+                        threading.Thread(target=cm.__exit__, args=(None, None, None), daemon=True).start()
+                task.add_done_callback(_release_late)
+                raise
+            return cm, cap
+
+        async def images(current: int, version: int) -> AsyncIterator[bytes]:
             while True:
                 try:
                     if version != pool.preview_revision[cam_name]:
                         version = pool.preview_revision[cam_name]
                         current = device(cam_name)
-                    reader = pool.acquire(current, wide_left=wide_left, preview=True)
-                    with reader as cap:
+                    cm, cap = await _acquire_cap(current)
+                    try:
                         stamp = time.perf_counter()
                         seq = 0
                         last_sent = 0.0
                         while version == pool.preview_revision[cam_name]:
-                            if cap.stopped.is_set():
-                                return
-                            stamp, frame = cap.next_frame(stamp)
-                            if stamp - last_sent < 1 / 16:
+                            with cap.cv:
+                                stopped = cap.stopped.is_set()
+                                ts = cap.timestamp
+                                frame = cap.frame
+                                generation = cap.generation
+                                duplicate = cap.duplicate
+                                error = cap.error
+                            if stopped:
+                                if version == pool.preview_revision[cam_name]:
+                                    if error and logs is not None:
+                                        logs.emit(error, "warn")
+                                    return
+                                break
+                            if ts <= stamp or frame is None or duplicate:
+                                await asyncio.sleep(0.02)
                                 continue
-                            last_sent = stamp
-                            generation = cap.generation
-                            jpeg = cap.jpeg(stamp, frame)
-                            if (version == pool.preview_revision[cam_name] and generation == cap.generation
-                                    and not cap.stopped.is_set() and cap.timestamp and not cap.duplicate):
+                            stamp = ts
+                            if ts - last_sent < 1 / 16:
+                                await asyncio.sleep(0.02)
+                                continue
+                            last_sent = ts
+                            jpeg = await asyncio.to_thread(cap.jpeg, ts, frame)
+                            if (
+                                version == pool.preview_revision[cam_name]
+                                and generation == cap.generation
+                                and not cap.stopped.is_set()
+                                and cap.timestamp
+                                and not cap.duplicate
+                            ):
                                 seq += 1
                                 if framed:
                                     yield mjpeg_packet(cam_name, generation, seq, jpeg)
                                 else:
                                     yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                    finally:
+                        release_task = asyncio.ensure_future(asyncio.to_thread(cm.__exit__, None, None, None))
+                        await asyncio.shield(release_task)
                 except HTTPException as exc:
                     # The old USB camera may have gone away while waiting for it.
                     if version == pool.preview_revision[cam_name]:
-                        logs.emit(str(exc.detail), "warn")
+                        if logs is not None:
+                            logs.emit(str(exc.detail), "warn")
                         return
 
         return StreamingResponse(

@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import cv2
 import numpy as np
+from fastapi import HTTPException
 
 from . import (
     color_vision as vision,
@@ -150,7 +151,10 @@ def encode(frame: np.ndarray) -> str:
 def fresh(camera: Any) -> np.ndarray:
     """Require a new exposure at the calibrated resolution."""
     after = time.perf_counter()
-    stamp, frame = camera.next_frame(after)
+    try:
+        stamp, frame = camera.next_frame(after)
+    except HTTPException as exc:
+        raise RuntimeError(str(exc.detail or "相机已释放或获取新画面超时")) from exc
     if (
         stamp <= after or not 0 <= time.perf_counter() - stamp < 0.4
         or not isinstance(frame, np.ndarray) or frame.shape != (480, 640, 3)

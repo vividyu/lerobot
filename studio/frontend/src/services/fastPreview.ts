@@ -12,21 +12,75 @@ interface Frame {
 async function readFrames(body: ReadableStream<Uint8Array>, camera: CameraName, onFrame: (frame: Frame) => void) {
   const reader = body.getReader()
   const decoder = new TextDecoder()
-  let bytes = new Uint8Array()
+  const chunks: Uint8Array[] = []
+  let offset = 0
+  let buffered = 0
   let frame: Omit<Frame, 'jpeg'> & { length: number } | undefined
+
+  function peek(maxLen: number): Uint8Array {
+    const size = Math.min(maxLen, buffered)
+    if (chunks.length && chunks[0].length - offset >= size) {
+      return chunks[0].subarray(offset, offset + size)
+    }
+    const out = new Uint8Array(size)
+    let written = 0
+    for (let i = 0; i < chunks.length && written < size; i++) {
+      const start = i === 0 ? offset : 0
+      const slice = chunks[i].subarray(start, Math.min(chunks[i].length, start + (size - written)))
+      out.set(slice, written)
+      written += slice.length
+    }
+    return out
+  }
+
+  function skip(n: number) {
+    let remaining = n
+    while (remaining > 0 && chunks.length) {
+      const avail = chunks[0].length - offset
+      if (remaining < avail) {
+        offset += remaining
+        buffered -= remaining
+        return
+      }
+      remaining -= avail
+      buffered -= avail
+      chunks.shift()
+      offset = 0
+    }
+  }
+
+  function take(n: number): Uint8Array<ArrayBuffer> {
+    const out = new Uint8Array(n)
+    let written = 0
+    while (written < n && chunks.length) {
+      const avail = chunks[0].length - offset
+      const copy = Math.min(avail, n - written)
+      out.set(chunks[0].subarray(offset, offset + copy), written)
+      written += copy
+      buffered -= copy
+      if (copy < avail) {
+        offset += copy
+      } else {
+        chunks.shift()
+        offset = 0
+      }
+    }
+    return out
+  }
+
   try {
     for (;;) {
       const { value, done } = await reader.read()
       if (done) return
-      const joined = new Uint8Array(bytes.length + value.length)
-      joined.set(bytes)
-      joined.set(value, bytes.length)
-      bytes = joined
-      while (bytes.length) {
+      if (value.length) {
+        chunks.push(value)
+        buffered += value.length
+      }
+      while (buffered > 0) {
         if (!frame) {
-          const header = decoder.decode(bytes.subarray(0, 512))
+          const header = decoder.decode(peek(512))
           const end = header.indexOf('\r\n\r\n')
-          if (end < 0 && bytes.length < 512) break
+          if (end < 0 && buffered < 512) break
           if (end < 0 || !header.trimStart().startsWith('--frame\r\n')) throw Error('视频流帧头无效')
           const fields = new Headers()
           for (const line of header.slice(0, end).trim().split('\r\n').slice(1)) {
@@ -41,11 +95,10 @@ async function readFrames(body: ReadableStream<Uint8Array>, camera: CameraName, 
           if (![length, generation, seq].every(Number.isSafeInteger) || generation < 0 || seq < 0 ||
             length < 1 || length > 1024 * 1024) throw Error('视频帧信息无效')
           frame = { generation, seq, length }
-          bytes = bytes.subarray(end + 4)
+          skip(end + 4)
         }
-        if (bytes.length < frame.length) break
-        onFrame({ generation: frame.generation, seq: frame.seq, jpeg: bytes.subarray(0, frame.length) })
-        bytes = bytes.subarray(frame.length)
+        if (buffered < frame.length) break
+        onFrame({ generation: frame.generation, seq: frame.seq, jpeg: take(frame.length) })
         frame = undefined
       }
     }
@@ -83,8 +136,10 @@ export function previewFeed(
         lastShown = performance.now()
         return
       }
-      if (age > 550) report('正在等待新画面')
-      if (age > (state === 'live' ? 1600 : standard && generation < 0 ? 12000 : 4000)) {
+      if (age > 550) {
+        report(standard && !state && generation >= 0 ? '正在等待新画面 · 摄像头恢复中' : '正在等待新画面')
+      }
+      if (age > (state === 'live' ? 1600 : standard ? 12000 : 4000)) {
         reason = '视频传输超时'
         control.abort()
       }

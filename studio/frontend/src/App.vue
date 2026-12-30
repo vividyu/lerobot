@@ -1278,7 +1278,14 @@ onBeforeUnmount(() => {
               <option value="front">{{ CAMERA_LABELS.front }}</option>
               <option value="wrist">{{ CAMERA_LABELS.wrist }}</option>
             </select>
-            <CameraStream v-if="pip" :key="pip" :camera="pip" :yaml="yamlConfig" alt="未获取到相机画面" />
+            <CameraStream
+              v-if="pip"
+              :key="pip"
+              :camera="pip"
+              :yaml="yamlConfig"
+              :wide-left="pip === 'front' && openTable?.camera?.wide_left === true"
+              alt="未获取到相机画面"
+            />
           </div>
         </template>
       </div>

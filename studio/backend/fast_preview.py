@@ -68,6 +68,21 @@ class FastPreview:
         with self.lock:
             return any(r.thread.is_alive() for r in self.readers.values())
 
+    def has_subscribers(self) -> bool:
+        with self.lock:
+            return any(r.thread.is_alive() and not r.stop.is_set() for r in self.readers.values())
+
+    def wait_retiring(self, timeout: float = 1.5) -> None:
+        """Join only already-stopping fast readers so page switches avoid transient 409 conflicts."""
+        deadline = time.perf_counter() + timeout
+        with self.lock:
+            retiring = [r for r in self.readers.values() if r.stop.is_set() and r.thread.is_alive()]
+        for reader in retiring:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                break
+            reader.thread.join(remaining)
+
     def subscribe(self, role: str, indices: dict[str, int], epoch: int) -> _Reader | None:
         with self.lock:
             if epoch != self.epoch:
