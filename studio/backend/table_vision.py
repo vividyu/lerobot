@@ -411,11 +411,13 @@ def sample_front(
     require_sequence = table.get("board_model") == "u_r1"
     recent: deque[tuple[int, float, dict[int, np.ndarray]]] = deque(maxlen=_BURST_SIZE)
     images: deque[tuple[int, dict, np.ndarray]] = deque(maxlen=_BURST_SIZE)
-    last_valid: tuple[np.ndarray, dict[int, np.ndarray], int] | None = None
+    recent_valid: deque[tuple[int, float, dict[int, np.ndarray], np.ndarray]] = deque(maxlen=_BURST_SIZE)
     reason = "画面模糊或缺少纹理"
     deadline = None
+    last_total = 0
     for total in range(1, _MAX_EXPOSURES + 1):
         frame = read()  # stale frames, control loss and cancellation must propagate immediately
+        last_total = total
         now = time.monotonic()
         if deadline is None:
             deadline = now + _FOCUS_TIMEOUT
@@ -435,7 +437,7 @@ def sample_front(
         except cv2.error as exc:
             raise ValueError("底板定位失败，请检查全景画面与内参") from exc
         if relaxed:
-            last_valid = (frame.copy(), latest, total)
+            recent_valid.append((total, now, latest, frame.copy()))
         focus = _marker_focus(frame, latest)
         recent.append((total, focus, latest))
         if require_sequence:
@@ -473,9 +475,16 @@ def sample_front(
             continue
         corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
         return FrontSample(frame, corners, latest, len(group), total, tuple(reversed(consecutive)))
-    if relaxed and last_valid is not None:
-        last_frame, last_marks, used_total = last_valid
-        return FrontSample(last_frame, last_marks, last_marks, 1, used_total, (last_frame,))
+    if relaxed and recent_valid:
+        last_idx, last_ts, last_marks, last_frame = recent_valid[-1]
+        # Never disguise a stale frame after sustained marker loss as a fresh observation.
+        fresh_enough = (last_total - last_idx) <= 3 and (time.monotonic() - last_ts) <= 0.45
+        if fresh_enough:
+            tail = [entry for entry in recent_valid if last_idx - entry[0] < _BURST_SIZE and last_marks.keys() <= entry[2].keys()]
+            corners = {i: np.median([entry[2][i] for entry in tail], axis=0) for i in last_marks}
+            exposures = tuple(entry[3] for entry in tail[-3:])
+            return FrontSample(last_frame, corners, last_marks, len(tail), last_total, exposures)
+        reason = f"持续失去定位码（共采 {last_total} 帧，最后有效为第 {last_idx} 帧，{reason}）"
     if allow_card:
         # A light-meter test can deliberately obscure the board. It never authorises a pick.
         return frame

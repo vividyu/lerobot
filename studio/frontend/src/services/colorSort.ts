@@ -72,6 +72,8 @@ export interface BatchItem {
   state: 'pending' | 'running' | 'deferred' | 'completed' | 'skipped' | 'interrupted'
   rechecks: number
   reason: string
+  delivery_status?: '' | 'confirmed' | 'unverified' | 'empty_grip'
+  landed_source?: '' | 'wrist' | 'planned'
 }
 export interface SortRisk {
   objects?: {name:string;xyz:number[];radius_mm:number;height_mm:number}[]
@@ -299,7 +301,15 @@ export interface SortState extends TableCheck {
     attempt?: number
   } | null
   wrist_quality?: Quality
-  verification?: { source?:'wrist'; empty_frames:number; tray_frames:number; cleared:boolean; landed_xy?:number[] }
+  verification?: {
+    source?: 'wrist'
+    empty_frames: number
+    tray_frames: number
+    cleared: boolean
+    landed_xy?: number[]
+    landed_source?: 'wrist' | 'planned'
+    delivery_status?: 'confirmed' | 'unverified' | 'empty_grip'
+  }
   alignment?: { error_mm: number; delta:number[]; stone_uv:number[]; tray_uv:number[]; stage:string; margin_mm?:number }
   drop_corrections?: number[][]
   expires_in_ms?: number

@@ -536,7 +536,11 @@ class ColorPlanner:
                 and (not self.fixed or source[2] <= self.world.grasp_z + 2)
                 and xyz[2] > source[2]
             )
-            self.world.carry(carrying, lift)
+            # In collision-only mode, retain conservative payload-vs-structure collision
+            # checks during opening and post-release retreat so a sticky stone still
+            # respects rigid tray walls, board panels and fixed obstacles.
+            sticky_guard = self.relaxed and self.step in ("松爪", "夹爪复核落点", "垂直撤离", "移出落点", "移出盘面")
+            self.world.carry(carrying or sticky_guard, lift)
         self.check(start)
         angles = self._angles(start)
         pitch = sum(angles[1:4])

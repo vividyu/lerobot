@@ -9,7 +9,6 @@ from uuid import uuid4
 
 from . import fixed_vision, sort_policy
 from .round_order import plan_order as plan_order
-from .sort_paths import ClearanceError
 
 
 class Unavailable(ValueError):
@@ -37,7 +36,15 @@ class SortRound:
             raise ValueError("请勾选已配置编号落点的颜色，每种颜色只选一次。")
         self.id = uuid4().hex
         self.items = [
-            dict(color=s["color"], number=s["id"], state="pending", reason="", rechecks=0)
+            dict(
+                color=s["color"],
+                number=s["id"],
+                state="pending",
+                reason="",
+                rechecks=0,
+                delivery_status="",
+                landed_source="",
+            )
             for s in selected
         ]
         self.current = None
@@ -134,16 +141,26 @@ class SortRound:
 
     def remember(self, slot: dict, verification: dict | None, radius: float) -> None:
         verification = verification or {}
-        if not verification.get("cleared") or not verification.get("landed_xy"):
+        has_observed = bool(verification.get("cleared") and verification.get("landed_xy"))
+        if not has_observed:
             if not self.relaxed:
                 raise RuntimeError("落地位置尚未核实，已停止后续抓取。")
             landed = list(slot["xy"])
+            source = "planned"
+            status = str(verification.get("delivery_status") or "unverified")
         else:
             landed = list(verification["landed_xy"])
+            source = str(verification.get("landed_source") or "wrist")
+            status = str(verification.get("delivery_status") or ("unverified" if source == "planned" else "confirmed"))
         self.delivered[slot["id"]] = dict(
             id=slot["id"], xy=list(slot["xy"]), color=slot["color"], state="occupied",
-            observed_xy=landed, radius_mm=radius,
+            observed_xy=landed, landed_source=source, delivery_status=status, radius_mm=radius,
         )
+        for item in self.items:
+            if item["number"] == slot["id"]:
+                item["delivery_status"] = status
+                item["landed_source"] = source
+                break
 
     def run(
         self,
@@ -154,7 +171,12 @@ class SortRound:
         choose: Callable | None = None,
         on_warning: Callable[[str, str], object] | None = None,
     ) -> str:
-        """Only the deferred set gets one more observation. Other faults propagate."""
+        """Only pre-motion Unavailable errors defer/skip a target.
+
+        Mid-execution collisions, stalls, camera-close interruptions, and safety
+        faults MUST propagate immediately and never skip to the next colour while
+        the arm may still be carrying a load.
+        """
         for recheck, state in enumerate(("pending", "deferred")):
             while pending := [item for item in self.items if item["state"] == state]:
                 guard()
@@ -169,23 +191,23 @@ class SortRound:
                 except Unavailable as exc:
                     guard()
                     if self.relaxed and on_warning is not None:
-                        on_warning("round_skip", f"{item['number']} 号（{item['color']}）暂不可抓：{exc}")
+                        on_warning("round_skip", f"{item['number']} 号（{item['color']}）抓前预检跳过：{exc}")
                     item.update(state="skipped" if recheck else "deferred", reason=str(exc))
-                except ClearanceError as exc:
-                    guard()
-                    if not self.relaxed:
-                        raise
-                    if on_warning is not None:
-                        on_warning("round_collision_skip", f"{item['number']} 号路径存在机械碰撞，已跳过该颗：{exc}")
-                    item.update(state="skipped", reason=str(exc))
                 else:
                     item["state"] = "completed"
                 self.current = None
                 publish(batch=self.snapshot())
         guard()
         skipped = [item for item in self.items if item["state"] == "skipped"]
+        completed = [item for item in self.items if item["state"] == "completed"]
         failures = " · ".join(f"{i['number']} 号 {i['reason']}" for i in skipped)
-        message = f"完成 {len(self.items) - len(skipped)} 项，跳过 {len(skipped)} 项"
+        message = f"完成 {len(completed)} 项，跳过 {len(skipped)} 项"
+        if self.relaxed and completed:
+            confirmed = sum(1 for i in completed if i.get("delivery_status") == "confirmed")
+            empty_grips = sum(1 for i in completed if i.get("delivery_status") == "empty_grip")
+            unverified = sum(1 for i in completed if i.get("delivery_status") not in ("", "confirmed", "empty_grip"))
+            if empty_grips or unverified:
+                message += f"（确认落盘 {confirmed}、未核实 {unverified}、空夹 {empty_grips}）"
         return f"{message} · {failures}" if failures else message
 
     def interrupt(self, reason: str) -> dict:

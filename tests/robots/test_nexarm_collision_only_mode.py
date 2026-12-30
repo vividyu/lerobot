@@ -518,3 +518,472 @@ def test_cj06_rigid_collision_still_blocks_colliding_stone_and_runs_safe_stone(
     assert items[1]["state"] == "skipped" and "障碍物" in items[1]["reason"]
     assert items[3]["state"] == "completed"
     assert [ev["slot_id"] for ev in fixed.release_events] == [3]
+
+
+# ============================================================================
+# Review 08 Remediation Counterexamples (P0-1..P0-4, A1..A4, J6 block stop)
+# ============================================================================
+
+
+def _produce_relaxed_stall_error(mf_mod=motion_feedback):
+    fb = mf_mod.MotionFeedback("下降至观察高度", [1100, 2000, 2000, 2000, 2048, 1200], relaxed=True)
+    for step in range(1, 12):
+        try:
+            fb.sample([1100 + step * 16, 2000, 2000, 2000, 2048, 1200], [1100, 2000, 2000, 2000, 2048, 1200])
+        except mf_mod.MotionStallError as exc:
+            return exc
+    raise AssertionError("expected MotionStallError")
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r08_p01_loaded_collision_halts_without_opening_or_next_color(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """P0-1: Mid-transfer ClearanceError while holding green MUST hard-stop with 0 subsequent writes
+    and MUST NOT advance to brown or open jaws."""
+    import sys
+
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0]), ("brown", [219.0, -95.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200, saved.text[:300]
+
+    task_mod = sys.modules[rig.task.__class__.__module__]
+    cycle_mod = sys.modules[task_mod.ColorCycle.__module__]
+    clearance_cls = cycle_mod.ClearanceError
+
+    orig_segment = rig.mgr.sort_segment
+    injected_at: list[int] = []
+
+    def inject_loaded_collision(frames, guard, feedback):
+        if rig.task.state.get("step") == "搬运至 B 点" and not injected_at:
+            injected_at.append(rig.sim.history.count(CMD_WRITE_POS))
+            raise clearance_cls("injected physical obstruction")
+        return orig_segment(frames, guard, feedback)
+
+    monkeypatch.setattr(rig.mgr, "sort_segment", inject_loaded_collision)
+    accepted = rig.post(
+        "auto",
+        colors=["green", "brown"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200, accepted.text[:300]
+    result = _wait(rig)
+    assert injected_at, "ClearanceError should have fired during transfer"
+    assert result["phase"] == "error", result
+    assert result["possible_load"] is True and fixed.grasped is True
+    assert rig.sim.history.count(CMD_WRITE_POS) == injected_at[0]
+    items = {i["number"]: i for i in result["batch"]["items"]}
+    assert items[1]["state"] == "interrupted" and items[3]["state"] == "interrupted"
+    assert not fixed.release_events
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fault_case", ["jam_descent", "exit_block", "jam_exit", "close_gap"])
+def test_r08_p02_stall_retreat_collision_and_close_gap_hard_stop(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, fault_case: str  # noqa: F811
+) -> None:
+    """P0-2: Real stall, retreat collision, and mid-close CameraGap MUST hard-stop and never replay close."""
+    import sys
+
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200, saved.text[:300]
+
+    task_mod = sys.modules[rig.task.__class__.__module__]
+    cycle_mod = sys.modules[task_mod.ColorCycle.__module__]
+    mf_mod = sys.modules[cycle_mod.MotionFeedback.__module__]
+    cam_mod = cycle_mod.sort_camera
+    clearance_cls = cycle_mod.ClearanceError
+
+    orig_segment = rig.mgr.sort_segment
+    orig_close = cycle_mod.ColorCycle.contact_close
+    injected_at: list[int] = []
+    close_calls: list[int] = []
+
+    def track_close(self, frames):
+        close_calls.append(rig.sim.history.count(CMD_WRITE_POS))
+        return orig_close(self, frames)
+
+    def inject_fault(frames, guard, feedback):
+        step = rig.task.state.get("step")
+        if fault_case == "jam_descent" and step == "下降至观察高度" and not injected_at:
+            injected_at.append(rig.sim.history.count(CMD_WRITE_POS))
+            raise _produce_relaxed_stall_error(mf_mod)
+        if fault_case == "exit_block" and step == "垂直撤离" and not injected_at:
+            injected_at.append(rig.sim.history.count(CMD_WRITE_POS))
+            raise clearance_cls("injected retreat rim collision")
+        if fault_case == "jam_exit" and step == "垂直撤离" and not injected_at:
+            injected_at.append(rig.sim.history.count(CMD_WRITE_POS))
+            raise _produce_relaxed_stall_error(mf_mod)
+        if fault_case == "close_gap" and step == "合爪" and not injected_at:
+            # Send only first 2 frames of closure then drop camera link.
+            orig_segment(frames[:3], guard, feedback)
+            injected_at.append(rig.sim.history.count(CMD_WRITE_POS))
+            raise cam_mod.CameraGap("injected close camera dropout")
+        return orig_segment(frames, guard, feedback)
+
+    monkeypatch.setattr(rig.mgr, "sort_segment", inject_fault)
+    monkeypatch.setattr(cycle_mod.ColorCycle, "contact_close", track_close)
+
+    accepted = rig.post(
+        "auto",
+        colors=["green"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200, accepted.text[:300]
+    result = _wait(rig)
+    assert injected_at, f"{fault_case} should have triggered"
+    assert result["phase"] == "error", (fault_case, result["phase"], result["message"])
+    assert rig.sim.history.count(CMD_WRITE_POS) == injected_at[0]
+    if fault_case == "close_gap":
+        assert len(close_calls) == 1, f"contact_close replayed: {close_calls}"
+        assert result["possible_load"] is True
+
+
+def test_r08_p03_explicit_obstacle_still_collides_while_normal_stone_and_glare_pass() -> None:
+    """P0-3: Explicit rigid obstacle=True items stay in TableWorld; normal stones & glare stay excluded."""
+    cfg = _r1_relaxed_cfg()
+    table = cfg["table"]
+    stone = {
+        "kind": "stone", "color": "green", "xy": [185.0, -130.0], "uv": [300.0, 220.0],
+        "radius_mm": 16.0, "outer_radius_mm": 16.0, "box": [290, 210, 20, 20],
+    }
+    base_scene = {
+        "stone": stone,
+        "tray": None,
+        "destination": {"kind": "fixed", "xy": list(table["fixed_drop"]["xy"]), "outer_radius_mm": 40.0},
+        "items": [stone],
+        "reason": "",
+    }
+    obs_hull = [[175.0, -80.0], [195.0, -80.0], [195.0, -60.0], [175.0, -60.0]]
+    explicit_obstacle = {
+        "kind": "stone",
+        "color": "obstacle",
+        "obstacle": True,
+        "unverified": True,
+        "clipped": False,
+        "xy": [185.0, -70.0],
+        "uv": [300.0, 172.0],
+        "radius_mm": 14.15,
+        "outer_radius_mm": 14.15,
+        "observed_radius_mm": math.hypot(10.0, 10.0),
+        "outline_mm": obs_hull,
+        "box": [290, 162, 20, 20],
+    }
+    normal_stone = {
+        "kind": "stone",
+        "color": "red",
+        "xy": [185.0, -70.0],
+        "uv": [300.0, 172.0],
+        "radius_mm": 14.0,
+        "outer_radius_mm": 14.0,
+        "box": [290, 162, 20, 20],
+    }
+    glare_blob = {
+        "kind": "stone",
+        "color": "white",
+        "unverified": True,
+        "clipped": True,
+        "xy": [185.0, -70.0],
+        "uv": [300.0, 172.0],
+        "radius_mm": 14.0,
+        "outer_radius_mm": 14.0,
+        "box": [290, 162, 20, 20],
+    }
+    q_test = [1209, 1746, 1953, 2683, 2048, 1195]
+
+    for extra_item, should_collide in ((normal_stone, False), (glare_blob, False), (explicit_obstacle, True)):
+        planner = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, deepcopy(cfg))
+        scene = deepcopy(base_scene)
+        scene["items"].append(extra_item)
+        planner.set_scene(scene)
+        if should_collide:
+            with pytest.raises(ClearanceError):
+                planner.check(q_test)
+        else:
+            planner.check(q_test)
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r08_p04_a4_mode_conflict_write_error_bus_busy_and_return_scene_load_safety(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """P0-4 & A4: Mode switch checks disk version, atomicity, and bus state; return_scene never clears active load."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+    orig_cal_id = saved.json()["calibration_id"]
+
+    # 1) Disk obstacle added externally -> POST /mode MUST reject (409) and keep disk obstacle intact!
+    on_disk = json.loads(rig.task.path.read_text(encoding="utf-8"))
+    on_disk["config"]["table"]["obstacles"] = [[144.0, -198.0, 0.0, 184.0, -162.0, 150.0]]
+    rig.task.path.write_text(json.dumps(on_disk), encoding="utf-8")
+    conflict = rig.post("mode", collision_only_mode=False)
+    assert conflict.status_code == 409
+    assert json.loads(rig.task.path.read_text(encoding="utf-8"))["config"]["table"]["obstacles"] == [
+        [144.0, -198.0, 0.0, 184.0, -162.0, 150.0]
+    ]
+
+    # Restore disk to match memory before testing write failure.
+    on_disk["config"]["table"]["obstacles"] = []
+    rig.task.path.write_text(json.dumps(on_disk), encoding="utf-8")
+
+    # 2) Simulated disk write failure -> 500 AND memory/calibration_id unchanged!
+    import sys
+
+    task_mod = sys.modules[rig.task.__class__.__module__]
+    monkeypatch.setattr(task_mod, "store", lambda _p, _d: (_ for _ in ()).throw(OSError("disk full")))
+    failed = rig.post("mode", collision_only_mode=False)
+    assert failed.status_code == 500
+    st = rig.task.status()
+    assert st["collision_only_mode"] is True
+    assert st["config"]["collision_only_mode"] is True
+    assert st["calibration_id"] == orig_cal_id
+    monkeypatch.undo()
+
+    # 3) A4: Bus moving (e.g., high-home return in flight) -> POST /mode MUST reject (409)!
+    orig_snap = rig.mgr.get_snapshot
+    monkeypatch.setattr(rig.mgr, "get_snapshot", lambda *a, **kw: {**orig_snap(*a, **kw), "state": "JOG_CONTROL"})
+    busy_res = rig.post("mode", collision_only_mode=False)
+    assert busy_res.status_code == 409
+    monkeypatch.undo()
+
+    # 4) Active running cycle with possible_load=True -> return_scene rejects AND preserves load_marker!
+    rig.task.publish(phase="running", possible_load=True)
+    assert rig.task.load_marker.exists()
+    with pytest.raises(ValueError, match="进行中"):
+        rig.task.return_scene(verify=True)
+    assert rig.task.state["possible_load"] is True
+    assert rig.task.load_marker.exists()
+    rig.task.publish(phase="idle", possible_load=False)
+
+
+def test_r08_a1_j6_66_and_immediate_block_stop_zero_extra_writes() -> None:
+    """A1 & J6 block stop: J6=+66/+100 accepted in allow_empty=True, and abnormal read aborts block immediately."""
+    # Part 1: J6 starting at 1195+66=1261 and 1195+100=1295 succeed in allow_empty=True.
+    for offset in (66, 80, 100):
+        start_tick = qt.GRIPPER_MIN + offset
+        start = [1024, 1730, 2089, 2803, 2048, start_tick]
+        frames = [[*start[:5], t] for t in range(start_tick, qt.GRIPPER_MAX + 1, 8)]
+        if frames[-1][5] != qt.GRIPPER_MAX:
+            frames.append([*start[:5], qt.GRIPPER_MAX])
+
+        class _Bus:
+            def __init__(self) -> None:
+                self.q = list(start)
+
+            def sort_segment(self, block, guard, check) -> None:
+                for want in block[1:]:
+                    self.q = list(want)
+                    check(want, list(self.q))
+
+            def sort_read(self) -> list[int]:
+                return list(self.q)
+
+        res = grip_contact.close_until_contact(
+            _Bus(), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=True,
+        )
+        assert res["contact_detected"] is False and res["hold"] <= grip_contact._PROBE_LIMIT
+
+    # Part 2: Abnormal J6 read on frame index 0, 2, or 5 of a 6-frame block stops immediately (0 extra sends!).
+    start = [1024, 1730, 2089, 2803, 2048, qt.GRIPPER_MIN]
+    frames = [[*start[:5], t] for t in range(qt.GRIPPER_MIN, qt.GRIPPER_MAX + 1, 8)]
+    if frames[-1][5] != qt.GRIPPER_MAX:
+        frames.append([*start[:5], qt.GRIPPER_MAX])
+
+    for bad_idx in (0, 2, 5):
+        sent_ticks: list[int] = []
+
+        class _FaultBus:
+            def __init__(self) -> None:
+                self.q = list(start)
+
+            def sort_segment(self, block, guard, check) -> None:
+                for idx, want in enumerate(block[1:]):
+                    sent_ticks.append(want[5])
+                    # Inject +47 jump above target (> _FREE_LAG=25) at bad_idx.
+                    actual_j6 = want[5] + 47 if idx == bad_idx else want[5]
+                    self.q = [*want[:5], actual_j6]
+                    check(want, list(self.q))
+
+            def sort_read(self) -> list[int]:
+                return list(self.q)
+
+        res = grip_contact.close_until_contact(
+            _FaultBus(), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=True,
+        )
+        assert len(sent_ticks) == bad_idx + 1, f"Sent extra closing frames after fault at {bad_idx}: {sent_ticks}"
+        assert res["hold"] == res["target"] == sent_ticks[-1]
+        assert res["warning"]
+
+
+def test_r08_a2_a3_seg_glare_and_stale_marker_burst() -> None:
+    """A2 & A3: seg_perception aligns with local glare policy, and sample_front rejects 39 stale frames."""
+    from studio.backend import seg_perception
+
+    cfg = _r1_relaxed_cfg()
+    sim = TableSimulation(deepcopy(cfg), color="green")
+    sim.set_stones([("green", [164.0, -180.0])])
+    raw = sim.render_front()
+
+    # A3: Frame 1 has valid markers, frames 2..40 are blank (lost markers) -> MUST raise, never return frame 1!
+    blank = np.full_like(raw, 128)
+    reads = [0]
+
+    def one_then_blank():
+        reads[0] += 1
+        return raw if reads[0] == 1 else blank
+
+    with pytest.raises(ValueError, match="持续失去定位码"):
+        table_vision.sample_front(one_then_blank, cfg["table"], relaxed=True)
+    assert reads[0] == 40
+
+    # A2: Same local glare frame on seg_perception.apply passes in collision_only_mode=True when YOLO finds target.
+    glared = _glare_pick_corner(sim, raw)
+    sample = table_vision.sample_front(lambda: glared, cfg["table"], relaxed=True)
+    view, runtime, board, quality = table_vision.prepare_front(sample, cfg)
+    assert runtime.get("_vision_warnings")
+
+    # Build a deterministic green-stone instance fixture in raw camera pixels.
+    k, dist = table_vision._camera(cfg["table"])
+    r = np.asarray(board["rvec"], dtype=float)
+    t = np.asarray(board["tvec"], dtype=float)
+    ang = np.linspace(0, 2 * math.pi, 16, endpoint=False)
+    pts3d = np.column_stack(
+        (164.0 + 16.0 * np.cos(ang), -180.0 + 16.0 * np.sin(ang), np.full_like(ang, cfg["table"]["stone_height_mm"]))
+    )
+    poly_uv = cv2.projectPoints(pts3d, r, t, k, dist)[0].reshape(-1, 2).tolist()
+
+    class _StubSeg:
+        def active(self) -> str:
+            return "a" * 32
+
+        def predict(self, _img, _model_id):
+            return [{"color": "green", "points": poly_uv, "score": 0.95}]
+
+    seg_perception.apply(_StubSeg(), sample, view, runtime, board, quality)
+    assert "_seg_masks" in runtime and cv2.countNonZero(runtime["_seg_masks"]["green"]) > 20
+    assert quality.get("warnings")
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r08_no_ref_descent_preflight_and_delivery_status_metadata(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """No-reference descent still runs preflight('下降抓取'), and empty/unverified delivery reports provenance."""
+    import sys
+
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    task_mod = sys.modules[rig.task.__class__.__module__]
+    cycle_mod = sys.modules[task_mod.ColorCycle.__module__]
+    preflight_steps: list[str] = []
+    orig_preflight = cycle_mod.preflight
+
+    def spy_preflight(planner, cfg, start, scene, guard, first="张开夹爪", **kw):
+        preflight_steps.append(first)
+        return orig_preflight(planner, cfg, start, scene, guard, first, **kw)
+
+    monkeypatch.setattr(cycle_mod, "preflight", spy_preflight)
+    monkeypatch.setattr(fixed, "render_wrist", lambda: np.full((480, 640, 3), 24, np.uint8))
+
+    accepted = rig.post(
+        "auto",
+        colors=["green"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "completed", result["message"]
+    assert "下降抓取" in preflight_steps, preflight_steps
+    item = result["batch"]["items"][0]
+    assert item["delivery_status"] in ("empty_grip", "unverified")
+    assert item["landed_source"] == "planned"
+    assert "确认落盘" in result["message"]
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r08_a1_oem_j6_66_completes(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """OEM joint: J6=1195+66 during descent completes cleanly in collision_only_mode."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    orig_fb = fixed.fixed_feedback
+
+    def offset_j6_66(step: str, goal: list[int]) -> list[int]:
+        out = orig_fb(step, goal)
+        if step in ("下降至观察高度", "近距复核", "下降抓取"):
+            out[5] = qt.GRIPPER_MIN + 66
+        return out
+
+    monkeypatch.setattr(fixed, "fixed_feedback", offset_j6_66)
+    accepted = rig.post(
+        "auto",
+        colors=["green"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "completed", (result["step"], result["message"])
+    assert fixed.release_count == 1
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r08_p02_exit_freeze_halts_before_clearing(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """OEM joint: Frozen vertical retreat MUST hard-stop and never move sideways into '移出落点'."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    orig_fb = fixed.fixed_feedback
+    frozen_pose: list[int] = []
+    saw_clear_step: list[str] = []
+
+    def freeze_retreat(step: str, goal: list[int]) -> list[int]:
+        if step == "移出落点":
+            saw_clear_step.append(step)
+        if step == "垂直撤离":
+            if not frozen_pose:
+                frozen_pose.extend(fixed.q)
+            return list(frozen_pose)
+        return orig_fb(step, goal)
+
+    monkeypatch.setattr(fixed, "fixed_feedback", freeze_retreat)
+    accepted = rig.post(
+        "auto",
+        colors=["green"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "error", (result["step"], result["message"])
+    assert not saw_clear_step, "Must never move sideways into 移出落点 when 垂直撤离 is frozen!"
+

@@ -16,6 +16,10 @@ _RELAXED_MIN_SAMPLES = 8
 _RELAXED_PRELOAD_TRAVEL = 120
 
 
+class MotionStallError(RuntimeError):
+    """Sustained physical joint stall/jam protection; never downgrade to visual warning."""
+
+
 @dataclass
 class _Axis:
     command: int
@@ -89,7 +93,7 @@ class MotionFeedback:
                 else:
                     raise RuntimeError(f"{self.step} · J{i + 1} 未收到新目标却持续偏移，已停止。")
             if stalled:
-                raise RuntimeError(f"{self.step} · J{i + 1} 持续收到运动指令但无有效进展，可能卡住，已停止。")
+                raise MotionStallError(f"{self.step} · J{i + 1} 持续收到运动指令但无有效进展，可能卡住，已停止。")
 
     def report(self, target: list[int], actual: list[int]) -> dict:
         """Keep tracking deviations available for diagnostics, including static offsets."""

@@ -8,7 +8,7 @@ import time
 import cv2
 import numpy as np
 
-from . import color_vision, contest_stones, photo_planner, pick_lighting, seg_light, table_vision
+from . import color_vision, contest_stones, photo_planner, pick_lighting, seg_light, sort_policy, table_vision
 from .bus_manager import BASE_RIGHT_MID_X_MM, ticks_to_urdf_joints
 from .seg_runtime import COLORS, Segmenter, projection
 
@@ -437,8 +437,14 @@ def apply(
     model_id = engine.active()
     if model_id == "opencv":
         return
-    if not isinstance(sample, table_vision.FrontSample) or len(sample.exposures) < 3:
+    relaxed = sort_policy.collision_only(runtime)
+    if not isinstance(sample, table_vision.FrontSample) or (len(sample.exposures) < 3 and not (relaxed and len(sample.exposures) >= 1)):
         raise table_vision.ExposureError("玉石识别需要至少三帧新的全景画面。")
+    if relaxed and len(sample.exposures) < 3:
+        sort_policy.add_note(
+            runtime.setdefault("_vision_warnings", []),
+            f"分割通道使用 {len(sample.exposures)} 帧新鲜全景继续识别",
+        )
     start = time.monotonic()
     mapping = projection(board, table)
     mapping["ground"] = np.linalg.inv(table_vision._homography(board, np.asarray(mapping["k"]), 0))
@@ -450,6 +456,12 @@ def apply(
     for frame in reversed(sample.exposures[-3:-1]):
         earlier = _instances(frame, engine, model_id, mapping, table, region)
         if not all(_same(previous, earlier) for previous in checked):
+            if relaxed and latest:
+                sort_policy.add_note(
+                    runtime.setdefault("_vision_warnings", []),
+                    "最近几帧玉石分割轮廓略有波动，沿用最新帧继续",
+                )
+                break
             raise table_vision.ExposureError("最近连续三帧玉石位置、轮廓或类别不稳定，等待画面稳定后重试。")
         checked.append(earlier)
     occlusion = None
@@ -468,7 +480,13 @@ def apply(
             and pick_light.get("clip_pct", 100) <= table["profiles"]["front_pick"]["max_clip_pct"]
             and pick_light.get("reason") in ("分区亮度或色偏不均匀", "分区偏色超出微调范围")
         )
-        if not soft_light_only:
+        if relaxed and multi_class:
+            sort_policy.add_note(
+                runtime.setdefault("_vision_warnings", []),
+                f"取料区分割光照告警（{pick_light['reason']}），保留已识别目标继续",
+            )
+            quality["warnings"] = list(runtime["_vision_warnings"])
+        elif not soft_light_only:
             raise table_vision.ExposureError("取料区 " + pick_light["reason"])
     fused_view = seg_light.corrected(view, light) if pick_light["ok"] else view
     masks, unknown = _fuse(fused_view, runtime, latest, region, occlusion)

@@ -599,19 +599,41 @@ def scene_geometry(
     if relaxed:
         # Collision-only mode keeps all rigid physical structures in TableWorld
         # (arm links, wrist camera, desk, board, mount, surveyed table['obstacles'],
-        # and all 3 physical R1 trays), while desktop neighbour stones and occupied
-        # tray stones emit non-blocking warnings instead of triggering MuJoCo halts.
+        # all 3 physical R1 trays, AND explicitly tagged rigid obstacles), while
+        # ordinary desktop neighbour stones, occupied tray stones and glare blobs
+        # emit non-blocking warnings instead of triggering MuJoCo halts.
         if any(slot.get("state") != "empty" for slot in scene.get("occupied_slots", [])):
             sort_policy.add_note(warnings, "检测到其他盘位可能已有玉石，仅作警报提示")
+        rigid_extras = []
         for item in scene["items"]:
             if item is stone or item is tray:
+                continue
+            explicit = bool(item.get("obstacle") or item.get("color") == "obstacle")
+            if explicit:
+                xy = item["xy"]
+                radius = max(_radius(item["radius_mm"]), table["stone_radius_mm"])
+                # Ignore any vision blob that sits squarely inside a configured physical tray
+                # (the real 3D physical tray model already protects that volume).
+                if tray_specs and any(
+                    math.hypot(xy[0] - spec.xy[0], xy[1] - spec.xy[1]) <= spec.outer_radius_mm + 2.0
+                    for spec in tray_specs.values()
+                ):
+                    sort_policy.add_note(warnings, "忽略与已建模实体盘重叠的障碍检测轮廓")
+                    continue
+                height = float(item.get("height_mm") or 1000.0)
+                obstacle = _obstacle_hull(table, item)
+                if obstacle is not None:
+                    _check_obstacle_bounds(table, obstacle, height)
+                    rigid_extras.append((*xy, radius, height, tuple(map(tuple, obstacle.tolist()))))
+                else:
+                    check_footprint(xy, radius, table, "明确障碍物")
+                    rigid_extras.append((*xy, radius, height))
                 continue
             if item.get("kind") == "stone" and item.get("xy") is not None:
                 dist = math.dist(stone["xy"], item["xy"]) - float(item.get("radius_mm", 0.0)) - sr
                 if dist <= _MARGIN + 15.0:
                     sort_policy.add_note(warnings, "邻近玉石间距较近，已跳过夹指余量拦截并继续抓取")
-                    break
-        return sr, tr, ()
+        return sr, tr, tuple(rigid_extras)
     extras = []
     competition = bool(table.get("destinations"))
     stone_height = stationary_stone_height(table)

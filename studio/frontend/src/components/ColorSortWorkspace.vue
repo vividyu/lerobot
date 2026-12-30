@@ -115,12 +115,19 @@ const resultLabels:Record<BatchItem['state'],string>={
 const slotStatus=(id:number)=>{
   const item=slotResult(id)
   if(!item)return activeTask.value?'未选':''
+  if(item.state==='completed'){
+    if(item.delivery_status==='empty_grip')return '空夹已过'
+    if(item.delivery_status==='unverified')return '未核实完成'
+    return '已放好'
+  }
   return (item.rechecks?'复查 · ':'')+resultLabels[item.state]
 }
 const reviewRisk=computed(()=>state.value?.risk && !state.value.risk.resolved && state.value.config?.table ? state.value.risk : null)
 const firstRun=computed(()=>!!state.value&&!state.value.config&&useTable.value)
 const simple=computed(()=>contest.value||firstRun.value)
-watch(()=>JSON.stringify([state.value?.calibration_id,slots.value]),()=>{
+// Preserve user-checked colours across mode toggles (which only update calibration_id);
+// reset selection only when the destination slots themselves change.
+watch(()=>JSON.stringify(slots.value),()=>{
   checked.value=slots.value.map(d=>d.color)
   selected.value=checked.value[0]??'green'
   riskPreview.value=undefined
@@ -232,11 +239,14 @@ watch([cameras,()=>JSON.stringify(props.calibration)],()=>{
   for(const cfg of [draft.value,...drafts.values()])cfg?.grasp_profiles?.forEach(p=>{p.verified=false})
 })
 const saved=computed(()=>!needsReview.value&&state.value?.config?.table?.surveyed ? state.value.config as OpenConfig : undefined)
+const geometrySignature = (cfg: OpenConfig) => {
+  const { collision_only_mode: _policy, ...rest } = cfg
+  return JSON.stringify({ ...rest, table: { ...rest.table, surveyed: false } })
+}
 const unsavedFixed=computed(()=>{
   if(!draft.value||!state.value?.config||(!fixed.value&&!draftFixed.value))return false
   if(!saved.value)return true
-  const reviewed={...saved.value,table:{...saved.value.table,surveyed:false}}
-  return JSON.stringify(reviewed)!==JSON.stringify(draft.value)
+  return geometrySignature(saved.value)!==geometrySignature(draft.value)
 })
 const fetching=ref(false)
 const inspecting=ref(false)
@@ -568,9 +578,8 @@ async function save(config: SortConfig) {
     if(issue){problem.value=issue;return}
     if(!config.grasp_profiles?.length)delete config.grasp_profiles
   }
-  if (config.collision_only_mode === undefined) {
-    config = { ...config, collision_only_mode: collisionOnly.value }
-  }
+  // Always keep the live runtime policy instead of letting a stale geometric draft silently revert it.
+  config = { ...config, collision_only_mode: collisionOnly.value }
   const source = cameras.value
   const text=config.table?.destinations?.length
     ? '保存 '+config.table.destinations.map(d=>colorsFor(config.table)[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
@@ -633,7 +642,7 @@ async function confirmGrab(text:string, label:string, title:string):Promise<Grab
     problem.value='工位、任务或夹爪状态已变化，请核对后重新确认。'
     return null
   }
-  return {confirmed_empty:load?true:undefined,allow_folded_open:notice?true:undefined}
+  return {confirmed_empty: load && !collisionOnly.value ? true : undefined, allow_folded_open: notice ? true : undefined}
 }
 async function autoPick() {
   const config = saved.value
@@ -836,7 +845,7 @@ async function toggleCollisionOnly() {
       <section v-if="sortWarnings.length" class="sort-warnings" data-testid="sort-warnings" role="status">
         <div class="warn-head">
           <TriangleAlert/>
-          <strong>运行警报（{{ sortWarnings.length }} 条 · 未停机继续执行）</strong>
+          <strong>运行警报（{{ sortWarnings.length }} 条 · {{ phase === 'stopped' ? '已停止' : phase === 'error' ? '已中止' : activeTask ? '继续执行中' : '已放行记录' }}）</strong>
           <span class="warn-latest">{{ sortWarnings[sortWarnings.length - 1].message }}</span>
           <button class="ml-auto" @click="warningsOpen = !warningsOpen">{{ warningsOpen ? '收起明细' : '展开明细' }}</button>
         </div>

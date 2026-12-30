@@ -467,17 +467,34 @@ class ColorSort:
         with checked(), self.lock:
             if self.busy():
                 raise ValueError("分拣任务进行中，请结束后再切换防停机模式。")
+            bus_state = self.bus.get_snapshot().get("state")
+            if bus_state not in ("IDLE_MONITOR", "DISCONNECTED", "ESTOP"):
+                raise ValueError("机械臂正在执行运动或返程，请等待完全静止后再切换防停机模式。")
             enabled_mode = bool(req.collision_only_mode)
-            self.state["collision_only_mode"] = enabled_mode
             cfg = self.state.get("config")
+            new_cfg = None
+            new_cal_id = None
             if isinstance(cfg, dict):
-                updated_cfg = {**cfg, "collision_only_mode": enabled_mode}
-                self.state["config"] = updated_cfg
                 saved = read(self.path)
-                if isinstance(saved, dict) and isinstance(saved.get("config"), dict):
-                    saved["config"] = updated_cfg
-                    store(self.path, saved)
-                    self.state["calibration_id"] = fingerprint(saved)[:32]
+                if saved is not None:
+                    if not isinstance(saved, dict) or not isinstance(saved.get("config"), dict):
+                        raise ValueError("磁盘分拣标定格式异常，已取消模式切换。")
+                    if saved.get("config") != cfg:
+                        raise ValueError("磁盘分拣标定已发生变化，请先重新加载或保存标定后再切换模式。")
+                    new_cfg = {**cfg, "collision_only_mode": enabled_mode}
+                    updated_saved = {**saved, "config": new_cfg}
+                    # Persist atomically FIRST; if writing fails, keep memory & calibration_id unchanged.
+                    store(self.path, updated_saved)
+                    new_cal_id = fingerprint(updated_saved)[:32]
+                else:
+                    new_cfg = {**cfg, "collision_only_mode": enabled_mode}
+            self.state["collision_only_mode"] = enabled_mode
+            if new_cfg is not None:
+                self.state["config"] = new_cfg
+            if new_cal_id is not None:
+                self.state["calibration_id"] = new_cal_id
+            if self.state.get("phase") == "ready":
+                self.state.update(phase="scanned", plan_id="", message="防停机模式已切换，请重新预检。")
             label = "比赛模式（仅碰撞停机，非碰撞仅警报）" if enabled_mode else "严格复核模式"
             self.logs.emit(f"按颜色分拣 · 已切换为{label}", "info")
             return self.status()
@@ -650,14 +667,14 @@ class ColorSort:
     def return_scene(self, *, verify: bool) -> tuple[dict | None, tuple]:
         """Snapshot the active survey for empty-arm returns, never the preview or a draft."""
         with self.lock:
-            if self.state["possible_load"] or self.load_marker.exists():
-                if sort_policy.collision_only(self.state.get("config")):
-                    self.emit_warning("pending_load_cleared", "检测到上次残留的持物标记，已按仅碰撞停机模式自动放行返程")
-                    self.publish(possible_load=False)
-                else:
-                    raise ValueError("分拣后夹爪可能持物，请先在分拣页核实空爪。")
             if self.busy():
                 raise ValueError("分拣任务进行中，无法返程。")
+            if self.state["possible_load"] or self.load_marker.exists():
+                if sort_policy.collision_only(self.state.get("config")):
+                    # Read-only return query must NEVER clear/consume load_marker.
+                    self.emit_warning("pending_load_return", "检测到残留持物标记，已按仅碰撞停机模式允许返程（保留标记待下轮清理）")
+                else:
+                    raise ValueError("分拣后夹爪可能持物，请先在分拣页核实空爪。")
             scene = self.state["scene_type"]
             cfg = self.state["config"]
             modified = self.path.stat().st_mtime_ns if self.path.exists() else None
@@ -734,15 +751,16 @@ class ColorSort:
                 self.clear_observation("已人工确认空爪，请重新识别。")
             return self.status()
 
-    def _confirm_empty(self, confirmed: bool) -> None:
+    def _confirm_empty(self, confirmed: bool) -> bool:
+        """Clear pending load flag; returns True when cleared automatically by collision-only policy."""
         if self.state["possible_load"] or self.load_marker.exists():
             if not confirmed:
                 if sort_policy.collision_only(self.state.get("config")):
-                    self.emit_warning("pending_load_cleared", "检测到上次中断残留的持物标记，已自动清除并继续执行")
                     self.publish(possible_load=False)
-                    return
+                    return True
                 raise ValueError("上次抓放中断，夹爪可能仍持物。请人工处理并确认空爪后启动。")
             self.publish(possible_load=False)
+        return False
 
     def clear_observation(self, message: str, **updates: Any) -> None:
         """Forget camera-dependent images and approvals, keeping the saved survey."""
@@ -1110,8 +1128,10 @@ class ColorSort:
             if not req.confirmed or self.status()["phase"] != "ready" or self.state["plan_id"] != req.plan_id:
                 raise ValueError("请核对并确认当前有效的分拣预检。")
             self.validate()
-            self._confirm_empty(req.confirmed_empty)
+            auto_cleared = self._confirm_empty(req.confirmed_empty)
             self.state.update(phase="running", message="执行前重新核对双摄画面和起姿。", scan_id="", plan_id="")
+            if auto_cleared:
+                self.emit_warning("pending_load_cleared", "检测到上轮中断残留持物标记，已按仅碰撞停机策略自动放行（非人工确认）", step="启动复核")
             return self._launch(req.allow_folded_open)
 
     def auto(self, req: Automatic) -> dict:
@@ -1142,10 +1162,12 @@ class ColorSort:
             for_color(cfg, color)
             self.source = self.bus.sort_source()
             self.stamp = self.signature()
-            self._confirm_empty(req.confirmed_empty)
+            auto_cleared = self._confirm_empty(req.confirmed_empty)
             self.reach.stop()
             self.cancel = threading.Event()
             self.clear_observation("正在重新识别玉石和落点。", color=color)
+            if auto_cleared:
+                self.emit_warning("pending_load_cleared", "检测到上轮中断残留持物标记，已按仅碰撞停机策略自动放行（非人工确认）", step="启动复核")
             self.round = batch
             self.state.update(phase="planning", auto_run=True, batch=batch.snapshot() if batch else None)
             return self._launch(req.allow_folded_open)

@@ -33,8 +33,8 @@ from . import (
 )
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
-from .grip_contact import EmptyGrip, close_until_contact
-from .motion_feedback import MotionFeedback
+from .grip_contact import EmptyGrip, GripCloseInterruptedError, close_until_contact
+from .motion_feedback import MotionFeedback, MotionStallError
 from .sort_paths import ClearanceError
 from .sort_round import Unavailable
 from .table_geometry import DROP_RADIUS_MM, destination, obstacle_clear, too_high_to_close
@@ -77,6 +77,10 @@ _RESUME_LOADED = {"提起核验", "搬运至 B 点", "释放前缓降", "下降�
 
 class NeighborChanged(ValueError):
     """The observation is valid but the object layout needs a fresh plan."""
+
+
+class CameraRecoveryFailedError(RuntimeError):
+    """Unrecoverable camera outage or pose shift during recovery; never downgrade to visual warning."""
 
 
 def check_neighbors(
@@ -386,18 +390,25 @@ def preflight(
     if allow_departure and first == "张开夹爪" and (cfg.get("table") or {}).get("fixed_drop"):
         departure = table_unfold.plan_departure(planner, start, scene, guard)
     current = departure.targets[-1] if departure else start
-    for step in list(stages)[list(stages).index(first) :]:
-        guard()
-        xyz, grip, straight = stages[step]
-        try:
-            current = planner.segment(current, xyz, grip, vertical=straight, step=step)[-1]
-            if planner.contact and xyz is not None and grip == cfg["close_tick"]:
-                # Next segment (especially opening) starts at the obstructed encoder reading.
-                current = [*current[:5], planner.contact["actual"]]
-            if step == "移出盘面" and board is not None:
-                table_evidence.require_clear_view(planner.tcp(current), board, cfg["table"], tray)
-        except ValueError as exc:
-            raise ValueError(f"{step} · {exc}") from exc
+    saved_mode = planner.world._mode if (cfg.get("table") and planner.world is not None) else None
+    try:
+        for step in list(stages)[list(stages).index(first) :]:
+            guard()
+            xyz, grip, straight = stages[step]
+            try:
+                current = planner.segment(current, xyz, grip, vertical=straight, step=step)[-1]
+                if planner.contact and xyz is not None and grip == cfg["close_tick"]:
+                    # Next segment (especially opening) starts at the obstructed encoder reading.
+                    current = [*current[:5], planner.contact["actual"]]
+                if step == "移出盘面" and board is not None:
+                    table_evidence.require_clear_view(planner.tcp(current), board, cfg["table"], tray)
+            except ClearanceError:
+                raise
+            except ValueError as exc:
+                raise ValueError(f"{step} · {exc}") from exc
+    finally:
+        if saved_mode is not None and planner.world is not None:
+            planner.world.carry(saved_mode > 0, lifting=(saved_mode == 1))
     guard()
     return departure
 
@@ -489,6 +500,7 @@ class ColorCycle:
         self._front_board: dict | None = None
         self._front_step = ""
         self._released_at: float | None = None
+        self._last_contact_detected: bool | None = None
 
     def warn(self, code: str, message: str, *, step: str | None = None) -> None:
         """Record a non-blocking competition warning without stopping motion."""
@@ -510,7 +522,17 @@ class ColorCycle:
 
     def _is_hard_fault(self, exc: Exception) -> bool:
         return (
-            isinstance(exc, (ClearanceError, table_unfold.UnsafeStart, sort_camera.CameraGap))
+            isinstance(
+                exc,
+                (
+                    ClearanceError,
+                    MotionStallError,
+                    GripCloseInterruptedError,
+                    CameraRecoveryFailedError,
+                    table_unfold.UnsafeStart,
+                    sort_camera.CameraGap,
+                ),
+            )
             or self.cancel.is_set()
             or not self.bus.pick_valid(self.cancel)
         )
@@ -779,9 +801,9 @@ class ColorCycle:
         self._control()
         self.validate()
         if not self.table:
-            raise RuntimeError(f"{step} · {exc}，当前模式无法自动恢复。") from exc
+            raise CameraRecoveryFailedError(f"{step} · {exc}，当前模式无法自动恢复。") from exc
         if self._camera_pauses >= 2:
-            raise RuntimeError(f"{step} · {exc}，同一块玉石已恢复两次，请检查相机连接。") from exc
+            raise CameraRecoveryFailedError(f"{step} · {exc}，同一块玉石已恢复两次，请检查相机连接。") from exc
         loaded = bool(self.planner.contact) and not post_action
         self._camera_pauses += 1
         self._camera_message(f"{step} · {exc}，机械臂保持静止，等待双摄恢复。")
@@ -814,9 +836,9 @@ class ColorCycle:
         after_pose = self.settled_read(before_pose)
         if max(abs(a - b) for a, b in zip(after_pose, before_pose, strict=True)) > 6:
             if post_action:
-                raise RuntimeError(f"{step} · 双摄恢复期间机械臂姿态变化，请人工复核落点。")
+                raise CameraRecoveryFailedError(f"{step} · 双摄恢复期间机械臂姿态变化，请人工复核落点。")
             if loaded:
-                raise RuntimeError(f"{step} · 双摄恢复期间持物姿态变化，已停止抓放。")
+                raise CameraRecoveryFailedError(f"{step} · 双摄恢复期间持物姿态变化，已停止抓放。")
             if self.servo_enabled and self._servo_pose is not None:
                 raise wrist_servo.ReobserveError("双摄恢复期间机械臂姿态变化")
         if loaded:
@@ -965,9 +987,9 @@ class ColorCycle:
                 # the one-shot elbow escape. Preserve the possible-load marker.
                 resumable = _RESUME_LOADED if self.planner.contact else _RESUME_EMPTY
                 if not self.fixed or escape is not None or step not in resumable:
-                    raise RuntimeError(f"{step} · {exc}，当前阶段无法自动续跑。") from exc
+                    raise CameraRecoveryFailedError(f"{step} · {exc}，当前阶段无法自动续跑。") from exc
                 if self._camera_pauses >= 2:
-                    raise RuntimeError(f"{step} · {exc}，同一块玉石已恢复两次，请检查相机连接。") from exc
+                    raise CameraRecoveryFailedError(f"{step} · {exc}，同一块玉石已恢复两次，请检查相机连接。") from exc
                 self._control()
                 self._camera_pauses += 1
                 self._camera_message(f"{step} · {exc}，已暂停下发，等待双摄恢复。")
@@ -1022,6 +1044,7 @@ class ColorCycle:
             self.bus, frames, self.guard, stationary, pause=self.cancel.wait, allow_empty=self.relaxed,
         )
         self.planner.contact = contact
+        self._last_contact_detected = contact.get("contact_detected", True)
         if contact.get("warning") or contact.get("contact_detected") is False:
             note = contact.get("warning") or "达到合爪上限仍未检测到明显接触，继续执行。"
             self.warn("empty_grip", note)
@@ -1161,7 +1184,7 @@ class ColorCycle:
             try:
                 closed = self.contact_close(frames)
             except sort_camera.CameraGap as exc:
-                raise RuntimeError(f"合爪 · {exc}，当前阶段无法自动续跑。") from exc
+                raise GripCloseInterruptedError(f"合爪 · {exc}，当前阶段无法自动续跑。") from exc
             self.scene = self.planner.measured_pick(closed, self.scene, require_open=False)
             self._flush_planner_warnings()
             self.planner.set_scene(self.scene)
@@ -1793,84 +1816,110 @@ class ColorCycle:
 
     def verify_fixed_delivery(self, original: dict) -> None:
         """Observe the released stone at B, then confirm separation before moving sideways."""
-        proof = {"source": "wrist", "empty_frames": 0, "cleared": False, "tray_frames": 0}
+        proof: dict[str, Any] = {
+            "source": "wrist",
+            "empty_frames": 0,
+            "cleared": False,
+            "tray_frames": 0,
+        }
         self._run_at_rest(
             "夹爪复核落点", lambda: self.report("夹爪复核落点", verification=proof.copy()), post_action=True,
         )
         near = self.move("夹爪复核落点")
         centers: list = []
         contours: list = []
+        landed_ok = True
+        detach_ok = True
+
+        def _observe_landing() -> tuple[list, list]:
+            pair_centers, pair_contours = [], []
+            proof["tray_frames"] = 0
+            for i in range(2):
+                self.guard()
+                self.validate()
+                image = self.wrist_frame("wrist_place", released=True)
+                actual = self.bus.sort_read()
+                self.planner.check(actual)
+                yaw = math.degrees(ticks_to_urdf_joints(actual, self.bus.get_calibration())["joint1"])
+                center, contour = table_evidence.wrist_landing(
+                    image, self.cfg, original, self.planner.tcp(actual), yaw,
+                    raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
+                )
+                if pair_centers and math.dist(pair_centers[0], center) > self.table["drift_tol_mm"]:
+                    raise ValueError("连续两帧的落点不稳定。")
+                if pair_contours and not vision.consistent_wrist_contours(pair_contours[0], contour):
+                    raise ValueError("落点复核时目标尺寸或轮廓发生变化。")
+                pair_centers.append(center)
+                pair_contours.append(contour)
+                proof["tray_frames"] = i + 1
+                self.report("夹爪复核落点", verification=proof.copy())
+            return pair_centers, pair_contours
+
         try:
-            def _observe_landing() -> tuple[list, list]:
-                pair_centers, pair_contours = [], []
-                proof["tray_frames"] = 0
-                for i in range(2):
-                    self.guard()
-                    self.validate()
-                    image = self.wrist_frame("wrist_place", released=True)
-                    actual = self.bus.sort_read()
-                    self.planner.check(actual)
-                    yaw = math.degrees(ticks_to_urdf_joints(actual, self.bus.get_calibration())["joint1"])
-                    center, contour = table_evidence.wrist_landing(
-                        image, self.cfg, original, self.planner.tcp(actual), yaw,
-                        raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
-                    )
-                    if pair_centers and math.dist(pair_centers[0], center) > self.table["drift_tol_mm"]:
-                        raise ValueError("连续两帧的落点不稳定。")
-                    if pair_contours and not vision.consistent_wrist_contours(pair_contours[0], contour):
-                        raise ValueError("落点复核时目标尺寸或轮廓发生变化。")
-                    pair_centers.append(center)
-                    pair_contours.append(contour)
-                    proof["tray_frames"] = i + 1
-                    self.report("夹爪复核落点", verification=proof.copy())
-                return pair_centers, pair_contours
+            centers, contours = self._run_at_rest("夹爪复核落点", _observe_landing, post_action=True)
+        except (ValueError, RuntimeError, cv2.error) as exc:
+            if self._is_hard_fault(exc):
+                raise
+            if not self.relaxed:
+                raise ValueError(f"B 点夹爪复核失败 · {exc}") from exc
+            self.warn("post_release_landing", f"B 点落点复核告警（{exc}），继续撤离")
+            landed_ok = False
+            centers = [list(destination(self.scene)["xy"])]
+            contours = []
 
+        # Vertical retreat is a real motion leg; never swallow collision or stall faults here.
+        high = self.move("垂直撤离")
+        if self.planner.tcp(high)[2] <= self.planner.tcp(near)[2]:
+            if self.relaxed:
+                raise MotionStallError("垂直撤离未有效抬升，已禁止横向移出落点。")
+            raise ValueError("B 点夹爪复核失败 · 夹爪尚未抬高，无法确认脱爪。")
+
+        def _observe_detached() -> None:
+            self.report("确认脱爪")
+            previous = None
+            proof["empty_frames"] = 0
+            for i in range(2):
+                self.guard()
+                self.validate()
+                image = self.wrist_frame("wrist_place", released=True)
+                detached = table_evidence.wrist_detached(
+                    image, self.cfg, self.color, min(contours, key=cv2.contourArea),
+                    raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
+                )
+                if previous is not None and not vision.consistent_wrist_contours(previous, detached, max_shift_px=6):
+                    raise ValueError("撤离后两帧目标位置、尺寸或轮廓不稳定。")
+                previous = detached
+                proof["empty_frames"] = i + 1
+                self.report("确认脱爪", verification=proof.copy())
+
+        if contours:
             try:
-                centers, contours = self._run_at_rest("夹爪复核落点", _observe_landing, post_action=True)
+                self._run_at_rest("确认脱爪", _observe_detached, post_action=True)
             except (ValueError, RuntimeError, cv2.error) as exc:
-                if not self.relaxed or self._is_hard_fault(exc):
+                if self._is_hard_fault(exc):
                     raise
-                self.warn("post_release_landing", f"B 点落点复核告警（{exc}），继续撤离")
-                centers = [list(destination(self.scene)["xy"])]
-                contours = []
+                if not self.relaxed:
+                    raise ValueError(f"B 点夹爪复核失败 · {exc}") from exc
+                self.warn("post_release_detach", f"脱爪复核告警（{exc}），继续移出落点")
+                detach_ok = False
+        elif not self.relaxed:
+            raise ValueError("B 点夹爪复核失败 · 缺少落点轮廓。")
+        else:
+            detach_ok = False
 
-            high = self.move("垂直撤离")
-            if self.planner.tcp(high)[2] <= self.planner.tcp(near)[2]:
-                if self.relaxed:
-                    self.warn("post_release_lift", "垂直撤离高度变化不明显，继续移出落点")
-                else:
-                    raise ValueError("夹爪尚未抬高，无法确认脱爪。")
-
-            def _observe_detached() -> None:
-                self.report("确认脱爪")
-                previous = None
-                proof["empty_frames"] = 0
-                for i in range(2):
-                    self.guard()
-                    self.validate()
-                    image = self.wrist_frame("wrist_place", released=True)
-                    detached = table_evidence.wrist_detached(
-                        image, self.cfg, self.color, min(contours, key=cv2.contourArea),
-                        raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
-                    )
-                    if previous is not None and not vision.consistent_wrist_contours(previous, detached, max_shift_px=6):
-                        raise ValueError("撤离后两帧目标位置、尺寸或轮廓不稳定。")
-                    previous = detached
-                    proof["empty_frames"] = i + 1
-                    self.report("确认脱爪", verification=proof.copy())
-
-            if contours or not self.relaxed:
-                try:
-                    self._run_at_rest("确认脱爪", _observe_detached, post_action=True)
-                except (ValueError, RuntimeError, cv2.error) as exc:
-                    if not self.relaxed or self._is_hard_fault(exc):
-                        raise
-                    self.warn("post_release_detach", f"脱爪复核告警（{exc}），继续移出落点")
-        except ValueError as exc:
-            raise ValueError(f"B 点夹爪复核失败 · {exc}") from exc
         self.move("移出落点")
         self.validate()
-        proof.update(cleared=True, landed_xy=np.mean(centers, axis=0).round(2).tolist())
+        delivery_status = (
+            "empty_grip"
+            if self._last_contact_detected is False
+            else ("confirmed" if landed_ok and detach_ok else "unverified")
+        )
+        proof.update(
+            cleared=True,
+            landed_xy=np.mean(centers, axis=0).round(2).tolist(),
+            landed_source="wrist" if landed_ok else "planned",
+            delivery_status=delivery_status,
+        )
         self._run_at_rest(
             "复核落点", lambda: self.report("复核落点", verification=proof.copy()), post_action=True,
         )
@@ -2059,14 +2108,27 @@ class ColorCycle:
         self.publish(corrections=list(self.corrections))
         return updated
 
+    def _direct_descend_and_close(self) -> list:
+        """Preflight from the current measured pose before descending directly to close."""
+        cur = self.bus.sort_read()
+        if self.planner.tcp(cur)[2] > self.cfg["pick_z"] + 2.0:
+            self._run_at_rest(
+                "下降抓取",
+                lambda: preflight(
+                    self.planner, self.cfg, self.bus.sort_read(), self.scene, self.guard,
+                    "下降抓取", board=self.latest_board,
+                ),
+            )
+            self.move("下降抓取")
+        return self.move("合爪")
+
     def _servo_grasp(self) -> list:
         """Close only on fresh evidence. Never retry a close, collision or transport failure."""
         steps = wrist_servo.STAGES
         if self._reference is None:
             if self.relaxed:
-                self.warn("wrist_servo", "缺少预抓双帧参考，直接按当前最优坐标下降抓取")
-                self.move("下降抓取")
-                return self.move("合爪")
+                self.warn("wrist_servo", "缺少预抓双帧参考，按实测姿态预检后直接下降抓取")
+                return self._direct_descend_and_close()
             raise RuntimeError("缺少预抓双帧参考。")
         start = self.bus.sort_read()
         plan = route(self.cfg, self.scene["stone"]["xy"], destination(self.scene)["xy"])
@@ -2080,12 +2142,15 @@ class ColorCycle:
         retreats = retakes = rebases = depth_retries = 0
         index = -1
         actual = start
+        fallback_reason: str | None = None
         while True:
+            # Keep every motion write outside visual exception downgrades so collisions,
+            # stalls, and mid-close camera interruptions always propagate unmodified.
+            if index < 0:
+                actual = self.move(steps[0])
+                index = 0
+            step = steps[index]
             try:
-                if index < 0:
-                    actual = self.move(steps[0])
-                    index = 0
-                step = steps[index]
                 actual, obs = self._measure_descent(step, actual)
                 x, y, z = self.planner.tcp(actual)
                 error = math.dist([x, y], self.scene["stone"]["xy"])
@@ -2100,69 +2165,83 @@ class ColorCycle:
                         raise wrist_servo.ReobserveError("两组观察的玉石中心不一致")
                     x, y, z = self.planner.tcp(actual)
                     error = math.dist([x, y], self.scene["stone"]["xy"])
-                if max(obs.error, error) > wrist_servo.ALIGN_MM:
-                    if index == 0 and wrist_servo.above_stone(self.cfg, z):
-                        if obs.error <= wrist_servo.ALIGN_MM:
-                            if rebases:
-                                raise RuntimeError("夹爪实测位置重复变化，请检查关节或目标。")
-                            rebases += 1
-                        actual = self._adjust_pick(step, actual, obs)
-                        continue
-                    if retreats >= wrist_servo.MAX_RETREATS or z >= clear_z:
-                        raise RuntimeError("低位重复观察仍未对准，请检查夹爪标定或玉石位置。")
-                    retreats += 1
-                    self._servo(step, "correcting", "保持实测横向位置，垂直抬升后复测", z_mm=z,
-                                error_mm=max(error, obs.error), attempt=retreats)
-                    actual = self.move(steps[0], [x, y, clear_z])
-                    index = 0
-                    continue
-                self.scene["stone"]["wrist_centers_xy"] = obs.centers
-                if index == 0:
-                    # Before crossing the stone top, check both measured finger
-                    # clearances against the selected contour and J5 direction.
-                    recheck_warnings: list[str] = []
-                    grasp_angles.recheck(
-                        self.planner, self.reviewed["stone"], pick=self.scene["stone"]["xy"],
-                        actual=actual, before_close=True, centers=obs.centers, warnings=recheck_warnings,
-                    )
-                    for msg in recheck_warnings:
-                        self.warn("grasp_angle", msg)
-                self._servo(step, "aligned", "双帧与实测姿态已核对", z_mm=z, error_mm=obs.error)
-                if index == len(steps) - 1:
-                    # A one-off short vertical stroke is recoverable without
-                    # commanding a deeper grasp than the operator authorised.
-                    short = z > self.cfg["pick_z"] + self.table["uncertainty_mm"]
-                    if (short or too_high_to_close(self.table, z)) and depth_retries < 1:
-                        depth_retries += 1
-                        self._servo(step, "correcting", "指尖仍偏高，按实测位置垂直补降", z_mm=z)
-                        actual = self.move(step, [x, y, self.cfg["pick_z"]])
-                        continue
-                    return self.move("合爪")
-                actual = self.move(steps[index + 1])
-                index += 1
             except wrist_servo.ReobserveError as exc:
                 if self.relaxed:
-                    self.warn("wrist_servo", f"近距视觉伺服告警（{exc}），直接按当前最优坐标下降抓取")
-                    self._servo(self._servo_stage or steps[-1], "aligned", "视觉告警，直接下降合爪")
-                    if self.planner.tcp(self.bus.sort_read())[2] > self.cfg["pick_z"] + 2.0:
-                        self.move("下降抓取")
-                    return self.move("合爪")
-                # A pose changed between a successful read and the next write.
-                # Only remeasure; never replay an old command.
+                    fallback_reason = str(exc)
+                    break
                 retakes += 1
                 self._retake(self._servo_stage, exc, retakes)
                 self.planner.set_scene(self.scene)
                 actual = self.settled_read(actual)
-                if index < 0:
-                    self.align(actual, origin=self._reference.origin)
-            except (ValueError, RuntimeError) as exc:
+                continue
+            except (vision.WristVisionError, table_vision.FocusError, ValueError, RuntimeError) as exc:
                 if not self.relaxed or self._is_hard_fault(exc):
                     raise
-                self.warn("wrist_servo", f"近距视觉伺服跳过（{exc}），直接下降抓取")
-                self._servo(self._servo_stage or steps[-1], "aligned", "视觉告警，直接下降合爪")
-                if self.planner.tcp(self.bus.sort_read())[2] > self.cfg["pick_z"] + 2.0:
-                    self.move("下降抓取")
+                fallback_reason = str(exc)
+                break
+
+            if max(obs.error, error) > wrist_servo.ALIGN_MM:
+                if index == 0 and wrist_servo.above_stone(self.cfg, z):
+                    if obs.error <= wrist_servo.ALIGN_MM:
+                        if rebases:
+                            if self.relaxed:
+                                fallback_reason = "夹爪实测位置重复变化"
+                                break
+                            raise RuntimeError("夹爪实测位置重复变化，请检查关节或目标。")
+                        rebases += 1
+                    try:
+                        actual = self._adjust_pick(step, actual, obs)
+                    except wrist_servo.ReobserveError as exc:
+                        if self.relaxed:
+                            fallback_reason = str(exc)
+                            break
+                        retakes += 1
+                        self._retake(self._servo_stage, exc, retakes)
+                        self.planner.set_scene(self.scene)
+                        actual = self.settled_read(actual)
+                    except (ValueError, RuntimeError) as exc:
+                        if not self.relaxed or self._is_hard_fault(exc):
+                            raise
+                        fallback_reason = str(exc)
+                        break
+                    continue
+                if retreats >= wrist_servo.MAX_RETREATS or z >= clear_z:
+                    if self.relaxed:
+                        fallback_reason = "低位重复观察仍未对准"
+                        break
+                    raise RuntimeError("低位重复观察仍未对准，请检查夹爪标定或玉石位置。")
+                retreats += 1
+                self._servo(step, "correcting", "保持实测横向位置，垂直抬升后复测", z_mm=z,
+                            error_mm=max(error, obs.error), attempt=retreats)
+                actual = self.move(steps[0], [x, y, clear_z])
+                index = 0
+                continue
+
+            self.scene["stone"]["wrist_centers_xy"] = obs.centers
+            if index == 0:
+                recheck_warnings: list[str] = []
+                grasp_angles.recheck(
+                    self.planner, self.reviewed["stone"], pick=self.scene["stone"]["xy"],
+                    actual=actual, before_close=True, centers=obs.centers, warnings=recheck_warnings,
+                )
+                for msg in recheck_warnings:
+                    self.warn("grasp_angle", msg)
+            self._servo(step, "aligned", "双帧与实测姿态已核对", z_mm=z, error_mm=obs.error)
+            if index == len(steps) - 1:
+                short = z > self.cfg["pick_z"] + self.table["uncertainty_mm"]
+                if (short or too_high_to_close(self.table, z)) and depth_retries < 1:
+                    depth_retries += 1
+                    self._servo(step, "correcting", "指尖仍偏高，按实测位置垂直补降", z_mm=z)
+                    actual = self.move(step, [x, y, self.cfg["pick_z"]])
+                    continue
+                # Final closure runs completely outside any visual exception handler.
                 return self.move("合爪")
+            actual = self.move(steps[index + 1])
+            index += 1
+
+        self.warn("wrist_servo", f"近距视觉伺服告警（{fallback_reason}），按实测姿态预检后直接下降抓取")
+        self._servo(self._servo_stage or steps[-1], "aligned", "视觉告警，直接下降合爪")
+        return self._direct_descend_and_close()
 
     def descend(self, original: dict) -> None:
         """Replan from the aligned pose, then check feedback at every approach height."""
@@ -2575,10 +2654,18 @@ class ColorCycle:
                 else:
                     self.move("垂直撤离")
                     self.verify_delivery(before, original)
+            except (
+                ClearanceError,
+                MotionStallError,
+                GripCloseInterruptedError,
+                CameraRecoveryFailedError,
+                table_unfold.UnsafeStart,
+                sort_camera.CameraGap,
+            ):
+                raise
             except (ValueError, RuntimeError, cv2.error) as exc:
-                if self.relaxed and not self._is_hard_fault(exc):
-                    self.warn("post_release", f"松爪后复核告警（{exc}），继续执行")
-                    return
+                if self._is_hard_fault(exc):
+                    raise
                 raise RuntimeError(f"已松爪，{exc} 请人工复核夹爪与落点。") from exc
             return
         self.move("垂直撤离")
