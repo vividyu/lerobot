@@ -526,6 +526,7 @@ class ColorPlanner:
         grip: int,
         *,
         vertical: bool = False,
+        empty_exit: bool = False,
     ) -> list[list[int]]:
         """Return the complete checked 20 Hz command sequence, including the measured start."""
         self._check_limits(start)
@@ -540,6 +541,9 @@ class ColorPlanner:
             self._check_limits([*start[:5], grip])
         initial = np.asarray([*start[:5], grip if carrying else start[5]])
         source = np.asarray(self.tcp(start))
+        if empty_exit and (not vertical or carrying or self.contact or xyz is None or grip != start[5]
+                           or list(xyz[:2]) != list(source[:2]) or xyz[2] <= source[2]):
+            raise ValueError("取料区退出只能保持空爪开度原地垂直上升。")
         if self.table:
             if self.world is None:
                 raise ValueError("开放工位需要先核对取放场景。")
@@ -562,7 +566,9 @@ class ColorPlanner:
         self.check(start)
         angles = self._angles(start)
         pitch = sum(angles[1:4])
-        down = math.pi / 2
+        # Straight withdrawal must not reorient the wrist next to a loose stone.
+        down = pitch if empty_exit else math.pi / 2
+        roll = start[4] if empty_exit else self.roll
         linear = False
         if xyz is None:
             goal = [*start[:5], grip]
@@ -570,7 +576,7 @@ class ColorPlanner:
             target = np.asarray(xyz, dtype=float)
             if target.shape != (3,) or not np.isfinite(target).all():
                 raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
-            goal = self._ik(target, down, self.roll, grip, angles[0])
+            goal = self._ik(target, down, roll, grip, angles[0])
             if (
                 not self.relaxed
                 and (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick"))
@@ -583,7 +589,7 @@ class ColorPlanner:
                     raise ValueError("备用 J5 档位只能在空爪高位接近时切换。")
             # Once poised, maintain a Cartesian line through visual corrections,
             # descent, lifting and transfer. Do not rotate a tilted gripper near the work.
-            linear = max(abs(pitch - down), abs(start[4] - self.roll) * TICKS_TO_RAD) < math.radians(15)
+            linear = max(abs(pitch - down), abs(start[4] - roll) * TICKS_TO_RAD) < math.radians(15)
             if (vertical or carrying) and not linear and not self.relaxed:
                 raise ValueError("夹爪姿态偏离竖直抓取方向，请重新预定位。")
             if not linear and self.table and not self.relaxed:

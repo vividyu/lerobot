@@ -259,7 +259,10 @@ function cancel() {
 async function execute() {
   if (active.value) zoom.value = 1
   const planId = plan.value?.plan_id
-  const modelNote = plan.value?.return_scene
+  const pickExit = plan.value?.pick_exit === true
+  const modelNote = pickExit
+    ? '先保持开度垂直抬升，实测离开取料区后重新规划返程。请从工作区外确认玉石已松开、夹指无牵挂且上方无遮挡。'
+    : plan.value?.return_scene
     ? `${plan.value.return_scene}已按取料区和落点有料规划。未实时扫描，请排查散落、堆叠的原石和临时物品。`
     : '规划未包含原石或临时物品。'
   if (
@@ -272,7 +275,7 @@ async function execute() {
     const id = plan.value!.plan_id
     reviewedId.value = ''
     try {
-      track(await post('/api/photo-pose/execute', { plan_id: id }))
+      track(await post('/api/photo-pose/execute', { plan_id: id, ...(pickExit && { confirmed_pick_exit: true }) }))
     } catch (e) {
       plan.value = undefined
       await refresh()
@@ -456,12 +459,13 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
           <small v-if="info && !info.available" class="warn">请补装引擎 · python nexarm.py --setup-planner</small>
           <template v-else-if="plan">
             <strong>{{ plan.state === 'planning' ? '正在规划' : '目标' }} · {{ destination }}</strong>
-            <small v-if="plan.return_scene">{{ plan.return_scene }} · 空爪返程，取料区和落点按有料避让</small>
+            <small v-if="plan.pick_exit" class="warn">空爪先垂直抬升，实测离开取料区后再规划返程。</small>
+            <small v-else-if="plan.return_scene">{{ plan.return_scene }} · 空爪返程，取料区和落点按有料避让</small>
             <small v-if="plan.elbow_departure" class="warn">请确认空爪且无阻挡。先单独抬肘，实测脱离折叠区后再去高位待命。</small>
             <small v-if="returning">J1–J6 · {{ plan.target_ticks.join(' / ') }}</small>
             <div class="stats" v-if="plan.trajectory">
               {{ plan.kind === 'direct' ? '直达' : '绕行' }} · {{ plan.length_mm }} mm ·
-              {{ plan.duration_s?.toFixed(2) }} s<br />{{ plan.elbow_departure ? '脱离后净距' : '净距' }}
+              {{ plan.duration_s?.toFixed(2) }} s<br />{{ plan.elbow_departure || plan.pick_exit ? '脱离后净距' : '净距' }}
               {{ plan.min_clearance_mm != null ? `≥ ${plan.min_clearance_mm} mm` : '未计算' }} · 规划
               {{ plan.planning_ms }} ms
             </div>

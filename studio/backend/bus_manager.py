@@ -62,6 +62,21 @@ qt = _load_quick_test_module()
 TICKS_TO_RAD = (2.0 * math.pi) / 4096.0
 
 
+def _jog_failure_log(report: dict[str, Any], *, target_sent: bool) -> str:
+    """Explain the post-jog readback without changing the shared motion report."""
+    start, target, actual = report["start"], report["target"], report["actual"]
+    # A second slider may differ by one encoder tick. Hide its routine note only
+    # if both the command and the actual travel are within stationary noise.
+    quiet = tuple(
+        f"J{i + 1}({qt.JOINT_NAMES[i]})微调未验证"
+        for i in report["micro_axes"]
+        if max(abs(target[i] - start[i]), abs(actual[i] - start[i])) <= qt.STATIONARY_NOISE_TICKS
+    )
+    reason = "；".join(note for note in report["reason"].split("; ") if not note.startswith(quiet))
+    status = "目标指令已发完" if target_sent else "未发到最终目标"
+    return f"❌ 点动移动失败 · {report['port']} · {status} · 执行后回读 | {reason}"
+
+
 def _feedback_failure_reason(sample: list[int] | None, cause: Exception | None) -> str:
     """Describe a failed CMD 96 read without assuming why the link or servo failed."""
     if isinstance(cause, TimeoutError):
@@ -1948,7 +1963,7 @@ class NexArmBusManager:
                 stride = max(1, int(round(fps / 20))) if fps > 20 else 1
                 exec_frames = frames[::stride]
                 if checkpoint is not None and (stride != 1 or not feedback or not 0 < checkpoint < len(frames)):
-                    raise RuntimeError("抬肘反馈检查点无效，已取消返程。")
+                    raise RuntimeError("返程抬升反馈检查点无效，已取消返程。")
                 if exec_frames[-1] != frames[-1]:
                     exec_frames.append(frames[-1])
                 step_dt = stride / fps
@@ -1969,8 +1984,8 @@ class NexArmBusManager:
                         self._refresh_commanded_unlocked(target)
                         self._snapshot.motion_progress = i / total_steps
                     if i == checkpoint:
-                        # Hold J1/J2/J4/J5/J6 until measured clearance allows
-                        # the second leg. There is no blind timed handover.
+                        # Wait for the elbow lift or vertical withdrawal to settle.
+                        # Only measured clearance can authorize the second leg.
                         wait_until(tick + 0.18)
                         guard()
                         tick = time.perf_counter()
@@ -1983,13 +1998,13 @@ class NexArmBusManager:
                             if i == checkpoint:
                                 remaining = feedback(target, actual, checkpoint=True, motion_guard=motion_guard)
                                 guard()
-                                # J1–J5 must reach the approved high pose. Hold the measured
+                                # J1–J5 must target the approved pose. Hold the measured
                                 # aperture throughout instead of driving J6 back to preview.
                                 if (not remaining or remaining[0] != actual
                                         or remaining[-1][:5] != frames[-1][:5]
                                         or (not relaxed_jaw and abs(actual[5] - frames[-1][5]) > 20)
                                         or any(len(q) != JOINT_COUNT or q[5] != actual[5] for q in remaining)):
-                                    raise RuntimeError("抬肘后未能从实测姿态保持开度规划至原目标，已停止。")
+                                    raise RuntimeError("抬升后未能从实测姿态保持开度规划至原目标，已停止。")
                                 exec_frames[i + 1:] = remaining[1:]
                                 total_steps = len(exec_frames) - 1
                             else:
@@ -2195,6 +2210,7 @@ class NexArmBusManager:
         feedback_samples: list[dict[str, Any]],
         settle_timeout_s: float = 0.5,
         extra_meta: dict[str, Any] | None = None,
+        jog_target_sent: bool | None = None,
     ) -> dict[str, Any]:
         """Verify actual hardware displacement and arrival via shared 4-state evaluator (no false pass)."""
         moved_axes = [i for i in range(JOINT_COUNT) if abs(int(target[i]) - int(start[i])) >= qt.MICRO_COMMAND_TICKS]
@@ -2284,10 +2300,14 @@ class NexArmBusManager:
         else:
             zero_move = moved_axes and all(abs(int(settled[i]) - int(start[i])) <= qt.STATIONARY_NOISE_TICKS for i in moved_axes)
             hint = "（未检测到有效位移，控制来源、供电与舵机实际状态未核实，请结合现场排查）" if zero_move else ""
-            self._emit_log(
-                f"❌ {label}失败（{outcome}）| 端口={port} | 起点={start} -> 目标={target} -> 实测={settled} | {report['reason']}{hint}",
-                "err",
-            )
+            if jog_target_sent is not None:
+                message = _jog_failure_log(report, target_sent=jog_target_sent)
+            else:
+                message = (
+                    f"❌ {label}失败（{outcome}）| 端口={port} | 起点={start} -> 目标={target} -> 实测={settled} | "
+                    f"{report['reason']}"
+                )
+            self._emit_log(message + hint, "err")
         return report
 
     def measurement_arrival(self, expected_id: str | None = None) -> dict[str, Any]:
@@ -2347,6 +2367,7 @@ class NexArmBusManager:
                     target=end,
                     feedback_samples=samples,
                     settle_timeout_s=0.5,
+                    jog_target_sent=end == goal,
                 )
                 with self._lock:
                     if (end == goal and report.get("actual") and self._motion_thread is threading.current_thread()

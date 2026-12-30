@@ -55,6 +55,12 @@ class PlanId(StrictModel):
     plan_id: str
 
 
+class ExecutePlan(PlanId):
+    """The low pickup exit is only authorized by a reviewed empty-jaw preview."""
+
+    confirmed_pick_exit: bool = False
+
+
 class ReturnRequest(StrictModel):
     """Choose a named destination. The client never supplies servo commands."""
 
@@ -416,12 +422,14 @@ class PhotoService:
                     self.finish(str(exc) or "配置改变，请重新计算")
             return dict(self.plan)
 
-    def execute(self, request: PlanId) -> dict:
+    def execute(self, request: ExecutePlan) -> dict:
         """Validate identity, calibration and start before handing off to the bus."""
         with self.lock:
             plan = self.get(request.plan_id)
             if plan["state"] != "ready" or not plan["executable"] or not self.source:
                 raise HTTPException(409, "此规划不可执行")
+            if plan.get("pick_exit") and not request.confirmed_pick_exit:
+                raise HTTPException(409, "请确认空爪、两指未夹住玉石且垂直退出路径无阻挡。")
 
             try:
                 self._validate_plan(verify=True)

@@ -72,7 +72,10 @@ const emit = defineEmits<{
               {{ Math.round(telemetry.motion_progress * 100) }}%
             </span>
           </div>
-          <div v-if="returnPlan.return_scene" class="text-slate-300">
+          <div v-if="returnPlan.pick_exit" class="text-amber-300">
+            空爪先垂直抬升，实测离开取料区后再规划返程。请确认玉石已松开，夹指无牵挂。
+          </div>
+          <div v-else-if="returnPlan.return_scene" class="text-slate-300">
             {{ returnPlan.return_scene }} · 空爪返程，取料区和落点按有料避让
           </div>
           <div v-if="returnPlan.elbow_departure" class="text-amber-300">
@@ -80,7 +83,7 @@ const emit = defineEmits<{
           </div>
           <div v-if="returnPlan.trajectory" class="text-[11px] text-slate-400 font-mono">
             {{ returnPlan.kind === 'direct' ? '直达' : '绕行' }} · {{ returnPlan.length_mm }} mm ·
-            {{ returnPlan.duration_s?.toFixed(2) }} s · {{ returnPlan.elbow_departure ? '脱离后净距' : '净距' }}
+            {{ returnPlan.duration_s?.toFixed(2) }} s · {{ returnPlan.elbow_departure || returnPlan.pick_exit ? '脱离后净距' : '净距' }}
             {{ returnPlan.min_clearance_mm != null ? `≥ ${returnPlan.min_clearance_mm} mm` : '未计算' }}
           </div>
           <div

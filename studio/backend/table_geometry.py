@@ -712,6 +712,7 @@ class TableWorld(physics.CollisionWorld):
     def __init__(
         self, cal: dict, cfg: dict, shape: tuple, reserve: float, *,
         grasp_z: float | None = None, unfolding: bool = False, returning: bool = False,
+        pick_exit: bool = False,
     ):
         """Keep the standard robot geometry and add board, payload, stand and item pairs."""
         super().__init__(cal)
@@ -719,6 +720,8 @@ class TableWorld(physics.CollisionWorld):
         self.shape = shape
         self.grasp_z = cfg["pick_z"] if grasp_z is None else grasp_z
         table = cfg["table"]
+        if pick_exit and not (returning and table.get("board_model") == "u_r1" and sort_policy.collision_only(cfg)):
+            raise ValueError("仅 R1 比赛空爪返程可规划取料区垂直退出。")
         physical_trays = r1_tray.resolve_trays(table, require_confirmed=True) if r1_tray.enabled(table) else ()
         self.tray_key = r1_tray.version_key(table, require_confirmed=True) if physical_trays else ()
         uncertainty = table["uncertainty_mm"]
@@ -789,8 +792,8 @@ class TableWorld(physics.CollisionWorld):
                         pos=physics.vec([tx, ty, surface / 1000.0]),
                     )
         if returning:
-            # No pickup or release exemptions on an empty-arm return. A previous
-            # camera observation may be stale or omit the stone under the tool.
+            # Reserve both areas even for a withdrawal. Only the two finger pairs
+            # below can be excluded from the stock volume during the vertical leg.
             def reserve_area(name: str, rect: list, radius: float, height: float) -> None:
                 x0, y0, x1, y1 = rect
                 pad = radius + uncertainty
@@ -900,6 +903,10 @@ class TableWorld(physics.CollisionWorld):
         pairs = np.asarray([
             (i, j) for i in added for j in arm
             if not (cut and self.names[j] == "base_link" and self.names[i] in panels)
+            # Only the two fingers may withdraw from the virtual stock volume.
+            # Keep every physical pair, including the board directly underneath.
+            and not (pick_exit and self.names[i] == "取料区"
+                     and self.names[j] in {"left_jaw_link", "right_jaw_link"})
         ], dtype=int).reshape(-1, 2)
         a = np.r_[ids[self.a], pairs[:, 0]]
         b = np.r_[ids[self.b], pairs[:, 1]]
