@@ -28,11 +28,11 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import uvicorn
 from dotenv import dotenv_values
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -226,6 +226,10 @@ class HardwareConfigPayload(BaseModel):
     fps: int = 30
     id2_max_limit: int = 4095
     open_gripper: int = 1550
+
+
+class UsbRebindPayload(BaseModel):
+    mode: Literal["auto", "manual"] = "auto"
 
 
 def camera_id(value: str, name: str) -> str:
@@ -579,8 +583,8 @@ def create_app(
 
     def _trigger_graceful_exit() -> None:
         shutdown_flag.set()
-        pool.stop_all()
         bus.prepare_shutdown()
+        pool.stop_all()
         jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:
@@ -634,26 +638,49 @@ def create_app(
             yield
         finally:
             shutdown_flag.set()
-            pool.stop_all()
+            t0 = time.perf_counter()
+            try:
+                bus.prepare_shutdown()
+                _gateway_notice(f"停机控制准备完成（{(time.perf_counter() - t0) * 1000:.0f} ms）")
+            except Exception as exc:
+                _gateway_notice(f"停机控制准备告警 · {exc}")
+            try:
+                pool.stop_all()
+            except Exception as exc:
+                _gateway_notice(f"停机停止相机信号告警 · {exc}")
             with ws_state_lock:
                 t = close_timer["t"]
                 if t is not None:
                     t.cancel()
                     close_timer["t"] = None
-            pick.stop_for_shutdown()
-            photos.close()
-            sorting.stop()
-            sorting.reach.stop()
-            sorting.stress.stop()
-            bus.prepare_shutdown()
-            jobs.stop()
-            bus.shutdown()
+            for label, fn in (
+                ("pick.stop_for_shutdown", pick.stop_for_shutdown),
+                ("photos.close", photos.close),
+                ("sorting.stop", sorting.stop),
+                ("sorting.reach.stop", sorting.reach.stop),
+                ("sorting.stress.stop", sorting.stress.stop),
+                ("jobs.stop", jobs.stop),
+                ("bus.shutdown", bus.shutdown),
+            ):
+                try:
+                    fn()
+                except Exception as exc:
+                    _gateway_notice(f"停机清理告警 · {label}: {exc}")
+            t_cam = time.perf_counter()
             try:
                 await asyncio.to_thread(pool.release)
+                _gateway_notice(f"停机相机释放完成（{(time.perf_counter() - t_cam) * 1000:.0f} ms）")
             except Exception as exc:
-                _gateway_notice(f"停机释放相机告警 · {exc}")
-            await asyncio.to_thread(pick.shutdown, 5.0)
-            await asyncio.to_thread(sorting.auto_capture.close)
+                _gateway_notice(f"停机释放相机告警（{(time.perf_counter() - t_cam) * 1000:.0f} ms）· {exc}")
+            for label, call in (
+                ("pick.shutdown", lambda: pick.shutdown(5.0)),
+                ("sorting.auto_capture.close", sorting.auto_capture.close),
+            ):
+                try:
+                    await asyncio.to_thread(call)
+                except Exception as exc:
+                    _gateway_notice(f"停机异步清理告警 · {label}: {exc}")
+            _gateway_notice(f"网关停机收尾完成（总计 {(time.perf_counter() - t0) * 1000:.0f} ms）")
 
     app = FastAPI(title=TITLE, version="1.0.0", lifespan=lifespan)
     # A previous window may still be retrying its WebSockets on this same port.
@@ -924,20 +951,32 @@ def create_app(
         hw = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
         return {"cameras": pool.diagnostics(hw), "serial": bus.usb_diagnostics()}
 
-    def rebind_cameras(front: str, wrist: str) -> None:
+    def rebind_cameras(front: str, wrist: str, *, manual: bool = True) -> None:
         try:
-            pool.rebind({"front": int(front), "wrist": int(wrist)})
+            pool.rebind({"front": int(front), "wrist": int(wrist)}, manual=manual)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from exc
         sorting.clear_observation("双摄绑定已更改，请复核双摄标定并重新识别。")
 
     @app.post("/api/usb/rebind")
-    def usb_rebind() -> dict:
+    def usb_rebind(req: UsbRebindPayload | None = Body(default=None)) -> dict:
         if bus.get_snapshot()["state"] not in ("DISCONNECTED", "IDLE_MONITOR", "ESTOP"):
             raise HTTPException(409, "请先结束运动再重新绑定双摄。")
         hw = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
-        rebind_cameras(camera_id(str(hw.front_cam), "全局"), camera_id(str(hw.wrist_cam), "夹爪"))
-        return {"ok": True, "message": "双摄将在下次预览时按已保存编号重新绑定，请核对两路取景。"}
+        mode = req.mode if req is not None else "auto"
+        manual = mode == "manual"
+        rebind_cameras(camera_id(str(hw.front_cam), "全局"), camera_id(str(hw.wrist_cam), "夹爪"), manual=manual)
+        if manual:
+            return {
+                "ok": True,
+                "mode": "manual",
+                "message": "双摄绑定已更新，将在下次预览时按已保存编号手动绑定，请并排核对两路画面和标定。",
+            }
+        return {
+            "ok": True,
+            "mode": "auto",
+            "message": "双摄绑定已更新，将在下次预览时优先按原 USB 型号重新查找原设备，无唯一匹配时保持未绑定。",
+        }
 
     @app.post("/api/config/hardware")
     def api_save_hardware_config(req: HardwareConfigPayload) -> dict[str, Any]:
@@ -964,7 +1003,7 @@ def create_app(
         )
         saved = launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML)
         if (previous.front_cam, previous.wrist_cam) != (saved.front_cam, saved.wrist_cam):
-            rebind_cameras(saved.front_cam, saved.wrist_cam)
+            rebind_cameras(saved.front_cam, saved.wrist_cam, manual=True)
         if (saved.front_cam, saved.wrist_cam) != (front, wrist):
             raise HTTPException(409, "摄像头 ID 写入后校验失败，请检查 teleoperate.yaml 的相机配置。")
         cfg = qt.load_sorting_config(bus.config_path)
@@ -1434,8 +1473,8 @@ def create_app(
         """供启动器交接或 Ctrl+C 时触发优雅停机。"""
         _gateway_notice("收到显式退出请求 · POST /api/shutdown")
         shutdown_flag.set()
-        pool.stop_all()
         bus.prepare_shutdown()
+        pool.stop_all()
         jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)
         if srv is not None:

@@ -59,7 +59,13 @@ const engineLabel = computed(() => {
   return (contestStones.value ? '比赛用石 · ' : '') + (id === 'opencv' ? 'OpenCV' : 'YOLO ' + id.slice(0, 6))
 })
 const rankBatch = computed(() => isR1(state.value?.config?.table) && (state.value?.config?.adaptive_pick||useSegmentation.value))
+const collisionOnly = computed(() => state.value?.collision_only_mode ?? state.value?.config?.collision_only_mode ?? true)
+const sortWarnings = computed(() => state.value?.warnings ?? [])
+const warningsOpen = ref(false)
 const batchHint = computed(() => {
+  if (collisionOnly.value) {
+    return '仅碰撞停机模式：盘内占位、邻石间距、过曝、纠偏偏差或抓空均只记警报并继续执行，仅机械碰撞或急停会停机。'
+  }
   if (!isR1(state.value?.config?.table)) return '确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'
   const order = rankBatch.value ? '优先评估整轮抓放顺序。' : '按编号抓放。'
   return order + '落点反光或阴影不影响抓放。发现占用或障碍时先跳过，最后复查一次。'
@@ -319,9 +325,11 @@ async function r1Draft(reset=false){
     delete cfg.table.unfold
     delete cfg.grasp_profiles
     delete cfg.adaptive_pick
+    cfg.collision_only_mode = true
   }else{
     // An archived layout is a draft, not a current hardware approval.
     cfg.grasp_profiles?.forEach(p=>{p.verified=false})
+    if (cfg.collision_only_mode === undefined) cfg.collision_only_mode = true
   }
   return {cfg,review:!!saved?.needs_review}
 }
@@ -560,6 +568,9 @@ async function save(config: SortConfig) {
     if(issue){problem.value=issue;return}
     if(!config.grasp_profiles?.length)delete config.grasp_profiles
   }
+  if (config.collision_only_mode === undefined) {
+    config = { ...config, collision_only_mode: collisionOnly.value }
+  }
   const source = cameras.value
   const text=config.table?.destinations?.length
     ? '保存 '+config.table.destinations.map(d=>colorsFor(config.table)[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
@@ -608,7 +619,7 @@ async function confirmGrab(text:string, label:string, title:string):Promise<Grab
   const current=()=>props.active&&live.value&&!locked.value&&
     notice===foldedNotice.value&&previousRound===state.value?.batch?.id&&
     load===!!state.value?.possible_load&&loadId===state.value?.load_id
-  if(load) {
+  if(load && !collisionOnly.value) {
     const resolved=await props.confirmControl(
       '上轮中断时夹爪可能仍夹有玉石。请确认已人工处理，夹爪确实空置，人员已离开运动范围。未确认请取消。',
       '已处理，夹爪空置','请先核对上轮中断')
@@ -703,6 +714,14 @@ function stop() {
   invalidate()
   void send('stop', colorSort.stop)
 }
+async function toggleCollisionOnly() {
+  if (locked.value || !live.value) return
+  const next = !collisionOnly.value
+  await send('mode', () => colorSort.setMode(next))
+  if (!problem.value) {
+    emit('notify', next ? '已切换为比赛模式：仅机械碰撞停机，其余情况仅警报。' : '已切换为严格复核模式。', 'ok')
+  }
+}
 </script>
 
 <template>
@@ -712,6 +731,13 @@ function stop() {
       <span v-if="live" role="status" :class="{ok:phase==='completed',warn:phase==='error'||statusError}">
         {{ statusError || uncertain ? '状态待确认' : stale ? '待重新识别' : labels[phase] }}
       </span>
+      <button v-if="live && state?.config" data-testid="sort-mode-toggle"
+              :class="collisionOnly ? 'mode-pill relaxed' : 'mode-pill strict'"
+              :disabled="locked"
+              :title="collisionOnly ? '当前仅机械碰撞/急停会停机，其他异常仅发警报；点击切回严格复核' : '当前为严格复核模式；点击切回比赛防停机模式'"
+              @click="toggleCollisionOnly">
+        {{ collisionOnly ? '仅碰撞停机 · 警报放行' : '严格复核模式' }}
+      </button>
       <span v-else-if="mode==='map'||mode==='simulate'||mode==='stress'" class="ok">仅模拟 · 不连接设备</span>
       <button v-if="captureAvailable" data-testid="sort-auto-capture" :aria-expanded="captureOpen"
               :class="{active:captureOpen}" @click="captureOpen=!captureOpen">
@@ -806,6 +832,21 @@ function stop() {
           <p>{{reviewRisk.message}}</p>
         </div>
         <button v-if="reviewRisk.ticks?.length===6&&!riskPreview" class="ml-auto" data-testid="inspect-risk" @click="riskPreview=reviewRisk">查看位置</button>
+      </section>
+      <section v-if="sortWarnings.length" class="sort-warnings" data-testid="sort-warnings" role="status">
+        <div class="warn-head">
+          <TriangleAlert/>
+          <strong>运行警报（{{ sortWarnings.length }} 条 · 未停机继续执行）</strong>
+          <span class="warn-latest">{{ sortWarnings[sortWarnings.length - 1].message }}</span>
+          <button class="ml-auto" @click="warningsOpen = !warningsOpen">{{ warningsOpen ? '收起明细' : '展开明细' }}</button>
+        </div>
+        <ul v-if="warningsOpen" class="warn-list">
+          <li v-for="(w, idx) in sortWarnings.slice().reverse()" :key="idx">
+            <time>{{ w.time }}</time>
+            <b v-if="w.step">{{ w.step }}</b>
+            <span>{{ w.message }}</span>
+          </li>
+        </ul>
       </section>
       <SortRiskPreview v-if="riskPreview&&state?.config?.table" :risk="riskPreview" :table="state.config.table" :calibration="calibration" :telemetry="telemetry" @close="riskPreview=undefined"/>
       <SortAutoCapture v-else-if="captureAvailable&&captureOpen" :readonly="locked" :running="activeTask"
@@ -949,6 +990,17 @@ function stop() {
 .palette i { width: 10px; height: 10px; border-radius: 50%; }
 .risk {display:flex;align-items:center;gap:12px;background:#422f1e;border:1px solid #81582e;padding:10px 14px;border-radius:8px;font-size:13px;color:#ffda9a;line-height:1.55}
 .risk button {background:#7c4b22;white-space:nowrap}
+.mode-pill { border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); }
+.mode-pill.relaxed { background: #1c362e; border-color: #368067; color: #9ce6c8; }
+.mode-pill.strict { background: #262c38; border-color: #4f5c73; color: #c4d0e4; }
+.sort-warnings { background: #2b2619; border: 1px solid #6b582c; border-radius: 8px; padding: 8px 12px; font-size: 12.5px; color: #efd69c; display: flex; flex-direction: column; gap: 6px; }
+.sort-warnings .warn-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sort-warnings .warn-latest { color: #d6c294; overflow: hidden; text-overflow: ellipsis; max-width: 55ch; white-space: nowrap; }
+.sort-warnings button { background: #4a3d1f; color: #f6e1ad; font-size: 12px; padding: 2px 8px; }
+.sort-warnings .warn-list { margin: 0; padding: 4px 0 0 0; list-style: none; display: flex; flex-direction: column; gap: 4px; max-height: 160px; overflow: auto; border-top: 1px solid rgba(255,220,150,0.16); }
+.sort-warnings .warn-list li { display: flex; gap: 8px; align-items: baseline; line-height: 1.4; }
+.sort-warnings .warn-list time { color: #9f9273; font-family: monospace; font-size: 11.5px; }
+.sort-warnings .warn-list b { color: #f6d586; font-weight: 600; white-space: nowrap; }
 .sort-controls label.choice:not(.field) {display:grid; grid-template-columns:16px 10px max-content 1fr auto; gap:8px;align-items:center;padding:12px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer;background:#181e27}
 .choice.picked {background:#1a293a;border-color:#385777}
 .choice.running {border-color:#67a0f1}

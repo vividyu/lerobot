@@ -257,13 +257,19 @@ def test_blocked_capture_stop_is_nonblocking_and_old_packet_never_returns(rig):
         rig.pool.stop_fast()
         assert time.perf_counter() - start < 0.1
         assert rig.pool.fast_status()["front"]["state"] == "idle"
-        for old in (stale, front, rig.open("front")):
+        assert rig.pool.fast_status()["front"]["releasing"] is True
+        assert rig.pool.diagnostics(rig.hw)["front"]["state"] == "releasing"
+        for old in (stale, front):
             with pytest.raises(StopAsyncIteration):
                 await asyncio.wait_for(anext(old), 0.3)
+        with pytest.raises(HTTPException) as exc:
+            rig.pool.acquire_fast("front", {"front": 1, "wrist": 2}, timeout=0.15)
+        assert exc.value.status_code == 503 and "释放" in exc.value.detail
         assert len(rig.opened) == 1
         rig.fault = ""
         rig.resume.set()
         await until(lambda: rig.opened[0].released)
+        assert rig.pool.diagnostics(rig.hw)["front"]["state"] == "idle"
         fresh = rig.open("front")
         assert (await read(fresh, "front"))[0] > 1
         await fresh.aclose()

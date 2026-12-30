@@ -27,6 +27,7 @@ _LOG = logging.getLogger(__name__)
 _STALE = 0.5
 _STAGGER = 0.15
 _ROLES = ("front", "wrist")
+_ROLE_LABELS = {"front": "全局", "wrist": "夹爪"}
 
 
 def _native_windows() -> bool:
@@ -66,66 +67,157 @@ class FastPreview:
 
     def active(self) -> bool:
         with self.lock:
-            return any(r.thread.is_alive() for r in self.readers.values())
+            return any(r.alive() for r in self.readers.values())
 
     def has_subscribers(self) -> bool:
         with self.lock:
-            return any(r.thread.is_alive() and not r.stop.is_set() for r in self.readers.values())
+            return any((r.alive() or (not r.started and r.users > 0)) and not r.stop.is_set() for r in self.readers.values())
 
-    def wait_retiring(self, timeout: float = 1.5) -> None:
-        """Join only already-stopping fast readers so page switches avoid transient 409 conflicts."""
+    def releasing_roles(self) -> list[tuple[str, float]]:
+        now = time.perf_counter()
+        with self.lock:
+            return [
+                (role, max(0.0, now - (r.stopped_at or now)))
+                for role, r in self.readers.items()
+                if r.stop.is_set() and r.alive()
+            ]
+
+    def retiring_elapsed(self, role: str) -> float | None:
+        now = time.perf_counter()
+        with self.lock:
+            reader = self.readers.get(role)
+            if reader and reader.stop.is_set() and reader.alive():
+                return max(0.0, now - (reader.stopped_at or now))
+            return None
+
+    def wait_retiring(self, timeout: float = 1.5, role: str | None = None) -> bool:
+        """Join only already-stopping fast readers so page switches avoid transient conflicts."""
         deadline = time.perf_counter() + timeout
         with self.lock:
-            retiring = [r for r in self.readers.values() if r.stop.is_set() and r.thread.is_alive()]
+            if role is not None:
+                target = self.readers.get(role)
+                retiring = [target] if target and target.stop.is_set() and target.alive() else []
+            else:
+                retiring = [r for r in self.readers.values() if r.stop.is_set() and r.alive()]
         for reader in retiring:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
             reader.thread.join(remaining)
+        return all(not reader.alive() for reader in retiring)
 
-    def subscribe(self, role: str, indices: dict[str, int], epoch: int) -> _Reader | None:
+    def try_subscribe(
+        self, role: str, indices: dict[str, int], epoch: int, *, start: bool = True,
+    ) -> tuple[_Reader | None, str, str]:
         with self.lock:
             if epoch != self.epoch:
-                return None
+                return None, "epoch", "快速示教预览已更新，请重新连接。"
             reader = self.readers.get(role)
-            if reader is None or not reader.thread.is_alive():
+            if (
+                reader is None
+                or (reader.started and not reader.thread.is_alive())
+                or (not reader.started and reader.stop.is_set())
+            ):
                 reader = self.readers[role] = _Reader(self, role, indices, epoch)
-                reader.thread.start()
-            elif reader.stop.is_set() or reader.indices != indices:
+                reader.users = 1
+                if start:
+                    reader.started = True
+                    reader.thread.start()
+                return reader, "ok", ""
+            if reader.stop.is_set():
                 # Never open a second handle while an old native read is unwinding.
-                return None
+                return None, "retiring", f"快速示教{_ROLE_LABELS[role]}摄像头正在释放，请稍后重试。"
+            if reader.indices != indices:
+                if not reader.users:
+                    reader.request_stop("摄像头配置已变更")
+                    return None, "retiring", f"快速示教{_ROLE_LABELS[role]}摄像头配置已变更，正在释放旧连接。"
+                return None, "indices_conflict", "摄像头编号已变更，请先关闭当前快速示教预览后再试。"
             reader.users += 1
-            return reader
+            if start and not reader.started:
+                reader.started = True
+                reader.thread.start()
+            return reader, "ok", ""
+
+    def subscribe(self, role: str, indices: dict[str, int], epoch: int) -> _Reader | None:
+        return self.try_subscribe(role, indices, epoch, start=True)[0]
 
     def unsubscribe(self, reader: _Reader) -> None:
         with self.lock:
-            reader.users -= 1
+            reader.users = max(0, reader.users - 1)
             if not reader.users:
-                reader.stop.set()
+                reader.request_stop("订阅已关闭")
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "快速示教已停止") -> None:
         with self.lock:
             self.epoch += 1
             self.duplicate = False
             for reader in self.readers.values():
-                reader.stop.set()
+                reader.request_stop(reason)
 
-    def release(self) -> None:
-        self.stop()
-        for reader in self.readers.values():
-            reader.thread.join(2)
+    def release(self, timeout: float = 2.0) -> None:
+        self.stop("释放摄像头")
+        deadline = time.perf_counter() + timeout
+        with self.lock:
+            readers = [r for r in self.readers.values() if r.started]
+        still_alive: list[str] = []
+        for reader in readers:
+            remaining = deadline - time.perf_counter()
+            if remaining > 0 and reader.thread.is_alive():
+                reader.thread.join(remaining)
             if reader.thread.is_alive():
-                raise RuntimeError("快速示教摄像头尚未释放，已取消独占任务启动")
+                still_alive.append(reader.role)
+        if still_alive:
+            roles = "、".join(_ROLE_LABELS[r] for r in still_alive)
+            raise RuntimeError(f"快速示教{roles}摄像头尚未释放（等待 {timeout:.1f} 秒），已取消独占任务启动")
 
     def status(self) -> dict[str, dict[str, Any]]:
         now = time.perf_counter()
         with self.lock:
-            return {
-                role: reader.status(now) if (reader := self.readers.get(role)) and not reader.stop.is_set()
-                else dict(state="idle", error="", age_ms=None, fps=None, format="", width=0, height=0,
-                          generation=self.generation[role], seq=0)
-                for role in _ROLES
-            }
+            result: dict[str, dict[str, Any]] = {}
+            for role in _ROLES:
+                reader = self.readers.get(role)
+                if reader and not reader.stop.is_set():
+                    result[role] = reader.status(now)
+                elif reader and reader.stop.is_set() and reader.alive():
+                    rel_ms = round(max(0.0, now - (reader.stopped_at or now)) * 1000)
+                    age = now - reader.stamp if reader.stamp else None
+                    result[role] = dict(
+                        state="idle",
+                        releasing=True,
+                        releasing_ms=rel_ms,
+                        thread_alive=True,
+                        subscribers=reader.users,
+                        close_reason=reader.close_reason,
+                        error=f"正在释放快速示教{_ROLE_LABELS[role]}摄像头（已等待 {rel_ms / 1000:.1f} 秒）",
+                        age_ms=round(max(0, age) * 1000) if age is not None else None,
+                        fps=None,
+                        format=reader.format,
+                        width=reader.width,
+                        height=reader.height,
+                        generation=reader.generation or self.generation[role],
+                        seq=reader.seq,
+                        index=reader.open_index,
+                        last_frame_monotonic=reader.stamp or None,
+                    )
+                else:
+                    result[role] = dict(
+                        state="idle",
+                        releasing=False,
+                        releasing_ms=None,
+                        thread_alive=False,
+                        subscribers=0,
+                        close_reason=reader.close_reason if reader else "",
+                        error="",
+                        age_ms=None,
+                        fps=None,
+                        format="",
+                        width=0,
+                        height=0,
+                        generation=self.generation[role],
+                        seq=0,
+                        index=None,
+                    )
+            return result
 
     def resolve(self, reader: _Reader, paths: dict[int, str] | None = None) -> int:
         """Pin a known device across reconnects, even when DirectShow's order changes."""
@@ -171,6 +263,9 @@ class _Reader:
         self.open_index: int | None = None
         self.identity_verified = False
         self.stop = threading.Event()
+        self.stopped_at: float | None = None
+        self.close_reason = ""
+        self.started = False
         self.users = 0
         self.thread = threading.Thread(target=self.run, name=f"teach-camera-{role}", daemon=True)
         self.generation = self.seq = 0
@@ -188,6 +283,22 @@ class _Reader:
         self.last_log = 0.0
         self.signatures: deque[tuple[float, int | None]] = deque(maxlen=24)
         self.packet = b""
+
+    def request_stop(self, reason: str = "") -> None:
+        if not self.stop.is_set():
+            self.stopped_at = time.perf_counter()
+            if reason:
+                self.close_reason = reason
+            self.stop.set()
+
+    def ensure_started(self) -> None:
+        with self.owner.lock:
+            if not self.started and not self.stop.is_set():
+                self.started = True
+                self.thread.start()
+
+    def alive(self) -> bool:
+        return self.started and self.thread.is_alive()
 
     def check(self) -> None:
         if self.stop.is_set() or self.owner.epoch != self.epoch:
@@ -214,6 +325,8 @@ class _Reader:
             signature=self.signatures[-1][1] if self.signatures else None,
             unchanged_ms=round(1000 * (self.stamp - self.changed)) if self.changed else 0,
             retries=self.retries, last_error=self.last_error,
+            subscribers=self.users, thread_alive=self.alive(),
+            releasing=False, releasing_ms=None, close_reason="",
         )
 
     async def frames(self) -> AsyncIterator[bytes]:

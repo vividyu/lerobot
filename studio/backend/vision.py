@@ -46,6 +46,7 @@ _REOPEN_STALE_S = 0.65
 _RAW_FORMATS = frozenset({"YUY2", "YUYV", "UYVY", "NV12", "I420"})
 _WARM_FRAMES = 5
 _GENERATIONS = count(1)
+_ROLE_LABELS = {"front": "全局", "wrist": "夹爪"}
 
 
 @contextmanager
@@ -198,9 +199,12 @@ class Capture:
         self.first_frame_timeout = (10.0 if prefer_yuy2 else 8.0) if _DSHOW else 4.0
         self.cv = threading.Condition()
         self.stopped = threading.Event()
+        self.stopped_at: float | None = None
+        self.close_reason = ""
         self.users = 0
         self.preview_users = 0
         self.error = ""
+        self.fatal_error = ""
         self.format = ""
         self._requested: tuple[dict[str, float], Future[dict[str, float]]] | None = None
         self._reopen_deadline = 0.0
@@ -305,10 +309,13 @@ class Capture:
                     # replace a reviewed frame. Sorting also has its own deadline.
                     delay = min(2.0, 0.25 * 2 ** min(attempt, 3))
                     if not self.identity or isinstance(exc, _IncompatibleCamera):
+                        self.fatal_error = str(exc)
                         break
                     if self._reopen_deadline and time.perf_counter() + delay >= self._reopen_deadline:
+                        self.fatal_error = str(exc)
                         break
                     if self._established_mode is None and not self.preview:
+                        self.fatal_error = str(exc)
                         break
                     self.stopped.wait(delay)
                     attempt += 1
@@ -546,9 +553,13 @@ class Capture:
             cap.release()
             raise
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "") -> None:
         """Wake all consumers and request device release."""
-        self.stopped.set()
+        if not self.stopped.is_set():
+            self.stopped_at = time.perf_counter()
+            if reason:
+                self.close_reason = reason
+            self.stopped.set()
         with self.cv:
             self.cv.notify_all()
 
@@ -629,6 +640,7 @@ class CameraPool:
         """Use a reservation predicate shared with exclusive external jobs."""
         self.devices: dict[int, Capture] = {}
         self.lock = threading.Lock()
+        self._releasing_count = 0
         self.reserved = reserved
         self.read_hardware = read_hardware
         self.identity = CameraIdentity(identity_path, lambda: _camera_paths(), preferred_usb=preferred_usb)
@@ -645,17 +657,17 @@ class CameraPool:
         """Tell subscribers to leave their old reader without stopping other users."""
         with self.lock:
             self.preview_revision[camera] += 1
-            self.stop_fast()
+            self.stop_fast("预览配置变更")
 
-    def rebind(self, indices: dict[str, int]) -> None:
+    def rebind(self, indices: dict[str, int], *, manual: bool = True) -> None:
         """Invalidate both subscriptions together. Never reinterpret an old handle as the opposite role."""
         with self.lock:
-            self.stop_fast()
+            self.stop_fast("双摄重新绑定")
             for cap in self.devices.values():
-                cap.stop()
+                cap.stop("双摄重新绑定")
             for role in self.preview_revision:
                 self.preview_revision[role] += 1
-            self.identity.reset(indices)
+            self.identity.reset(indices, manual=manual)
 
     def diagnostics(self, hardware: Any) -> dict[str, dict[str, Any]]:
         """Snapshots only. No camera/driver calls from the diagnostic API."""
@@ -667,29 +679,79 @@ class CameraPool:
         for role, totals in self.counters.items():
             value = getattr(hardware, f"{role}_cam", None)
             device = int(value) if str(value).isdigit() else None
-            item = dict(device=device, identity=self.identity.label(role), state="idle", profile="未采集",
-                        age_ms=None, fps=None, format="", width=0, height=0, error="", index=None, **totals.status())
+            role_label = _ROLE_LABELS[role]
+            item = dict(
+                device=device,
+                identity=self.identity.label(role),
+                expected_model=self.identity.expected_model(role),
+                state="idle",
+                profile="未采集",
+                age_ms=None,
+                fps=None,
+                format="",
+                width=0,
+                height=0,
+                error="",
+                index=None,
+                subscribers=0,
+                thread_alive=False,
+                releasing_ms=None,
+                close_reason="",
+                generation=0,
+                **totals.status(),
+            )
             quick = fast.get(role)
-            cap = devices.get(device)
-            if quick and quick["state"] != "idle":
-                item.update({k: quick.get(k) for k in ("age_ms", "fps", "format", "width", "height", "error", "index")})
+            cap = devices.get(device) if device is not None else None
+            if cap is None:
+                cap = next((c for c in devices.values() if getattr(c, "role", "") == role), None)
+            if quick and (quick["state"] != "idle" or quick.get("releasing")):
+                item.update({
+                    k: quick.get(k)
+                    for k in (
+                        "age_ms", "fps", "format", "width", "height", "error", "index",
+                        "subscribers", "thread_alive", "releasing_ms", "close_reason", "generation",
+                    )
+                })
                 item["profile"] = "快速示教"
-                item["state"] = {"live": "online", "connecting": "starting"}.get(quick["state"], "recovering")
-            elif cap and cap.users:
+                if quick.get("releasing"):
+                    item["state"] = "releasing"
+                else:
+                    item["state"] = {"live": "online", "connecting": "starting"}.get(quick["state"], "recovering")
+            elif cap and (cap.users or (getattr(cap, "thread", None) and cap.thread.is_alive())):
                 with cap.cv:
                     age = now - cap.timestamp if cap.timestamp else None
-                    state = "online"
-                    if cap.stopped.is_set():
-                        state = "error"
-                    elif cap.error or (age is not None and age > _PREVIEW_STALE_S):
-                        state = "recovering"
-                    elif age is None:
-                        state = "starting"
-                    item.update(profile="R1 宽幅" if cap.wide_left else ("低负载预览" if cap.preview else "标准采集"),
-                                width=cap.width, height=cap.height, format=cap.format, index=cap.open_index,
-                                age_ms=round(max(0, age) * 1000) if age is not None else None,
-                                state=state, fps=camera_fps(cap, now), error=cap.error or (
-                                    "连接停滞，等待新帧" if state == "recovering" else ""))
+                    alive = bool(getattr(cap, "thread", None) and cap.thread.is_alive())
+                    stopped = cap.stopped.is_set()
+                    if (stopped or not cap.users) and alive:
+                        rel_ms = round(max(0.0, now - (getattr(cap, "stopped_at", None) or now)) * 1000)
+                        state = "releasing"
+                        err = cap.error or f"正在释放{role_label}摄像头（已等待 {rel_ms / 1000:.1f} 秒）"
+                    else:
+                        rel_ms = None
+                        state = "online"
+                        if stopped:
+                            state = "error"
+                        elif cap.error or (age is not None and age > _PREVIEW_STALE_S):
+                            state = "recovering"
+                        elif age is None:
+                            state = "starting"
+                        err = cap.error or ("连接停滞，等待新帧" if state == "recovering" else "")
+                    item.update(
+                        profile="R1 宽幅" if cap.wide_left else ("低负载预览" if cap.preview else "标准采集"),
+                        width=cap.width,
+                        height=cap.height,
+                        format=cap.format,
+                        index=cap.open_index,
+                        age_ms=round(max(0, age) * 1000) if age is not None else None,
+                        state=state,
+                        fps=camera_fps(cap, now),
+                        error=err,
+                        subscribers=cap.users,
+                        thread_alive=alive,
+                        releasing_ms=rel_ms,
+                        close_reason=getattr(cap, "close_reason", ""),
+                        generation=getattr(cap, "generation", 0),
+                    )
             result[role] = item
         return result
 
@@ -697,18 +759,18 @@ class CameraPool:
         """Only snapshots. Neither status requests nor motion workers touch a video driver."""
         return self.fast.status() if self.fast else {}
 
-    def stop_fast(self) -> None:
+    def stop_fast(self, reason: str = "快速示教已停止") -> None:
         """End all fast subscriptions without waiting on a native grab."""
         if self.fast:
-            self.fast.stop()
+            self.fast.stop(reason)
 
-    def stop_all(self) -> None:
+    def stop_all(self, reason: str = "网关停机") -> None:
         """Signal all active fast and standard camera readers to stop without blocking."""
         with self.lock:
             if self.fast:
-                self.fast.stop()
+                self.fast.stop(reason)
             for cap in self.devices.values():
-                cap.stop()
+                cap.stop(reason)
 
     def stream_status(self) -> dict[str, dict[str, Any]]:
         """Report only already-open readers. Inspecting status never opens a camera."""
@@ -730,43 +792,88 @@ class CameraPool:
                 }
         return result
 
+    def _role_for_index(self, index: int) -> str | None:
+        hardware = self.read_hardware() if self.read_hardware else None
+        if hardware is None:
+            return None
+        for role in ("front", "wrist"):
+            val = getattr(hardware, f"{role}_cam", None)
+            if str(val).isdigit() and int(val) == index:
+                return role
+        return None
+
     @contextmanager
-    def acquire(self, index: int, *, wide_left: bool = False, preview: bool = False) -> Iterator[Capture]:
+    def acquire(
+        self, index: int, *, wide_left: bool = False, preview: bool = False, share_view: bool = False,
+    ) -> Iterator[Capture]:
         """Share the reader until the last consumer leaves."""
         # A stopped DirectShow reader (or fast-teaching reader winding down on page exit)
         # can still be unwinding a blocking grab. Wait outside the pool lock, then recheck
         # reservation and ownership.
+        target_role = self._role_for_index(index)
         with self.lock:
             retiring = self.devices.get(index)
-            if (retiring and not preview and retiring.wide_left != wide_left
-                    and retiring.users == retiring.preview_users and not self.reserved()):
+            if (
+                retiring and not preview and retiring.wide_left != wide_left
+                and retiring.users == retiring.preview_users and not self.reserved()
+                and not self._releasing_count
+            ):
                 # A calibrated acquisition may retire a display-only stream,
                 # never another calibration, sorter, classifier or recorder.
-                retiring.stop()
-            elif not retiring or retiring.users or not retiring.stopped.is_set() or self.reserved():
+                retiring.stop("标定/任务切换取景")
+            elif (
+                not retiring or retiring.users or not retiring.stopped.is_set()
+                or self.reserved() or self._releasing_count
+            ):
                 retiring = None
-            wait_fast = bool(self.fast and not self.reserved() and not self.fast.has_subscribers())
-        if retiring and retiring.thread.is_alive():
+            wait_fast = bool(
+                self.fast and not self.reserved() and not self._releasing_count
+                and not self.fast.has_subscribers()
+            )
+        if retiring and getattr(retiring, "thread", None) and retiring.thread.is_alive():
             retiring.thread.join(2)
         if wait_fast and self.fast:
-            self.fast.wait_retiring(1.5)
+            self.fast.wait_retiring(1.5, role=target_role)
         with self.lock:
             if self.reserved():
                 raise HTTPException(409, "采集或推理任务正在独占相机")
-            if self.fast and self.fast.active():
-                detail = (
-                    "快速示教正在使用摄像头，请先关闭示教预览。"
-                    if self.fast.has_subscribers()
-                    else "快速示教摄像头正在释放，请稍后重试。"
+            if self._releasing_count > 0:
+                raise HTTPException(503, "相机正在释放，请稍后重试。")
+            if self.fast:
+                if self.fast.has_subscribers():
+                    raise HTTPException(409, "快速示教正在使用摄像头，请先关闭示教预览。")
+                releasing = self.fast.releasing_roles()
+                blocking_fast = (
+                    [(r, sec) for r, sec in releasing if r == target_role]
+                    if target_role is not None
+                    else releasing
                 )
-                raise HTTPException(409, detail)
+                if blocking_fast:
+                    roles = "、".join(_ROLE_LABELS[r] for r, _ in blocking_fast)
+                    waited = max(sec for _, sec in blocking_fast)
+                    raise HTTPException(
+                        503, f"快速示教{roles}摄像头仍在释放（已等待 {waited:.1f} 秒），请稍后重试。"
+                    )
             cap = self.devices.get(index)
             if cap and cap.stopped.is_set():
-                if cap.users != cap.preview_users or cap.thread.is_alive():
+                alive = bool(getattr(cap, "thread", None) and cap.thread.is_alive())
+                if alive:
+                    cap_role = getattr(cap, "role", "") or (target_role or "")
+                    label = _ROLE_LABELS.get(cap_role, f"设备 {index}")
+                    waited = max(0.0, time.perf_counter() - (getattr(cap, "stopped_at", None) or time.perf_counter()))
+                    raise HTTPException(503, f"{label}摄像头仍在释放（已等待 {waited:.1f} 秒），请稍后重试。")
+                if cap.users != cap.preview_users:
                     raise HTTPException(409, "相机正在释放，请稍后重试")
                 cap = None
             if cap is not None and cap.wide_left != wide_left:
-                raise HTTPException(409, "全局摄像头正在使用另一种取景，请关闭其他预览后再试。")
+                if not (preview and share_view):
+                    occupant = (
+                        ("R1 宽幅" if cap.wide_left else "标准 640×480")
+                        + ("任务" if cap.users > cap.preview_users else "预览")
+                    )
+                    raise HTTPException(
+                        409, f"全局摄像头正在使用另一种取景（{occupant}），请关闭其他预览后再试。"
+                    )
             if cap is None:
                 # Resolve the role only on opening. Preview, sorting and
                 # teaching share the same reader, even after a USB rebind.
@@ -800,25 +907,122 @@ class CameraPool:
             yield cap
         finally:
             with self.lock:
-                cap.users -= 1
-                cap.preview_users -= int(preview)
+                cap.users = max(0, cap.users - 1)
+                cap.preview_users = max(0, cap.preview_users - int(preview))
                 if not cap.users:
-                    cap.stop()
-            if cap.stopped.is_set():
+                    cap.stop("订阅已关闭")
+            if cap.stopped.is_set() and getattr(cap, "thread", None):
                 cap.thread.join(1)
 
-    def release(self) -> None:
-        """Drain all readers before a job may take exclusive ownership."""
+    def acquire_fast(
+        self, role: Camera, pair: dict[str, int], *, timeout: float = 1.5, start: bool = False,
+    ) -> tuple[Any, int]:
+        """Bounded handoff for fast-teaching streams before sending HTTP 200 headers."""
+        fast = self.fast
+        if fast is None:
+            raise HTTPException(409, "快速示教预览未启用或取景模式不符。")
+        role_label = _ROLE_LABELS[role]
+        target_index = pair[role]
+        deadline = time.perf_counter() + timeout
+        token = fast.epoch
+        while True:
+            wait_std: list[Capture] = []
+            wait_fast_role: str | None = None
+            with self.lock:
+                if self.reserved():
+                    raise HTTPException(409, "相机正被独占")
+                if self._releasing_count > 0:
+                    raise HTTPException(503, "相机正在释放，请稍后重试。")
+                if token != fast.epoch:
+                    raise HTTPException(409, "快速示教预览已更新，请重新连接。")
+                for idx, cap in self.devices.items():
+                    alive = bool(getattr(cap, "thread", None) and cap.thread.is_alive())
+                    if cap.users or (alive and not cap.stopped.is_set()):
+                        occ_role = _ROLE_LABELS.get(getattr(cap, "role", ""), f"设备 {idx}")
+                        occ_mode = (
+                            "R1 宽幅" if cap.wide_left
+                            else ("预览" if cap.preview else "标准采集")
+                        )
+                        raise HTTPException(
+                            409, f"{occ_role}摄像头正被{occ_mode}占用，请先关闭后再开启快速示教。"
+                        )
+                    if alive and cap.stopped.is_set():
+                        if idx == target_index or getattr(cap, "role", "") == role or cap.open_index == target_index:
+                            wait_std.append(cap)
+                if not wait_std:
+                    reader, state, reason = fast.try_subscribe(role, pair, token, start=start)
+                    if reader is not None:
+                        return reader, token
+                    if state in ("epoch", "indices_conflict"):
+                        raise HTTPException(409, reason)
+                    if state == "retiring":
+                        wait_fast_role = role
+                    else:
+                        raise HTTPException(503, reason or f"快速示教{role_label}摄像头暂不可用，请稍后重试。")
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                if wait_std:
+                    waited = max(
+                        0.0,
+                        time.perf_counter() - (getattr(wait_std[0], "stopped_at", None) or (deadline - timeout)),
+                    )
+                    raise HTTPException(
+                        503, f"{role_label}摄像头原采集流仍在释放（已等待 {waited:.1f} 秒），请稍后重试。"
+                    )
+                waited = fast.retiring_elapsed(role)
+                shown = waited if waited is not None else timeout
+                raise HTTPException(
+                    503, f"快速示教{role_label}摄像头仍在释放（已等待 {shown:.1f} 秒），请稍后重试。"
+                )
+            if wait_std:
+                for cap in wait_std:
+                    rem = deadline - time.perf_counter()
+                    if rem > 0 and getattr(cap, "thread", None) and cap.thread.is_alive():
+                        cap.thread.join(min(0.05, rem))
+            elif wait_fast_role:
+                fast.wait_retiring(min(0.05, remaining), role=wait_fast_role)
+
+    def release(self, timeout: float = 2.0) -> None:
+        """Drain all readers before a job may take exclusive ownership, without holding pool.lock during joins."""
+        deadline = time.perf_counter() + timeout
         with self.lock:
-            if self.fast:
-                self.fast.release()
-            for cap in self.devices.values():
-                cap.stop()
-            for cap in self.devices.values():
-                cap.thread.join(2)
-                if cap.thread.is_alive():
-                    raise RuntimeError("相机尚未释放，已取消独占任务启动")
-            self.devices.clear()
+            self._releasing_count += 1
+            fast = self.fast
+            if fast:
+                fast.stop("独占任务/停机释放")
+            caps = list(self.devices.items())
+            for _, cap in caps:
+                cap.stop("独占任务/停机释放")
+        fast_err = ""
+        still_alive: list[str] = []
+        try:
+            if fast:
+                rem = max(0.0, deadline - time.perf_counter())
+                try:
+                    fast.release(timeout=rem)
+                except RuntimeError as exc:
+                    fast_err = str(exc)
+            for idx, cap in caps:
+                thread = getattr(cap, "thread", None)
+                if thread is None:
+                    continue
+                rem = deadline - time.perf_counter()
+                if rem > 0 and thread.is_alive():
+                    thread.join(rem)
+                if thread.is_alive():
+                    still_alive.append(_ROLE_LABELS.get(getattr(cap, "role", ""), f"设备 {idx}"))
+        finally:
+            with self.lock:
+                for idx, cap in caps:
+                    thread = getattr(cap, "thread", None)
+                    if self.devices.get(idx) is cap and (thread is None or not thread.is_alive()):
+                        self.devices.pop(idx, None)
+                self._releasing_count = max(0, self._releasing_count - 1)
+        if fast_err:
+            raise RuntimeError(fast_err)
+        if still_alive:
+            roles = "、".join(still_alive)
+            raise RuntimeError(f"{roles}摄像头尚未释放（等待 {timeout:.1f} 秒），已取消独占任务启动")
 
 
 class ClassifyRequest(BaseModel):
@@ -842,53 +1046,26 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
 
     @router.get("/api/cameras/{cam_name}/stream")
     def stream(
-        cam_name: Camera, wide_left: bool = False, teach_fast: bool = False, framed: bool = False,
+        cam_name: Camera,
+        wide_left: bool = False,
+        teach_fast: bool = False,
+        framed: bool = False,
+        share_view: bool = False,
     ) -> StreamingResponse:
         if teach_fast:
             fast = pool.fast
             if not fast or wide_left:
                 raise HTTPException(409, "快速示教预览未启用或取景模式不符。")
-            token = fast.epoch
             hw = read_hardware()
             indices = (str(hw.front_cam), str(hw.wrist_cam))
             if not all(i.isdecimal() for i in indices) or int(indices[0]) == int(indices[1]):
                 raise HTTPException(409, "请为全局和夹爪设置不同的摄像头编号。")
             pair = {"front": int(indices[0]), "wrist": int(indices[1])}
+            reader, _ = pool.acquire_fast(cam_name, pair, start=False)
 
             async def fast_images() -> AsyncIterator[bytes]:
-                # Never block FastAPI's event loop (and its control pulse) on a
-                # camera being retired by a different consumer.
-                deadline = time.perf_counter() + 1.5
-                reader = None
-                while True:
-                    while not pool.lock.acquire(blocking=False):
-                        if token != fast.epoch:
-                            return
-                        await asyncio.sleep(0.02)
-                    try:
-                        if token != fast.epoch or pool.reserved():
-                            return
-                        active_standard = any(
-                            c.users or (c.thread.is_alive() and not c.stopped.is_set())
-                            for c in pool.devices.values()
-                        )
-                        if active_standard:
-                            return
-                        retiring_standard = any(
-                            c.thread.is_alive() and c.stopped.is_set()
-                            for c in pool.devices.values()
-                        )
-                        if not retiring_standard:
-                            reader = fast.subscribe(cam_name, pair, token)
-                            break
-                    finally:
-                        pool.lock.release()
-                    if time.perf_counter() >= deadline:
-                        return
-                    await asyncio.sleep(0.03)
-                if reader is None:
-                    return
                 try:
+                    reader.ensure_started()
                     async for frame in reader.frames():
                         if pool.reserved():
                             break
@@ -896,8 +1073,6 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                 finally:
                     fast.unsubscribe(reader)
 
-            if pool.reserved():
-                raise HTTPException(409, "相机正被独占")
             return StreamingResponse(
                 fast_images(), media_type="multipart/x-mixed-replace; boundary=frame",
                 headers={"Cache-Control": "no-store"},
@@ -906,17 +1081,11 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
             raise HTTPException(422, "只有全局摄像头支持宽幅取景。")
         revision = pool.preview_revision[cam_name]
         index = device(cam_name)
-        if pool.reserved():
-            raise HTTPException(409, "相机正被独占")
-        with pool.lock:
-            if pool.fast and pool.fast.has_subscribers():
-                raise HTTPException(409, "快速示教正在使用摄像头，请先关闭示教预览。")
-            existing = pool.devices.get(index)
-            if existing and existing.users and not existing.stopped.is_set() and existing.wide_left != wide_left:
-                raise HTTPException(409, "全局摄像头正在使用另一种取景，请关闭其他预览后再试。")
+        initial_cm = pool.acquire(index, wide_left=wide_left, preview=True, share_view=share_view)
+        initial_cap = initial_cm.__enter__()
 
         async def _acquire_cap(target_index: int) -> tuple[Any, Capture]:
-            cm = pool.acquire(target_index, wide_left=wide_left, preview=True)
+            cm = pool.acquire(target_index, wide_left=wide_left, preview=True, share_view=share_view)
             task = asyncio.ensure_future(asyncio.to_thread(cm.__enter__))
             try:
                 cap = await asyncio.shield(task)
@@ -928,15 +1097,25 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                 raise
             return cm, cap
 
-        async def images(current: int, version: int) -> AsyncIterator[bytes]:
+        async def images(
+            current: int, version: int, first_cm: Any, first_cap: Capture | None,
+        ) -> AsyncIterator[bytes]:
+            cm, cap = first_cm, first_cap
             while True:
                 if pool.reserved():
+                    if cm is not None:
+                        release_task = asyncio.ensure_future(asyncio.to_thread(cm.__exit__, None, None, None))
+                        await asyncio.shield(release_task)
                     return
                 try:
-                    if version != pool.preview_revision[cam_name]:
-                        version = pool.preview_revision[cam_name]
-                        current = device(cam_name)
-                    cm, cap = await _acquire_cap(current)
+                    if cm is None:
+                        if version != pool.preview_revision[cam_name]:
+                            version = pool.preview_revision[cam_name]
+                            current = device(cam_name)
+                        cm, cap = await _acquire_cap(current)
+                    assert cap is not None
+                    active_cm, active_cap = cm, cap
+                    cm = cap = None
                     try:
                         stamp = time.perf_counter()
                         seq = 0
@@ -944,13 +1123,13 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                         while version == pool.preview_revision[cam_name]:
                             if pool.reserved():
                                 return
-                            with cap.cv:
-                                stopped = cap.stopped.is_set()
-                                ts = cap.timestamp
-                                frame = cap.frame
-                                generation = cap.generation
-                                duplicate = cap.duplicate
-                                error = cap.error
+                            with active_cap.cv:
+                                stopped = active_cap.stopped.is_set()
+                                ts = active_cap.timestamp
+                                frame = active_cap.frame
+                                generation = active_cap.generation
+                                duplicate = active_cap.duplicate
+                                error = active_cap.error
                             if stopped:
                                 if version == pool.preview_revision[cam_name]:
                                     if error and not pool.reserved() and logs is not None:
@@ -965,13 +1144,13 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                                 await asyncio.sleep(0.02)
                                 continue
                             last_sent = ts
-                            jpeg = await asyncio.to_thread(cap.jpeg, ts, frame)
+                            jpeg = await asyncio.to_thread(active_cap.jpeg, ts, frame)
                             if (
                                 version == pool.preview_revision[cam_name]
-                                and generation == cap.generation
-                                and not cap.stopped.is_set()
-                                and cap.timestamp
-                                and not cap.duplicate
+                                and generation == active_cap.generation
+                                and not active_cap.stopped.is_set()
+                                and active_cap.timestamp
+                                and not active_cap.duplicate
                             ):
                                 seq += 1
                                 if framed:
@@ -979,7 +1158,7 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                                 else:
                                     yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
                     finally:
-                        release_task = asyncio.ensure_future(asyncio.to_thread(cm.__exit__, None, None, None))
+                        release_task = asyncio.ensure_future(asyncio.to_thread(active_cm.__exit__, None, None, None))
                         await asyncio.shield(release_task)
                 except HTTPException as exc:
                     # The old USB camera may have gone away while waiting for it.
@@ -989,7 +1168,7 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                         return
 
         return StreamingResponse(
-            images(index, revision),
+            images(index, revision, initial_cm, initial_cap),
             media_type="multipart/x-mixed-replace; boundary=frame",
             headers={"Cache-Control": "no-store"},
         )

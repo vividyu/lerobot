@@ -15,7 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import color_vision as vision, pick_lighting, r1_tray
+from . import color_vision as vision, pick_lighting, r1_tray, sort_policy
 from .table_geometry import on_board
 
 _CENTRES = [
@@ -404,13 +404,14 @@ def _marker_focus(frame: np.ndarray, marks: dict[int, np.ndarray]) -> float:
 
 
 def sample_front(
-    read: Callable[[], np.ndarray], table: dict, *, allow_card: bool = False,
+    read: Callable[[], np.ndarray], table: dict, *, allow_card: bool = False, relaxed: bool = False,
 ) -> FrontSample | np.ndarray:
     """Collect a short stationary burst, extending it only while the camera settles."""
     minimum = max(_profile(table, ctx)["min_sharpness"] for ctx in ("front_pick", "front_place"))
     require_sequence = table.get("board_model") == "u_r1"
     recent: deque[tuple[int, float, dict[int, np.ndarray]]] = deque(maxlen=_BURST_SIZE)
     images: deque[tuple[int, dict, np.ndarray]] = deque(maxlen=_BURST_SIZE)
+    last_valid: tuple[np.ndarray, dict[int, np.ndarray], int] | None = None
     reason = "画面模糊或缺少纹理"
     deadline = None
     for total in range(1, _MAX_EXPOSURES + 1):
@@ -422,7 +423,7 @@ def sample_front(
             break
         _check_frame(frame)
         sharpness = _sharpness(frame)
-        if sharpness < minimum:
+        if sharpness < minimum and not relaxed:
             reason = "画面模糊或缺少纹理"
             continue
         try:
@@ -433,6 +434,8 @@ def sample_front(
             continue
         except cv2.error as exc:
             raise ValueError("底板定位失败，请检查全景画面与内参") from exc
+        if relaxed:
+            last_valid = (frame.copy(), latest, total)
         focus = _marker_focus(frame, latest)
         recent.append((total, focus, latest))
         if require_sequence:
@@ -453,6 +456,8 @@ def sample_front(
             group = focused
         elif (total == _MAX_EXPOSURES or now >= deadline - 0.08) and len(matching) >= 3:
             group = [marks for _, marks in matching]
+        elif relaxed and total >= _BURST_SIZE and len(matching) >= 3:
+            group = [marks for _, marks in matching]
         else:
             reason = "对焦或定位码可见范围尚未稳定"
             continue
@@ -463,11 +468,14 @@ def sample_front(
             if index != total - len(consecutive) or not any(marks is current for current in group):
                 break
             consecutive.append(img)
-        if require_sequence and len(consecutive) < 3:
+        if require_sequence and len(consecutive) < 3 and not relaxed:
             reason = "未取得连续三帧有效的 R1 画面"
             continue
         corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
         return FrontSample(frame, corners, latest, len(group), total, tuple(reversed(consecutive)))
+    if relaxed and last_valid is not None:
+        last_frame, last_marks, used_total = last_valid
+        return FrontSample(last_frame, last_marks, last_marks, 1, used_total, (last_frame,))
     if allow_card:
         # A light-meter test can deliberately obscure the board. It never authorises a pick.
         return frame
@@ -549,7 +557,9 @@ def _frame_overflow(points: np.ndarray) -> str:
     )
 
 
-def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) -> dict:
+def _pose(
+    frame: np.ndarray | FrontSample, table: dict, reference: dict | None, *, relaxed: bool = False,
+) -> dict:
     k, dist = _camera(table)
     marks = _marks(table)
     burst = frame if isinstance(frame, FrontSample) else None
@@ -610,8 +620,11 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
         board["preview"] = {"scale": float(view[0, 0]), "origin": view[:2, 2].tolist()}
     reproj = cv2.projectPoints(world, r, t, k, dist)[0].reshape(-1, 2)
     board["rms_px"] = round(float(np.sqrt(np.mean(np.sum((reproj - pixels) ** 2, axis=1)))), 3)
-    if board["rms_px"] > 1.5:
+    pose_warnings: list[str] = []
+    if board["rms_px"] > (4.0 if relaxed else 1.5):
         raise ValueError("全景角点重投影误差过大")
+    elif relaxed and board["rms_px"] > 1.5:
+        pose_warnings.append(f"全景角点重投影误差偏大 ({board['rms_px']:.2f} px)，继续使用最新位姿")
     back = np.linalg.inv(_homography(board, k, 0))
     errors = {}
     fit_errors = {}
@@ -629,24 +642,39 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
             last = cv2.undistortPoints(burst.latest[i][:, None], k, dist, P=k)[:, 0]
             shift = float(np.linalg.norm((_project(last, back) - measured).mean(axis=0)))
             if not shift <= table["drift_tol_mm"]:
-                raise ValueError(f"采样期间标记 {i:02} 移动 {shift:.2f} mm，请固定相机和底板后重试")
+                if relaxed:
+                    sort_policy.add_note(pose_warnings, f"采样期间标记 {i:02} 偏移 {shift:.2f} mm，继续使用最新位姿")
+                else:
+                    raise ValueError(f"采样期间标记 {i:02} 移动 {shift:.2f} mm，请固定相机和底板后重试")
         if trial:
             center_error = float(np.linalg.norm(measured.mean(axis=0) - expected.mean(axis=0)))
             expected, angle = _sticker_rotation(expected, measured)
             if not center_error <= table["board_tol_mm"]:
-                raise ValueError(f"标记 {i:02} 中心误差 {center_error:.2f} mm 超限")
+                if relaxed:
+                    sort_policy.add_note(pose_warnings, f"标记 {i:02} 中心误差 {center_error:.2f} mm 超限，继续执行")
+                else:
+                    raise ValueError(f"标记 {i:02} 中心误差 {center_error:.2f} mm 超限")
             if not abs(angle) <= 4:
-                raise ValueError(f"标记 {i:02} 旋转 {angle:.2f}° 超过手贴码试验上限 4°")
+                if relaxed:
+                    sort_policy.add_note(pose_warnings, f"标记 {i:02} 旋转 {angle:.2f}°，继续执行")
+                else:
+                    raise ValueError(f"标记 {i:02} 旋转 {angle:.2f}° 超过手贴码试验上限 4°")
             edges = np.linalg.norm(measured - np.roll(measured, 1, axis=0), axis=1)
             if np.max(abs(edges - table["marker_size_mm"])) > 0.1 * table["marker_size_mm"]:
-                raise ValueError(f"标记 {i:02} 边长或形状异常")
+                if relaxed:
+                    sort_policy.add_note(pose_warnings, f"标记 {i:02} 边长偏差略大，继续执行")
+                else:
+                    raise ValueError(f"标记 {i:02} 边长或形状异常")
             board["marker_angles_deg"][str(i)] = round(angle, 3)
             board["center_errors_mm"][str(i)] = round(center_error, 3)
         delta = measured - expected
         error = float(np.linalg.norm(delta, axis=1).max())
         limit = fit_limit if i <= 6 else table["board_tol_mm"]
         if not error <= limit:
-            raise ValueError(f"标记 {i:02} 复核误差 {error:.2f} mm 超限（角点允许 {limit:g} mm）")
+            if relaxed and error <= max(12.0, limit * 3.0):
+                sort_policy.add_note(pose_warnings, f"标记 {i:02} 复核误差 {error:.2f} mm（允许 {limit:g} mm），继续执行")
+            else:
+                raise ValueError(f"标记 {i:02} 复核误差 {error:.2f} mm 超限（角点允许 {limit:g} mm）")
         if i <= 6:
             fit_errors[str(i)] = round(error, 3)
         else:
@@ -670,8 +698,14 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
             continue
         uv = cv2.projectPoints(np.column_stack((card, np.zeros(4))), r, t, k, dist)[0][:, 0]
         if not vision._in_frame(uv) or not cv2.isContourConvex(uv.astype("f")):
+            if relaxed:
+                sort_policy.add_note(pose_warnings, f"{_LABELS[ctx]}灰块超出相机画面，已跳过灰块校验")
+                continue
             raise ValueError(f"{_LABELS[ctx]}灰块超出相机画面或投影异常")
         if np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1).min() < 12:
+            if relaxed:
+                sort_policy.add_note(pose_warnings, f"{_LABELS[ctx]}灰块投影偏小，已跳过灰块校验")
+                continue
             raise ValueError(f"{_LABELS[ctx]}灰块投影太小，最短边至少需要 12 像素")
         gray_quads[ctx] = uv.astype("f")
         if reference is not None:
@@ -692,24 +726,34 @@ def _pose(frame: np.ndarray | FrontSample, table: dict, reference: dict | None) 
             continue
         for ctx, ref in gray_quads.items():
             if cv2.intersectConvexConvex(ref, raw[:4].astype("f"))[0] > 0:
-                raise ValueError(f"{_LABELS[ctx]}灰块与搜索区域重叠，请重新取样")
+                if relaxed:
+                    sort_policy.add_note(pose_warnings, f"{_LABELS[ctx]}灰块与搜索区域重叠，继续执行")
+                else:
+                    raise ValueError(f"{_LABELS[ctx]}灰块与搜索区域重叠，请重新取样")
         if reference is not None:
             moved = _project(points, np.linalg.inv(_homography(reference, k, z)) @ _homography(board, k, z))
             drift = max(drift, float(np.linalg.norm(moved - points, axis=1).max()))
     if cropped:
         raise ValueError("取放搜索范围超出相机画面 · " + "、".join(cropped) + "。请调整全局摄像头取景。")
     if drift > table["drift_tol_mm"]:
-        raise ValueError(f"全景相机已移动 {drift:.2f} mm，请重新识别")
+        if relaxed:
+            sort_policy.add_note(pose_warnings, f"全景相机偏移 {drift:.2f} mm（超 {table['drift_tol_mm']} mm），沿用最新位姿继续")
+        else:
+            raise ValueError(f"全景相机已移动 {drift:.2f} mm，请重新识别")
     board["drift_mm"] = round(drift, 3)
+    if pose_warnings:
+        board["warnings"] = pose_warnings
     return board
 
 
-def locate(frame: np.ndarray | FrontSample, table: dict, reference: dict | None = None) -> dict:
+def locate(
+    frame: np.ndarray | FrontSample, table: dict, reference: dict | None = None, *, relaxed: bool = False,
+) -> dict:
     """Solve a fresh board pose and compare task-plane drift against a reviewed frame."""
     _check_frame(raw_frame(frame))
     validate_vision(table)
     try:
-        return _pose(frame, table, reference)
+        return _pose(frame, table, reference, relaxed=relaxed)
     except (cv2.error, np.linalg.LinAlgError) as exc:
         raise ValueError("底板定位失败，请检查全景画面与内参") from exc
 
@@ -1444,6 +1488,10 @@ def prepare_wrist(frame: np.ndarray, cfg: dict, context: str) -> tuple[np.ndarra
     if context not in ("wrist_pick", "wrist_place"):
         raise ValueError("需要选定夹爪光照配置")
     calibrated, quality = _lighting(frame, cfg["table"], context)
+    if sort_policy.collision_only(cfg):
+        if not quality["ok"]:
+            quality = {**quality, "warnings": [quality["reason"]], "bypassed": True}
+        return calibrated, quality
     _require_quality(quality)
     return calibrated, quality
 
@@ -1452,8 +1500,10 @@ def prepare_front(
     frame: np.ndarray | FrontSample, cfg: dict, reference: dict | None = None
 ) -> tuple[np.ndarray, dict, dict, dict]:
     """Return a stable overhead view, using distinct Z planes for stones and tray rims."""
+    relaxed = sort_policy.collision_only(cfg)
     table = cfg["table"]
-    board = locate(frame, table, reference)
+    board = locate(frame, table, reference, relaxed=relaxed)
+    vision_warnings: list[str] = list(board.get("warnings") or [])
     sample = frame
     frame = raw_frame(frame)
     k, dist = _camera(table)
@@ -1546,6 +1596,12 @@ def prepare_front(
             # A clipped patch belongs to that destination only. Never use its
             # normalised pixels as proof that the space is empty or a drop succeeded.
             runtime.setdefault("unverified_slots", {})[slot["id"] if slot else 1] = "落点局部过曝。"
+            if relaxed:
+                sort_policy.add_note(vision_warnings, f"{slot['id'] if slot else 1} 号落点局部过曝，继续执行")
+        elif relaxed:
+            if not report["ok"]:
+                sort_policy.add_note(vision_warnings, report["reason"])
+                report = {**report, "warnings": [report["reason"]], "bypassed": True}
         else:
             _require_quality(report)
         if active:
@@ -1553,4 +1609,7 @@ def prepare_front(
         view[area] = corrected
     if slots and runtime.get("place") not in runtime["drop_zones"].values():
         raise ValueError("当前落点不在已保存的编号区内")
+    if vision_warnings:
+        runtime["_vision_warnings"] = vision_warnings
+        quality["warnings"] = vision_warnings
     return view, runtime, board, quality

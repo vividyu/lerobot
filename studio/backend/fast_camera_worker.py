@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import subprocess
@@ -23,6 +24,9 @@ from .fast_capture import images, negotiate
 OPEN_TIMEOUT = 9.0
 FIRST_FRAME_TIMEOUT = 4.5
 STREAM_TIMEOUT = 1.5
+KILL_WAIT_TIMEOUT = 1.0
+PIPE_JOIN_TIMEOUT = 0.5
+_LOG = logging.getLogger(__name__)
 
 
 class DriverError(RuntimeError):
@@ -52,7 +56,7 @@ class CameraWorker:
                     packet["jpeg"] = stream.read(size)
                     if len(packet["jpeg"]) != size:
                         raise ValueError
-            except (ValueError, TypeError, OSError):
+            except (ValueError, TypeError, OSError, RuntimeError):
                 packet = {"error": "摄像头采集进程已中断"}
             while not self.closing.is_set():
                 try:
@@ -106,25 +110,43 @@ def _spawn() -> subprocess.Popen[bytes]:
 @contextmanager
 def isolated_camera(stop: threading.Event) -> Iterator[CameraWorker]:
     # Never open a second handle until the previous process has actually exited.
-    with _spawn() as process:
-        worker = CameraWorker(process, stop)
-        try:
-            worker.thread.start()
-            yield worker
-        finally:
-            worker.closing.set()
-            assert process.stdin is not None
+    process = _spawn()
+    worker = CameraWorker(process, stop)
+    try:
+        worker.thread.start()
+        yield worker
+    finally:
+        worker.closing.set()
+        if process.stdin is not None:
             try:
                 process.stdin.close()
             except OSError:
                 pass
+        exited = False
+        try:
+            process.wait(timeout=0.65)
+            exited = True
+        except subprocess.TimeoutExpired:
             try:
-                process.wait(timeout=0.65)
-            except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait()
-            if worker.thread.ident is not None:
-                worker.thread.join()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=KILL_WAIT_TIMEOUT)
+                exited = True
+            except subprocess.TimeoutExpired:
+                _LOG.warning("快速摄像头采集子进程（PID %s）在终止后仍未退出", process.pid)
+        if worker.thread.ident is not None:
+            worker.thread.join(timeout=PIPE_JOIN_TIMEOUT)
+            if worker.thread.is_alive():
+                _LOG.warning("快速摄像头读管线程在超时后仍未退出（PID %s）", process.pid)
+        if process.stdout is not None and (worker.thread.ident is None or not worker.thread.is_alive()):
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+        if not exited and process.poll() is None and not stop.is_set():
+            raise RuntimeError("快速摄像头采集子进程未确认退出，暂不重复打开设备")
 
 
 def _send(**fields: Any) -> None:

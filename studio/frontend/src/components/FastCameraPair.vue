@@ -8,6 +8,7 @@ const props = defineProps<{ yaml: HardwareYamlConfig; streams: PickStatus['demo_
 const cameras: CameraName[] = ['front', 'wrist']
 const screens: Partial<Record<CameraName, HTMLCanvasElement>> = {}
 const notices = reactive({ front: '', wrist: '' })
+const paintedGeneration = reactive({ front: 0, wrist: 0 })
 const duplicate = ref(false)
 
 // Compare sparse samples of recently displayed JPEGs. Repeated copies of a
@@ -53,15 +54,20 @@ function sample(camera: CameraName, jpeg: Uint8Array) {
 
 function problem(camera: CameraName) {
   const info = props.streams?.[camera]
+  if (info?.releasing) return info.error || '正在释放摄像头'
   if (info?.state === 'uncertain') return '来源待核实 · ' + (info.error || '请检查双摄设备')
   if (info?.state === 'recovering') return info.error ? '正在恢复 · ' + info.error : '正在恢复'
   if (info?.state === 'connecting') return '正在连接'
+  if (info?.state === 'live' && info.generation > 0 && paintedGeneration[camera] < info.generation) {
+    return notices[camera] || '正在等待新画面'
+  }
   return notices[camera]
 }
 
 for (const camera of cameras) {
   watch(() => props.yaml[`${camera}_cam`], (device, _old, cleanup) => {
     notices[camera] = '正在连接'
+    paintedGeneration[camera] = 0
     matches.clear()
     recent[camera].clear()
     duplicate.value = false
@@ -71,7 +77,8 @@ for (const camera of cameras) {
       const canvas = screens[camera]
       if (!canvas) return
       dispose = previewFeed(camera, device, canvas, () => props.streams?.[camera],
-        message => { notices[camera] = message }, jpeg => sample(camera, jpeg))
+        message => { notices[camera] = message }, jpeg => sample(camera, jpeg),
+        undefined, generation => { paintedGeneration[camera] = generation })
     }, 0)
     cleanup(() => {
       clearTimeout(timer)

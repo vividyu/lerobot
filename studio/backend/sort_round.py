@@ -7,8 +7,9 @@ from collections.abc import Callable
 from copy import deepcopy
 from uuid import uuid4
 
-from . import fixed_vision
+from . import fixed_vision, sort_policy
 from .round_order import plan_order as plan_order
+from .sort_paths import ClearanceError
 
 
 class Unavailable(ValueError):
@@ -46,6 +47,7 @@ class SortRound:
         self._overhead: dict[int, list] = {}
         self._uncertainty = config["table"].get("uncertainty_mm", 0.0)
         self.r1 = config["table"].get("board_model") == "u_r1"
+        self.relaxed = sort_policy.collision_only(config)
         self.resuming = False
 
     def snapshot(self) -> dict:
@@ -67,7 +69,7 @@ class SortRound:
                 item.update(state="pending", reason="", rechecks=0)
         return batch
 
-    def verify_delivered(self, slots: list[dict], tolerance: float) -> None:
+    def verify_delivered(self, slots: list[dict], tolerance: float, *, warnings: list[str] | None = None) -> None:
         """Do not rely on a remembered obstacle after manual intervention."""
         for i in self.items:
             known = self.delivered.get(i["number"])
@@ -76,13 +78,21 @@ class SortRound:
             matches = [s for s in slots if s["id"] == i["number"]]
             observed = matches[0] if len(matches) == 1 else {}
             if observed.get("state") == "occupied" and not observed.get("color"):
-                raise ValueError(f"{i['number']} 号检测到物体但颜色未确认，请检查阴影和反光后重新复核。")
+                msg = f"{i['number']} 号检测到物体但颜色未确认，请检查阴影和反光后重新复核。"
+                if self.relaxed:
+                    sort_policy.add_note(warnings, msg + "（已忽略并继续）")
+                    continue
+                raise ValueError(msg)
             prior = self._overhead.get(i["number"])
             if (observed.get("state") != "occupied" or observed.get("color") != i["color"]
                     or observed.get("xy") != known["xy"] or not observed.get("observed_xy")
                     or not math.dist(observed["observed_xy"], known["observed_xy"]) <= tolerance + self._uncertainty
                     or (prior is not None and not math.dist(observed["observed_xy"], prior) <= tolerance)):
-                raise ValueError(f"无法复核 {i['number']} 号原有玉石的位置与颜色，已停止继续。")
+                msg = f"无法复核 {i['number']} 号原有玉石的位置与颜色"
+                if self.relaxed:
+                    sort_policy.add_note(warnings, msg + "（已忽略并继续）")
+                    continue
+                raise ValueError(msg + "，已停止继续。")
 
     def include_delivered(self, scene: dict) -> dict:
         """Keep the same placement obstacles for ranking and preflight, even under occlusion."""
@@ -122,15 +132,28 @@ class SortRound:
 
         return max(pending, key=score)
 
-    def remember(self, slot: dict, verification: dict, radius: float) -> None:
+    def remember(self, slot: dict, verification: dict | None, radius: float) -> None:
+        verification = verification or {}
         if not verification.get("cleared") or not verification.get("landed_xy"):
-            raise RuntimeError("落地位置尚未核实，已停止后续抓取。")
+            if not self.relaxed:
+                raise RuntimeError("落地位置尚未核实，已停止后续抓取。")
+            landed = list(slot["xy"])
+        else:
+            landed = list(verification["landed_xy"])
         self.delivered[slot["id"]] = dict(
             id=slot["id"], xy=list(slot["xy"]), color=slot["color"], state="occupied",
-            observed_xy=list(verification["landed_xy"]), radius_mm=radius,
+            observed_xy=landed, radius_mm=radius,
         )
 
-    def run(self, perform: Callable, guard: Callable, publish: Callable, *, choose: Callable | None = None) -> str:
+    def run(
+        self,
+        perform: Callable,
+        guard: Callable,
+        publish: Callable,
+        *,
+        choose: Callable | None = None,
+        on_warning: Callable[[str, str], object] | None = None,
+    ) -> str:
         """Only the deferred set gets one more observation. Other faults propagate."""
         for recheck, state in enumerate(("pending", "deferred")):
             while pending := [item for item in self.items if item["state"] == state]:
@@ -145,7 +168,16 @@ class SortRound:
                     guard()
                 except Unavailable as exc:
                     guard()
+                    if self.relaxed and on_warning is not None:
+                        on_warning("round_skip", f"{item['number']} 号（{item['color']}）暂不可抓：{exc}")
                     item.update(state="skipped" if recheck else "deferred", reason=str(exc))
+                except ClearanceError as exc:
+                    guard()
+                    if not self.relaxed:
+                        raise
+                    if on_warning is not None:
+                        on_warning("round_collision_skip", f"{item['number']} 号路径存在机械碰撞，已跳过该颗：{exc}")
+                    item.update(state="skipped", reason=str(exc))
                 else:
                     item["state"] = "completed"
                 self.current = None

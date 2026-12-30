@@ -9,7 +9,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import photo_planner as physics, r1_tray
+from . import photo_planner as physics, r1_tray, sort_policy
 from .bus_manager import (
     _GRIPPER_TIP_OFFSET,
     BASE_RIGHT_MID_X_MM,
@@ -270,9 +270,10 @@ def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> 
 
 def validate_targets(
     table: dict, pick: list, tray: list, stone_radius: float, tray_radius: float, *,
-    observed_xy: list | None = None,
+    observed_xy: list | None = None, relaxed: bool = False, warnings: list[str] | None = None,
 ) -> None:
     """Use the surveyed stone centre for R1 eligibility, the TCP for physical clearance."""
+    relaxed = relaxed or sort_policy.table_collision_only(table)
     fixed = table.get("fixed_drop")
     if fixed and math.dist(tray, fixed["xy"]) > _EDGE_EPS:
         raise ValueError("B 点与已确认的落点不一致。")
@@ -282,16 +283,40 @@ def validate_targets(
         # correction or a measured encoder residual can cross that line only
         # if both the original footprint and the shifted footprint are safe.
         center = observed_xy
-        check_footprint(pick, _radius(stone_radius), table, "抓取点")
-    check_footprint(center, _radius(stone_radius), table, "原石")
+        try:
+            check_footprint(pick, _radius(stone_radius), table, "抓取点")
+        except ValueError as exc:
+            if not relaxed or any(k in str(exc) for k in ("底座", "固定座", "固定障碍物", "卡口")):
+                raise
+            sort_policy.add_note(warnings, str(exc))
+    try:
+        check_footprint(center, _radius(stone_radius), table, "原石")
+    except ValueError as exc:
+        if not relaxed or any(k in str(exc) for k in ("底座", "固定座", "固定障碍物", "卡口")):
+            raise
+        sort_policy.add_note(warnings, str(exc))
     if not in_pick_guide(table, center):
-        raise ValueError("原石超出开放桌面的标定中心范围。")
+        if relaxed:
+            sort_policy.add_note(warnings, "原石中心略超出标定取料框，交由 3D 碰撞检查放行")
+        else:
+            raise ValueError("原石超出开放桌面的标定中心范围。")
     label = "B 点" if fixed else "盘子"
-    check_footprint(tray, _radius(tray_radius), table, label)
+    try:
+        check_footprint(tray, _radius(tray_radius), table, label)
+    except ValueError as exc:
+        if not relaxed or any(k in str(exc) for k in ("底座", "固定座", "固定障碍物", "卡口")):
+            raise
+        sort_policy.add_note(warnings, str(exc))
     if _edge(tray, table["place_bounds"]) < 0:
-        raise ValueError(f"{label}超出开放桌面的标定中心范围。")
+        if relaxed:
+            sort_policy.add_note(warnings, f"{label}略超出标定放置框，继续执行")
+        else:
+            raise ValueError(f"{label}超出开放桌面的标定中心范围。")
     if min(math.dist(pick, tray), math.dist(center, tray)) <= stone_radius + tray_radius + _MARGIN:
-        raise ValueError("原石和落点间距不足。" if fixed else "原石和盘子间距不足。")
+        if relaxed:
+            sort_policy.add_note(warnings, "原石与落点距离较近，交由 MuJoCo 3D 碰撞引擎校验")
+        else:
+            raise ValueError("原石和落点间距不足。" if fixed else "原石和盘子间距不足。")
 
 
 def _payload_radius(table: dict, stone: dict) -> float:
@@ -447,14 +472,22 @@ def release_target(
     *,
     release_z: float | None = None,
     cfg: dict | None = None,
+    relaxed: bool = False,
+    warnings: list[str] | None = None,
 ) -> None:
     """The actual tray remains a measurement. A correction only shifts the tool target."""
+    relaxed = relaxed or sort_policy.table_collision_only(table, cfg)
     x, y = _vector(xy, 2, "释放位置")
     tray, stone = destination(scene), scene["stone"]
     fixed = table.get("fixed_drop")
     radius = _payload_radius(table, stone)
     if fixed or table.get("corner") is not None:
-        check_footprint(xy, radius + reserve, table, "带载释放点")
+        try:
+            check_footprint(xy, radius + reserve, table, "带载释放点")
+        except ValueError as exc:
+            if not relaxed or any(k in str(exc) for k in ("底座", "固定座", "固定障碍物", "卡口")):
+                raise
+            sort_policy.add_note(warnings, str(exc))
     if fixed and math.dist(fixed["xy"], tray["xy"]) > _EDGE_EPS:
         raise ValueError("指定 B 点已改变，已禁止松爪。")
     if r1_tray.enabled(table):
@@ -463,29 +496,44 @@ def release_target(
             [x, y], spec, radius, table["uncertainty_mm"], _MARGIN, reserve
         )
         if radial_margin <= 1e-9:
-            raise ValueError(
+            msg = (
                 f"{spec.id} 号盘 · 预计带载落点偏心 {d:.1f} mm，距有效内沿 ({spec.inner_radius_mm:.1f} mm) 余量不足 "
-                f"({radial_margin:.1f} mm)，禁止松爪。"
+                f"({radial_margin:.1f} mm)"
             )
+            if relaxed:
+                sort_policy.add_note(warnings, msg + "，继续释放")
+            else:
+                raise ValueError(msg + "，禁止松爪。")
         if release_z is not None and cfg is not None:
             grasp_z = stone.get("grasp_z_mm", cfg["pick_z"])
             vert = r1_tray.vertical_release_check(
                 release_z, cfg["pick_z"], grasp_z, spec, table["uncertainty_mm"], _MARGIN
             )
             if not vert["rim_ok"]:
-                raise ValueError(
-                    f"{spec.id} 号盘 · 预计玉石底面距盘沿余量不足 ({vert['rim_clearance_mm']:.1f} mm)，禁止松爪。"
-                )
+                msg = f"{spec.id} 号盘 · 预计玉石底面距盘沿余量偏小 ({vert['rim_clearance_mm']:.1f} mm)"
+                if relaxed:
+                    sort_policy.add_note(warnings, msg + "，由 3D 盘壁防碰保底并继续释放")
+                else:
+                    raise ValueError(
+                        f"{spec.id} 号盘 · 预计玉石底面距盘沿余量不足 ({vert['rim_clearance_mm']:.1f} mm)，禁止松爪。"
+                    )
             if not vert["drop_ok"]:
-                raise ValueError(
+                msg = (
                     f"{spec.id} 号盘 · 预计最大落差 {vert['max_drop_mm']:.1f} mm 超过允许落差 "
-                    f"{spec.max_drop_mm:.1f} mm，禁止松爪。"
+                    f"{spec.max_drop_mm:.1f} mm"
                 )
+                if relaxed:
+                    sort_policy.add_note(warnings, msg + "，继续释放")
+                else:
+                    raise ValueError(msg + "，禁止松爪。")
         return
     inner = DROP_RADIUS_MM if fixed else min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
     dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
     if max(dx, reserve) + radius + _MARGIN + table["uncertainty_mm"] >= inner:
-        raise ValueError("B 点释放余量不足。" if fixed else "带载预计落点与盘沿之间的余量不足。")
+        if relaxed:
+            sort_policy.add_note(warnings, "落点径向余量偏小，继续释放")
+        else:
+            raise ValueError("B 点释放余量不足。" if fixed else "带载预计落点与盘沿之间的余量不足。")
 
 
 def stationary_stone_height(table: dict) -> float:
@@ -493,8 +541,16 @@ def stationary_stone_height(table: dict) -> float:
     return table["stone_height_mm"] + (table["uncertainty_mm"] if table.get("board_model") == "u_r1" else 0)
 
 
-def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> tuple:
+def scene_geometry(
+    table: dict,
+    scene: dict,
+    *,
+    use_outlines: bool = False,
+    relaxed: bool = False,
+    warnings: list[str] | None = None,
+) -> tuple:
     """Resolve stationary obstacles, preserving hashable geometry for reuse across plans."""
+    relaxed = relaxed or sort_policy.table_collision_only(table)
     stone, tray = scene["stone"], destination(scene)
     if stone.get("unverified") or stone.get("obstacle") or stone.get("color") == "obstacle":
         raise ValueError("障碍物或未核实轮廓不能作为抓取目标。")
@@ -524,13 +580,38 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
         offset = _vector(stone.get("pick_offset_mm", [0, 0]), 2, "抓点偏移")
         command = _vector(stone.get("grasp_command_xy", source), 2, "抓取指令")
         if math.hypot(*offset) > 3 or math.dist(command, np.add(reference, offset)) > 18:
-            raise ValueError("抓点偏移或夹爪视觉纠偏超限，请重新定位。")
+            if relaxed:
+                sort_policy.add_note(warnings, "抓点偏移或夹爪纠偏幅度偏大，继续执行")
+            else:
+                raise ValueError("抓点偏移或夹爪视觉纠偏超限，请重新定位。")
         if math.dist(_vector(source, 2, "实际抓取点"), command) > 2:
-            raise ValueError("实测抓取点横向偏差超限，请重新定位。")
-    validate_targets(table, source, tray["xy"], sr, tr, observed_xy=center)
-    release_target(tray["xy"], table, scene)
+            if relaxed:
+                sort_policy.add_note(warnings, "实测抓取点存在横向偏差，继续执行")
+            else:
+                raise ValueError("实测抓取点横向偏差超限，请重新定位。")
+    validate_targets(table, source, tray["xy"], sr, tr, observed_xy=center, relaxed=relaxed, warnings=warnings)
+    release_target(tray["xy"], table, scene, relaxed=relaxed, warnings=warnings)
     if len(scene["items"]) > 32:
-        raise ValueError("画面物体过多，请整理桌面。")
+        if relaxed:
+            sort_policy.add_note(warnings, f"画面检测到 {len(scene['items'])} 个轮廓，继续执行")
+        else:
+            raise ValueError("画面物体过多，请整理桌面。")
+    if relaxed:
+        # Collision-only mode keeps all rigid physical structures in TableWorld
+        # (arm links, wrist camera, desk, board, mount, surveyed table['obstacles'],
+        # and all 3 physical R1 trays), while desktop neighbour stones and occupied
+        # tray stones emit non-blocking warnings instead of triggering MuJoCo halts.
+        if any(slot.get("state") != "empty" for slot in scene.get("occupied_slots", [])):
+            sort_policy.add_note(warnings, "检测到其他盘位可能已有玉石，仅作警报提示")
+        for item in scene["items"]:
+            if item is stone or item is tray:
+                continue
+            if item.get("kind") == "stone" and item.get("xy") is not None:
+                dist = math.dist(stone["xy"], item["xy"]) - float(item.get("radius_mm", 0.0)) - sr
+                if dist <= _MARGIN + 15.0:
+                    sort_policy.add_note(warnings, "邻近玉石间距较近，已跳过夹指余量拦截并继续抓取")
+                    break
+        return sr, tr, ()
     extras = []
     competition = bool(table.get("destinations"))
     stone_height = stationary_stone_height(table)

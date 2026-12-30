@@ -1284,6 +1284,7 @@ onBeforeUnmount(() => {
               :camera="pip"
               :yaml="yamlConfig"
               :wide-left="pip === 'front' && openTable?.camera?.wide_left === true"
+              :share-view="pip === 'front'"
               alt="未获取到相机画面"
             />
           </div>

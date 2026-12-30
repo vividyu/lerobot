@@ -4,13 +4,13 @@ import { CameraOff } from 'lucide-vue-next'
 import { previewFeed } from '../services/fastPreview'
 import type { CameraName, HardwareYamlConfig } from '../types/studio'
 
-const props = defineProps<{ camera: CameraName; yaml: HardwareYamlConfig; alt: string; wideLeft?: boolean }>()
+const props = defineProps<{ camera: CameraName; yaml: HardwareYamlConfig; alt: string; wideLeft?: boolean; shareView?: boolean }>()
 const emit = defineEmits<{ dimensions: [size: string] }>()
 const canvas = shallowRef<HTMLCanvasElement>()
 const notice = shallowRef('')
 // Discard a previous device's last frame immediately, including on an ID swap.
-watch([canvas, () => props.camera, () => props.yaml[`${props.camera}_cam`], () => props.wideLeft],
-  ([screen, camera, device, wideLeft], _, cleanup) => {
+watch([canvas, () => props.camera, () => props.yaml[`${props.camera}_cam`], () => props.wideLeft, () => props.shareView],
+  ([screen, camera, device, wideLeft, shareView], _, cleanup) => {
     if (!screen) return
     notice.value = '正在连接摄像头…'
     let size = ''
@@ -21,7 +21,7 @@ watch([canvas, () => props.camera, () => props.yaml[`${props.camera}_cam`], () =
           size = next
           emit('dimensions', size)
         }
-      }, { wideLeft }))
+      }, { wideLeft, shareView }))
   }, { flush: 'post' })
 </script>
 

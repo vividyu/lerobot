@@ -110,7 +110,8 @@ async function readFrames(body: ReadableStream<Uint8Array>, camera: CameraName, 
 export function previewFeed(
   camera: CameraName, device: string, canvas: HTMLCanvasElement, health: () => DemoStream | undefined,
   report: (problem: string) => void, sample: (jpeg: Uint8Array) => void,
-  standard?: { wideLeft?: boolean },
+  standard?: { wideLeft?: boolean; shareView?: boolean },
+  onPainted?: (generation: number) => void,
 ) {
   const context = canvas.getContext('2d')!
   let closed = false
@@ -123,23 +124,40 @@ export function previewFeed(
     if (closed) return
     const control = new AbortController()
     active = control
-    let generation = -1, seq = -1, lastShown = performance.now()
+    let generation = -1, seq = -1
+    let paintedGeneration = -1
+    let lastPainted = 0
+    let waitSince = performance.now()
+    let sawRecovery = false
+    let conflict = false
     let pending: Frame | undefined
     let decoding = false
     let reason = '视频流已断开'
     const watchdog = window.setInterval(() => {
-      const age = performance.now() - lastShown
-      const state = health()?.state
+      const now = performance.now()
+      const info = health()
+      const state = info?.state
+      const expectedGen = info?.generation ?? 0
       // Device recovery belongs to the gateway. Only restart a stalled HTTP
       // subscription if the gateway is delivering frames or lost our reader.
-      if (state === 'recovering' || state === 'uncertain' || state === 'connecting') {
-        lastShown = performance.now()
+      if (state === 'recovering' || state === 'uncertain' || state === 'connecting' || info?.releasing) {
+        sawRecovery = true
+        waitSince = now
+        report('正在等待新画面')
         return
       }
-      if (age > 550) {
+      const staleGen = state === 'live' && (
+        (expectedGen > 0 && paintedGeneration < expectedGen) || (sawRecovery && paintedGeneration < 0)
+      )
+      if (staleGen) {
+        report('正在等待新画面')
+      }
+      const waitAge = now - waitSince
+      const paintAge = lastPainted ? now - lastPainted : waitAge
+      if (!staleGen && (waitAge > 550 || (state === 'live' && paintAge > 550))) {
         report(standard && !state && generation >= 0 ? '正在等待新画面 · 摄像头恢复中' : '正在等待新画面')
       }
-      if (age > (state === 'live' ? 1600 : standard ? 12000 : 4000)) {
+      if (waitAge > (state === 'live' ? 1600 : standard ? 12000 : 4000)) {
         reason = '视频传输超时'
         control.abort()
       }
@@ -158,9 +176,12 @@ export function previewFeed(
             if (canvas.width !== bitmap.width) canvas.width = bitmap.width
             if (canvas.height !== bitmap.height) canvas.height = bitmap.height
             context.drawImage(bitmap, 0, 0)
+            paintedGeneration = frame.generation
+            lastPainted = waitSince = performance.now()
+            sawRecovery = false
+            onPainted?.(frame.generation)
             sample(frame.jpeg)
             report('')
-            lastShown = performance.now()
             failures = 0
           } finally {
             bitmap.close()
@@ -178,6 +199,7 @@ export function previewFeed(
       const query = new URLSearchParams({ device, preview: newControlId(), framed: 'true' })
       if (!standard) query.set('teach_fast', 'true')
       if (standard?.wideLeft && camera === 'front') query.set('wide_left', 'true')
+      if (standard?.shareView && camera === 'front') query.set('share_view', 'true')
       if (gatewayId) query.set('gateway_id', gatewayId)
       const response = await fetch('/api/cameras/' + camera + '/stream?' + query, {
         cache: 'no-store', signal: control.signal,
@@ -188,6 +210,7 @@ export function previewFeed(
         return
       }
       if (!response.ok || !response.body) {
+        conflict = response.status === 409
         const detail = await response.json().catch(() => null)
         throw Error(typeof detail?.detail === 'string' ? detail.detail : '无法订阅视频流')
       }
@@ -205,8 +228,9 @@ export function previewFeed(
       control.abort()
       clearInterval(watchdog)
       if (!closed) {
-        report('正在恢复 · ' + reason)
-        retryTimer = window.setTimeout(connect, Math.min(5000, 450 * 2 ** failures++ + stagger))
+        report(conflict ? reason : '正在恢复 · ' + reason)
+        const baseDelay = Math.min(5000, 450 * 2 ** failures++ + stagger)
+        retryTimer = window.setTimeout(connect, conflict ? Math.max(3000, baseDelay) : baseDelay)
       }
     }
   }

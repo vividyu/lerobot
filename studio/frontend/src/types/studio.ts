@@ -334,6 +334,11 @@ export interface DemoStream extends PickCameraStream {
   seq: number
   width: number
   height: number
+  releasing?: boolean
+  releasing_ms?: number | null
+  thread_alive?: boolean
+  subscribers?: number
+  close_reason?: string
 }
 
 export interface PickExportReceipt {

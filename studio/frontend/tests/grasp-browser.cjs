@@ -108,8 +108,10 @@ async function mock(route) {
   if (url === '/api/usb/rebind') {
     assert.equal(request.method(), 'POST')
     assert.equal(request.headers()['x-nexarm-gateway'], 'offline-session')
+    const body = request.postDataJSON()
+    assert.ok(!body || body.mode === 'auto' || body.mode === 'manual')
     rebind++
-    return json({ ok: true })
+    return json({ ok: true, mode: body?.mode || 'auto' })
   }
   if (url === '/api/pick/start') {
     const body = request.postDataJSON()
@@ -345,6 +347,11 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   Object.assign(status, { phase: 'idle', fast_mode: true, demo_streams: streams, elapsed_s: 0 })
   await click('nav-pick')
   await id('pick-demo-mode').filter({ hasText: '比赛快速模式 · 本次不保存' }).waitFor()
+  // Fast teaching keeps preview off by default until explicitly opened.
+  assert.equal(await page.locator('.demo-feed canvas').count(), 0)
+  await page.getByText('双摄预览默认关闭').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.demo.requests), { front: [], wrist: [] })
+  await click('pick-preview')
   await id('pick-cam-rate-front').filter({ hasText: '15.0 FPS' }).waitFor()
   await page.locator('.demo-grid').getByText('设备 6').waitFor()
   await page.locator('.demo-grid').getByText('设备 0').waitFor()
@@ -431,14 +438,29 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   assert.equal(retry.wrist.length, 2)
   assert.notEqual(retry.wrist[0], retry.wrist[1])
 
-  // A late old frame cannot replace the new source. Wrong role triggers a fresh subscription.
+  // Generation jump while live must keep stale canvas obscured until the new generation draws.
+  streams.wrist.state = 'recovering'
+  await page.evaluate(() => demo.pause('wrist'))
+  await waiting('wrist')
+  streams.wrist.state = 'live'
+  streams.wrist.generation = 2
+  await id('pick-cam-health-wrist').filter({ hasText: '正在等待新画面' }).waitFor()
+  assert.equal(await page.locator('.demo-feed canvas').nth(1).evaluate(el => getComputedStyle(el).visibility), 'hidden')
   await page.evaluate(() => {
-    demo.pause('wrist')
+    demo.frame('wrist', { color: '#00ff00', generation: 1, seq: 99 })
+  })
+  await page.waitForTimeout(150)
+  assert.equal(await page.locator('.demo-feed canvas').nth(1).evaluate(el => getComputedStyle(el).visibility), 'hidden')
+  await page.evaluate(() => {
     demo.frame('wrist', { color: '#00ff00', generation: 2, seq: 33 })
-    demo.frame('wrist', { color: '#ff0000', generation: 1, seq: 99 })
+    demo.frame('wrist', { color: '#ff0000', generation: 1, seq: 100 })
     demo.frame('wrist', { color: '#ff0000', generation: 2, seq: 32 })
   })
-  await page.waitForFunction(() => document.querySelectorAll('.demo-feed canvas')[1].getContext('2d').getImageData(0,0,1,1).data[1] > 230)
+  await page.waitForFunction(() => {
+    const el = document.querySelectorAll('.demo-feed canvas')[1]
+    return getComputedStyle(el).visibility === 'visible' && el.getContext('2d').getImageData(0,0,1,1).data[1] > 230
+  })
+  streams.wrist.generation = 1
   await page.evaluate(() => demo.frame('wrist', { source: 'front' }))
   await id('pick-cam-health-wrist').filter({ hasText: '画面来源与窗口不符' }).waitFor()
   await streamsOk()
@@ -465,6 +487,8 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   assert.doesNotMatch(await page.locator('.pick-task').innerText(), /保存|舍弃/)
   await page.waitForFunction(() => !Object.keys(demo.channels).length)
   await click('nav-pick')
+  assert.equal(await page.locator('.demo-feed canvas').count(), 0)
+  await click('pick-preview')
   await streamsOk()
   await page.evaluate(() => demo.interrupt('front'))
   await waiting('front')
@@ -478,6 +502,8 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
     [previous[0] + 1, previous[1] + 1, previous[2], previous[3]])
   await click('pick-start')
   await click('confirm-action')
+  assert.equal(await page.locator('.demo-feed canvas').count(), 0)
+  await click('pick-preview')
   await streamsOk()
   Object.assign(status, { phase: 'error', follow_state: 'error', error: '控制心跳失联' })
   await page.getByRole('alert').filter({ hasText: '控制心跳失联' }).waitFor()
@@ -598,7 +624,7 @@ async function run() {
     assert.equal(cameras.length, 4)
     await page.evaluate(() => ordinary.pause('wrist'))
     await wristPreview.getByText(/正在等待新画面/).waitFor()
-    await wristPreview.locator('canvas').waitFor()
+    await wristPreview.locator('canvas').waitFor({ timeout: 14500 })
     assert.equal(cameras.length, 5)
     assert.equal(cameras.filter(url => url.pathname.includes('front')).length, 1)
     assert.equal(diagnostics, before)

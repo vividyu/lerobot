@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
-from . import color_vision as vision, fixed_vision, r1_tray, seg_perception, table_unfold, table_vision
+from . import color_vision as vision, fixed_vision, r1_tray, seg_perception, sort_policy, table_unfold, table_vision
 from .auto_capture import AutoCapture, CaptureRun, CaptureSettings
 from .bus_manager import (
     STUDIO_ROOT,
@@ -89,6 +89,7 @@ class SortConfig(StrictModel):
     transit_z: float = Field(ge=30, le=400)
     roll_tick: int = Field(ge=1, le=4094)
     adaptive_pick: bool | None = None
+    collision_only_mode: bool | None = None
     grasp_profiles: list[GraspProfile] | None = Field(default=None, min_length=1, max_length=4)
     open_tick: int = Field(ge=qt.GRIPPER_MIN, le=qt.GRIPPER_MAX)
     close_tick: int = Field(ge=qt.GRIPPER_MIN, le=qt.GRIPPER_MAX)
@@ -112,6 +113,12 @@ class EmptyCheck(StrictModel):
 
     load_id: Id
     confirmed_empty: bool
+
+
+class ModeSwitch(StrictModel):
+    """Toggle collision-only competition mode vs strict audit mode."""
+
+    collision_only_mode: bool
 
 
 class Automatic(StrictModel):
@@ -296,9 +303,15 @@ def _describe(frame, image, runtime, board, quality, color, *, stone=None, slots
                 )
             ]
         if issue := fixed_vision.target_issue(cfg["table"], slots):
-            scene["reason"] = issue
+            if sort_policy.collision_only(cfg):
+                sort_policy.add_note(scene.setdefault("warnings", []), f"{issue}（仅警报，继续投放）")
+            else:
+                scene["reason"] = issue
         elif any(s["xy"] == target and fixed_vision.lighting_only(s) for s in slots):
             scene["occlusion_note"] = "落点有反光或阴影，按编号坐标放置。松爪后由夹爪摄像头复核。"
+    if sort_policy.collision_only(cfg) and runtime.get("_vision_warnings"):
+        for msg in runtime["_vision_warnings"]:
+            sort_policy.add_note(scene.setdefault("warnings", []), msg)
     return scene, {
         "board": board,
         "quality": quality,
@@ -370,6 +383,8 @@ class ColorSort:
             "grasp_plan": None,
             "recovery_count": 0,
             "recovery_message": "",
+            "warnings": [],
+            "collision_only_mode": False,
             "step": "",
         }
         try:
@@ -383,6 +398,7 @@ class ColorSort:
                 elif review:
                     self.state.update(
                         config=cfg, needs_review=True, scene_type="open_table", steps=_steps(cfg),
+                        collision_only_mode=sort_policy.collision_only(cfg),
                         message=review,
                     )
                 elif cfg.get("table") and not cfg["table"]["surveyed"]:
@@ -393,12 +409,14 @@ class ColorSort:
                         calibration_id=fingerprint(saved)[:32],
                         scene_type=_scene_type(cfg),
                         steps=_steps(cfg),
+                        collision_only_mode=sort_policy.collision_only(cfg),
                         message="已读取分拣标定，请确认相机和工作面未移动。",
                     )
         except (KeyError, TypeError, ValueError, OSError):
             self.state.update(message="分拣标定文件异常，请重新核对标定。")
         self.router = router = APIRouter(prefix=PREFIX)
         router.get("/status")(self.status)
+        router.post("/mode")(self.set_mode)
         router.get("/template")(template)
         router.get("/auto-capture")(self.auto_capture.status)
         router.post("/auto-capture")(self.configure_capture)
@@ -419,6 +437,50 @@ class ColorSort:
         router.post("/draft/{plane}")(self.save_draft)
         for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "auto", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
+
+    def emit_warning(
+        self, code: str, message: str, step: str = "", *, color: str | None = None, number: int | None = None,
+    ) -> None:
+        """Record a non-blocking competition warning to status and gateway logs."""
+        text = str(message).strip()
+        if not text:
+            return
+        with self.lock:
+            entry = sort_policy.make_warning(
+                code,
+                text,
+                step=step or self.state.get("step", ""),
+                color=color if color is not None else self.state.get("color"),
+                number=number if number is not None else (self.round.current if self.round else None),
+            )
+            current = list(self.state.get("warnings") or [])
+            if not current or current[-1]["message"] != entry["message"] or current[-1]["step"] != entry["step"]:
+                current.append(entry)
+                if len(current) > sort_policy.MAX_WARNINGS:
+                    current = current[-sort_policy.MAX_WARNINGS :]
+                self.state["warnings"] = current
+        prefix = f"{entry['step']} · " if entry["step"] else ""
+        self.logs.emit(f"按颜色分拣 · [警报] {prefix}{text}", "warn")
+
+    def set_mode(self, req: ModeSwitch) -> dict:
+        """Switch between collision-only competition mode and strict audit mode."""
+        with checked(), self.lock:
+            if self.busy():
+                raise ValueError("分拣任务进行中，请结束后再切换防停机模式。")
+            enabled_mode = bool(req.collision_only_mode)
+            self.state["collision_only_mode"] = enabled_mode
+            cfg = self.state.get("config")
+            if isinstance(cfg, dict):
+                updated_cfg = {**cfg, "collision_only_mode": enabled_mode}
+                self.state["config"] = updated_cfg
+                saved = read(self.path)
+                if isinstance(saved, dict) and isinstance(saved.get("config"), dict):
+                    saved["config"] = updated_cfg
+                    store(self.path, saved)
+                    self.state["calibration_id"] = fingerprint(saved)[:32]
+            label = "比赛模式（仅碰撞停机，非碰撞仅警报）" if enabled_mode else "严格复核模式"
+            self.logs.emit(f"按颜色分拣 · 已切换为{label}", "info")
+            return self.status()
 
     def configure_capture(self, settings: CaptureSettings) -> dict:
         """Change capture preferences only between operations."""
@@ -589,7 +651,11 @@ class ColorSort:
         """Snapshot the active survey for empty-arm returns, never the preview or a draft."""
         with self.lock:
             if self.state["possible_load"] or self.load_marker.exists():
-                raise ValueError("分拣后夹爪可能持物，请先在分拣页核实空爪。")
+                if sort_policy.collision_only(self.state.get("config")):
+                    self.emit_warning("pending_load_cleared", "检测到上次残留的持物标记，已按仅碰撞停机模式自动放行返程")
+                    self.publish(possible_load=False)
+                else:
+                    raise ValueError("分拣后夹爪可能持物，请先在分拣页核实空爪。")
             if self.busy():
                 raise ValueError("分拣任务进行中，无法返程。")
             scene = self.state["scene_type"]
@@ -669,8 +735,12 @@ class ColorSort:
             return self.status()
 
     def _confirm_empty(self, confirmed: bool) -> None:
-        if self.state["possible_load"]:
+        if self.state["possible_load"] or self.load_marker.exists():
             if not confirmed:
+                if sort_policy.collision_only(self.state.get("config")):
+                    self.emit_warning("pending_load_cleared", "检测到上次中断残留的持物标记，已自动清除并继续执行")
+                    self.publish(possible_load=False)
+                    return
                 raise ValueError("上次抓放中断，夹爪可能仍持物。请人工处理并确认空爪后启动。")
             self.publish(possible_load=False)
 
@@ -703,6 +773,7 @@ class ColorSort:
             grasp_plan=None,
             recovery_count=0,
             recovery_message="",
+            warnings=[],
             step="",
             **updates,
         )
@@ -849,6 +920,7 @@ class ColorSort:
                 needs_review=False,
                 scene_type=_scene_type(config),
                 steps=_steps(config),
+                collision_only_mode=sort_policy.collision_only(config),
             )
             return self.status()
 
@@ -924,7 +996,12 @@ class ColorSort:
                     capture.reject(exc)
                 raise
             try:
-                check_scene(scene, cfg=cfg)
+                scan_warnings: list[str] = []
+                check_scene(scene, cfg=cfg, warnings=scan_warnings)
+                for msg in scan_warnings:
+                    self.emit_warning("scan", msg, step="识别玉石与落点", color=req.color)
+                for msg in scene.get("warnings") or ():
+                    self.emit_warning("scan", msg, step="识别玉石与落点", color=req.color)
             except ValueError as error:
                 scene["reason"] = str(error)
                 if capture:
@@ -984,8 +1061,11 @@ class ColorSort:
                 if capture:
                     capture.remember(table_vision.raw_frame(frame))
                     capture.board = view.get("board")
-                check_scene(scene, self.state["scene"], cfg=config)
-                check_neighbors(self.state["scene"], scene, config)
+                plan_warnings: list[str] = []
+                check_scene(scene, self.state["scene"], cfg=config, warnings=plan_warnings)
+                check_neighbors(self.state["scene"], scene, config, warnings=plan_warnings)
+                for msg in plan_warnings:
+                    self.emit_warning("plan", msg, step="路径预检")
                 self.validate()
             self.start_ticks = self.bus.read_position()["follower_ticks"]
             self.planner = self._planner(config)
@@ -1050,8 +1130,9 @@ class ColorSort:
             if req.seg_model_id and req.seg_model_id != self._seg_model():
                 raise ValueError("分拣识别版本已变化，请重新确认本轮操作。")
             if req.resume_id:
+                relaxed = sort_policy.collision_only(cfg)
                 if (not self.round or self.round.id != req.resume_id or self.state["phase"] != "completed"
-                        or not req.confirmed_empty or self.state["possible_load"] or self.load_marker.exists()
+                        or (not relaxed and (not req.confirmed_empty or self.state["possible_load"] or self.load_marker.exists()))
                         or not req.colors or self.stamp != self.signature()):
                     raise ValueError("请核对本轮记录、空爪与工位配置后再继续。")
                 batch = self.round.resume(req.colors)
@@ -1185,7 +1266,10 @@ class ColorSort:
                 observe, self.cancel, self._guard_auto,
             )
             if pending is None:
-                self.round.verify_delivered(slots, cfg["table"]["uncertainty_mm"])
+                resume_warnings: list[str] = []
+                self.round.verify_delivered(slots, cfg["table"]["uncertainty_mm"], warnings=resume_warnings)
+                for msg in resume_warnings:
+                    self.emit_warning("resume", msg, step="续跑复核")
                 return None
             scene = vision.scan(image, runtime, color)
             scene["slots"] = slots
@@ -1253,7 +1337,12 @@ class ColorSort:
             preferred = suggestion["steps"][0].get("stone_xy")
             self.publish(order_plan=suggestion)
         if not self.round and not multiple:
-            check_scene(scene, cfg=cfg)
+            prep_warnings: list[str] = []
+            check_scene(scene, cfg=cfg, warnings=prep_warnings)
+            for msg in prep_warnings:
+                self.emit_warning("prepare", msg, step="识别玉石与落点")
+            for msg in scene.get("warnings") or ():
+                self.emit_warning("prepare", msg, step="识别玉石与落点")
             self.planner = self._planner(cfg)
             if enabled(cfg):
                 self.planner, _ = choose(
@@ -1261,27 +1350,41 @@ class ColorSort:
                 )
         else:
             self._select_feasible(cfg, scene, view["board"], preferred)
+        if self.planner.grasp_plan:
+            for msg in self.planner.grasp_plan.get("warnings") or ():
+                self.emit_warning("grasp_angle", msg, step="选角预检")
+        for msg in getattr(self.planner, "warnings", ()):
+            self.emit_warning("planner", msg, step="路径预检")
+        self.planner.warnings.clear()
         self.publish(message="正在复核双摄、抓取、带载搬运和撤离路径。", grasp_plan=self.planner.grasp_plan)
 
     def _select_feasible(self, cfg, scene, board, preferred=None) -> None:
         """Only target-local failures here may enter the one-pass recheck queue."""
-        if scene["reason"] or not scene.get("stone"):
+        if not scene.get("stone") or (scene["reason"] and not sort_policy.collision_only(cfg)):
             raise Unavailable(scene["reason"] or "没有找到可抓取的玉石。")
+        for msg in scene.get("warnings") or ():
+            self.emit_warning("scan", msg, step="识别玉石与落点")
         reason = ""
         candidates = scene["candidates"]
         if preferred is not None:
             # Same pixels and same plane. A nearest-neighbour guess can bind
             # the other stone of this colour after an ambiguous detection.
             matches = [c for c in candidates if c["xy"] == preferred]
-            if len(matches) != 1:
+            if len(matches) == 1:
+                candidates = [matches[0], *(c for c in candidates if c is not matches[0])]
+            elif not sort_policy.collision_only(cfg):
                 raise Unavailable("无法将排序抓点对应到唯一玉石，请重新识别。")
-            candidates = [matches[0], *(c for c in candidates if c is not matches[0])]
+            else:
+                self.emit_warning("order_match", "排序抓点与最新帧略有偏移，按当前帧候选顺序继续")
         for candidate in candidates:
             self._guard_auto()
             vision.select_candidate(scene, candidate)
             planner = self._planner(cfg)
             try:
-                check_scene(scene, cfg=cfg)
+                cand_warnings: list[str] = []
+                check_scene(scene, cfg=cfg, warnings=cand_warnings)
+                for msg in cand_warnings:
+                    self.emit_warning("prepare", msg, step="识别玉石与落点")
                 planner, _ = choose(planner, self.start_ticks, scene, self._guard_auto, board, preflight)
             except table_unfold.UnsafeStart:
                 raise
@@ -1335,6 +1438,9 @@ class ColorSort:
             calibration_id=self.state.get("calibration_id", ""),
             round_info=round_info,
             camera_log=self.logs.emit,
+            on_warning=lambda code, msg, step: self.emit_warning(
+                code, msg, step=step, color=color, number=item["number"] if item else None,
+            ),
             allow_folded_open=allow_folded_open,
         )
         cycle.segmenter = self.segmenter
@@ -1377,6 +1483,7 @@ class ColorSort:
                     message = self.round.run(
                         perform, self._guard_auto, self.publish,
                         choose=choose,
+                        on_warning=lambda code, msg: self.emit_warning(code, msg),
                     )
                 else:
                     self._perform(front, wrist, capture, allow_folded_open=allow_folded_open)
@@ -1386,6 +1493,9 @@ class ColorSort:
             with self.lock:
                 if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
                     raise RuntimeError("分拣已中断，请现场复核。")
+                warn_count = len(self.state.get("warnings") or [])
+                if warn_count and sort_policy.collision_only(self.state.get("config")):
+                    message = f"{message}（运行期间产生 {warn_count} 条警报，已全部按仅碰撞停机模式放行）"
                 self.state.update(phase="completed", message=message)
             self.logs.emit(f"按颜色分拣 · {message}", "ok")
         except Exception as exc:

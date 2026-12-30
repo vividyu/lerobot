@@ -9,7 +9,7 @@ from copy import deepcopy
 
 import numpy as np
 
-from . import photo_planner as physics, r1_tray
+from . import photo_planner as physics, r1_tray, sort_policy
 from .bus_manager import (
     _URDF_CHAIN,
     BASE_RIGHT_MID_X_MM,
@@ -119,6 +119,8 @@ class ColorPlanner:
         self.cal = cal
         self.home = home
         self.cfg = cfg
+        self.relaxed = sort_policy.collision_only(cfg)
+        self.warnings: list[str] = []
         self.guard = guard
         self.min_mm = math.inf
         self.on_risk: Callable[[dict], None] | None = None
@@ -155,7 +157,9 @@ class ColorPlanner:
         """Bind only the observed scene. Corrected destinations remain separate."""
         if self.table:
             # The measured workspace is independent of optional grasp-angle search.
-            geometry = scene_geometry(self.table, scene, use_outlines=True)
+            geometry = scene_geometry(
+                self.table, scene, use_outlines=True, relaxed=self.relaxed, warnings=self.warnings,
+            )
             grasp_z = scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
             tray_key = r1_tray.version_key(self.table, require_confirmed=True) if r1_tray.enabled(self.table) else ()
             if (
@@ -189,23 +193,40 @@ class ColorPlanner:
             # large stones. A large radius is not permission for a missed descent.
             allowed = min(allowed, 2.0)
         if not math.isfinite(error) or error > allowed:
-            raise ValueError(f"合爪前横向偏差 {error:.2f} mm，超过 {allowed:.2f} mm，请重新定位。")
+            if self.relaxed and math.isfinite(error):
+                sort_policy.add_note(
+                    self.warnings, f"合爪前横向偏差 {error:.2f} mm（超过 {allowed:.2f} mm），继续合爪"
+                )
+            else:
+                raise ValueError(f"合爪前横向偏差 {error:.2f} mm，超过 {allowed:.2f} mm，请重新定位。")
         surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
         if not math.isfinite(z) or z <= surface or z + TIP_ABOVE_TCP_MM <= surface + _MARGIN:
             raise ValueError(f"合爪前实测高度 {z:.1f} mm 异常，请复核板面和抓取高度。")
         if not self.fixed and z >= self.table["stone_height_mm"] + self.cfg["pick_z"]:
-            raise ValueError("实测高度不足以接触目标。")
+            if self.relaxed:
+                sort_policy.add_note(self.warnings, "合爪前实测高度偏高，继续合爪")
+            else:
+                raise ValueError("实测高度不足以接触目标。")
         if self.fixed and too_high_to_close(self.table, z):
-            raise ValueError("实测指尖过高，可能空夹，已停止合爪。")
+            if self.relaxed:
+                sort_policy.add_note(self.warnings, f"实测指尖高度 {z:.1f} mm 偏高（可能空夹），继续合爪")
+            else:
+                raise ValueError("实测指尖过高，可能空夹，已停止合爪。")
         if require_open and abs(start[5] - self.cfg["open_tick"]) > 65:
-            raise ValueError("合爪前夹爪开度发生变化，请重新定位。")
+            if self.relaxed:
+                sort_policy.add_note(self.warnings, f"合爪前夹爪开度偏差（J6={start[5]}），继续合爪")
+            else:
+                raise ValueError("合爪前夹爪开度发生变化，请重新定位。")
         # A higher grip leaves a longer object hanging below the TCP. Never
         # shrink the nominal clearance envelope when the grip is lower.
         if z > self.cfg["pick_z"]:
             try:
                 validate_table_geometry(self.table, {**self.cfg, "pick_z": z}, require_confirmed=True)
             except ValueError as exc:
-                raise ValueError(f"合爪前实测高度 {z:.1f} mm，{exc}") from exc
+                if self.relaxed:
+                    sort_policy.add_note(self.warnings, f"合爪前实测高度 {z:.1f} mm 警报：{exc}")
+                else:
+                    raise ValueError(f"合爪前实测高度 {z:.1f} mm，{exc}") from exc
         measured = deepcopy(scene)
         measured["stone"].update(xy=[x, y], grasp_z_mm=z)
         if r1:
@@ -217,30 +238,46 @@ class ColorPlanner:
             for center in stone.get("wrist_centers_xy", ()):
                 displacement = math.dist([x, y], center)
                 if not math.isfinite(displacement) or displacement >= limit:
-                    raise ValueError("实测抓点与夹爪双帧定位偏差过大。")
+                    if self.relaxed and math.isfinite(displacement):
+                        sort_policy.add_note(self.warnings, f"实测抓点与夹爪定位偏差 {displacement:.1f} mm，继续合爪")
+                    else:
+                        raise ValueError("实测抓点与夹爪双帧定位偏差过大。")
                 reach = max(reach, displacement)
             measured["stone"].update(
                 grasp_command_xy=list(command),
                 carry_offset_mm=reach,
             )
-        scene_geometry(self.table, measured, use_outlines=True)
+        scene_geometry(self.table, measured, use_outlines=True, relaxed=self.relaxed, warnings=self.warnings)
         return measured
 
     def check_release_target(self, xy: list[float], scene: dict, *, release_z: float | None = None) -> None:
         """Validate the corrected release (radial + optional vertical rim/drop check)."""
         if self.table:
-            release_target(xy, self.table, scene, self.reserve, release_z=release_z, cfg=self.cfg)
+            release_target(
+                xy, self.table, scene, self.reserve, release_z=release_z, cfg=self.cfg,
+                relaxed=self.relaxed, warnings=self.warnings,
+            )
 
     def measured_lift(self, actual: list[int], scene: dict) -> dict:
         """Continue vertically above a verified pickup without extending the support exemption."""
-        if not self.fixed or not self.contact or self.world is None:
+        if not self.fixed or self.world is None:
             raise ValueError("缺少接触证据，无法确认试提。")
+        if not self.contact:
+            if self.relaxed:
+                sort_policy.add_note(self.warnings, "未检测到夹爪接触证据，按空夹继续搬运")
+            else:
+                raise ValueError("缺少接触证据，无法确认试提。")
         self.world.carry(True)
         self.check(actual)
         x, y, z = self.tcp(actual)
         stone = scene["stone"]
         if z - stone["grasp_z_mm"] < 8:
-            raise RuntimeError("试提实际上升不足 8 mm，已停止搬运。")
+            if self.relaxed:
+                sort_policy.add_note(
+                    self.warnings, f"试提实际上升仅 {z - stone['grasp_z_mm']:.1f} mm（< 8 mm），继续搬运"
+                )
+            else:
+                raise RuntimeError("试提实际上升不足 8 mm，已停止搬运。")
         # check(actual) above includes the lifted payload and all neighbours.
         # Continue from this measured position, not from the pre-lift centre.
         measured = deepcopy(scene)
@@ -248,7 +285,7 @@ class ColorPlanner:
         # The pickup bounds constrain acquisition, not the lifted payload.
         # Keep the source point for further scene/occupancy checks.
         measured["stone"].setdefault("source_xy", list(stone["xy"]))
-        scene_geometry(self.table, measured, use_outlines=True)
+        scene_geometry(self.table, measured, use_outlines=True, relaxed=self.relaxed, warnings=self.warnings)
         return measured
 
     def validate_scene(
@@ -267,7 +304,10 @@ class ColorPlanner:
                 outer = r1_tray.resolve_tray(self.table, xy=tray_xy, require_confirmed=True).outer_radius_mm
             else:
                 outer = DROP_RADIUS_MM if self.fixed else max(radius_mm, self.table["tray_radius_mm"])
-            validate_targets(self.table, pick_xy, tray_xy, sr, outer, observed_xy=observed_xy)
+            validate_targets(
+                self.table, pick_xy, tray_xy, sr, outer, observed_xy=observed_xy,
+                relaxed=self.relaxed, warnings=self.warnings,
+            )
             return
         c = self.lamp
         front, basis = _lamp_frame(c)

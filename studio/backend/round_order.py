@@ -10,7 +10,7 @@ from itertools import permutations
 import cv2
 import numpy as np
 
-from . import fixed_vision, grasp_angles, photo_planner, r1_tray
+from . import fixed_vision, grasp_angles, photo_planner, r1_tray, sort_policy
 from .photo_pose import MOTION_LIMITS
 from .table_geometry import DROP_RADIUS_MM, obstacle_clear, scene_geometry
 from .wrist_clearance import check_roll_sweep
@@ -41,6 +41,7 @@ def _rolls(planner, cfg: dict, start_roll: int | None) -> dict:
 
 def _approaches(planner, cfg: dict, stone: dict, rolls: dict) -> list[tuple]:
     """Estimate opening and approach axes once, outside the permutation loop."""
+    relaxed = sort_policy.collision_only(cfg)
     arm = copy(planner)
     result = []
     for roll, shell in rolls.items():
@@ -49,7 +50,9 @@ def _approaches(planner, cfg: dict, stone: dict, rolls: dict) -> list[tuple]:
         try:
             offsets = grasp_angles.point_candidates(arm, stone) if cfg.get("adaptive_pick") else [[0.0, 0.0]]
         except ValueError:
-            continue
+            if not relaxed:
+                continue
+            offsets = [[0.0, 0.0]]
         for offset in offsets:
             try:
                 xy = np.asarray(stone["xy"]) + offset
@@ -62,11 +65,18 @@ def _approaches(planner, cfg: dict, stone: dict, rolls: dict) -> list[tuple]:
                     # The two actual wrist centres are checked before closure.
                     extent = max(abs(grasp_angles._outline(stone) @ axis))
                     spare = arm.cal["jaw_max_travel_m"] * 1000 - extent - cfg["table"]["uncertainty_mm"]
-                if math.isfinite(spare) and spare > 0:
+                if math.isfinite(spare) and (spare > 0 or relaxed):
                     # Check the rounded encoder solution, not an unattainable
                     # infinitesimal displacement between two servo ticks.
-                    result.append((roll, offset, spare, arm.tcp(q)[:2], axis, shell))
+                    result.append((roll, offset, max(0.0, spare), arm.tcp(q)[:2], axis, shell))
             except ValueError:
+                if relaxed and offset == [0.0, 0.0]:
+                    try:
+                        q = arm._ik(np.array([*stone["xy"], cfg["pick_z"]]), math.pi / 2, roll, cfg["open_tick"], 0)
+                        axis = grasp_angles.closing_axis(arm, q)
+                        result.append((roll, [0.0, 0.0], 0.0, arm.tcp(q)[:2], axis, shell))
+                    except ValueError:
+                        continue
                 continue
     return result
 
@@ -105,6 +115,7 @@ def _contact_gap(shape, xy, axis, opening, uncertainty):
 
 def _room(observed, approaches, planner, cfg):
     """Estimate the most forgiving angle and offset with the current neighbours."""
+    relaxed = sort_policy.collision_only(cfg)
     stone, others = observed["stone"], observed["items"][1:]
     table = cfg["table"]
     drop_r = (
@@ -112,18 +123,19 @@ def _room(observed, approaches, planner, cfg):
         if r1_tray.enabled(table)
         else DROP_RADIUS_MM
     )
-    for other in others:
-        if other.get("unverified") or other.get("obstacle"):
-            if not obstacle_clear(table, other, stone["xy"], drop_r):
-                raise ValueError("障碍物与抓取点间距不足")
-            continue
-        if math.dist(stone["xy"], other["xy"]) < drop_r + other[
-            "radius_mm"
-        ] and not grasp_angles.can_check_close_pair(cfg, stone, other):
-            raise ValueError("邻石间距不足")
+    if not relaxed:
+        for other in others:
+            if other.get("unverified") or other.get("obstacle"):
+                if not obstacle_clear(table, other, stone["xy"], drop_r):
+                    raise ValueError("障碍物与抓取点间距不足")
+                continue
+            if math.dist(stone["xy"], other["xy"]) < drop_r + other[
+                "radius_mm"
+            ] and not grasp_angles.can_check_close_pair(cfg, stone, other):
+                raise ValueError("邻石间距不足")
     if planner is None:
         # No arm calibration was supplied. Do not guess a travel or a J5 angle.
-        carried, _, extras = scene_geometry(table, observed, use_outlines=True)
+        carried, _, extras = scene_geometry(table, observed, use_outlines=True, relaxed=relaxed)
         gap = min(
             (
                 (
@@ -149,14 +161,14 @@ def _room(observed, approaches, planner, cfg):
         if key not in shapes:
             private = grasp_angles.planned_scene(observed, {"offset_mm": offset}) if any(offset) else observed
             try:
-                shapes[key] = scene_geometry(table, private, use_outlines=True)
+                shapes[key] = scene_geometry(table, private, use_outlines=True, relaxed=relaxed)
             except ValueError as exc:
                 reason = str(exc)
                 shapes[key] = None
         if shapes[key] is None:
             continue
         gap = _contact_gap(shapes[key], xy, axis, opening, uncertainty)
-        if gap > margin:
+        if gap > margin or relaxed:
             accepted.append((roll, offset, spare, gap, shell))
     if not accepted:
         raise ValueError(reason)
@@ -216,7 +228,7 @@ def plan_order(
     def assess(number, removed):
         slot = destinations[number]
         local = {**table, "fixed_drop": {"xy": slot["xy"]}}
-        reason = fixed_vision.target_issue(local, scene.get("slots", []))
+        reason = "" if sort_policy.collision_only(cfg) else fixed_vision.target_issue(local, scene.get("slots", []))
         if not reason:
             reason = "未见可核实的对应玉石"
             choices = []

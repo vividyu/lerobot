@@ -8,7 +8,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 
-from . import contest_stones, r1_tray
+from . import contest_stones, r1_tray, sort_policy
 
 # OpenCV hue occupies [0, 179]. Leave uncertain orange, cyan and violet out of the bands.
 _HUE = {"red": (0, 9), "yellow": (20, 34), "green": (36, 85), "blue": (96, 133), "brown": (10, 19)}
@@ -551,6 +551,8 @@ def scan(
     hsv = _image(frame, color)
     masks = {hue: _stone_masks(frame, hsv, hue, cfg, overhead=True) for hue in COLORS}
     items: list[dict[str, Any]] = []
+    warnings: list[str] = list(cfg.get("_vision_warnings") or [])
+    relaxed = sort_policy.collision_only(cfg)
     result: dict[str, Any] = {"items": items}
     if cfg.get("_lighting_artifacts"):
         result["lighting_artifacts"] = list(cfg["_lighting_artifacts"])
@@ -569,6 +571,7 @@ def scan(
         name = _NAMES[kind]
         objects = []
         unverified = []
+        relaxed_fallbacks = []
         segmented = kind == "stone" and contest and "_seg_masks" in cfg
         # A merged green silhouette can span both stones while the red mask
         # still looks compact. Changing the requested colour must not erase it.
@@ -658,6 +661,34 @@ def scan(
                 except ValueError as exc:
                     if hue == color:
                         problem = str(exc)
+                        if relaxed and kind == "stone":
+                            try:
+                                shape = _project_contour(contour, transform)
+                                center = _centroid(shape)
+                                radius = float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max())
+                                if 3.0 <= radius <= 35.0 and math.isfinite(center[0]) and math.isfinite(center[1]):
+                                    uv = cv2.perspectiveTransform(
+                                        np.float32([[center]]), np.linalg.inv(transform)
+                                    )[0, 0]
+                                    fb = {
+                                        "kind": "stone",
+                                        "color": hue,
+                                        "uv": uv.tolist(),
+                                        "xy": list(center),
+                                        "radius_mm": radius,
+                                        "outer_radius_mm": radius,
+                                        "box": list(cv2.boundingRect(contour)),
+                                    }
+                                    if r1:
+                                        outline = shape if len(shape) <= MAX_OUTLINE_POINTS else cv2.convexHull(shape)
+                                        if 3 <= len(outline) <= MAX_OUTLINE_POINTS:
+                                            fb["outline_mm"] = outline[:, 0, :].tolist()
+                                            fb["outline_uv"] = cv2.perspectiveTransform(
+                                                outline, np.linalg.inv(transform)
+                                            )[:, 0].tolist()
+                                    relaxed_fallbacks.append((cv2.contourArea(contour), fb, str(exc)))
+                            except (ValueError, ZeroDivisionError, cv2.error):
+                                pass
                     if contest and (hue == color or protect_all):
                         unverified.append(_unverified_stone(contour, transform, hue, table, clipped=False))
         # A contrasting plate interior (e.g. white inside a green rim) is not a
@@ -672,9 +703,19 @@ def scan(
                 continue
             items.append(obj)
         candidates = [obj for obj in items if obj["color"] == color and obj["kind"] == kind]
+        if relaxed and kind == "stone" and not candidates and relaxed_fallbacks:
+            _, best_fb, fb_reason = max(relaxed_fallbacks, key=lambda row: row[0])
+            items.append(best_fb)
+            candidates = [best_fb]
+            sort_policy.add_note(warnings, f"玉石轮廓降级接纳（{fb_reason}），继续抓取")
+            problem = ""
         if contest and kind == "stone":
             items.extend(unverified)
             eligible = _candidates(items, candidates, table, reference, held_projection)
+            if relaxed and not eligible and candidates:
+                eligible = list(candidates)
+                sort_policy.add_note(warnings, "玉石中心略偏出取料参考框，仍继续抓取")
+                problem = ""
             if unverified:
                 from .table_geometry import obstacle_clear
 
@@ -683,28 +724,47 @@ def scan(
 
                 clear_candidates = [item for item in eligible if clear(item["xy"], item["radius_mm"])]
                 obstructed = bool(eligible and not clear_candidates)
-                eligible = clear_candidates
-                # Scope a contour error to its own vicinity. During a lift,
-                # the actual tool projection also has to be free of ambiguity.
-                if reference is not None:
-                    radius = max(table["stone_radius_mm"], reference.get("radius_mm", 0))
-                    if clear(reference["xy"], radius) and (
-                        held_projection is None or clear(held_projection[0], radius * held_projection[1])
-                    ):
+                if relaxed:
+                    if obstructed:
+                        sort_policy.add_note(warnings, "周围存在未核实轮廓或反光，已忽略并继续抓取")
+                    elif eligible and problem:
+                        sort_policy.add_note(warnings, f"忽略次要轮廓异常（{problem}），保留有效目标")
+                    if eligible:
                         problem = ""
-                    elif protect_all and not eligible:
-                        problem = problem or "原抓点存在未核实轮廓，无法确认目标是否离开"
-                elif eligible:
-                    problem = ""
-                if obstructed:
-                    problem = problem or "周围存在未核实轮廓，请检查贴靠和阴影"
+                else:
+                    eligible = clear_candidates
+                    # Scope a contour error to its own vicinity. During a lift,
+                    # the actual tool projection also has to be free of ambiguity.
+                    if reference is not None:
+                        radius = max(table["stone_radius_mm"], reference.get("radius_mm", 0))
+                        if clear(reference["xy"], radius) and (
+                            held_projection is None or clear(held_projection[0], radius * held_projection[1])
+                        ):
+                            problem = ""
+                        elif protect_all and not eligible:
+                            problem = problem or "原抓点存在未核实轮廓，无法确认目标是否离开"
+                    elif eligible:
+                        problem = ""
+                    if obstructed:
+                        problem = problem or "周围存在未核实轮廓，请检查贴靠和阴影"
             if reference is None and not eligible and candidates:
                 problem = problem or "玉石中心在取料区外"
             if segmented and not eligible and not problem and unverified:
                 problem = "存在未核实轮廓，无法确认目标颜色或位置"
             result["candidates"] = candidates = eligible
         if len(candidates) > 1 and (not contest or reference is not None):
-            problem = "存在多个同色目标"
+            if relaxed:
+                if reference is not None:
+                    candidates = sorted(candidates, key=lambda c: math.dist(c["xy"], reference["xy"]))
+                else:
+                    candidates = sorted(candidates, key=lambda c: -(c["box"][2] * c["box"][3]))
+                sort_policy.add_note(warnings, f"{name}区检测到 {len(candidates)} 个同色目标，已自动选择最优一颗")
+                problem = ""
+            else:
+                problem = "存在多个同色目标"
+        elif relaxed and candidates and problem:
+            sort_policy.add_note(warnings, f"{name}区存在次要轮廓告警（{problem}），继续抓取主目标")
+            problem = ""
         if not candidates or problem:
             if kind == "stone" and not candidates and not problem:
                 result["stone_missing"] = True
@@ -715,6 +775,8 @@ def scan(
         else:
             result[kind] = candidates[0]
     result["reason"] = "。".join(errors)
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 

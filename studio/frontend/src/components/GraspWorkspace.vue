@@ -238,7 +238,6 @@ function accept(next: PickStatus) {
     if (previous?.phase !== next.phase) {
       if (['discarded', 'error', 'stopping'].includes(next.phase)) preview.value = false
       if (next.phase === 'error') emit('notify', next.error || next.message || '演示已中断', 'err')
-      if (next.phase === 'preparing' && props.active && !cameraBusy.value) preview.value = true
     }
     return
   }
@@ -489,10 +488,6 @@ function togglePreview() {
 }
 watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, , wasFast]) => {
   if (preview.value && (!shown || exclusive || fast !== wasFast)) togglePreview()
-  if (shown && !exclusive && fast && !['discarded', 'error', 'stopping'].includes(phase.value)) {
-    preview.value = true
-    schedule(350)
-  }
 })
 </script>
 
@@ -527,8 +522,8 @@ watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, 
     </div>
     <div v-else-if="fastMode" class="pick-empty preview-off">
       <CameraOff />
-      {{ cameraBusy ? '任务独占摄像头' : '双摄预览已关闭' }}
-      <button v-if="!cameraBusy" @click="togglePreview"><Camera />打开双路预览</button>
+      {{ cameraBusy ? '任务独占摄像头' : '双摄预览默认关闭，需要查看画面时请手动打开（不影响主从跟随）' }}
+      <button v-if="!cameraBusy" data-testid="pick-preview-open" @click="togglePreview"><Camera />打开双路预览</button>
     </div>
     <div v-else-if="status && phase !== 'idle'" class="pick-metrics">
       <span>当前段 <b>第 {{ status.segment_index || 1 }} 段</b></span>

@@ -156,3 +156,154 @@ def test_only_revalidated_phases_can_resume(step, fault):
             assert "玉石" in result["message"]
         elif fault == "lost":
             assert "夹持开度变化" in result["message"]
+
+
+def test_c04_fresh_and_observe_at_rest_classify_recoverable_vs_terminal_errors():
+    """Only live 503 stalls become CameraGap; stopped, 409, fatal or cancelled errors never retry."""
+    import time
+    from fastapi import HTTPException
+
+    from studio.backend import color_task
+
+    good = np.full((480, 640, 3), 120, dtype=np.uint8)
+    good[:40, :40] = 200
+
+    # 1) Live 503 -> CameraGap -> observe_at_rest invokes recover and succeeds on retry.
+    calls = 0
+    recovered = []
+
+    class _LiveStall:
+        stopped = threading.Event()
+        fatal_error = ""
+
+        def next_frame(self, after: float, *, cancel=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise HTTPException(503, "模拟第一帧超时")
+            time.sleep(0.002)
+            return time.perf_counter(), good
+
+    frame = color_task.observe_at_rest(
+        lambda: color_task.fresh(_LiveStall()),
+        threading.Event(),
+        lambda: None,
+        recover=lambda exc: recovered.append(str(exc)),
+    )
+    assert calls == 2 and len(recovered) == 1 and frame.shape == (480, 640, 3)
+
+    # 2) Explicitly stopped camera with 503 -> terminal RuntimeError (NOT CameraGap), never recovers.
+    class _StoppedCam:
+        stopped = threading.Event()
+        fatal_error = ""
+
+        def next_frame(self, after: float, *, cancel=None):
+            self.stopped.set()
+            raise HTTPException(503, "相机已停止")
+
+    recovered.clear()
+    with pytest.raises(RuntimeError) as stopped_exc:
+        color_task.observe_at_rest(
+            lambda: color_task.fresh(_StoppedCam()),
+            threading.Event(),
+            lambda: None,
+            recover=lambda exc: recovered.append(str(exc)),
+        )
+    assert not isinstance(stopped_exc.value, sort_camera.CameraGap) and not recovered
+
+    # 3) HTTP 409 or incompatible format -> terminal RuntimeError (NOT CameraGap), never recovers.
+    for status, detail in ((409, "相机正被独占"), (503, "重连后传输格式已改变，请复核相机")):
+        class _FatalCam:
+            stopped = threading.Event()
+            fatal_error = ""
+
+            def next_frame(self, after: float, *, cancel=None):
+                raise HTTPException(status, detail)
+
+        recovered.clear()
+        with pytest.raises(RuntimeError) as fatal_exc:
+            color_task.observe_at_rest(
+                lambda: color_task.fresh(_FatalCam()),
+                threading.Event(),
+                lambda: None,
+                recover=lambda exc: recovered.append(str(exc)),
+            )
+        assert not isinstance(fatal_exc.value, sort_camera.CameraGap) and not recovered
+
+
+@pytest.mark.parametrize(
+    ("stage", "target_step", "cam_name"),
+    [
+        ("approach_rest", "夹爪视觉纠偏", "wrist"),
+        ("hold", "试提核验", "wrist"),
+        ("pre_release", "松爪前复核", "wrist"),
+        ("post_release_landing", "夹爪复核落点", "wrist"),
+        ("post_release_detached", "确认脱爪", "wrist"),
+    ],
+)
+def test_c04_first_frame_503_at_rest_recovers_without_replaying_grasp_or_release(
+    stage: str, target_step: str, cam_name: str,
+):
+    """C04: Recoverable first-frame 503 at approach/hold/pre-release/post-release completes with <=1 grasp & release."""
+    from fastapi import HTTPException
+
+    arm = TableSimulation(fixed_template("r1"))
+    cam = getattr(arm, cam_name)
+    orig_next = cam.next_frame
+    injected = []
+
+    def flaky_next(after: float, *, cancel=None):
+        if arm.result["step"] == target_step and not injected:
+            injected.append(arm.writes)
+            raise HTTPException(503, f"模拟 {stage} 首帧超时")
+        return orig_next(after)
+
+    cam.next_frame = flaky_next
+    result = arm.run()
+    assert injected, f"did not hit target step {target_step}: {result['message']}"
+    assert result["phase"] == "completed", result["message"]
+    assert arm.grasp_attempts == 1
+    assert arm.release_count == 1
+    assert result["possible_load"] is False
+
+
+@pytest.mark.parametrize("fault", ["camera_stopped", "lease_expired", "estop_cancel", "timeout"])
+def test_c04_unrecoverable_fault_at_pre_release_stops_cleanly_and_preserves_load_state(
+    fault: str, monkeypatch: pytest.MonkeyPatch,
+):
+    """C04: Stopped camera, expired lease, cancel/estop or timeout must stop without adding motion or dropping load."""
+    from fastapi import HTTPException
+
+    arm = TableSimulation(fixed_template("r1"))
+    orig_next = arm.wrist.next_frame
+    fault_writes = []
+    if fault == "timeout":
+        monkeypatch.setattr(sort_camera, "_RECOVERY_S", 0.12)
+
+    def failing_next(after: float, *, cancel=None):
+        if arm.result["step"] == "松爪前复核":
+            if not fault_writes:
+                fault_writes.append(arm.writes)
+            if fault == "camera_stopped":
+                arm.wrist.stopped.set()
+                raise HTTPException(503, "夹爪摄像头已停止")
+            if fault == "lease_expired":
+                arm.pick_valid = lambda _cancel: False
+                raise HTTPException(503, "模拟首帧超时")
+            if fault == "estop_cancel":
+                arm.cancel.set()
+                raise HTTPException(503, "模拟首帧超时")
+            if fault == "timeout":
+                raise HTTPException(503, "模拟持续断流超时")
+        return orig_next(after)
+
+    arm.wrist.next_frame = failing_next
+    result = arm.run()
+    assert fault_writes, result["message"]
+    assert result["phase"] == "error", result["message"]
+    assert arm.writes == fault_writes[0], "must not emit any motion writes after unrecoverable fault"
+    assert arm.grasp_attempts == 1
+    assert arm.release_count == 0
+    assert result["possible_load"] is True
+    if fault == "estop_cancel":
+        assert arm.cancel.is_set()

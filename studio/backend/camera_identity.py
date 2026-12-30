@@ -50,6 +50,7 @@ class CameraIdentity:
         self._path = path
         self._enumerate = enumerate_paths
         self._preferred = {r: v.strip().lower() for r, v in (preferred_usb or {}).items() if v}
+        self._remembered_models: dict[str, str] = {}
         self._lock = threading.Lock()
         self._generation = 0
         self._manual = False
@@ -74,6 +75,10 @@ class CameraIdentity:
                 ):
                     raise ValueError
                 self._indices, self._bindings, self._manual = indices, bindings, saved["manual"]
+                for role, key in bindings.items():
+                    model, sep, _ = key.partition("/")
+                    if sep and _USB.fullmatch(model):
+                        self._remembered_models.setdefault(role, model)
             except FileNotFoundError:
                 pass
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
@@ -96,13 +101,27 @@ class CameraIdentity:
         self._indices, self._bindings, self._manual = indices.copy(), bindings, manual
         self._invalid = False
 
-    def reset(self, indices: dict[str, int] | None = None) -> None:
-        """Explicit user reassignment only. Page and stream transitions retain identity."""
+    def reset(self, indices: dict[str, int] | None = None, *, manual: bool = True) -> None:
+        """Clear physical bindings. Only explicit manual reassignment drops USB model matching."""
         if indices:
             _check_indices(indices)
         with self._lock:
-            self._save(indices or {}, {}, True)
+            if manual:
+                self._remembered_models.clear()
+            else:
+                for role, key in self._bindings.items():
+                    model, sep, _ = key.partition("/")
+                    if sep and _USB.fullmatch(model):
+                        self._remembered_models.setdefault(role, model)
+            self._save(indices or {}, {}, manual)
             self._generation += 1
+
+    def expected_model(self, role: str) -> str:
+        with self._lock:
+            if self._manual:
+                return ""
+            model = self._preferred.get(role) or self._remembered_models.get(role, "")
+            return model.upper()
 
     def label(self, role: str) -> str:
         with self._lock:
@@ -131,7 +150,7 @@ class CameraIdentity:
         for role, index in indices.items():
             if role in pending:
                 continue
-            model = self._preferred.get(role) if not self._manual else None
+            model = (self._preferred.get(role) or self._remembered_models.get(role)) if not self._manual else None
             if model:
                 if not _USB.fullmatch(model):
                     raise RuntimeError(f"{_ROLES[role]}摄像头 USB 型号配置无效")
@@ -174,6 +193,15 @@ class CameraIdentity:
             expected = self._bindings.get(role)
             matches = [i for i, key in paths.items() if key == expected]
             if len(matches) != 1:
+                expected_model = (
+                    (self._preferred.get(role) or self._remembered_models.get(role, "")).upper()
+                    if not self._manual else ""
+                )
+                if expected_model:
+                    raise RuntimeError(
+                        f"{_ROLES[role]}摄像头未找到唯一匹配的预期型号（{expected_model}），"
+                        "若更换了 USB 接口请在「USB 诊断」中点击「重新查找原设备」或重新绑定"
+                    )
                 raise RuntimeError(
                     f"{_ROLES[role]}摄像头未找到或来源不唯一，若更换了 USB 接口请在「USB 诊断」中点击重新绑定"
                 )

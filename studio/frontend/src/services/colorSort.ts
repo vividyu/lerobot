@@ -201,6 +201,14 @@ export interface GraspPlan {
   candidates: { roll_tick: number; reason: string; width_mm?: number; clearance_mm?: number; neighbor_mm?: number }[]
 }
 
+export interface SortWarning {
+  time: string
+  step: string
+  code: string
+  message: string
+  color?: string | null
+  number?: number | null
+}
 export interface SortConfig {
   table?: TableConfig
   pick: number[][]
@@ -215,6 +223,7 @@ export interface SortConfig {
   roll_tick: number
   grasp_profiles?: GraspProfile[]
   adaptive_pick?: boolean
+  collision_only_mode?: boolean
 }
 export type OpenConfig = SortConfig & { table:TableConfig }
 
@@ -262,6 +271,8 @@ export interface SortState extends TableCheck {
   contact?: { target: number; actual: number; hold: number } | null
   recovery_count?: number
   recovery_message?: string
+  warnings?: SortWarning[]
+  collision_only_mode?: boolean
   message: string
   config: SortConfig | null
   calibration_id: string
@@ -427,6 +438,7 @@ export const colorSort = {
   reachStatus: (id:string) => requestJson<Reach>(root+'/reachability/'+encodeURIComponent(id), {cache:'no-store',signal:AbortSignal.timeout(8000)}),
   reachCancel: (id:string) => post<Reach>('/reachability/'+encodeURIComponent(id)+'/cancel',{}),
   status: () => requestJson<SortState>(root + '/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
+  setMode: (collision_only_mode: boolean) => post<SortState>('/mode', { collision_only_mode }),
   loadPlane: (plane: Plane) => requestJson<PlaneDraft>(root + '/draft/' + plane, { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   savePlane: (plane: Plane, points: number[][]) => post<PlaneDraft>('/draft/' + plane, { points }),
   snapshot: (camera: CameraName) => post<{ image: string }>('/snapshot', { camera }, 15000),

@@ -10,7 +10,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import table_geometry, table_unfold
+from . import sort_policy, table_geometry, table_unfold
 from .bus_manager import _URDF_CHAIN, TICKS_TO_RAD, _rot_axis_matrix
 from .color_planner import ColorPlanner
 from .color_vision import MAX_OUTLINE_POINTS
@@ -178,29 +178,36 @@ def recheck(
     actual: list | None = None,
     before_close: bool = False,
     centers: list | None = None,
+    warnings: list[str] | None = None,
 ) -> None:
     """Never change the approved J5 setting during a descent or on an empty retry."""
+    relaxed = sort_policy.collision_only(planner.cfg)
     selected = enabled(planner.cfg)
     measured = before_close and (planner.cfg.get("table") or {}).get("board_model") == "u_r1"
     if not selected and not measured:
         return
-    if selected and (not planner.grasp_plan or planner.grasp_plan["roll_tick"] != planner.roll):
-        raise ValueError("缺少匹配的 J5 选角记录，请重新预检。")
-    if actual is not None and abs(actual[4] - planner.roll) > 20:
-        raise ValueError("当前 J5 已偏离选定档位，已停止。")
-    if measured and (
-        actual is None or pick is None or np.shape(centers) != (2, 2) or not np.isfinite(centers).all()
-    ):
-        raise ValueError("合爪前缺少有效的双帧夹爪定位或关节回读。")
-    for center in centers if measured else [None]:
-        width, spare = measure(
-            planner, stone, pick=pick, actual=actual,
-            offset=planner.grasp_plan.get("offset_mm") if selected else None, center=center,
-        )
-        if spare <= 0:
-            raise ValueError("当前 J5 方向的夹持余量不足，请重新识别。")
-        if selected and abs(width - planner.grasp_plan["width_mm"]) > 2 * planner.table["uncertainty_mm"]:
-            raise ValueError("当前轮廓的夹取宽度已变化，请重新识别。")
+    try:
+        if selected and (not planner.grasp_plan or planner.grasp_plan["roll_tick"] != planner.roll):
+            raise ValueError("缺少匹配的 J5 选角记录，请重新预检。")
+        if actual is not None and abs(actual[4] - planner.roll) > 20:
+            raise ValueError("当前 J5 已偏离选定档位，已停止。")
+        if measured and (
+            actual is None or pick is None or np.shape(centers) != (2, 2) or not np.isfinite(centers).all()
+        ):
+            raise ValueError("合爪前缺少有效的双帧夹爪定位或关节回读。")
+        for center in centers if measured else [None]:
+            width, spare = measure(
+                planner, stone, pick=pick, actual=actual,
+                offset=planner.grasp_plan.get("offset_mm") if selected else None, center=center,
+            )
+            if spare <= 0:
+                raise ValueError("当前 J5 方向的夹持余量不足，请重新识别。")
+            if selected and abs(width - planner.grasp_plan["width_mm"]) > 2 * planner.table["uncertainty_mm"]:
+                raise ValueError("当前轮廓的夹取宽度已变化，请重新识别。")
+    except ValueError as exc:
+        if not relaxed:
+            raise
+        sort_policy.add_note(warnings, f"J5 抓取余量复核警报：{exc}")
 
 
 def _neighbor_gap(planner: ColorPlanner, stone: dict) -> float | None:
@@ -317,6 +324,25 @@ def choose(
     guard()
     if not accepted:
         summary = "，".join(f"{t['roll_tick']} · {t['reason'].rstrip('。')}" for t in trials)
+        if sort_policy.collision_only(cfg):
+            # Fallback to default roll_tick and zero offset; MuJoCo rigid collision,
+            # limits, IK and roll sweep still remain strictly enforced inside preflight().
+            arm = ColorPlanner(
+                original.cal, original.limits, None, cfg, reserve_mm=original.reserve, home=original.home,
+            )
+            arm.on_risk = original.on_risk
+            departure = preflight(arm, cfg, start, scene, guard, board=board)
+            arm.grasp_plan = {
+                "roll_tick": arm.roll,
+                "angle_deg": 0.0,
+                "width_mm": round(float(scene["stone"].get("outer_radius_mm", 0.0)) * 2, 2),
+                "clearance_mm": math.floor(arm.min_mm * 100) / 100 if math.isfinite(arm.min_mm) else 0.0,
+                "point_count": 1,
+                "offset_mm": [0.0, 0.0],
+                "candidates": trials,
+                "warnings": [f"J5 选角余量不足，已回落默认档位 {arm.roll} 继续（{summary}）"],
+            }
+            return arm, departure
         raise ValueError(f"无可用 J5 抓取角度，{summary}")
     _, arm, departure, selected = max(accepted, key=lambda trial: trial[0])
     selected["reason"] = "已选用"
