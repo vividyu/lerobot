@@ -417,7 +417,9 @@ def test_cj03_wrist_blur_and_sticky_post_release_warn_and_complete(
     assert not result["possible_load"]
     assert fixed.grasp_attempts == 2
     assert any(w["code"] in ("wrist_align", "wrist_servo", "verify_hold") for w in result["warnings"])
-    assert any(w["code"] in ("post_release_landing", "post_release_detach") for w in result["warnings"])
+    for item in result["batch"]["items"]:
+        assert item["delivery_status"] in ("empty_grip", "unverified")
+        assert item["landed_source"] == "planned"
 
 
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
@@ -612,7 +614,7 @@ def test_r08_p02_stall_retreat_collision_and_close_gap_hard_stop(
 
     def inject_fault(frames, guard, feedback):
         step = rig.task.state.get("step")
-        if fault_case == "jam_descent" and step == "下降至观察高度" and not injected_at:
+        if fault_case == "jam_descent" and step in ("下降至观察高度", "下降抓取") and not injected_at:
             injected_at.append(rig.sim.history.count(CMD_WRITE_POS))
             raise _produce_relaxed_stall_error(mf_mod)
         if fault_case == "exit_block" and step == "垂直撤离" and not injected_at:
@@ -986,4 +988,179 @@ def test_r08_p02_exit_freeze_halts_before_clearing(
     result = _wait(rig)
     assert result["phase"] == "error", (result["step"], result["message"])
     assert not saw_clear_step, "Must never move sideways into 移出落点 when 垂直撤离 is frozen!"
+
+
+# ============================================================================
+# Phase 2: Fast Direct Competition Pipeline & Residual Non-Collision Blockers
+# ============================================================================
+
+
+def _occlude_markers(sim: TableSimulation, raw: np.ndarray, marker_ids: list[int]) -> np.ndarray:
+    """Cover specific ArUco marker IDs on a rendered board frame with neutral gray."""
+    board = table_vision.locate(raw, sim.table)
+    k, dist = table_vision._camera(sim.table)
+    r = np.asarray(board["rvec"], dtype=float)
+    t = np.asarray(board["tvec"], dtype=float)
+    marks = table_vision._marks(sim.table)
+    out = raw.copy()
+    for mid in marker_ids:
+        pts3d = marks[mid - 1].copy()
+        center = pts3d[:, :2].mean(axis=0)
+        pts3d[:, :2] = center + (pts3d[:, :2] - center) * 1.35
+        uv = cv2.projectPoints(pts3d, r, t, k, dist)[0].reshape(-1, 2)
+        cv2.fillConvexPoly(out, np.rint(uv).astype(np.int32), (165, 165, 165))
+    return out
+
+
+def test_p2_c07_missing_witness_markers_789_allowed_with_warning() -> None:
+    """C07: Missing witness markers {7} or {7,8,9} fail in strict mode but solve cleanly with warnings in relaxed mode."""
+    cfg = _r1_relaxed_cfg()
+    strict_cfg = {**cfg, "collision_only_mode": False}
+    sim = TableSimulation(deepcopy(cfg), color="green")
+    sim.set_stones([("green", [164.0, -180.0])])
+    raw = sim.render_front()
+
+    for missing in ([7], [7, 8, 9]):
+        occluded = _occlude_markers(sim, raw, missing)
+        with pytest.raises(table_vision.MissingMarks, match="缺少独立复核码"):
+            table_vision.prepare_front(occluded, strict_cfg)
+
+        sample = table_vision.sample_front(lambda img=occluded: img, cfg["table"], relaxed=True)
+        view, runtime, board, _quality = table_vision.prepare_front(sample, cfg)
+        assert view.shape == (480, 640, 3)
+        assert all(m not in board["ids"] for m in missing)
+        assert set(board["fit_ids"]) == {1, 2, 3, 4, 5, 6}
+        assert board["max_error_mm"] <= 3.0
+        assert any("缺少独立复核码" in w for w in (runtime.get("_vision_warnings") or ()))
+
+
+def test_p2_c08_edge_clipped_stone_recovered_with_warning() -> None:
+    """C08: Stone overlapping pick ROI border fails strict '贴边' but recovers via relaxed_fallbacks with warning."""
+    cfg = _r1_relaxed_cfg()
+    strict_cfg = {**cfg, "collision_only_mode": False}
+    _x_min, y_min, x_max, y_max = cfg["table"]["pick_bounds"]
+    pad = cfg["table"]["stone_radius_mm"] + 8.0
+    # Place stone center just inside the outer padded pick ROI boundary so its contour touches the 3 px edge band.
+    edge_xy = [float(x_max + pad - 10.0), float((y_min + y_max) / 2.0)]
+
+    sim = TableSimulation(deepcopy(cfg), color="green")
+    sim.set_stones([("green", edge_xy)])
+    raw = sim.render_front()
+
+    view_strict, rt_strict, _, _ = table_vision.prepare_front(raw, strict_cfg)
+    strict_scene = color_vision.scan(view_strict, rt_strict, "green")
+    assert strict_scene["stone"] is None
+    assert "贴边" in strict_scene["reason"]
+
+    view_rel, rt_rel, _, _ = table_vision.prepare_front(raw, cfg)
+    relaxed_scene = color_vision.scan(view_rel, rt_rel, "green")
+    assert relaxed_scene["stone"] is not None, relaxed_scene
+    assert math.dist(relaxed_scene["stone"]["xy"], edge_xy) <= 14.0
+    assert any("边界" in w for w in (relaxed_scene.get("warnings") or ())), relaxed_scene
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_p2_cj07_three_color_fast_direct_round_minimizes_camera_reads_and_segments(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """CJ07: 3-color fast direct round in OEM C++ sim delivers all 3 inside curved bowls with
+    zero redundant mid-cycle stops and sharply reduced camera reads."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0]), ("red", [188.0, -140.0]), ("brown", [219.0, -95.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200, saved.text[:300]
+    assert saved.json()["steps"] == color_task.FAST_FIXED_STEPS
+
+    seen_steps: list[str] = []
+    orig_segment = rig.mgr.sort_segment
+
+    def spy_segment(frames, guard, feedback):
+        step = rig.task.state.get("step", "")
+        if step:
+            seen_steps.append(step)
+        return orig_segment(frames, guard, feedback)
+
+    front_reads = [0]
+    wrist_reads = [0]
+    orig_front = fixed.render_front
+    orig_wrist = fixed.render_wrist
+
+    def count_front():
+        front_reads[0] += 1
+        return orig_front()
+
+    def count_wrist():
+        wrist_reads[0] += 1
+        return orig_wrist()
+
+    monkeypatch.setattr(rig.mgr, "sort_segment", spy_segment)
+    monkeypatch.setattr(fixed, "render_front", count_front)
+    monkeypatch.setattr(fixed, "render_wrist", count_wrist)
+
+    accepted = rig.post(
+        "auto",
+        colors=["green", "red", "brown"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200, accepted.text[:300]
+    result = _wait(rig)
+    assert result["phase"] == "completed", (result["step"], result["message"], result["batch"])
+    assert [(i["number"], i["state"]) for i in result["batch"]["items"]] == [
+        (1, "completed"),
+        (2, "completed"),
+        (3, "completed"),
+    ], result["batch"]
+    assert fixed.grasp_attempts == 3
+    assert len(fixed.release_events) == 3
+    for ev in fixed.release_events:
+        assert ev["detached"] is True, ev
+        assert ev["independent_contained"] is True, ev
+        assert ev["independent_rim_clearance_mm"] > 0.0, ev
+
+    # Verify zero redundant pause/verification stages executed!
+    forbidden = {"下降至观察高度", "近距复核", "试提核验", "释放前缓降", "夹爪复核落点", "移出落点"}
+    assert forbidden.isdisjoint(seen_steps), f"Executed non-fast stages: {forbidden & set(seen_steps)}"
+    # Sharp reduction in camera reads: ~2 wrist reads/stone (1 startup + 1 align) instead of 20+/stone.
+    assert wrist_reads[0] <= 12, f"Too many wrist reads in fast 3-stone round: {wrist_reads[0]}"
+    assert not result["possible_load"]
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_p2_cj08_combined_missing_marker7_black_wrist_and_occupied_tray_completes(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """CJ08: Combined missing witness marker #7 + black wrist camera + pre-occupied slot 3
+    completes cleanly in OEM C++ sim with warnings and zero stops."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.tray_stones[3] = [{"color": "red", "paint": CONTEST_PAINT["red"], "radius_mm": 16.0}]
+    fixed.set_stones([("green", [164.0, -180.0]), ("brown", [219.0, -95.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200, saved.text[:300]
+
+    orig_front = fixed.render_front
+    monkeypatch.setattr(fixed, "render_front", lambda: _occlude_markers(fixed, orig_front(), [7]))
+    monkeypatch.setattr(fixed, "render_wrist", lambda: np.full((480, 640, 3), 24, np.uint8))
+
+    accepted = rig.post(
+        "auto",
+        colors=["green", "brown"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200, accepted.text[:300]
+    result = _wait(rig)
+    assert result["phase"] == "completed", (result["step"], result["message"], result["batch"])
+    assert [(i["number"], i["state"]) for i in result["batch"]["items"]] == [
+        (1, "completed"),
+        (3, "completed"),
+    ], result["batch"]
+    assert not result["possible_load"]
+    assert any("缺少独立复核码" in w["message"] for w in result["warnings"]), result["warnings"]
+    assert any(w["code"] == "wrist_align" for w in result["warnings"]), result["warnings"]
+    assert any(w["code"] == "tray_occupancy" for w in result["warnings"]), result["warnings"]
 

@@ -317,7 +317,7 @@ class MissingMarks(ValueError):
     """A fresh exposure may recover an obscured or out-of-focus tag."""
 
 
-def _read_marks(frame: np.ndarray, *, printed: bool = False) -> dict[int, np.ndarray]:
+def _read_marks(frame: np.ndarray, *, printed: bool = False, relaxed: bool = False) -> dict[int, np.ndarray]:
     if not hasattr(cv2, "aruco") or not hasattr(cv2.aruco, "ArucoDetector"):
         raise RuntimeError("请安装包含 ArUco 的 OpenCV 4.7 或更新版本")
     aruco = cv2.aruco
@@ -348,15 +348,17 @@ def _read_marks(frame: np.ndarray, *, printed: bool = False) -> dict[int, np.nda
             raise ValueError(f"底板标记 {i:02} 太小，请调整机位")
         seen[i] = points
     absent = sorted({7, 8, 9} - seen.keys())
-    if absent:
+    if absent and not relaxed:
         raise MissingMarks(f"缺少独立复核码 {absent}，已识别 {sorted(seen)}")
+    if relaxed and len(seen) < 4:
+        raise MissingMarks(f"可见定位码不足 4 个，当前仅识别 {sorted(seen)}")
     return seen
 
 
-def _table_marks(frame: np.ndarray, table: dict) -> dict[int, np.ndarray]:
+def _table_marks(frame: np.ndarray, table: dict, *, relaxed: bool = False) -> dict[int, np.ndarray]:
     if table.get("board_model") == "u_r1":
-        return _read_marks(frame, printed=True)
-    return _read_marks(frame)
+        return _read_marks(frame, printed=True, relaxed=relaxed)
+    return _read_marks(frame, relaxed=relaxed)
 
 
 def _spread(ids: list[int]) -> None:
@@ -429,7 +431,7 @@ def sample_front(
             reason = "画面模糊或缺少纹理"
             continue
         try:
-            latest = _table_marks(frame, table)
+            latest = _table_marks(frame, table, relaxed=relaxed)
             _spread(sorted(i for i in latest if i <= 6))
         except MissingMarks as exc:
             reason = str(exc)
@@ -572,7 +574,7 @@ def _pose(
     k, dist = _camera(table)
     marks = _marks(table)
     burst = frame if isinstance(frame, FrontSample) else None
-    seen = burst.corners if burst else _table_marks(frame, table)
+    seen = burst.corners if burst else _table_marks(frame, table, relaxed=relaxed)
     fit = sorted(i for i in seen if i <= 6)
     _spread(fit)
     undist = {i: cv2.undistortPoints(pts[:, None], k, dist, P=k)[:, 0] for i, pts in seen.items()}
@@ -630,6 +632,11 @@ def _pose(
     reproj = cv2.projectPoints(world, r, t, k, dist)[0].reshape(-1, 2)
     board["rms_px"] = round(float(np.sqrt(np.mean(np.sum((reproj - pixels) ** 2, axis=1)))), 3)
     pose_warnings: list[str] = []
+    absent_witnesses = sorted({7, 8, 9} - seen.keys())
+    if relaxed and absent_witnesses:
+        sort_policy.add_note(
+            pose_warnings, f"缺少独立复核码 {absent_witnesses}，已按其余 {sorted(seen)} 号定位码解算底板位姿"
+        )
     if board["rms_px"] > (4.0 if relaxed else 1.5):
         raise ValueError("全景角点重投影误差过大")
     elif relaxed and board["rms_px"] > 1.5:
@@ -692,7 +699,7 @@ def _pose(
         fit_errors_mm=fit_errors,
         fit_limit_mm=fit_limit,
         errors_mm=errors,
-        max_error_mm=max(errors.values()),
+        max_error_mm=max(errors.values()) if errors else max(fit_errors.values(), default=0.0),
         centers_uv={str(i): pts.mean(axis=0).tolist() for i, pts in seen.items()},
     )
     drift = 0.0

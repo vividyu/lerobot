@@ -624,6 +624,34 @@ def scan(
                         continue
                     if hue == color:
                         problem = "目标贴边、超出标定区或背景同色"
+                        if relaxed and kind == "stone" and cv2.contourArea(contour) < 0.45 * max(1, cv2.countNonZero(region)):
+                            try:
+                                shape = _project_contour(contour, transform)
+                                center = _centroid(shape)
+                                radius = float(np.linalg.norm(shape[:, 0, :] - center, axis=1).max())
+                                if 3.0 <= radius <= 35.0 and math.isfinite(center[0]) and math.isfinite(center[1]):
+                                    uv = cv2.perspectiveTransform(
+                                        np.float32([[center]]), np.linalg.inv(transform)
+                                    )[0, 0]
+                                    fb = {
+                                        "kind": "stone",
+                                        "color": hue,
+                                        "uv": uv.tolist(),
+                                        "xy": list(center),
+                                        "radius_mm": radius,
+                                        "outer_radius_mm": radius,
+                                        "box": list(cv2.boundingRect(contour)),
+                                    }
+                                    if r1:
+                                        outline = shape if len(shape) <= MAX_OUTLINE_POINTS else cv2.convexHull(shape)
+                                        if 3 <= len(outline) <= MAX_OUTLINE_POINTS:
+                                            fb["outline_mm"] = outline[:, 0, :].tolist()
+                                            fb["outline_uv"] = cv2.perspectiveTransform(
+                                                outline, np.linalg.inv(transform)
+                                            )[:, 0].tolist()
+                                    relaxed_fallbacks.append((cv2.contourArea(contour), fb, "目标略贴近取料区边界"))
+                            except (ValueError, ZeroDivisionError, cv2.error):
+                                pass
                     if contest and (hue == color or protect_all):
                         unverified.append(_unverified_stone(contour, transform, hue, table, clipped=True))
                     continue

@@ -291,7 +291,8 @@ def plan_order(
                 if position is not None:
                     travel += math.dist(position, xy)
                 drop = destinations[number]["xy"]
-                endpoint = route(cfg, xy, drop)["移出落点"][0][:2]
+                plan_stages = route(cfg, xy, drop)
+                endpoint = plan_stages.get("移出落点", plan_stages["垂直撤离"])[0][:2]
                 travel += math.dist(xy, drop) + math.dist(drop, endpoint)
                 after = removed | {index}
                 unlocked = [

@@ -27,8 +27,8 @@ from .bus_manager import (
 from .color_planner import ColorPlanner
 from .grasp_angles import choose, enabled
 from .color_task import (
-    FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh, fresh_front,
-    observe_at_rest, preflight,
+    FAST_FIXED_STEPS, FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh,
+    fresh_front, observe_at_rest, preflight,
 )
 from .photo_pose import StrictModel, fingerprint, read, store
 from .sort_round import SortRound, Unavailable, for_color, plan_order
@@ -264,7 +264,9 @@ def _layout_key(config: dict) -> str:
 def _steps(config: dict) -> list[str]:
     if not config.get("table"):
         return STEPS
-    return FIXED_STEPS if config["table"].get("fixed_drop") else OPEN_STEPS
+    if config["table"].get("fixed_drop"):
+        return FAST_FIXED_STEPS if sort_policy.collision_only(config) else FIXED_STEPS
+    return OPEN_STEPS
 
 
 def _scene_type(config: dict) -> SceneType:
@@ -1102,7 +1104,7 @@ class ColorSort:
                 self.state.update(
                     phase="ready", plan_id=uuid4().hex,
                     grasp_plan=self.planner.grasp_plan,
-                    steps=[*departure.steps, *FIXED_STEPS] if departure else _steps(config),
+                    steps=[*departure.steps, *_steps(config)] if departure else _steps(config),
                     message=(
                         "将先抬肘脱离，经高位待命再张爪。" if departure and departure.via_high
                         else "将先从左侧展开。" if departure else ""
@@ -1511,7 +1513,16 @@ class ColorSort:
                     self._perform(front, wrist, capture, allow_folded_open=allow_folded_open)
                     message = "已确认脱爪和落盘，请核对画面。" if table else "已完成单次抓放，检测到盘内变化，请核对画面。"
                     if table and table.get("fixed_drop"):
-                        message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"
+                        if sort_policy.collision_only(self.state.get("config")):
+                            ver = self.state.get("verification") or {}
+                            if ver.get("delivery_status") == "empty_grip":
+                                message = "已完成单次直抓动作（合爪未检测到明显接触，未确认落盘，请现场核对）。"
+                            elif ver.get("delivery_status") == "confirmed":
+                                message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"
+                            else:
+                                message = "已完成单次比赛直抓投放（极简模式已跳过松爪后视觉复核，请现场核对落盘）。"
+                        else:
+                            message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"
             with self.lock:
                 if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
                     raise RuntimeError("分拣已中断，请现场复核。")
