@@ -8,7 +8,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 
-from . import contest_stones
+from . import contest_stones, r1_tray
 
 # OpenCV hue occupies [0, 179]. Leave uncertain orange, cyan and violet out of the bands.
 _HUE = {"red": (0, 9), "yellow": (20, 34), "green": (36, 85), "blue": (96, 133), "brown": (10, 19)}
@@ -435,24 +435,35 @@ def _item(
 
 
 def _destination(cfg: dict, plane: tuple[np.ndarray, np.ndarray]) -> dict:
-    """Project the specified empty drop area. It is never a detected tray."""
+    """Project the specified drop area (bare board or numbered R1 physical tray)."""
     pixels, transform = plane
-    xy = _array(cfg["table"]["fixed_drop"]["xy"], (2,), "B 点坐标")
-    radius = DROP_RADIUS_MM
-    boundary = xy + radius * np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]])
+    table = cfg["table"]
+    xy = _array(table["fixed_drop"]["xy"], (2,), "B 点坐标")
+    tray = r1_tray.resolve_tray(table, xy=xy.tolist(), require_confirmed=False) if r1_tray.enabled(table) else None
+    outer = tray.outer_radius_mm if tray is not None else DROP_RADIUS_MM
+    inner = tray.inner_radius_mm if tray is not None else DROP_RADIUS_MM
+    boundary = xy + outer * np.float32([[-1, -1], [1, -1], [1, 1], [-1, 1]])
     projected = cv2.perspectiveTransform(np.vstack([xy, boundary])[None], np.linalg.inv(transform))[0]
     if not _in_frame(projected) or any(
         cv2.pointPolygonTest(pixels, p.tolist(), False) < 0 for p in projected
     ):
-        raise ValueError("B 点周围的空白区域超出标定视野")
-    return {
+        raise ValueError("实体盘外沿区域超出标定视野" if tray is not None else "B 点周围的空白区域超出标定视野")
+    result = {
         "kind": "fixed",
-        "xy": list(cfg["table"]["fixed_drop"]["xy"]),
+        "xy": list(table["fixed_drop"]["xy"]),
         "uv": projected[0].tolist(),
         "box": list(cv2.boundingRect(projected[1:])),
-        "radius_mm": radius,
-        "outer_radius_mm": radius,
+        "radius_mm": inner,
+        "outer_radius_mm": outer,
     }
+    if tray is not None:
+        result.update(
+            id=tray.id,
+            rim_height_mm=tray.rim_height_mm,
+            floor_height_mm=tray.floor_height_mm,
+            bottom_radius_mm=tray.bottom_radius_mm,
+        )
+    return result
 
 
 def select_candidate(scene: dict, candidate: dict) -> None:

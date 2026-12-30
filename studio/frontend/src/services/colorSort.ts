@@ -59,6 +59,12 @@ export interface NumberedDrop {
   id: number
   color: Color
   xy: number[]
+  tray_radius_mm?: number
+  inner_radius_mm?: number
+  bottom_radius_mm?: number
+  rim_height_mm?: number
+  floor_height_mm?: number
+  max_drop_mm?: number
 }
 export interface BatchItem {
   color: Color
@@ -83,6 +89,7 @@ export interface TableConfig {
   board_model?: 'u_r1'
   contest_stones?: boolean
   contest_third?: 'taupe'
+  colored_trays?: boolean
   destinations?: NumberedDrop[]
   surveyed: boolean
   trial_markers?: boolean
@@ -97,8 +104,11 @@ export interface TableConfig {
   stone_radius_mm: number
   tray_radius_mm: number
   inner_radius_mm: number
+  bottom_radius_mm?: number
   stone_height_mm: number
   rim_height_mm: number
+  floor_height_mm?: number
+  max_drop_mm?: number
   uncertainty_mm: number
   obstacles: number[][]
   start_ticks: number[]

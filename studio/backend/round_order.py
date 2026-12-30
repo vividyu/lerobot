@@ -10,7 +10,7 @@ from itertools import permutations
 import cv2
 import numpy as np
 
-from . import fixed_vision, grasp_angles, photo_planner
+from . import fixed_vision, grasp_angles, photo_planner, r1_tray
 from .photo_pose import MOTION_LIMITS
 from .table_geometry import DROP_RADIUS_MM, obstacle_clear, scene_geometry
 from .wrist_clearance import check_roll_sweep
@@ -107,12 +107,17 @@ def _room(observed, approaches, planner, cfg):
     """Estimate the most forgiving angle and offset with the current neighbours."""
     stone, others = observed["stone"], observed["items"][1:]
     table = cfg["table"]
+    drop_r = (
+        max(spec.outer_radius_mm for spec in r1_tray.resolve_trays(table, require_confirmed=False))
+        if r1_tray.enabled(table)
+        else DROP_RADIUS_MM
+    )
     for other in others:
         if other.get("unverified") or other.get("obstacle"):
-            if not obstacle_clear(table, other, stone["xy"], DROP_RADIUS_MM):
+            if not obstacle_clear(table, other, stone["xy"], drop_r):
                 raise ValueError("障碍物与抓取点间距不足")
             continue
-        if math.dist(stone["xy"], other["xy"]) < DROP_RADIUS_MM + other[
+        if math.dist(stone["xy"], other["xy"]) < drop_r + other[
             "radius_mm"
         ] and not grasp_angles.can_check_close_pair(cfg, stone, other):
             raise ValueError("邻石间距不足")

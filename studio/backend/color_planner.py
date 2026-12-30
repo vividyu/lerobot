@@ -9,7 +9,7 @@ from copy import deepcopy
 
 import numpy as np
 
-from . import photo_planner as physics
+from . import photo_planner as physics, r1_tray
 from .bus_manager import (
     _URDF_CHAIN,
     BASE_RIGHT_MID_X_MM,
@@ -113,7 +113,7 @@ class ColorPlanner:
         self.fixed = bool(self.table and self.table.get("fixed_drop"))
         self.tool = tool_offset(self.table)
         if self.table is not None:
-            validate_table_geometry(self.table, cfg)
+            validate_table_geometry(self.table, cfg, require_confirmed=True)
         elif not lamp or lamp.get("calibrated") is not True:
             raise ValueError("请先实测并保存灯箱边界。")
         self.cal = cal
@@ -157,7 +157,13 @@ class ColorPlanner:
             # The measured workspace is independent of optional grasp-angle search.
             geometry = scene_geometry(self.table, scene, use_outlines=True)
             grasp_z = scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
-            if self.world is None or self.world.shape != geometry or self.world.grasp_z != grasp_z:
+            tray_key = r1_tray.version_key(self.table, require_confirmed=True) if r1_tray.enabled(self.table) else ()
+            if (
+                self.world is None
+                or self.world.shape != geometry
+                or self.world.grasp_z != grasp_z
+                or getattr(self.world, "tray_key", ()) != tray_key
+            ):
                 self.world = TableWorld(self.cal, self.cfg, geometry, self.reserve, grasp_z=grasp_z)
             if not self.fixed:
                 self.world.place_tray(destination(scene)["xy"])
@@ -197,7 +203,7 @@ class ColorPlanner:
         # shrink the nominal clearance envelope when the grip is lower.
         if z > self.cfg["pick_z"]:
             try:
-                validate_table_geometry(self.table, {**self.cfg, "pick_z": z})
+                validate_table_geometry(self.table, {**self.cfg, "pick_z": z}, require_confirmed=True)
             except ValueError as exc:
                 raise ValueError(f"合爪前实测高度 {z:.1f} mm，{exc}") from exc
         measured = deepcopy(scene)
@@ -220,10 +226,10 @@ class ColorPlanner:
         scene_geometry(self.table, measured, use_outlines=True)
         return measured
 
-    def check_release_target(self, xy: list[float], scene: dict) -> None:
-        """Validate the corrected release, leaving the measured destination unchanged."""
+    def check_release_target(self, xy: list[float], scene: dict, *, release_z: float | None = None) -> None:
+        """Validate the corrected release (radial + optional vertical rim/drop check)."""
         if self.table:
-            release_target(xy, self.table, scene, self.reserve)
+            release_target(xy, self.table, scene, self.reserve, release_z=release_z, cfg=self.cfg)
 
     def measured_lift(self, actual: list[int], scene: dict) -> dict:
         """Continue vertically above a verified pickup without extending the support exemption."""
@@ -257,7 +263,10 @@ class ColorPlanner:
             raise ValueError("玉石或盘子坐标无效。")
         if self.table:
             sr = self.world.shape[0] if self.world is not None else self.table["stone_radius_mm"]
-            outer = DROP_RADIUS_MM if self.fixed else max(radius_mm, self.table["tray_radius_mm"])
+            if r1_tray.enabled(self.table):
+                outer = r1_tray.resolve_tray(self.table, xy=tray_xy, require_confirmed=True).outer_radius_mm
+            else:
+                outer = DROP_RADIUS_MM if self.fixed else max(radius_mm, self.table["tray_radius_mm"])
             validate_targets(self.table, pick_xy, tray_xy, sr, outer, observed_xy=observed_xy)
             return
         c = self.lamp

@@ -21,6 +21,7 @@ from . import (
     fixed_recovery,
     fixed_vision,
     grasp_angles,
+    r1_tray,
     seg_perception,
     seg_wrist,
     sort_camera,
@@ -237,11 +238,18 @@ def check_scene(scene: dict, reference: dict | None = None, *, cfg: dict | None 
                 raise ValueError(f"{label}位置或尺寸已改变，请重新识别。")
 
 
-def route(cfg: dict, pick: list, place: list) -> dict[str, tuple]:
+def route(cfg: dict, pick: list, place: list, *, grasp_z: float | None = None) -> dict[str, tuple]:
     """Build ordered TCP waypoints and gripper setpoints for one transfer."""
     opened, closed = cfg["open_tick"], cfg["close_tick"]
-    fixed = (cfg.get("table") or {}).get("fixed_drop")
+    table = cfg.get("table") or {}
+    fixed = table.get("fixed_drop")
+    tray = r1_tray.resolve_tray(table, xy=place, require_confirmed=True) if r1_tray.enabled(table) else None
     high, z = cfg["transit_z"], cfg["pick_z"]
+    release_z = (
+        r1_tray.resolve_release_z(cfg, table, tray, grasp_z=grasp_z)
+        if tray is not None
+        else cfg["place_z"]
+    )
     stages = {
         "张开夹爪": (None, opened, False),
         "接近玉石": ([*pick, high], opened, False),
@@ -259,15 +267,15 @@ def route(cfg: dict, pick: list, place: list) -> dict[str, tuple]:
     stages["提起核验"] = ([*pick, high], closed, True)
     stages["搬运至 B 点" if fixed else "搬运至同色盘"] = ([*place, high], closed, False)
     if fixed:
-        intermediate = cfg["place_z"] + min(16, (high - cfg["place_z"]) / 2)
+        intermediate = release_z + min(16, (high - release_z) / 2)
         stages["释放前缓降"] = ([*place, intermediate], closed, True)
-    stages["下降至释放高度"] = ([*place, cfg["place_z"]], closed, True)
+    stages["下降至释放高度"] = ([*place, release_z], closed, True)
     stages["松爪"] = (None, opened, False)
     if fixed:
-        # Observe B at the calibrated pickup height on the way up, never descend
-        # again or apply the wrist map to an image taken at transit height.
-        survey_z = z + cfg["hover_mm"]
-        if not cfg["place_z"] < survey_z < high:
+        # Observe B at the calibrated pickup standoff above the resting surface on the way up,
+        # never descend again or apply the wrist map to an image taken at transit height.
+        survey_z = r1_tray.wrist_survey_z(cfg, tray)
+        if not release_z < survey_z < high:
             raise ValueError("夹爪复核高度必须在松爪和搬运高度之间。")
         stages["夹爪复核落点"] = ([*place, survey_z], opened, True)
     stages["垂直撤离"] = ([*place, high], opened, True)
@@ -278,7 +286,8 @@ def route(cfg: dict, pick: list, place: list) -> dict[str, tuple]:
         length = math.hypot(*direction)
         if length < 1:
             raise ValueError("取放点过近，无法规划移出盘面的路径。")
-        offset = (DROP_RADIUS_MM if fixed else cfg["table"]["tray_radius_mm"]) + 70
+        outer = tray.outer_radius_mm if tray is not None else (DROP_RADIUS_MM if fixed else table["tray_radius_mm"])
+        offset = outer + 70
         clear = (place + direction * (offset / length)).tolist()
         stages["移出落点" if fixed else "移出盘面"] = ([*clear, high], opened, True)
     return stages
@@ -299,14 +308,16 @@ def preflight(
     """Check the entire remaining route before committing to a new pick or drop point."""
     check_roll_sweep(planner.cal, start[4], planner.roll)
     pick, tray = scene["stone"]["xy"], destination(scene)
+    grasp_z = scene["stone"].get("grasp_z_mm", cfg["pick_z"])
+    stages = route(cfg, pick, release_xy or tray["xy"], grasp_z=grasp_z)
+    release_z = stages["下降至释放高度"][0][2]
     if cfg.get("table"):
         planner.set_scene(scene)
-        planner.check_release_target(release_xy or tray["xy"], scene)
+        planner.check_release_target(release_xy or tray["xy"], scene, release_z=release_z)
     planner.validate_scene(
         scene["stone"].get("source_xy", pick), tray["xy"], tray["outer_radius_mm"],
         observed_xy=scene["stone"].get("observed_xy"),
     )
-    stages = route(cfg, pick, release_xy or tray["xy"])
     departure = None
     if allow_departure and first == "张开夹爪" and (cfg.get("table") or {}).get("fixed_drop"):
         departure = table_unfold.plan_departure(planner, start, scene, guard)
@@ -683,7 +694,8 @@ class ColorCycle:
                 self.verify_hold()
             if step in ("释放前缓降", "下降至释放高度"):
                 self.tray_frame()
-                self.planner.check_release_target(self.planner.tcp(actual)[:2], self.scene)
+                rel_z = xyz[2] if (step == "下降至释放高度" and xyz is not None) else None
+                self.planner.check_release_target(self.planner.tcp(actual)[:2], self.scene, release_z=rel_z)
             else:
                 self.tray_frame(update=loaded, over_pick=actual)
             self.guard()
@@ -871,7 +883,8 @@ class ColorCycle:
         elif step == "空夹张开":
             xyz, grip, straight = None, self.cfg["open_tick"], False
         else:
-            xyz, grip, straight = route(self.cfg, p, t)[step]
+            grasp_z = self.scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
+            xyz, grip, straight = route(self.cfg, p, t, grasp_z=grasp_z)[step]
         start = self.bus.sort_read()
         self.check_grip(start)
         if self.planner.grasp_plan and step not in ("张开夹爪", "接近玉石") and abs(start[4] - self.planner.roll) > 20:
@@ -1414,7 +1427,8 @@ class ColorCycle:
         previous = None
         for i in range(2):
             self.tray_frame()
-            self.planner.check_release_target(self.planner.tcp(start)[:2], self.scene)
+            start_tcp = self.planner.tcp(start)
+            self.planner.check_release_target(start_tcp[:2], self.scene, release_z=start_tcp[2])
             if i == 0:
                 preflight(
                     self.planner, self.cfg, start, self.scene, self.guard, "松爪",
@@ -1438,7 +1452,8 @@ class ColorCycle:
         # release pose, then rebuild the opening stroke from this exact sample.
         self.planner.world.carry(True)
         actual = self.settled_read(start)
-        self.planner.check_release_target(self.planner.tcp(actual)[:2], self.scene)
+        actual_tcp = self.planner.tcp(actual)
+        self.planner.check_release_target(actual_tcp[:2], self.scene, release_z=actual_tcp[2])
         if actual != start:
             preflight(
                 self.planner, self.cfg, actual, self.scene, self.guard, "松爪",
@@ -2078,10 +2093,14 @@ class ColorCycle:
             self.tray_frame()
         place = self.move("下降至释放高度")
         self.tray_frame()
-        tray = destination(self.scene)
-        offset = math.dist(self.planner.tcp(place)[:2], tray["xy"])
-        if offset + original["radius_mm"] + 5 >= tray["radius_mm"]:
-            raise RuntimeError("已偏离 B 点，禁止松爪。" if self.fixed else "落点偏离盘内安全区，已停止松爪。")
+        if self.table:
+            place_tcp = self.planner.tcp(place)
+            self.planner.check_release_target(place_tcp[:2], self.scene, release_z=place_tcp[2])
+        else:
+            tray = destination(self.scene)
+            offset = math.dist(self.planner.tcp(place)[:2], tray["xy"])
+            if offset + original["radius_mm"] + 5 >= tray["radius_mm"]:
+                raise RuntimeError("落点偏离盘内安全区，已停止松爪。")
         self.move("松爪")
         if self.capture is not None:
             self._released_at = time.perf_counter()

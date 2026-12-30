@@ -15,7 +15,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import color_vision as vision, pick_lighting
+from . import color_vision as vision, pick_lighting, r1_tray
 from .table_geometry import on_board
 
 _CENTRES = [
@@ -209,18 +209,30 @@ def _zones(table: dict) -> list[tuple[str, np.ndarray, float]]:
             z = _number(table.get("stone_height_mm"), 0, 250, "玉石高度")
         slots = table.get("destinations") if key == "place" else None
         # Separate tiles keep gaps between numbered areas out of the landing
-        # evidence. All of them use the same rectified view and physical plane.
+        # evidence. R1 physical trays project at each tray's rim height and
+        # expand past Rout so the full rim and outer board annulus stay visible.
+        colored_map = (
+            {spec.id: spec for spec in r1_tray.resolve_trays(table, require_confirmed=False)}
+            if key == "place" and r1_tray.enabled(table)
+            else {}
+        )
         for slot in slots or [None]:
+            slot_pad = pad
+            slot_z = z
             if slot is not None:
                 x0, y0 = x1, y1 = _array(slot.get("xy"), (2,), "编号落点")
+                spec = colored_map.get(slot.get("id"))
+                if spec is not None:
+                    slot_pad = spec.outer_radius_mm + 8.0
+                    slot_z = spec.rim_height_mm
             pts = [
-                [x0 - pad, y1 + pad],
-                [x1 + pad, y1 + pad],
-                [x1 + pad, y0 - pad],
-                [x0 - pad, y0 - pad],
+                [x0 - slot_pad, y1 + slot_pad],
+                [x1 + slot_pad, y1 + slot_pad],
+                [x1 + slot_pad, y0 - slot_pad],
+                [x0 - slot_pad, y0 - slot_pad],
                 [(x0 + x1) / 2, (y0 + y1) / 2],
             ]
-            zones.append((key, np.array(pts), z))
+            zones.append((key, np.array(pts), slot_z))
     return zones
 
 
@@ -1237,7 +1249,13 @@ def _review_reflection(
     projection = _view(table)
     uv = _project(points, projection)
     cx, cy = uv[4] - np.rint(uv[:4]).min(axis=0)
-    radius = vision.DROP_RADIUS_MM * abs(projection[0, 0])
+    drop_r = vision.DROP_RADIUS_MM
+    if r1_tray.enabled(table):
+        try:
+            drop_r = r1_tray.resolve_tray(table, xy=points[4].tolist(), require_confirmed=False).outer_radius_mm
+        except ValueError:
+            pass
+    radius = drop_r * abs(projection[0, 0])
     y, x = np.ogrid[:region.shape[0], :region.shape[1]]
     inside = (x - cx) ** 2 + (y - cy) ** 2 <= radius**2
     if inside.sum() < 200:
@@ -1269,6 +1287,61 @@ def _review_reflection(
     }
 
 
+def effective_clip_stats(
+    tile: np.ndarray,
+    glare_mask: np.ndarray | None = None,
+    *,
+    min_visible_ratio: float = 0.25,
+) -> dict[str, float | int | bool]:
+    """Compute clipped-pixel ratio over the verified non-glare effective area only.
+
+    Never dilute remaining overexposure by counting verified glare pixels in the denominator.
+    """
+    total_px = int(tile.shape[0] * tile.shape[1])
+    if total_px <= 0:
+        return {
+            "total_px": 0,
+            "glare_px": 0,
+            "effective_px": 0,
+            "raw_clip_pct": 100.0,
+            "effective_clip_pct": 100.0,
+            "insufficient": True,
+        }
+    white = cv2.inRange(tile, (250, 250, 250), (255, 255, 255)) > 0
+    raw_clip_pct = 100.0 * float(np.count_nonzero(white)) / float(total_px)
+    if glare_mask is None:
+        return {
+            "total_px": total_px,
+            "glare_px": 0,
+            "effective_px": total_px,
+            "raw_clip_pct": raw_clip_pct,
+            "effective_clip_pct": raw_clip_pct,
+            "insufficient": False,
+        }
+    valid = glare_mask == 0
+    effective_px = int(np.count_nonzero(valid))
+    glare_px = total_px - effective_px
+    if effective_px <= 0 or (effective_px / float(total_px)) < min_visible_ratio:
+        return {
+            "total_px": total_px,
+            "glare_px": glare_px,
+            "effective_px": effective_px,
+            "raw_clip_pct": raw_clip_pct,
+            "effective_clip_pct": 100.0,
+            "insufficient": True,
+        }
+    rest_white = int(np.count_nonzero(white & valid))
+    effective_clip_pct = 100.0 * float(rest_white) / float(effective_px)
+    return {
+        "total_px": total_px,
+        "glare_px": glare_px,
+        "effective_px": effective_px,
+        "raw_clip_pct": raw_clip_pct,
+        "effective_clip_pct": effective_clip_pct,
+        "insufficient": False,
+    }
+
+
 def _review_pick_glare(
     report: dict,
     sample: np.ndarray | FrontSample,
@@ -1282,7 +1355,7 @@ def _review_pick_glare(
 ) -> tuple[dict, np.ndarray | None]:
     """Verify a stationary overhead reflection strip crossing out of the R1 pick zone.
 
-    Only clears local_clip_only when the unglared remainder stays within max_clip_pct.
+    Only clears local_clip_only when the unglared effective remainder stays within max_clip_pct.
     Retains the glare mask so no stone or vacancy is ever inferred inside clipped pixels.
     """
     if (
@@ -1304,23 +1377,30 @@ def _review_pick_glare(
     glare = pick_lighting.glare(tiles, area, expanded, view_shape)
     if glare is None:
         return report, None
+    stats = effective_clip_stats(region, glare[area])
+    meta = {
+        "raw_clip_pct": round(float(stats["raw_clip_pct"]), 3),
+        "glare_area_px": int(stats["glare_px"]),
+        "effective_area_px": int(stats["effective_px"]),
+        "glare_excluded_clip_pct": round(float(stats["effective_clip_pct"]), 3),
+    }
     if report.get("local_clip_only"):
-        non_glare = glare[area] == 0
-        if np.any(non_glare):
-            white = cv2.inRange(region, (250, 250, 250), (255, 255, 255))
-            rest_clip = 100.0 * float(np.count_nonzero(white & non_glare.astype(np.uint8))) / float(
-                region.shape[0] * region.shape[1]
-            )
-            if rest_clip <= table["profiles"]["front_pick"]["max_clip_pct"]:
-                report = {
-                    **report,
-                    "ok": True,
-                    "local_clip_only": False,
-                    "exposure_only": False,
-                    "reason": "",
-                    "reflection_verified": True,
-                    "glare_excluded_clip_pct": round(rest_clip, 3),
-                }
+        if stats["insufficient"]:
+            report = {**report, **meta, "reason": "反光覆盖过大，有效取料区域不足"}
+        elif float(stats["effective_clip_pct"]) <= table["profiles"]["front_pick"]["max_clip_pct"]:
+            report = {
+                **report,
+                **meta,
+                "ok": True,
+                "local_clip_only": False,
+                "exposure_only": False,
+                "reason": "",
+                "reflection_verified": True,
+            }
+        else:
+            report = {**report, **meta}
+    else:
+        report = {**report, **meta}
     return report, glare
 
 
@@ -1390,10 +1470,18 @@ def prepare_front(
     runtime = cfg.copy()
     quality = {}
     slots = table.get("destinations")
+    colored_map = (
+        {spec.id: spec for spec in r1_tray.resolve_trays(table, require_confirmed=False)}
+        if r1_tray.enabled(table)
+        else {}
+    )
     if slots:
         runtime["drop_zones"] = {}
         runtime["drop_quality"] = {}
         runtime["unverified_slots"] = {}
+        if colored_map:
+            runtime["drop_planes"] = {}
+            runtime["_board_pose"] = {"rvec": board["rvec"], "tvec": board["tvec"]}
     for index, (key, points, z) in enumerate(_zones(table)):
         context = "front_" + key
         survey = _survey(points, projection)
@@ -1401,6 +1489,17 @@ def prepare_front(
         active = not slot or slot["xy"] == table["fixed_drop"]["xy"]
         if slot:
             runtime["drop_zones"][slot["id"]] = survey
+            if slot["id"] in colored_map:
+                spec = colored_map[slot["id"]]
+                runtime["drop_planes"][slot["id"]] = {
+                    "tray_id": spec.id,
+                    "rim_z": spec.rim_height_mm,
+                    "floor_z": spec.vision_floor_mm,
+                    "stone_z": spec.vision_floor_mm + float(table["stone_height_mm"]),
+                    "outer_radius_mm": spec.outer_radius_mm,
+                    "inner_radius_mm": spec.inner_radius_mm,
+                    "bottom_radius_mm": spec.bottom_radius_mm,
+                }
         if active:
             runtime[key] = survey
         direct = key == "pick" and bool(table.get("fixed_drop"))
@@ -1418,16 +1517,27 @@ def prepare_front(
             if glare is not None:
                 runtime["_glare"] = glare
                 pick_lighting.record(runtime, "glare", glare)
-            # Register only the two earlier pick crops. Never mix historical
-            # pixels into the current image, particularly after a pickup.
+            # Register only earlier pick crops that independently pass exposure
+            # checks over the verified non-glare effective area. Never mix
+            # historical pixels into the current image, particularly after a pickup.
             earlier = []
+            valid_frames = 1 if report["ok"] else 0
+            max_pick_clip = table["profiles"]["front_pick"]["max_clip_pct"]
             for prior in sample.exposures[-3:-1]:
                 _, crop = _zone_view(
                     prior, board, k, points, z, projection, distortion=dist, paper=paper,
                 )
                 prior_image, prior_report = _lighting(prior, table, context, region=crop, board=board)
-                if prior_report["ok"] or (glare is not None and prior_report.get("local_clip_only")):
+                if prior_report["ok"]:
                     earlier.append(prior_image)
+                    valid_frames += 1
+                elif glare is not None and prior_report.get("local_clip_only"):
+                    p_stats = effective_clip_stats(crop, glare[area])
+                    if not p_stats["insufficient"] and float(p_stats["effective_clip_pct"]) <= max_pick_clip:
+                        earlier.append(prior_image)
+                        valid_frames += 1
+            if report.get("reflection_verified"):
+                report = {**report, "valid_frames": valid_frames}
             runtime["_contest_history"] = area[1].start, area[0].start, earlier
         if slot:
             report = _review_reflection(report, sample, table, board, points, z, region)

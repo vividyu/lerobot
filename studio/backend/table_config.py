@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 import numpy as np
 from pydantic import Field
 
-from . import table_vision
+from . import r1_tray, table_vision
 from .bus_manager import BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM, qt
 from .color_planner import validate_table_geometry
 from .color_vision import DROP_RADIUS_MM
@@ -68,6 +68,12 @@ class NumberedDrop(StrictModel):
     id: int = Field(gt=0)
     xy: Pair
     color: SortColor
+    tray_radius_mm: float | None = Field(default=None, gt=0, le=250)
+    inner_radius_mm: float | None = Field(default=None, gt=0, le=250)
+    bottom_radius_mm: float | None = Field(default=None, gt=0, le=250)
+    rim_height_mm: float | None = Field(default=None, ge=0.1, le=100)
+    floor_height_mm: float | None = Field(default=None, ge=0, le=100)
+    max_drop_mm: float | None = Field(default=None, gt=0, le=250)
 
 
 class FixedDrop(StrictModel):
@@ -104,8 +110,11 @@ class OpenTable(StrictModel):
     stone_radius_mm: float = Field(ge=4, le=27.5)
     tray_radius_mm: float = Field(gt=0, le=250)
     inner_radius_mm: float = Field(gt=0, le=250)
+    bottom_radius_mm: float | None = Field(default=None, gt=0, le=250)
     stone_height_mm: float = Field(gt=0, le=100)
     rim_height_mm: float = Field(ge=0.1, le=100)
+    floor_height_mm: float | None = Field(default=None, ge=0, le=100)
+    max_drop_mm: float | None = Field(default=None, gt=0, le=250)
     uncertainty_mm: float = Field(gt=0, le=30)
     reserve_mm: float = Field(ge=0, le=30)
     release: Release
@@ -367,13 +376,20 @@ def validate_open(cfg: dict) -> None:
         for key in ("id", "color"):
             if len({slot[key] for slot in slots}) != len(slots):
                 raise ValueError("落点编号和颜色不能重复。")
+        if r1_tray.enabled(table):
+            # Validate all supplied tray dimensions, pairwise non-overlap and per-slot overrides.
+            # Missing floor_height_mm/max_drop_mm are allowed only for read-only load/preview;
+            # planning/execution enforces require_confirmed=True and never degrades to bare board.
+            r1_tray.resolve_trays(table, require_confirmed=False)
         for i, slot in enumerate(slots):
-            if any(np.linalg.norm(np.subtract(slot["xy"], prev["xy"])) < 2 * DROP_RADIUS_MM
-                   for prev in slots[:i]):
+            if not r1_tray.enabled(table) and any(
+                np.linalg.norm(np.subtract(slot["xy"], prev["xy"])) < 2 * DROP_RADIUS_MM
+                for prev in slots[:i]
+            ):
                 raise ValueError(f"{slot['id']} 号与其他落点重叠，请拉开落点。")
             local = {**table, "fixed_drop": {"xy": slot["xy"]}}
             try:
-                validate_table_geometry(local, cfg)
+                validate_table_geometry(local, cfg, require_confirmed=False)
                 table_vision.validate_vision(local)
             except ValueError as exc:
                 raise ValueError(f"{slot['id']} 号落点 · {exc}") from exc

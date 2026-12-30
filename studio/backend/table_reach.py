@@ -7,6 +7,7 @@ import threading
 from collections.abc import Iterator
 from itertools import product
 
+from . import r1_tray
 from .color_planner import ColorPlanner, validate_table_geometry
 from .color_task import check_scene, preflight, route
 from .table_geometry import DROP_RADIUS_MM, destination
@@ -17,7 +18,7 @@ _MAX_PAIRS = 40_000
 def grid(cfg: dict, step_mm: float) -> tuple[list[list[float]], list[list[float]]]:
     """Small 3 × 3 preview by default. Include both edges when a step leaves a remainder."""
     table = cfg.get("table")
-    validate_table_geometry(table, cfg)
+    validate_table_geometry(table, cfg, require_confirmed=True)
     if type(step_mm) not in (float, int) or not (step_mm == 0 or 1 <= step_mm <= 1000):
         raise ValueError("网格步长必须为 0（九宫格）或至少 1 mm。")
 
@@ -110,9 +111,19 @@ def _pairs(cfg, cal, limits, reserve, guard, cancel, picks, place):
         }
         if table.get("fixed_drop"):
             scene["tray"] = None
-            scene["destination"] = {
-                "kind": "fixed", "xy": place, "radius_mm": DROP_RADIUS_MM, "outer_radius_mm": DROP_RADIUS_MM,
-            }
+            if r1_tray.enabled(table):
+                spec = r1_tray.resolve_tray(table, xy=place, require_confirmed=True)
+                scene["destination"] = {
+                    "kind": "fixed",
+                    "id": spec.id,
+                    "xy": place,
+                    "radius_mm": spec.inner_radius_mm,
+                    "outer_radius_mm": spec.outer_radius_mm,
+                }
+            else:
+                scene["destination"] = {
+                    "kind": "fixed", "xy": place, "radius_mm": DROP_RADIUS_MM, "outer_radius_mm": DROP_RADIUS_MM,
+                }
         planner.min_mm = math.inf
         reason = ""
         try:

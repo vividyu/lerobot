@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
-from . import color_vision as vision, fixed_vision, seg_perception, table_unfold, table_vision
+from . import color_vision as vision, fixed_vision, r1_tray, seg_perception, table_unfold, table_vision
 from .auto_capture import AutoCapture, CaptureRun, CaptureSettings
 from .bus_manager import (
     STUDIO_ROOT,
@@ -235,6 +235,10 @@ def _read_survey(saved: dict) -> tuple[dict, str]:
     if restore_r1(draft):
         return validate_config(SortConfig.model_validate(draft)), REVIEW_R1
     cfg = validate_config(parsed)
+    if cfg.get("table") and r1_tray.enabled(cfg["table"]):
+        issues = r1_tray.unconfirmed_issues(cfg["table"])
+        if issues:
+            return cfg, f"彩色实体盘尺寸未确认（{'；'.join(issues)}），可先预览和标注，请补充盘底承料面高度与允许落差后再规划。"
     if cfg.get("table") and cfg["table"].get("contest_stones") and not cfg["table"]["surveyed"]:
         return cfg, "已切换到 R1 比赛工位，请复核双摄、工位和抓放高度后保存。"
     return cfg, REVIEW_VISION if restore_fixed_vision(cfg) else ""

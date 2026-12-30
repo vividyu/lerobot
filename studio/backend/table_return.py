@@ -6,7 +6,7 @@ import threading
 
 import numpy as np
 
-from . import photo_planner
+from . import photo_planner, r1_tray
 from . import table_unfold
 from .color_planner import FPS, ColorPlanner
 from .motion_feedback import MotionFeedback
@@ -22,6 +22,8 @@ class TableReturn:
         """Build the static workcell from a private copy of the approved survey."""
         self.planner = ColorPlanner(env["cal"], env["limits"], None, cfg)
         table = cfg["table"]
+        if r1_tray.enabled(table):
+            r1_tray.resolve_trays(table, require_confirmed=True)
         shape = (table["stone_radius_mm"], table["tray_radius_mm"], ())
         self.world = TableWorld(env["cal"], cfg, shape, 0, returning=True)
         self.planner.world = self.world

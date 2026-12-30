@@ -45,18 +45,21 @@ def _measure(
             valid = neutral[area]
             if visible[area].mean() >= 0.35 and valid.sum() >= 0.35 * visible[area].sum():
                 patches.append(np.median(balanced[area][valid], axis=0))
-    if glare is not None and np.any(glare != 0):
-        white = cv2.inRange(tile, (250, 250, 250), (255, 255, 255)) & (glare == 0).astype(np.uint8)
-        clip = 100.0 * float(np.count_nonzero(white)) / float(tile.shape[0] * tile.shape[1])
-    else:
-        clip = table_vision._clip_pct(tile)
+    glare_mask = glare if glare is not None and np.any(glare != 0) else None
+    glare_stats = table_vision.effective_clip_stats(tile, glare_mask)
+    clip = float(glare_stats["effective_clip_pct"]) if glare_mask is not None else table_vision._clip_pct(tile)
     report = {
         "ok": False,
         "gain_bgr": _IDENTITY.copy(),
         "coverage_pct": round(100 * float(neutral.mean()), 2),
         "patches": len(patches),
         "clip_pct": round(clip, 2),
+        "raw_clip_pct": round(float(glare_stats["raw_clip_pct"]), 2),
+        "glare_area_px": int(glare_stats["glare_px"]),
+        "effective_area_px": int(glare_stats["effective_px"]),
     }
+    if glare_mask is not None and glare_stats["insufficient"]:
+        return {**report, "reason": "反光覆盖过大，有效区域不足"}
     if clip > profile["max_clip_pct"]:
         return {**report, "reason": "分区过曝"}
     if len(patches) < 5 or visible.mean() < 0.5 or neutral.sum() < 0.35 * visible.sum():

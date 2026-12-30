@@ -9,7 +9,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from . import photo_planner as physics
+from . import photo_planner as physics, r1_tray
 from .bus_manager import (
     _GRIPPER_TIP_OFFSET,
     BASE_RIGHT_MID_X_MM,
@@ -163,7 +163,7 @@ def _radius(value: Any) -> float:
     return float(value)
 
 
-def validate_table_geometry(table: dict, cfg: dict) -> None:
+def validate_table_geometry(table: dict, cfg: dict, *, require_confirmed: bool = False) -> None:
     """Reject missing surveys and malformed volumes before creating any MuJoCo state."""
     if not isinstance(table, dict):
         raise ValueError("请先完成开放桌面标定。")
@@ -219,15 +219,27 @@ def validate_table_geometry(table: dict, cfg: dict) -> None:
         xy = _vector(fixed.get("xy"), 2, "B 点")
         if _edge(xy, d) < 0:
             raise ValueError("B 点超出已标定的放置区。")
-        check_footprint(xy, DROP_RADIUS_MM, table, "B 点")
         surface = (table.get("corner") or {}).get("surface_z_mm", 0)
         tip = cfg["pick_z"] - surface + TIP_ABOVE_TCP_MM
         if tip <= _MARGIN or tip + table["uncertainty_mm"] >= table["stone_height_mm"]:
             raise ValueError(f"指尖距板面约 {tip:.1f} mm，无法在保留净距的同时夹住玉石，请检查抓取高度。")
-        if cfg["place_z"] - cfg["pick_z"] <= table["uncertainty_mm"] + _MARGIN:
-            raise ValueError("B 点释放时玉石底面与底板的净距不足。")
-        if table["stone_radius_mm"] + _MARGIN + table["uncertainty_mm"] >= DROP_RADIUS_MM:
-            raise ValueError("B 点空白范围不足以覆盖玉石和误差余量。")
+        if r1_tray.enabled(table):
+            trays = r1_tray.resolve_trays(table, require_confirmed=require_confirmed)
+            tray = r1_tray.resolve_tray(table, xy=xy, require_confirmed=require_confirmed)
+            for item in trays:
+                check_footprint(list(item.xy), item.outer_radius_mm, table, f"{item.id} 号实体盘")
+            if table["stone_radius_mm"] + _MARGIN + table["uncertainty_mm"] >= tray.inner_radius_mm:
+                raise ValueError(
+                    f"{tray.id} 号实体盘有效内半径 ({tray.inner_radius_mm:.1f} mm) 不足以覆盖玉石和误差余量。"
+                )
+            if tray.confirmed:
+                r1_tray.resolve_release_z(cfg, table, tray)
+        else:
+            check_footprint(xy, DROP_RADIUS_MM, table, "B 点")
+            if cfg["place_z"] - cfg["pick_z"] <= table["uncertainty_mm"] + _MARGIN:
+                raise ValueError("B 点释放时玉石底面与底板的净距不足。")
+            if table["stone_radius_mm"] + _MARGIN + table["uncertainty_mm"] >= DROP_RADIUS_MM:
+                raise ValueError("B 点空白范围不足以覆盖玉石和误差余量。")
     elif cfg["place_z"] - cfg["pick_z"] <= table["rim_height_mm"] + table["uncertainty_mm"] + _MARGIN:
         raise ValueError("原石底面与盘沿之间的释放净距不足，请检查高度和误差余量。")
 
@@ -427,18 +439,51 @@ def can_check_pair(table: dict, stone: dict, other: dict) -> bool:
     return cv2.pointPolygonTest(neighbor, tuple(stone["xy"]), True) < -(carried + _MARGIN)
 
 
-def release_target(xy: list[float], table: dict, scene: dict, reserve: float = 0) -> None:
+def release_target(
+    xy: list[float],
+    table: dict,
+    scene: dict,
+    reserve: float = 0,
+    *,
+    release_z: float | None = None,
+    cfg: dict | None = None,
+) -> None:
     """The actual tray remains a measurement. A correction only shifts the tool target."""
     x, y = _vector(xy, 2, "释放位置")
     tray, stone = destination(scene), scene["stone"]
     fixed = table.get("fixed_drop")
-    inner = DROP_RADIUS_MM if fixed else min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
     radius = _payload_radius(table, stone)
     if fixed or table.get("corner") is not None:
         check_footprint(xy, radius + reserve, table, "带载释放点")
-    dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
     if fixed and math.dist(fixed["xy"], tray["xy"]) > _EDGE_EPS:
         raise ValueError("指定 B 点已改变，已禁止松爪。")
+    if r1_tray.enabled(table):
+        spec = r1_tray.resolve_tray(table, xy=tray["xy"], require_confirmed=True)
+        d, radial_margin = r1_tray.pre_release_radial_margin(
+            [x, y], spec, radius, table["uncertainty_mm"], _MARGIN, reserve
+        )
+        if radial_margin <= 1e-9:
+            raise ValueError(
+                f"{spec.id} 号盘 · 预计带载落点偏心 {d:.1f} mm，距有效内沿 ({spec.inner_radius_mm:.1f} mm) 余量不足 "
+                f"({radial_margin:.1f} mm)，禁止松爪。"
+            )
+        if release_z is not None and cfg is not None:
+            grasp_z = stone.get("grasp_z_mm", cfg["pick_z"])
+            vert = r1_tray.vertical_release_check(
+                release_z, cfg["pick_z"], grasp_z, spec, table["uncertainty_mm"], _MARGIN
+            )
+            if not vert["rim_ok"]:
+                raise ValueError(
+                    f"{spec.id} 号盘 · 预计玉石底面距盘沿余量不足 ({vert['rim_clearance_mm']:.1f} mm)，禁止松爪。"
+                )
+            if not vert["drop_ok"]:
+                raise ValueError(
+                    f"{spec.id} 号盘 · 预计最大落差 {vert['max_drop_mm']:.1f} mm 超过允许落差 "
+                    f"{spec.max_drop_mm:.1f} mm，禁止松爪。"
+                )
+        return
+    inner = DROP_RADIUS_MM if fixed else min(_radius(tray["radius_mm"]), table["inner_radius_mm"])
+    dx = math.dist([x, y], _vector(tray["xy"], 2, "盘心"))
     if max(dx, reserve) + radius + _MARGIN + table["uncertainty_mm"] >= inner:
         raise ValueError("B 点释放余量不足。" if fixed else "带载预计落点与盘沿之间的余量不足。")
 
@@ -456,11 +501,20 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
     if bool(table.get("fixed_drop")) != (tray.get("kind") == "fixed"):
         raise ValueError("落点类型与当前任务不一致。")
     sr = _payload_radius(table, stone)
-    tr = (
-        DROP_RADIUS_MM
-        if table.get("fixed_drop")
-        else max(_radius(tray["outer_radius_mm"]), table["tray_radius_mm"])
+    tray_specs = (
+        {spec.id: spec for spec in r1_tray.resolve_trays(table, require_confirmed=True)}
+        if r1_tray.enabled(table)
+        else {}
     )
+    if tray_specs:
+        target_spec = r1_tray.resolve_tray(table, xy=tray["xy"], require_confirmed=True)
+        tr = target_spec.outer_radius_mm
+    else:
+        tr = (
+            DROP_RADIUS_MM
+            if table.get("fixed_drop")
+            else max(_radius(tray["outer_radius_mm"]), table["tray_radius_mm"])
+        )
     source = stone.get("source_xy", stone["xy"])
     center = stone.get("observed_xy")
     if table.get("board_model") == "u_r1" and center is not None:
@@ -485,12 +539,14 @@ def scene_geometry(table: dict, scene: dict, *, use_outlines: bool = False) -> t
     for slot in scene.get("occupied_slots", []):
         if slot["state"] == "empty" or math.dist(slot["xy"], tray["xy"]) <= _EDGE_EPS:
             continue
+        slot_spec = tray_specs.get(slot.get("id"))
         if table.get("board_model") == "u_r1" and slot["state"] == "unknown":
             xy = _vector(slot["xy"], 2, "未核实落点")
-            radius = DROP_RADIUS_MM
+            radius = slot_spec.outer_radius_mm if slot_spec is not None else DROP_RADIUS_MM
         else:
             xy = _vector(slot.get("observed_xy") or slot["xy"], 2, "已占用落点")
-            radius = max(_radius(slot.get("radius_mm") or DROP_RADIUS_MM), table["stone_radius_mm"])
+            fallback_r = slot_spec.inner_radius_mm if slot_spec is not None else DROP_RADIUS_MM
+            radius = max(_radius(slot.get("radius_mm") or fallback_r), table["stone_radius_mm"])
         extras.append((*xy, radius, stone_height))
     identified = set()
     peers = [(stone["xy"], sr), (tray["xy"], tr)]
@@ -566,6 +622,8 @@ class TableWorld(physics.CollisionWorld):
         self.shape = shape
         self.grasp_z = cfg["pick_z"] if grasp_z is None else grasp_z
         table = cfg["table"]
+        physical_trays = r1_tray.resolve_trays(table, require_confirmed=True) if r1_tray.enabled(table) else ()
+        self.tray_key = r1_tray.version_key(table, require_confirmed=True) if physical_trays else ()
         uncertainty = table["uncertainty_mm"]
         cut = table.get("corner")
         root = physics.mounted_robot(cutout=cut is not None)
@@ -606,6 +664,33 @@ class TableWorld(physics.CollisionWorld):
                 box(panels[2], [x0, bottom, underside, x0 + R1_WING_MM, y1, surface])
         for i, bounds in enumerate(table["obstacles"]):
             box(f"固定障碍物 {i + 1}", bounds)
+        if physical_trays:
+            # Always model all numbered physical trays (base floor S..S+F and hollow 16-segment
+            # curved/tapered rim wall S+F..S+H) across every phase including empty-arm return.
+            asset = root.find("asset")
+            for spec in physical_trays:
+                tx = (spec.xy[0] + BASE_RIGHT_MID_X_MM) / 1000.0
+                ty = spec.xy[1] / 1000.0
+                floor_h = max(float(spec.floor_height_mm or 0.0), 0.5)
+                ET.SubElement(
+                    world,
+                    "geom",
+                    name=f"实体盘 {spec.id} 盘底",
+                    type="cylinder",
+                    size=physics.vec([(spec.outer_radius_mm + uncertainty) / 1000.0, floor_h / 2000.0]),
+                    pos=physics.vec([tx, ty, (surface + floor_h / 2.0) / 1000.0]),
+                )
+                for seg_idx, verts in enumerate(r1_tray.bowl_wall_segments(spec, uncertainty)):
+                    mesh_name = f"tray_{spec.id}_wall_{seg_idx}"
+                    ET.SubElement(asset, "mesh", name=mesh_name, vertex=physics.vec(verts.ravel() / 1000.0))
+                    ET.SubElement(
+                        world,
+                        "geom",
+                        name=f"实体盘 {spec.id} 盘壁 {seg_idx + 1}",
+                        type="mesh",
+                        mesh=mesh_name,
+                        pos=physics.vec([tx, ty, surface / 1000.0]),
+                    )
         if returning:
             # No pickup or release exemptions on an empty-arm return. A previous
             # camera observation may be stale or omit the stone under the tool.
@@ -616,7 +701,20 @@ class TableWorld(physics.CollisionWorld):
 
             height = table["stone_height_mm"]
             reserve_area("取料区", table["pick_bounds"], stone_radius, height)
-            if table.get("fixed_drop"):
+            if physical_trays:
+                for spec in physical_trays:
+                    h = height + uncertainty
+                    base_z = surface + float(spec.floor_height_mm or 0.0)
+                    ET.SubElement(
+                        world, "geom", name=f"落点 {spec.id}", type="cylinder",
+                        size=physics.vec([(spec.inner_radius_mm + uncertainty) / 1000.0, h / 2000.0]),
+                        pos=physics.vec([
+                            (spec.xy[0] + BASE_RIGHT_MID_X_MM) / 1000.0,
+                            spec.xy[1] / 1000.0,
+                            (base_z + h / 2.0) / 1000.0,
+                        ]),
+                    )
+            elif table.get("fixed_drop"):
                 for slot in table.get("destinations") or [table["fixed_drop"]]:
                     x, y = slot["xy"]
                     h = height + uncertainty
@@ -628,7 +726,13 @@ class TableWorld(physics.CollisionWorld):
             else:
                 reserve_area("放置区", table["place_bounds"], tray_radius, height + table["rim_height_mm"])
         for i, (x, y, radius, height, *outline) in enumerate(extras):
-            position = physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, (surface + height / 2) / 1000])
+            base_z = surface
+            if physical_trays:
+                for spec in physical_trays:
+                    if math.hypot(x - spec.xy[0], y - spec.xy[1]) <= spec.outer_radius_mm + 1.0:
+                        base_z = surface + float(spec.floor_height_mm or 0.0)
+                        break
+            position = physics.vec([(x + BASE_RIGHT_MID_X_MM) / 1000, y / 1000, (base_z + height / 2) / 1000])
             if outline:
                 # Mesh assets carry local coordinates. MuJoCo takes the convex
                 # hull of both rings, including every extreme along the sides.

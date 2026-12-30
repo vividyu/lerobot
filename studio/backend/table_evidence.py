@@ -7,7 +7,7 @@ import math
 import cv2
 import numpy as np
 
-from . import color_vision as vision
+from . import color_vision as vision, r1_tray
 
 
 def project_tool(tcp: list, board: dict, table: dict, plane: float) -> tuple[np.ndarray, float]:
@@ -93,11 +93,16 @@ def wrist_landing(
     raw_frame: np.ndarray | None = None,
     segmenter: object | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Use a positive wrist sighting at the pickup calibration height, not the release setpoint."""
+    """Use a positive wrist sighting at the pickup calibration standoff above the resting surface."""
     table = cfg["table"]
-    expected_z = cfg["pick_z"] + cfg["hover_mm"]
+    tray = r1_tray.resolve_tray(table, require_confirmed=True) if r1_tray.enabled(table) else None
+    expected_z = r1_tray.wrist_survey_z(cfg, tray)
     if not np.isfinite(tcp).all() or abs(tcp[2] - expected_z) > cfg["hover_mm"] / 4:
-        raise ValueError("夹爪不在近照标定范围，无法换算 B 点坐标。")
+        raise ValueError(
+            f"{tray.id} 号盘 · 夹爪不在近照标定高度 ({expected_z:.1f} mm) 范围内，无法换算落盘坐标。"
+            if tray is not None
+            else "夹爪不在近照标定范围，无法换算 B 点坐标。"
+        )
     origin, matrix = vision.wrist_plane(cfg, yaw_deg)
     uv, contour = vision.wrist_object(
         frame, stone["color"], cfg=cfg, delivery=True, raw_frame=raw_frame, segmenter=segmenter,
@@ -108,6 +113,16 @@ def wrist_landing(
     # Do not certify a small patch between the pads as the entire released stone.
     if not 0.55 * stone["radius_mm"] <= radius <= 1.5 * stone["radius_mm"]:
         raise ValueError("B 点近照与玉石尺寸不符，可能粘爪或遮挡。")
+    if tray is not None:
+        error, margin = r1_tray.post_release_radial_margin(
+            xy.tolist(), tray, stone["radius_mm"], radius, table["uncertainty_mm"]
+        )
+        if margin <= 1e-9:
+            raise ValueError(
+                f"{tray.id} 号盘 · 玉石偏离盘心 {error:.1f} mm，超出有效内半径 {tray.inner_radius_mm:.1f} mm"
+                f"（余量 {margin:.1f} mm），可能压沿或落偏。"
+            )
+        return xy, contour
     target = table["fixed_drop"]["xy"]
     error = math.dist(xy, target)
     if error + max(stone["radius_mm"], radius) + table["uncertainty_mm"] >= vision.DROP_RADIUS_MM:

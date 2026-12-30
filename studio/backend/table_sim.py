@@ -13,7 +13,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import color_vision as vision, fixed_vision, seg_perception, table_vision
+from . import color_vision as vision, fixed_vision, r1_tray, seg_perception, table_vision
 from .bus_manager import default_urdf_calibration, qt, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
@@ -227,6 +227,18 @@ class TableSimulation:
         self._last_step = ""
         self.writes = 0
         self.release_count = 0
+        self.release_cmd_count = 0
+        self.actual_grasp_z: float | None = None
+        self.release_events: list[dict] = []
+        self.tray_paints: dict[int, tuple[int, int, int]] = {
+            1: (116, 98, 111),
+            2: (106, 112, 133),
+            3: (96, 114, 105),
+        }
+        self.tray_missing: set[int] = set()
+        self.tray_shift_mm: dict[int, tuple[float, float]] = {}
+        self.tray_cover: dict[int, tuple[int, int, int]] = {}
+        self.tray_stones: dict[int, list[dict]] = {}
         self.stones = []
         self.releases = []
         self.pick_error = None
@@ -330,6 +342,34 @@ class TableSimulation:
                 cv2.circle(frame, center, round(rad * scale), color, -1)
 
         h = self.table["stone_height_mm"] if self.fixed else self.table["rim_height_mm"]
+        physical_trays = (
+            r1_tray.resolve_trays(self.table, require_confirmed=False)
+            if r1_tray.enabled(self.table)
+            else ()
+        )
+        if physical_trays:
+            for spec in physical_trays:
+                if spec.id in self.tray_missing:
+                    continue
+                shift = self.tray_shift_mm.get(spec.id, (0.0, 0.0))
+                center_xy = np.array([spec.xy[0] + shift[0], spec.xy[1] + shift[1]], dtype=float)
+                bowl_bgr = self.tray_paints.get(spec.id, (112, 104, 118))
+                rim_scale = focal / (height - spec.rim_height_mm)
+                rim_uv = _point(project(center_xy, spec.rim_height_mm))
+                cv2.circle(frame, rim_uv, round(spec.outer_radius_mm * rim_scale), bowl_bgr, -1)
+                # Subtle inner concave wall shading around the flat bottom.
+                inner_bgr = tuple(max(36, int(c - 6)) for c in bowl_bgr)
+                cv2.circle(frame, rim_uv, round(spec.bottom_radius_mm * rim_scale), inner_bgr, -1)
+                if spec.id in self.tray_cover:
+                    half_px = round(spec.outer_radius_mm * rim_scale)
+                    x0, y0 = max(0, rim_uv[0] - half_px), max(0, rim_uv[1] - half_px)
+                    x1, y1 = min(640, rim_uv[0] + half_px), min(480, rim_uv[1] + half_px)
+                    frame[y0:y1, x0:x1] = self.tray_cover[spec.id]
+                for occupant in self.tray_stones.get(spec.id, ()):
+                    occ_z = spec.vision_floor_mm + self.table["stone_height_mm"]
+                    occ_r = occupant.get("radius_mm", self.table["stone_radius_mm"])
+                    occ_xy = np.asarray(occupant.get("xy", center_xy), dtype=float)
+                    draw(occ_xy, occ_z, occ_r, occupant["paint"], occupant)
         if self.tray is not None:
             draw(self.tray, h, self.table["tray_radius_mm"], self.paint)
             draw(self.tray, h, self.table["inner_radius_mm"], (100, 100, 100))
@@ -338,7 +378,13 @@ class TableSimulation:
         step = self.result["step"]
         for stone in self.stones:
             if stone is not self.active:
-                draw(stone["xy"], h, self.table["stone_radius_mm"], stone["paint"], stone)
+                stone_z = h
+                if physical_trays:
+                    for spec in physical_trays:
+                        if math.hypot(stone["xy"][0] - spec.xy[0], stone["xy"][1] - spec.xy[1]) <= spec.outer_radius_mm:
+                            stone_z = spec.vision_floor_mm + self.table["stone_height_mm"]
+                            break
+                draw(stone["xy"], stone_z, self.table["stone_radius_mm"], stone["paint"], stone)
         if not self.grasped and self.drop is None:
             draw(self.pick, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
             if self.scenario == "loaded" and step == "移至预抓高度":
@@ -346,7 +392,13 @@ class TableSimulation:
                     self.pick, self.table["stone_height_mm"], self.table["stone_radius_mm"] + 6, (85, 85, 85)
                 )
         elif self.drop is not None:
-            draw(self.drop, self.table["stone_height_mm"], self.table["stone_radius_mm"], self.paint)
+            drop_z = self.table["stone_height_mm"]
+            if physical_trays:
+                for spec in physical_trays:
+                    if math.hypot(self.drop[0] - spec.xy[0], self.drop[1] - spec.xy[1]) <= spec.outer_radius_mm:
+                        drop_z = spec.vision_floor_mm + self.table["stone_height_mm"]
+                        break
+            draw(self.drop, drop_z, self.table["stone_radius_mm"], self.paint)
             if self.scenario == "covered":
                 draw(self.destination, h, 40 if self.fixed else self.table["inner_radius_mm"], (55, 55, 55))
         elif self.grasped and self.scenario in {"loaded", "sticky"}:
@@ -385,8 +437,16 @@ class TableSimulation:
             rot = np.array([[c, -s], [s, c]])
             if self.fixed and self.drop is not None and step in {"夹爪复核落点", "确认脱爪"}:
                 # Project the simulated resting position, including sag or a missed drop.
-                # At transit height the same physical stone occupies fewer pixels.
-                scale *= 1 + (position[2] - survey) / 100
+                # For R1 physical trays resting on floor F, standoff matches pick_z + hover_mm + F.
+                drop_survey = survey
+                if r1_tray.enabled(self.table):
+                    trays = r1_tray.resolve_trays(self.table, require_confirmed=False)
+                    spec = next((t for t in trays if t.color == self.color), None)
+                    if spec is None and trays:
+                        spec = min(trays, key=lambda t: math.hypot(self.drop[0] - t.xy[0], self.drop[1] - t.xy[1]))
+                    if spec is not None:
+                        drop_survey = survey + spec.vision_floor_mm
+                scale *= 1 + (position[2] - drop_survey) / 100
                 uv = pos + rot @ (self.drop - tcp) / [scale, -scale]
                 axes = _point(np.array([self.table["stone_radius_mm"], self.width_mm / 2]) / scale)
                 cv2.ellipse(frame, _point(uv), axes, 0, 0, 360, self.paint, -1)
@@ -459,17 +519,59 @@ class TableSimulation:
 
     def release(self):
         """Record the release at the opening pose, before any retreat or lateral movement."""
-        self.release_count += 1
+        self.release_cmd_count += 1
+        tcp_now = np.array(self.planner.tcp(self.q), dtype=float) if hasattr(self, "planner") else np.zeros(3)
+        event: dict = {
+            "color": self.color,
+            "command_write": self.writes,
+            "detached_write": None,
+            "detached": False,
+            "tcp_at_release": tcp_now.round(3).tolist(),
+            "grasp_z_actual": self.actual_grasp_z,
+            "drop_xy": None,
+            "tray_xy": self.destination.tolist() if self.destination is not None else None,
+            "slot_id": None,
+            "radial_offset_mm": None,
+            "independent_rim_clearance_mm": None,
+            "independent_contained": None,
+        }
+        tray_spec = None
+        if r1_tray.enabled(self.table):
+            trays = r1_tray.resolve_trays(self.table, require_confirmed=False)
+            tray_spec = next((t for t in trays if t.color == self.color), None)
+            if tray_spec is None and trays:
+                tray_spec = min(trays, key=lambda t: math.hypot(tcp_now[0] - t.xy[0], tcp_now[1] - t.xy[1]))
+            if tray_spec is not None:
+                event["slot_id"] = tray_spec.id
+                event["tray_xy"] = list(tray_spec.xy)
         if self.scenario == "sticky":
+            self.release_count += 1
+            self.release_events.append(event)
             return
+        self.release_count += 1
         self.grasped = False
-        self.drop = np.array(self.planner.tcp(self.q)[:2]) + self.sag()
+        self.drop = tcp_now[:2] + self.sag()
         if self.fixed and self.scenario in ("outside", "rim"):
-            self.drop += [75 if self.scenario == "outside" else 35, 0]
+            if tray_spec is not None and self.scenario == "rim":
+                rim_dx = max(12.0, tray_spec.inner_radius_mm - self.table["stone_radius_mm"] + 2.5)
+                self.drop += [rim_dx, 0]
+            else:
+                self.drop += [75 if self.scenario == "outside" else 35, 0]
         elif self.scenario == "outside":
             self.drop += [self.table["tray_radius_mm"] + 2 * self.table["stone_radius_mm"], 0]
         elif self.scenario == "rim":
             self.drop += [self.table["inner_radius_mm"], 0]
+        event["detached"] = True
+        event["detached_write"] = self.writes
+        event["drop_xy"] = self.drop.round(3).tolist()
+        if tray_spec is not None:
+            g_actual = self.cfg["pick_z"] if self.actual_grasp_z is None else self.actual_grasp_z
+            radial_err = math.hypot(self.drop[0] - tray_spec.xy[0], self.drop[1] - tray_spec.xy[1])
+            # Independent ground-truth geometric computation (does not call r1_tray checker).
+            event["radial_offset_mm"] = round(radial_err, 3)
+            event["independent_rim_clearance_mm"] = round(float(tcp_now[2] - g_actual - tray_spec.rim_height_mm), 3)
+            event["independent_contained"] = bool(radial_err + self.table["stone_radius_mm"] <= tray_spec.inner_radius_mm)
+        self.release_events.append(event)
         if self.stones:
             self.releases.append((self.color, self.pick.tolist(), self.drop.tolist()))
             self.active["xy"] = self.drop.copy()
@@ -540,6 +642,7 @@ class TableSimulation:
                     and 0 < tip < self.table["stone_height_mm"]
                 ):
                     self.grasped = True
+                    self.actual_grasp_z = float(z)
                     self._released_grip = False
                     self.q[5] = self.contact_tick
         return self.q.copy()
