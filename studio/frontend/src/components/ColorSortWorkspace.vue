@@ -618,7 +618,9 @@ async function acknowledgeEmpty() {
 }
 // This permission applies only to the operation confirmed here. It is never saved in the survey.
 const foldedNotice=computed(()=>saved.value?.table.corner && saved.value.table.fixed_drop
-  ? '请确认夹爪空置、托盒不承重、展开路径无障碍。R1 起姿过于折叠时会先单独抬肘，经高位待命再张开夹爪。普通折叠待命位会先自动张开夹爪，再抬肘、抬肩展开。'
+  ? '请确认夹爪空置、托盒不承重、展开路径无障碍。' + (saved.value.table.board_model === 'u_r1'
+    ? '折叠起姿会先单独抬肘，再到高位待命。张爪后将重新识别玉石，按实测姿态规划抓取。'
+    : '折叠待命位会先自动张开夹爪，再抬肘、抬肩展开。')
   : '')
 async function confirmGrab(text:string, label:string, title:string):Promise<GrabConfirmation|null> {
   const previousRound=state.value?.batch?.id

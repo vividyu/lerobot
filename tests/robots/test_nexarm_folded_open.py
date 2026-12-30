@@ -8,6 +8,7 @@ import pytest
 
 from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
 from studio.backend import table_config, table_sim, table_unfold
+from studio.backend.bus_manager import qt
 from tests.robots import test_nexarm_v1 as v1
 from tests.robots.test_nexarm_contest_joint import _wait
 from tests.robots.test_nexarm_fixed_joint import _approval, fixed, rig  # noqa: F401
@@ -16,7 +17,8 @@ pytestmark = pytest.mark.base
 
 HOME = [968, 3045, 1071, 2073, 2050, 2599]
 OPEN = 1195
-STEP = table_unfold.OPEN_STEP
+STEP = "张开夹爪"
+HIGH = [968, 3045, 1231, 2073, 2050, 2599]
 
 
 def _sim():
@@ -28,14 +30,14 @@ def _sim():
 def test_midway_jaw_collision_blocks_the_first_write():
     sim = _sim()
     # Both endpoints clear this obstacle. Only the moving left finger hits it.
-    sim.table["obstacles"] = [[-6, 22, 160, -5, 23, 161]]
+    sim.table["obstacles"] = [[-16, 21, 227, -15, 22, 228]]
     result = sim.run(allow_folded_open=True)
     assert result["phase"] == "error" and "固定障碍物" in result["message"], result["message"]
-    assert STEP in result["message"]
+    assert sim.planner.risk["step"] == STEP
     assert sim.writes == 0 and sim.q == HOME
-    assert sim.planner.world.clearance(HOME)[0] > 0.005
-    assert sim.planner.world.clearance([*HOME[:5], OPEN])[0] > 0.005
-    assert sim.planner.world.clearance([*HOME[:5], 1900])[0] < 0
+    assert sim.planner.world.clearance(HIGH)[0] > 0.005
+    assert sim.planner.world.clearance([*HIGH[:5], OPEN])[0] > 0.005
+    assert sim.planner.world.clearance([*HIGH[:5], 1900])[0] < 0
 
 
 @pytest.mark.parametrize("scenario", ["unknown", "later_obstacle", "no_permission"])
@@ -44,7 +46,7 @@ def test_closed_jaw_does_not_authorise_an_unchecked_departure(scenario):
     if scenario == "unknown":
         sim.q[4] += 220
     if scenario == "later_obstacle":
-        sim.table["obstacles"] = [[100, -20, 270, 120, 15, 380]]
+        sim.table["obstacles"] = [[170, -125, 60, 190, -112, 120]]
     result = sim.run(allow_folded_open=scenario != "no_permission")
     assert result["phase"] == "error" and not sim.writes, result["message"]
     expected = {"unknown": "折叠范围", "later_obstacle": "固定障碍物", "no_permission": "空爪"}
@@ -52,10 +54,10 @@ def test_closed_jaw_does_not_authorise_an_unchecked_departure(scenario):
 
 
 @pytest.mark.parametrize("fault", ["blocked", "cancel", "camera", "settled"])
-def test_only_measured_open_jaws_can_move_the_elbow(monkeypatch, fault):
+def test_only_measured_open_jaws_can_begin_approach(monkeypatch, fault):
     sim = _sim()
     feedback = sim.fixed_feedback
-    jaw_goals, elbow_goals = [], []
+    jaw_goals, approach_goals = [], []
 
     def observe(step, goal):
         actual = feedback(step, goal)
@@ -69,26 +71,27 @@ def test_only_measured_open_jaws_can_move_the_elbow(monkeypatch, fault):
                 sim.front.stopped.set()
             else:
                 actual[5] = max(goal[5], OPEN + 33)
-        elif step == table_unfold.STEPS[0]:
-            elbow_goals.append(goal)
+        elif step == "接近玉石":
+            approach_goals.append(goal)
         # fixed_feedback returns a copy. Inject into the simulated encoder too.
         sim.q = actual.copy()
         return actual
 
     monkeypatch.setattr(sim, "fixed_feedback", observe)
     result = sim.run(allow_folded_open=True)
-    assert jaw_goals and all(q[:5] == HOME[:5] for q in jaw_goals)
+    assert jaw_goals and all(q[:5] == HIGH[:5] for q in jaw_goals), result["message"]
     if fault == "settled":
         assert result["phase"] == "completed", result["message"]
-        assert elbow_goals and all(q[5] == OPEN + 33 for q in elbow_goals)
+        assert approach_goals and approach_goals[0][5] == OPEN + 33
         assert sim.release_count == 1
     else:
-        assert result["phase"] == "error" and not elbow_goals
+        assert result["phase"] == "error" and not approach_goals
         assert not sim.release_count and not sim.grasp_attempts
         assert {"blocked": "J6", "cancel": "停止", "camera": "双摄"}[fault] in result["message"]
 
 
 def _standby(rig, scene):
+    qt.save_sorting_config({"poses": {"home": HOME.copy()}}, rig.mgr.config_path)
     scene.q = HOME.copy()
     rig.sim.step("POSE " + " ".join(map(str, HOME)))
     rig.sim.step(v1.LEADER)
@@ -100,7 +103,7 @@ def _goals(rig):
 
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
 @pytest.mark.parametrize("mode", ["batch", "manual"])
-def test_closed_standby_oem_cycle_opens_before_elbow_and_releases(rig, fixed, mode):  # noqa: F811
+def test_closed_standby_oem_cycle_opens_only_at_high_and_releases(rig, fixed, mode):  # noqa: F811
     _standby(rig, fixed)
     fixed.table.update(contest_stones=True, contest_third="taupe")
     stones = [("green", [204, -102]), ("red", [149, -155]), ("brown", [223, -168])]
@@ -111,7 +114,9 @@ def test_closed_standby_oem_cycle_opens_before_elbow_and_releases(rig, fixed, mo
         scan = rig.post("scan", color="green").json()
         assert rig.post("plan", scan_id=scan["scan_id"]).status_code == 200
         plan = _wait(rig)
-        assert plan["phase"] == "ready" and plan["steps"][0] == STEP
+        assert plan["phase"] == "ready" and plan["steps"][:3] == [
+            table_unfold.ESCAPE_STEP, table_unfold.HIGH_STEP, STEP,
+        ]
         assert not _goals(rig)
         response = rig.post("start", plan_id=plan["plan_id"], confirmed=True, allow_folded_open=True)
     else:
@@ -130,10 +135,12 @@ def test_closed_standby_oem_cycle_opens_before_elbow_and_releases(rig, fixed, mo
         assert source == dict(stones)[color]
         assert math.dist(xy, slots[color]["xy"]) < 10
     goals = _goals(rig)
-    first_arm = next(i for i, q in enumerate(goals) if q[:5] != HOME[:5])
-    assert first_arm > 1 and goals[first_arm - 1][5] == OPEN
-    assert goals[first_arm][2] > HOME[2] and goals[first_arm][5] == OPEN
-    assert all(a[5] >= b[5] for a, b in zip(goals[:first_arm], goals[1:first_arm + 1], strict=True))
+    opening = next(i for i, q in enumerate(goals) if q[5] != HOME[5])
+    assert opening > 1 and goals[opening - 1] == HIGH
+    assert all(q[:2] == HOME[:2] and q[3:] == HOME[3:] for q in goals[:opening])
+    assert [q[2] for q in goals[:opening]] == sorted(q[2] for q in goals[:opening])
+    opened = next(i for i, q in enumerate(goals) if q[5] == OPEN)
+    assert all(q[:5] == HIGH[:5] for q in goals[opening:opened + 1])
 
 
 def test_opening_consent_cannot_clear_possible_load_or_grant_future_tasks(rig, fixed):  # noqa: F811
@@ -147,7 +154,8 @@ def test_opening_consent_cannot_clear_possible_load_or_grant_future_tasks(rig, f
     assert not _goals(rig)
 
 
-def test_oem_estop_during_opening_prevents_elbow_and_all_subsequent_writes(rig, fixed, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("fixed", ["corner", "r1"], indirect=True)
+def test_oem_estop_during_opening_prevents_approach_and_all_subsequent_writes(rig, fixed, monkeypatch):  # noqa: F811
     _standby(rig, fixed)
     sim = rig.sim
     write = sim.write
@@ -164,10 +172,11 @@ def test_oem_estop_during_opening_prevents_elbow_and_all_subsequent_writes(rig, 
         # Keep the normal control lease alive right up to the interruption.
         _wait(rig, until_pause=True)
         assert sim.paused.is_set(), rig.task.status()["message"]
-        assert rig.task.status()["step"] == STEP
+        r1 = fixed.table.get("board_model") == "u_r1"
+        assert rig.task.status()["step"] == (STEP if r1 else table_unfold.OPEN_STEP)
         sent = _goals(rig)
         assert len(sent) > 1 and OPEN < sent[-1][5] < HOME[5]
-        assert all(q[:5] == HOME[:5] for q in sent)
+        assert all(q[:5] == (HIGH if r1 else HOME)[:5] for q in sent if q[5] != HOME[5])
         stop.start()
         assert rig.mgr._estop_requested.wait(2)
     finally:

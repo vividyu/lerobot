@@ -12,13 +12,16 @@ from .photo_pose import MOTION_LIMITS
 from .wrist_clearance import check_roll_sweep
 
 _MARGIN = MOTION_LIMITS["margin_mm"] / 1000
-# Local overlap envelope for the three close body pairs measured at the R1
-# rest. It never applies to a new pair, a finger, the camera or the workcell.
-_FLOORS = {
-    frozenset(("link1", "gripper_link")): -0.004,
-    frozenset(("link2", "link4")): -0.0025,
-    frozenset(("link2", "gripper_link")): -0.001,
+# Only pieces already close at the measured R1 rest may depart under a
+# separation check. Other pieces of the same bodies retain the full margin.
+_FOLD_PAIRS = {
+    frozenset(("link1", "gripper_link")),
+    frozenset(("link2", "link4")),
+    frozenset(("link2", "gripper_link")),
 }
+# MuJoCo can vary slightly on the same relative geometry as the shoulder
+# settles. Allow only numerical noise (0.0001 mm), including on feedback.
+_DISTANCE_EPS = 1e-7
 _FOLD_LIMITS = ((-10, 10), (-98, -82), (-6, 14), (70, 92), (-10, 10))
 ORDINARY_SHOULDER_MIN = -96
 _LIFT = 100  # includes up to 56 ticks of initial gravity preload
@@ -62,8 +65,7 @@ def blocked_fold(arm: ColorPlanner, start: list[int]) -> str:
         return ""
     world = arm.world
     gap, first, second = world.clearance(start)
-    floor = _FLOORS.get(frozenset((first, second)))
-    if not math.isfinite(gap) or gap > _MARGIN or floor is None:
+    if not math.isfinite(gap) or gap > _MARGIN or frozenset((first, second)) not in _FOLD_PAIRS:
         return ""
     if gap <= 0:
         # clearance() short-circuits at the first overlap, so the reported
@@ -72,20 +74,18 @@ def blocked_fold(arm: ColorPlanner, start: list[int]) -> str:
         bounds = world.pair_bounds(start, world.a, world.b)
         for index in np.flatnonzero(bounds == 0):
             i, j = int(world.a[index]), int(world.b[index])
-            limit = _FLOORS.get(frozenset((world.names[i], world.names[j])))
-            if limit is None:
+            if frozenset((world.names[i], world.names[j])) not in _FOLD_PAIRS:
                 continue
             distance = world.pair_distance(i, j, 0.02)
             if distance < gap:
-                gap, first, second, floor = distance, world.names[j], world.names[i], limit
+                gap, first, second = distance, world.names[j], world.names[i]
     axes = [
         f"J{i} {angle:.2f}°（范围 {lo}° 至 {hi}°）"
         for i, (angle, (lo, hi)) in enumerate(zip(np.degrees(arm._angles(start)), _FOLD_LIMITS, strict=True), 1)
         if not lo <= angle <= hi
     ]
-    limit = f"，低于抬肘起姿下限 {floor * 1000:.2f} mm" if gap < floor else ""
     message = (
-        f"从臂起姿 · {first} 与 {second} 模型净距 {gap * 1000:.2f} mm{limit}。"
+        f"从臂起姿 · {first} 与 {second} 模型净距 {gap * 1000:.2f} mm。"
         f"{'、'.join(axes)}超出部件贴近时允许的折叠范围。请先核实起姿和关节标定。"
     )
     arm.step = "从臂起姿"
@@ -102,6 +102,8 @@ class ElbowEscape:
     """
 
     def __init__(self, arm: ColorPlanner, start: list[int]) -> None:
+        if arm.guard:
+            arm.guard()
         self.full_clearance = not candidate(arm, start)
         if (
             (self.full_clearance and not deep_shoulder(arm, start, settling=True))
@@ -119,48 +121,96 @@ class ElbowEscape:
         world = arm.world
         self.close: list[tuple[int, int, float]] = []
         self.previous = self.start
+        self.elbow_peak = start[2]
         if self.full_clearance:
-            # No pair removal or relaxed fold floors on this route.
             arm.check(start)
             self.cleared = True
             return
         bounds = world.pair_bounds(start, world.a, world.b)
+        if not np.isfinite(bounds).all():
+            raise ValueError("折叠脱离 · 无法核实起姿模型净距。")
         keep = np.ones(len(bounds), dtype=bool)
         for index in np.flatnonzero(bounds <= _MARGIN):
             i, j = int(world.a[index]), int(world.b[index])
-            floor = _FLOORS.get(frozenset((world.names[i], world.names[j])))
-            if floor is None:
+            if frozenset((world.names[i], world.names[j])) not in _FOLD_PAIRS:
                 continue
             distance = world.pair_distance(i, j, 0.02)
             if not math.isfinite(distance):
                 raise ValueError("折叠脱离 · 无法核实起姿模型净距。")
-            if distance < floor:
-                message = (
-                    f"折叠脱离 · {world.names[i]} 与 {world.names[j]} 超出起姿范围，"
-                    f"模型净距 {distance * 1000:.2f} mm，低于抬肘起姿下限 {floor * 1000:.2f} mm。"
-                )
-                arm._report_risk(start, world.names[i], world.names[j], distance, message)
-                raise ValueError(message)
             if distance <= _MARGIN:
-                self.close.append((i, j, floor))
+                self.close.append((i, j, distance))
                 keep[index] = False
         self.others = copy(world)
         self.others.a, self.others.b = world.a[keep], world.b[keep]
         self.others.cache = {}
-        self.peak = self._distances(start)
+        self.peak = np.array([initial for _, _, initial in self.close])
+        self.trend_peak = self.peak.copy()
         self.cleared = not self.close
+        # Check the initial pose itself even if the first observation differs.
+        self._ordinary_checks(start)
 
-    def _block(self, i: int, j: int, distance: float) -> None:
-        w = self.arm.world
-        raise ValueError(
-            f"折叠脱离 · {w.names[i]} 与 {w.names[j]} 未持续分离或超出起姿范围，"
-            f"模型净距 {distance * 1000:.2f} mm。"
-        )
+    def _ordinary_checks(self, ticks: list[int], previous: np.ndarray | None = None) -> None:
+        """Apply the normal clearance and continuous sweep to every other pair."""
+        arm = self.arm
+        world = arm.world
+        try:
+            if not self.cleared:
+                arm.world = self.others
+            arm.check(ticks)
+            if previous is not None and not np.array_equal(previous, ticks):
+                arm._sweep(previous, np.asarray(ticks))
+        finally:
+            arm.world = world
 
-    def _distances(self, ticks) -> np.ndarray:
+    def _distances(self, ticks: np.ndarray) -> np.ndarray:
         world = self.arm.world
-        world.pair_bounds(ticks, world.a, world.b)
+        if not np.isfinite(world.pair_bounds(ticks, world.a, world.b)).all():
+            raise ValueError("折叠脱离 · 无法核实路径模型净距。")
         return np.array([world.pair_distance(i, j, 0.02) for i, j, _ in self.close])
+
+    def _check_separation(self, a: np.ndarray, b: np.ndarray, *, measured: bool) -> None:
+        """Track each tight piece until the full sweep can cover the rest of this interval."""
+        arm = self.arm
+        count = max(1, int(np.abs(b[:5] - a[:5]).sum()) * 2)
+        for index in range(1, count + 1):
+            if arm.guard:
+                arm.guard()
+            q = a + (b - a) * (index / count)
+            gaps = self._distances(q)
+            # For the *trend only*, resolve one count of J5 encoder chatter
+            # against the original held roll and one count of elbow backlash
+            # against its furthest reading. Neither reference walks backwards.
+            # Evaluate the real geometry separately, including within a tick.
+            trend = gaps
+            if measured:
+                ref = q.copy()
+                if abs(q[4] - self.start[4]) <= 1:
+                    ref[4] = self.start[4]
+                if self.elbow_peak - 1 <= q[2] < self.elbow_peak:
+                    ref[2] = self.elbow_peak
+                if not np.array_equal(ref, q):
+                    trend = self._distances(ref)
+            for k, (i, j, _) in enumerate(self.close):
+                peak, gap = self.peak[k], gaps[k]
+                reentry = (peak > 0 >= gap) or (peak > _MARGIN >= gap)
+                if (
+                    not math.isfinite(gap) or not math.isfinite(trend[k]) or reentry
+                    or trend[k] < self.trend_peak[k] - _DISTANCE_EPS
+                ):
+                    first, second = arm.world.names[j], arm.world.names[i]
+                    distance = float(gap) if math.isfinite(gap) else None
+                    detail = "模型净距无效" if distance is None else f"模型净距 {distance * 1000:.2f} mm"
+                    message = f"折叠脱离 · {first} 与 {second} 未持续分离，{detail}。"
+                    if measured:
+                        message += f"相邻回读 {a.tolist()} → {b.tolist()}。"
+                    arm._report_risk(q, first, second, distance, message)
+                    raise ValueError(message)
+            self.peak = np.maximum(self.peak, np.minimum(gaps, _MARGIN + 0.001))
+            self.trend_peak = np.maximum(self.trend_peak, np.minimum(trend, _MARGIN + 0.001))
+            if gaps.min() > _MARGIN + 0.001:
+                arm._sweep(q, b)
+                self.cleared = True
+                return
 
     def check(self, ticks: list[int], *, measured: bool = False, final: bool = False) -> None:
         """Require outward progress, including measured drift between samples."""
@@ -168,6 +218,8 @@ class ElbowEscape:
         arm._check_limits(ticks)
         a, b = np.array(self.previous), np.array(ticks)
         drift = np.abs(b - self.start)
+        if arm.contact or ticks[5] < arm.cfg["open_tick"] - 65:
+            raise ValueError("单轴抬肘时无法确认空爪，已停止。")
         if drift[5] > (20 if measured else 0):
             raise ValueError("单轴抬肘时夹爪开度已变化，已停止。")
         # Commands must remain J3-only. On feedback, allow passive settling
@@ -185,37 +237,21 @@ class ElbowEscape:
             in_window = deep_shoulder(arm, held, settling=True) if self.full_clearance else candidate(arm, held)
             if not in_window:
                 raise ValueError("单轴抬肘时其他关节已离开折叠姿态范围，已停止。")
-        if not self.start[2] - 2 <= ticks[2] <= self.goal[2] + 5:
-            raise ValueError("J3 反向移动或超出抬肘行程，已停止。")
-        world = arm.world
-        try:
-            if not self.cleared:
-                arm.world = self.others
-            arm.check(ticks)
-            if not np.array_equal(a, b):
-                arm._sweep(a, b)
-        finally:
-            arm.world = world
+            if ticks[4] != self.previous[4]:
+                check_roll_sweep(arm.cal, self.previous[4], ticks[4])
+        # Bound chatter against the furthest read, even after clearance.
+        # A sequence of small reversals must not walk the elbow backwards.
+        if ticks[2] < self.elbow_peak - (2 if measured else 0):
+            raise ValueError("J3 反向移动，未持续分离，已停止。")
+        if ticks[2] > self.goal[2] + (5 if measured else 0):
+            raise ValueError("J3 超出抬肘行程，已停止。")
+        self._ordinary_checks(ticks, a)
         if not self.cleared:
-            count = max(1, int(np.abs(b[:5] - a[:5]).sum()) * 2)
-            for index in range(1, count + 1):
-                if arm.guard:
-                    arm.guard()
-                q = a + (b - a) * (index / count)
-                gaps = self._distances(q)
-                # Keep a running maximum so that encoder jitter cannot excuse
-                # a slow closing motion. Once clear, never re-enter the fold.
-                for k, (i, j, floor) in enumerate(self.close):
-                    minimum = max(floor, self.peak[k] - (0.0007 if measured else 1e-6))
-                    if not math.isfinite(gaps[k]) or gaps[k] < minimum:
-                        self._block(i, j, gaps[k])
-                self.peak = np.maximum(self.peak, np.minimum(gaps, _MARGIN + 0.001))
-                if gaps.min() > _MARGIN + 0.001:
-                    arm._sweep(q, b)
-                    self.cleared = True
-                    break
+            self._check_separation(a, b, measured=measured)
         if final:
             arm.check(ticks)
             if ticks[2] <= self.start[2] or arm.tcp(ticks)[2] <= arm.tcp(self.start)[2]:
                 raise ValueError("J3 尚未抬离折叠区，未启动高位待命。")
+            self.cleared = True
+        self.elbow_peak = max(self.elbow_peak, ticks[2])
         self.previous = list(ticks)

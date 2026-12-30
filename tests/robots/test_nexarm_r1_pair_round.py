@@ -6,9 +6,9 @@ import pytest
 
 from studio.backend.table_sim import TableSimulation
 from tests.robots.test_nexarm_color_joint import Scene
-from tests.robots.test_nexarm_contest_joint import _approve, _wait
+from tests.robots.test_nexarm_contest_joint import _wait
 from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
-from tests.robots.test_nexarm_folded_open import HOME, OPEN, _goals, _standby
+from tests.robots.test_nexarm_folded_open import HIGH, HOME, _goals, _standby
 
 pytestmark = pytest.mark.base
 
@@ -32,9 +32,8 @@ def test_two_stones_from_standby_align_at_every_height(
     stones: list[tuple[str, list[float]]],
 ) -> None:
     """Each stone needs its own hover reference and three aligned pairs before closure."""
-    if closed:
-        _standby(rig, fixed)
-    else:
+    _standby(rig, fixed)
+    if not closed:
         fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
         rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
     fixed.table.update(contest_stones=True, contest_third="taupe")
@@ -62,22 +61,19 @@ def test_two_stones_from_standby_align_at_every_height(
             )
 
     monkeypatch.setattr(rig.task, "publish", observe)
-    if closed:
-        fixed.set_stones(stones)
-        saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
-        assert saved.status_code == 200, saved.text[:300]
-        assert not _goals(rig)
-        response = rig.post(
-            "auto",
-            colors=["green", "brown"],
-            calibration_id=saved.json()["calibration_id"],
-            confirmed=True,
-            allow_folded_open=True,
-        )
-        assert response.status_code == 200, response.text[:300]
-        slots = fixed.table["destinations"]
-    else:
-        slots = _approve(rig, fixed, stones, colors=["green", "brown"])
+    fixed.set_stones(stones)
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200, saved.text[:300]
+    assert not _goals(rig)
+    response = rig.post(
+        "auto",
+        colors=["green", "brown"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert response.status_code == 200, response.text[:300]
+    slots = fixed.table["destinations"]
     result = _wait(rig)
     assert result["phase"] == "completed", (result["step"], result["message"])
     assert [(item["number"], item["state"]) for item in result["batch"]["items"]] == [
@@ -86,9 +82,9 @@ def test_two_stones_from_standby_align_at_every_height(
     ], result["batch"]
     if closed:
         goals = _goals(rig)
-        first_arm = next(i for i, q in enumerate(goals) if q[:5] != HOME[:5])
-        assert first_arm > 1 and goals[first_arm - 1][5] == OPEN
-        assert goals[first_arm][2] > HOME[2] and goals[first_arm][5] == OPEN
+        opening = next(i for i, q in enumerate(goals) if q[5] != HOME[5])
+        assert opening > 1 and goals[opening - 1] == HIGH
+        assert all(q[:2] == HOME[:2] and q[3:] == HOME[3:] for q in goals[:opening])
     assert aligned == [(color, stage, i, i) for i, (color, _) in enumerate(stones) for stage in stages]
     assert fixed.grasp_attempts == fixed.release_count == 2
     assert not result["possible_load"] and not fixed.grasped

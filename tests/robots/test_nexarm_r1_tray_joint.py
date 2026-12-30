@@ -18,11 +18,21 @@ from studio.backend import fixed_vision, r1_tray, sort_camera, table_vision
 from studio.backend.table_sim import CONTEST_PAINT, TableSimulation
 from tests.robots import test_nexarm_v1 as v1
 from tests.robots.test_nexarm_color_joint import Scene
-from tests.robots.test_nexarm_contest_joint import _approve, _wait
+from tests.robots.test_nexarm_contest_joint import _approve as _approve_round, _wait
 from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
 from tests.robots.test_nexarm_folded_open import _goals, _standby
 
 pytestmark = pytest.mark.base
+
+
+def _open_standby(rig, fixed):
+    _standby(rig, fixed)
+    fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
+    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+
+
+def _approve(rig, fixed, stones, colors):
+    return _approve_round(rig, fixed, stones, colors, allow_folded_open=True)
 
 
 def _configure_curved_bowls(
@@ -163,8 +173,7 @@ def test_j03_three_distinct_trays_and_delivered_neighbors(
 ) -> None:
     if realtime:
         monkeypatch.setenv("NEXARM_COLOR_REALTIME", "1")
-    fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
-    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+    _open_standby(rig, fixed)
     _configure_curved_bowls(
         fixed,
         slot_overrides={
@@ -196,8 +205,7 @@ def test_j03_three_distinct_trays_and_delivered_neighbors(
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
 @pytest.mark.parametrize("fault", ["missing_tray", "flat_cover", "tight_drop"])
 def test_j04_unfeasible_tray_never_writes_motion(rig: Scene, fixed: TableSimulation, fault: str) -> None:  # noqa: F811
-    fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
-    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+    _open_standby(rig, fixed)
     if fault == "tight_drop":
         _configure_curved_bowls(fixed, overrides={"max_drop_mm": 18.0})
         fixed.set_stones([("green", [185.0, -130.0])])
@@ -227,8 +235,7 @@ def test_j04_unfeasible_tray_never_writes_motion(rig: Scene, fixed: TableSimulat
 def test_j05_loaded_dropout_replans_and_completes_once(
     rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
-    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+    _open_standby(rig, fixed)
     _configure_curved_bowls(fixed)
     import sys
 
@@ -263,8 +270,7 @@ def test_j05_loaded_dropout_replans_and_completes_once(
 def test_j06_post_release_rim_and_sticky_never_mark_completed(
     rig: Scene, fixed: TableSimulation, fault: str  # noqa: F811
 ) -> None:
-    fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
-    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+    _open_standby(rig, fixed)
     fixed.scenario = fault
     _configure_curved_bowls(fixed)
     _approve(rig, fixed, [("green", [185.0, -130.0])], colors=["green"])
@@ -286,8 +292,7 @@ def test_j06_post_release_rim_and_sticky_never_mark_completed(
 
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
 def test_j07_estop_mid_transfer_blocks_all_subsequent_writes(rig: Scene, fixed: TableSimulation) -> None:  # noqa: F811
-    fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
-    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+    _open_standby(rig, fixed)
     _configure_curved_bowls(fixed)
     estop_writes: list[int] = []
     publish = rig.task.publish
@@ -320,8 +325,7 @@ def test_j07_estop_mid_transfer_blocks_all_subsequent_writes(rig: Scene, fixed: 
 def test_j08_reentrancy_and_tray_change_invalidates_calibration_id(
     rig: Scene, fixed: TableSimulation  # noqa: F811
 ) -> None:
-    fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
-    rig.sim.step("POSE " + " ".join(map(str, fixed.q)))
+    _open_standby(rig, fixed)
     _configure_curved_bowls(fixed)
     fixed.set_stones([("green", [185.0, -130.0])])
     first_cal = rig.post("calibrate", config=fixed.cfg, confirmed=True)
@@ -339,7 +343,7 @@ def test_j08_reentrancy_and_tray_change_invalidates_calibration_id(
     assert CMD_WRITE_POS not in rig.sim.history
 
     # Valid signature starts once and rejects double-click re-entry.
-    ok = rig.post("auto", colors=["green"], calibration_id=new_id, confirmed=True)
+    ok = rig.post("auto", colors=["green"], calibration_id=new_id, confirmed=True, allow_folded_open=True)
     assert ok.status_code == 200
     dup = rig.post("auto", colors=["green"], calibration_id=new_id, confirmed=True)
     assert dup.status_code == 409

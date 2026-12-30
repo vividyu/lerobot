@@ -80,7 +80,8 @@ const emit = defineEmits<{
           </div>
           <div v-if="returnPlan.trajectory" class="text-[11px] text-slate-400 font-mono">
             {{ returnPlan.kind === 'direct' ? '直达' : '绕行' }} · {{ returnPlan.length_mm }} mm ·
-            {{ returnPlan.duration_s?.toFixed(2) }} s · {{ returnPlan.elbow_departure ? '脱离后净距' : '净距' }} ≥ {{ returnPlan.min_clearance_mm }} mm
+            {{ returnPlan.duration_s?.toFixed(2) }} s · {{ returnPlan.elbow_departure ? '脱离后净距' : '净距' }}
+            {{ returnPlan.min_clearance_mm != null ? `≥ ${returnPlan.min_clearance_mm} mm` : '未计算' }}
           </div>
           <div
             v-if="returnPlan.message"

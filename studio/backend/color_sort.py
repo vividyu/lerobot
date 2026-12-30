@@ -1106,7 +1106,7 @@ class ColorSort:
                     grasp_plan=self.planner.grasp_plan,
                     steps=[*departure.steps, *_steps(config)] if departure else _steps(config),
                     message=(
-                        "将先抬肘脱离，经高位待命再张爪。" if departure and departure.via_high
+                        "将先单独抬肘，经高位待命张爪后重新识别。" if departure and departure.via_high
                         else "将先从左侧展开。" if departure else ""
                     ) + "轨迹预检通过。请核对场景并在 60 秒内确认。",
                 )

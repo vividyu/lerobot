@@ -330,7 +330,9 @@ class PhotoService:
             frames = result.pop("frames")
             count = len(frames)
             samples = min(241, count)
-            ticks = [frames[round(i * (count - 1) / (samples - 1))] for i in range(samples)]
+            ticks = [frames[0]] if count <= 1 else [
+                frames[round(i * (count - 1) / (samples - 1))] for i in range(samples)
+            ]
             joints = [ticks_to_urdf_joints(t, env["cal"]) for t in ticks]
             points = [compute_tcp_pose(j) for j in joints]
             coords = [[p[k + "_mm"] for k in "xyz"] for p in points]
@@ -349,6 +351,7 @@ class PhotoService:
                 self._validate_plan(verify=True)
                 self.frames = frames
                 self.deadline = time.monotonic() + max(120, result["duration_s"] + 60)
+                already_there = bool(result.get("already_there"))
                 self.plan.update(
                     **result,
                     state="ready",
@@ -356,6 +359,7 @@ class PhotoService:
                     length_mm=round(length, 1),
                     planning_ms=round((time.monotonic() - begin) * 1000),
                     executable=not self.plan["reasons"],
+                    message="已在目标位置，无需移动" if already_there else "",
                 )
                 self.logs.emit(
                     self.plan["destination_label"] + "轨迹已验证 · " + ("仅供预演" if self.plan["reasons"] else "等待确认"), "ok"

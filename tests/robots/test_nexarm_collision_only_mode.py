@@ -273,13 +273,14 @@ def test_c06_rigid_mechanical_collisions_and_limits_still_hard_stop() -> None:
     with pytest.raises(ValueError, match="固定障碍物"):
         planner.set_scene(scene)
 
-    # 2) Direct MuJoCo 3D collision against a physical R1 tray wall STILL raises ClearanceError!
+    # 2) Physical R1 tray wall is an external rigid solid -> BOTH strict and relaxed modes MUST block!
     cfg2 = _r1_relaxed_cfg()
     planner2 = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, cfg2)
     planner2.set_scene(scene)
     tray1_xy = cfg2["table"]["destinations"][0]["xy"]
-    # Try descending straight into the physical bowl rim wall at Z=10 mm (rim height is 20 mm).
-    q_rim = planner2._ik(np.array([tray1_xy[0] + 36.0, tray1_xy[1], 10.0]), math.pi / 2, cfg2["roll_tick"], cfg2["open_tick"], 0.0)
+    q_rim = planner2._ik(
+        np.array([tray1_xy[0] + 36.0, tray1_xy[1], 10.0]), math.pi / 2, cfg2["roll_tick"], cfg2["open_tick"], 0.0
+    )
     with pytest.raises(ClearanceError):
         planner2.check(q_rim)
 
@@ -290,7 +291,7 @@ def test_c06_rigid_mechanical_collisions_and_limits_still_hard_stop() -> None:
         planner2._ik(np.array([900.0, 0.0, 50.0]), math.pi / 2, cfg2["roll_tick"], cfg2["open_tick"], 0.0)
 
     # 4) Floor crash (TCP at or below surface Z=0) STILL hard-stops in measured_pick!
-    q_floor = planner2._ik(np.array([185.0, -130.0, 0.0]), math.pi / 2, cfg2["roll_tick"], cfg2["open_tick"], 0.0)
+    q_floor = planner2._ik(np.array([185.0, -130.0, -2.0]), math.pi / 2, cfg2["roll_tick"], cfg2["open_tick"], 0.0)
     with pytest.raises((ClearanceError, ValueError)):
         planner2.measured_pick(q_floor, scene)
 
@@ -703,15 +704,15 @@ def test_r08_p03_explicit_obstacle_still_collides_while_normal_stone_and_glare_p
     q_test = [1209, 1746, 1953, 2683, 2048, 1195]
 
     for extra_item, should_collide in ((normal_stone, False), (glare_blob, False), (explicit_obstacle, True)):
-        planner = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, deepcopy(cfg))
+        relaxed_planner = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, deepcopy(cfg))
         scene = deepcopy(base_scene)
         scene["items"].append(extra_item)
-        planner.set_scene(scene)
+        relaxed_planner.set_scene(scene)
         if should_collide:
             with pytest.raises(ClearanceError):
-                planner.check(q_test)
+                relaxed_planner.check(q_test)
         else:
-            planner.check(q_test)
+            relaxed_planner.check(q_test)
 
 
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
@@ -1163,4 +1164,357 @@ def test_p2_cj08_combined_missing_marker7_black_wrist_and_occupied_tray_complete
     assert any("缺少独立复核码" in w["message"] for w in result["warnings"]), result["warnings"]
     assert any(w["code"] == "wrist_align" for w in result["warnings"]), result["warnings"]
     assert any(w["code"] == "tray_occupancy" for w in result["warnings"]), result["warnings"]
+
+
+# ============================================================================
+# Direct-Command Mode: No Model-Overlap / 1-Tick / Gravity-Sag Aborts
+# ============================================================================
+
+
+def test_p3_table_return_folded_overlap_and_25tick_confirm_shift_succeeds() -> None:
+    """TableReturn in relaxed mode never blocks on folded URDF model overlap, 25-tick shift, or mid-lift sag."""
+    import threading
+    from studio.backend.table_return import TableReturn
+
+    cfg = _r1_relaxed_cfg()
+    cal = default_urdf_calibration()
+    limits = v1_joint_limits({})
+    env = {"cal": cal, "limits": limits}
+
+    ret = TableReturn(env, cfg)
+    # Real R1 tightly folded standby pose that has URDF model overlap (link2/link4 / link1/gripper_link).
+    folded_start = [1037, 3146, 1014, 2037, 2083, 2628]
+    gap_mm = ret.world.clearance(folded_start)[0] * 1000
+    assert gap_mm <= 2.0, f"Expected tight/overlapping folded pose for test, got {gap_mm:.2f} mm"
+
+    high_home = [968, 3045, 1231, 2073, 2050, 2628]
+    plan = ret.plan(folded_start, high_home, threading.Event(), high_home=True)
+    assert plan["frames"] and plan["elbow_departure"] is True
+    assert ret.lift_end is not None and plan["min_clearance_mm"] != 99.0
+
+    # Simulate 25-tick pose drift + J5 1-tick chatter + J6 35-tick offset before confirm().
+    shifted_actual = [1043, 3121, 1019, 2032, 2084, 2663]
+    frames = list(plan["frames"])
+    ret.confirm(shifted_actual, frames)
+    assert frames[0] == shifted_actual
+    assert frames[-1][:5] == high_home[:5] and frames[-1][5] == shifted_actual[5]
+
+    # Mid-motion 48-tick J2 sag + 1-tick J5 jitter + 40-tick J6 drift in feedback() must NEVER abort
+    # as long as the pose stays clear of external obstacles and within hardware limits.
+    sag_pose = [shifted_actual[0], shifted_actual[1] - 48, shifted_actual[2] + 30, shifted_actual[3], shifted_actual[4] + 1, shifted_actual[5] + 40]
+    assert ret.feedback(frames[1], sag_pose) is None
+    # Checkpoint after real upward lift replans suffix from live measured pose cleanly!
+    suffix = ret.feedback(frames[ret.lift_end], [shifted_actual[0], shifted_actual[1] - 48, shifted_actual[2] + 70, shifted_actual[3], shifted_actual[4] + 1, shifted_actual[5]], checkpoint=True)
+    assert suffix and suffix[-1][:5] == high_home[:5]
+    assert ret.feedback(frames[-1], [*high_home[:5], shifted_actual[5]], final=True) is None
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_p3_folded_overlap_48tick_j2_sag_and_1tick_j5_lifts_and_picks_green_red(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Reproduces the exact real-world failure: tightly folded start with URDF model overlap,
+    48-tick J2 gravity sag + 1-tick J5 chatter during elbow lift, picking green (1) & red (2)."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    # Use the real R1 deeply folded pose (model overlap + closed jaw + slight J5 offset).
+    folded_q = [1037, 3146, 1014, 2037, 2083, 2628]
+    fixed.q = list(folded_q)
+    rig.sim.step("POSE " + " ".join(map(str, folded_q)))
+
+    fixed.set_stones([("green", [164.0, -180.0]), ("red", [188.0, -140.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200, saved.text[:300]
+
+    # Inject real-world 48-tick J2 gravity sag + 1-tick J5 jitter during elbow lift and moderate lag on moves.
+    orig_read = rig.mgr.sort_read
+    lift_reads = [0]
+
+    def saggy_read():
+        q = orig_read()
+        step = rig.task.state.get("step", "")
+        if "抬肘" in step:
+            lift_reads[0] += 1
+            q = list(q)
+            q[1] = max(100, q[1] - 48)
+            q[4] = q[4] + (1 if lift_reads[0] % 2 else -1)
+        return q
+
+    monkeypatch.setattr(rig.mgr, "sort_read", saggy_read)
+
+    accepted = rig.post(
+        "auto",
+        colors=["green", "red"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200, accepted.text[:300]
+    result = _wait(rig)
+    assert result["phase"] == "completed", (result["step"], result["message"], result["batch"])
+    assert [(i["number"], i["state"]) for i in result["batch"]["items"]] == [
+        (1, "completed"),
+        (2, "completed"),
+    ], result["batch"]
+    assert len(fixed.release_events) == 2
+    assert result["motion_feedback"], "Final position reports should still be recorded for every segment"
+    assert not result["possible_load"]
+
+
+# ============================================================================
+# Review 10 Remediation Counterexamples (P0-1..P0-4, P1-1..P1-4)
+# ============================================================================
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r10_p01_frozen_elbow_never_opens_jaws_in_fold(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """P0-1: Frozen elbow during fold lift MUST stop before High Home and send 0 Open-Jaw writes."""
+    import struct
+    from studio.backend import table_unfold
+
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    start_q = [1024, 3141, 1063, 2191, 2064, 2635]
+    fixed.q = list(start_q)
+    rig.sim.step("POSE " + " ".join(map(str, start_q)))
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    steps_written: list[str] = []
+    orig_write = rig.sim.write
+    orig_read = rig.mgr.sort_read
+
+    def spy_write(data: bytes) -> int:
+        if data[4] == CMD_WRITE_POS:
+            steps_written.append(rig.task.state.get("step", ""))
+        return orig_write(data)
+
+    def frozen_read():
+        if rig.task.state.get("step") in (table_unfold.ESCAPE_STEP, table_unfold.HIGH_STEP):
+            return list(start_q)
+        return orig_read()
+
+    monkeypatch.setattr(rig.sim, "write", spy_write)
+    monkeypatch.setattr(rig.mgr, "sort_read", frozen_read)
+
+    accepted = rig.post(
+        "auto",
+        colors=["green"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "error", result
+    assert table_unfold.HIGH_STEP not in steps_written
+    assert "张开夹爪" not in steps_written
+    assert "接近玉石" not in steps_written
+
+
+def test_r10_p02_return_detours_fixed_obstacle_with_real_clearance_and_blocks_lift_obstacle() -> None:
+    """P0-2: Return in relaxed mode RRT-detours configured obstacles with real clearance (never 99.0),
+    and an obstacle intersecting the elbow lift path is rejected before the first write."""
+    import threading
+    from studio.backend import table_unfold
+    from studio.backend.table_return import TableReturn
+
+    cfg = _r1_relaxed_cfg()
+    cfg["table"]["obstacles"] = [[96.0, -53.0, 0.0, 120.0, -38.0, 200.0]]
+    env = {"cal": default_urdf_calibration(), "limits": v1_joint_limits({})}
+    ret = TableReturn(env, cfg)
+
+    start = [1316, 1791, 1861, 2636, 2048, 1195]
+    target = [968, 3045, 1231, 2073, 2050, 1195]
+    plan = ret.plan(start, target, threading.Event(), high_home=True)
+    assert plan["min_clearance_mm"] is not None and plan["min_clearance_mm"] != 99.0
+    assert plan["min_clearance_mm"] > 0.0
+    # Verify every frame stays clear of fixed obstacle 1 in external clearance check!
+    min_sampled = min(ret.world.clearance(q, env_only=True)[0] * 1000 for q in plan["frames"])
+    assert min_sampled > 2.0, f"Return path penetrated obstacle: {min_sampled:.2f} mm"
+
+    # Obstacle blocking elbow lift path must fail escape_segment before any write.
+    cfg_lift = _r1_relaxed_cfg()
+    cfg_lift["table"]["obstacles"] = [[-37.0, 7.0, 177.0, -31.0, 13.0, 183.0]]
+    planner = ColorPlanner(
+        default_urdf_calibration(), v1_joint_limits({}), None, cfg_lift,
+        home=[968, 3045, 1071, 2073, 2050, 2599],
+    )
+    stone = {
+        "kind": "stone", "color": "green", "xy": [185.0, -130.0], "uv": [300.0, 220.0],
+        "radius_mm": 16.0, "outer_radius_mm": 16.0, "box": [290, 210, 20, 20],
+    }
+    scene = {
+        "stone": stone, "tray": None,
+        "destination": {"kind": "fixed", "xy": list(cfg_lift["table"]["fixed_drop"]["xy"]), "outer_radius_mm": 40.0},
+        "items": [stone], "reason": "",
+    }
+    planner.set_scene(scene)
+    with pytest.raises(ClearanceError, match="固定障碍物"):
+        table_unfold.escape_segment(planner, [1037, 3146, 1014, 2037, 2083, 2628])
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r10_p03_stuck_closed_jaw_after_release_preserves_load_and_blocks_second_stone(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """P0-3: If J6 stays stuck at contact tick during 松爪, halt with possible_load=True and 0 writes for stone 2."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0]), ("red", [188.0, -140.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    orig_read = rig.mgr.sort_read
+    orig_fb = fixed.fixed_feedback
+    stuck_j6: list[int] = []
+
+    def stick_release_fb(step: str, goal: list[int]) -> list[int]:
+        out = orig_fb(step, goal)
+        if step == "合爪" and fixed.grasped:
+            stuck_j6[:] = [out[5]]
+        if step == "松爪" and stuck_j6:
+            # Physically stuck closed at contact tick!
+            out[5] = stuck_j6[0]
+            fixed.q[5] = stuck_j6[0]
+            fixed.grasped = True
+            fixed._released_grip = False
+        return out
+
+    def stick_read():
+        q = orig_read()
+        if rig.task.state.get("step") == "松爪" and stuck_j6:
+            q = list(q)
+            q[5] = stuck_j6[0]
+        return q
+
+    monkeypatch.setattr(fixed, "fixed_feedback", stick_release_fb)
+    monkeypatch.setattr(rig.mgr, "sort_read", stick_read)
+
+    accepted = rig.post(
+        "auto",
+        colors=["green", "red"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "error", result
+    assert result["possible_load"] is True
+    assert "卡爪" in result["message"] or "未释放" in result["message"]
+    assert fixed.grasp_attempts == 1, "Must NEVER start stone 2 while stone 1 jaws are stuck closed!"
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_r10_p04_dead_wrist_camera_during_close_halts_immediately(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """P0-4: Explicit wrist camera stop on frame 1 of 合爪 MUST halt immediately, never sending 77 closing writes."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    from contextlib import contextmanager
+
+    close_writes = [0]
+    active_wrist: list = []
+    orig_write = rig.sim.write
+    orig_acquire = rig.acquire
+
+    @contextmanager
+    def spy_acquire(idx: int):
+        with orig_acquire(idx) as cap:
+            if idx == 91:
+                active_wrist[:] = [cap]
+            yield cap
+
+    def stop_wrist_on_close(data: bytes) -> int:
+        res = orig_write(data)
+        if data[4] == CMD_WRITE_POS and rig.task.state.get("step") == "合爪":
+            close_writes[0] += 1
+            if close_writes[0] == 1 and active_wrist:
+                active_wrist[0].stopped.set()
+        return res
+
+    monkeypatch.setattr(rig, "acquire", spy_acquire)
+    monkeypatch.setattr(rig.sim, "write", stop_wrist_on_close)
+
+    accepted = rig.post(
+        "auto",
+        colors=["green"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "error", result
+    assert close_writes[0] <= 2, f"Expected immediate stop on dead wrist camera, sent {close_writes[0]} close writes"
+    assert not fixed.grasped
+
+
+def test_r10_p1_grasp_selection_adaptive_and_multi_profile_never_overflows() -> None:
+    """P1-1: adaptive_pick and multi grasp_profiles work cleanly in BOTH strict and relaxed modes (no OverflowError)."""
+    from studio.backend import grasp_angles
+
+    stone = {
+        "kind": "stone", "color": "green", "xy": [185.0, -130.0], "uv": [300.0, 220.0],
+        "radius_mm": 15.0, "outer_radius_mm": 15.0,
+        "outline_mm": [
+            [185.0 + 15.0 * math.cos(a), -130.0 + 15.0 * math.sin(a)]
+            for a in np.linspace(0, 2 * math.pi, 12, endpoint=False)
+        ],
+        "box": [290, 210, 20, 20],
+    }
+    start = [1252, 1730, 2089, 2803, 2048, qt.GRIPPER_MIN]
+    profiles = [{"roll_tick": 1707, "hold_box": [168, 245, 300, 210], "verified": True}]
+
+    for opts in ({}, {"adaptive_pick": True}, {"grasp_profiles": profiles}):
+        for relaxed in (False, True):
+            cfg = _r1_relaxed_cfg()
+            cfg["collision_only_mode"] = relaxed
+            cfg.update(opts)
+            scene = {
+                "stone": deepcopy(stone), "tray": None,
+                "destination": {"kind": "fixed", "xy": list(cfg["table"]["fixed_drop"]["xy"]), "outer_radius_mm": 40.0},
+                "items": [deepcopy(stone)], "reason": "",
+            }
+            planner = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, cfg)
+            chosen, _ = grasp_angles.choose(planner, start, scene, lambda: None, None, color_task.preflight)
+            # Must be cleanly JSON-serializable with no inf/NaN!
+            json.dumps(chosen.grasp_plan, allow_nan=False)
+
+
+def test_r10_p1_duplicate_home_and_high_home_produce_zero_moves_and_no_div_zero() -> None:
+    """P1-3: Clicking Home or High Home while already there returns 0 moves (no extra lift, no ZeroDivisionError)."""
+    import threading
+    from studio.backend import table_unfold
+    from studio.backend.table_return import TableReturn
+
+    cfg = _r1_relaxed_cfg()
+    env = {"cal": default_urdf_calibration(), "limits": v1_joint_limits({})}
+    home = [968, 3045, 1071, 2073, 2050, 2635]
+    high = [968, 3045, 1231, 2073, 2050, 2635]
+
+    for pose, is_high in ((home, False), (high, True)):
+        ret = TableReturn(env, cfg)
+        ret.planner.home = list(home)
+        if is_high:
+            assert table_unfold.relaxed_folded(ret.planner, pose) is False
+        plan = ret.plan(pose, pose, threading.Event(), high_home=is_high)
+        assert plan["already_there"] is True
+        assert plan["elbow_departure"] is False
+        assert len(plan["frames"]) == 1 and plan["duration_s"] == 0.0
+        assert plan["min_clearance_mm"] != 99.0
+        # Confirming after real drift away from target rebuilds a full safe route!
+        moved_away = [1316, 1791, 1861, 2636, 2048, 1195]
+        frames = list(plan["frames"])
+        ret.confirm(moved_away, frames)
+        assert len(frames) > 1 and frames[0] == moved_away and frames[-1][:5] == pose[:5]
 

@@ -74,7 +74,7 @@ def test_tucked_shoulder_beyond_the_roll_window_never_gets_overlap_exemptions():
     monitor = ElbowEscape(motion.planner, start)
     assert monitor.full_clearance and monitor.cleared and not monitor.close
     assert all(q[:2] == start[:2] and q[3:] == start[3:] for q in table_unfold.escape_segment(motion.planner, start))
-    # Same wrist position with insufficient clearance must not gain a lower floor.
+    # Same wrist position with insufficient clearance cannot use an exception.
     with pytest.raises(ValueError, match="净距不足"):
         ElbowEscape(motion.planner, [*start[:2], 1025, *start[3:]])
     with pytest.raises(ValueError, match="净距不足"):
@@ -114,9 +114,10 @@ def test_fingers_and_swept_workcell_are_not_exempt(obstacle):
 
 def test_only_initial_near_contacts_can_open():
     arm = rig().planner
-    with pytest.raises(ValueError, match="起姿范围.*抬肘起姿下限"):
+    # The deeper fold also brings a jaw inside the ordinary margin.
+    with pytest.raises(ValueError, match="right_jaw_link.*净距不足"):
         ElbowEscape(arm, [*FOLD[:2], 999, *FOLD[3:]])
-    assert arm.risk["distance_mm"] < 0 and arm.risk["ticks"][2] == 999
+    assert 0 < arm.risk["distance_mm"] < 5 and arm.risk["ticks"][2] == 999
     arm.contact = {"actual": FOLD[5]}
     with pytest.raises(ValueError, match="空爪"):
         ElbowEscape(arm, FOLD)

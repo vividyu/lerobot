@@ -355,6 +355,8 @@ def plan_motion(
     limits: list,
     settings: dict,
     cancel: threading.Event,
+    *,
+    env_only: bool = False,
 ) -> dict:
     """Search, time-parameterize and revalidate rounded servo commands."""
     begin = time.monotonic()
@@ -363,6 +365,7 @@ def plan_motion(
     bounds = np.array(limits, dtype=int)
     q0, q1 = np.array(start[:5]), np.array(target[:5])
     minimum = math.inf
+    force_env_only = bool(env_only)
 
     def check() -> None:
         if cancel.is_set():
@@ -372,7 +375,7 @@ def plan_motion(
 
     def distance(q: np.ndarray, *, env_only: bool = False) -> tuple:
         check()
-        return world.clearance([*q, grip], env_only=env_only)
+        return world.clearance([*q, grip], env_only=env_only or force_env_only)
 
     if not np.all((bounds[:, 0] <= [*q0, grip]) & ([*q0, grip] <= bounds[:, 1])):
         raise PlanningError("起点超出关节限位")
@@ -475,7 +478,7 @@ def plan_motion(
         "fps": hz,
         "kind": "direct" if (len(path) <= 2 and not unfolded) else "rrt",
         "duration_s": (len(frames) - 1) / hz,
-        "min_clearance_mm": math.floor(minimum * 10000) / 10,
+        "min_clearance_mm": math.floor(minimum * 10000) / 10 if math.isfinite(minimum) else None,
     }
 
 

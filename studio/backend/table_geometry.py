@@ -485,7 +485,7 @@ def release_target(
         try:
             check_footprint(xy, radius + reserve, table, "带载释放点")
         except ValueError as exc:
-            if not relaxed or any(k in str(exc) for k in ("底座", "固定座", "固定障碍物", "卡口")):
+            if not relaxed or "固定障碍物" in str(exc):
                 raise
             sort_policy.add_note(warnings, str(exc))
     if fixed and math.dist(fixed["xy"], tray["xy"]) > _EDGE_EPS:
@@ -612,14 +612,8 @@ def scene_geometry(
             if explicit:
                 xy = item["xy"]
                 radius = max(_radius(item["radius_mm"]), table["stone_radius_mm"])
-                # Ignore any vision blob that sits squarely inside a configured physical tray
-                # (the real 3D physical tray model already protects that volume).
-                if tray_specs and any(
-                    math.hypot(xy[0] - spec.xy[0], xy[1] - spec.xy[1]) <= spec.outer_radius_mm + 2.0
-                    for spec in tray_specs.values()
-                ):
-                    sort_policy.add_note(warnings, "忽略与已建模实体盘重叠的障碍检测轮廓")
-                    continue
+                # A labelled obstacle has no tray identity. Even a contour centred
+                # in the hollow bowl can protrude beyond the rim or above it.
                 height = float(item.get("height_mm") or 1000.0)
                 obstacle = _obstacle_hull(table, item)
                 if obstacle is not None:

@@ -97,12 +97,32 @@ def _targets(planner: ColorPlanner, start: list[int], pick: list[float]) -> list
     return [elbow, shoulder, straight, inside, above]
 
 
-def anchored_target(step: str, start: list[int], goal: list[int]) -> list[int]:
+def relaxed_folded(planner: ColorPlanner, start: list[int]) -> bool:
+    """Broad fold detection for relaxed mode without misclassifying high standby."""
+    if not planner.fixed or not planner.table.get("corner"):
+        return False
+    planner._check_limits(start)
+    if isinstance(planner.home, list) and len(planner.home) == 6:
+        if start[2] >= planner.home[2] + HIGH_HOME_J3_OFFSET - 30:
+            return False
+    angles = np.degrees(planner._angles(start))
+    return bool(angles[1] <= -75 and angles[2] >= -8)
+
+
+def elbow_lifted(planner: ColorPlanner, start: list[int], actual: list[int]) -> bool:
+    """Require actual upward elbow progress without rejecting normal gravity preload or J2 sag."""
+    if actual[2] < start[2] - 8:
+        return False
+    z_gain = planner.tcp(actual)[2] - planner.tcp(start)[2]
+    return (actual[2] - start[2] >= 15) or (z_gain >= 5.0 and actual[2] > start[2])
+
+
+def anchored_target(step: str, start: list[int], goal: list[int], *, relaxed: bool = False) -> list[int]:
     """Hold stationary axes at the current encoder readings, including after a camera pause."""
     target = list(goal)
     if step == HIGH_STEP:
         # A resumed empty-arm transfer must not restore the old jaw reading.
-        if abs(target[5] - start[5]) > 20:
+        if not relaxed and abs(target[5] - start[5]) > 20:
             raise RuntimeError("高位待命前夹爪开度已变化，请核实空爪。")
         target[5] = start[5]
         return target
@@ -118,6 +138,14 @@ def anchored_target(step: str, start: list[int], goal: list[int]) -> list[int]:
 
 def segment(planner: ColorPlanner, start: list[int], target: list[int]) -> list[list[int]]:
     """Generate a checked 20 Hz joint segment with a constant jaw command."""
+    if planner.relaxed:
+        planner.check(start)
+        planner.check(target)
+        planner.min_mm = min(planner.min_mm, check_roll_sweep(planner.cal, start[4], target[4]))
+        path = _interpolate(start, target)
+        for a, b in zip(path, path[1:]):
+            planner._sweep(np.asarray(a), np.asarray(b))
+        return path
     planner.check(start)
     planner.check(target)
     check_roll_sweep(planner.cal, start[4], target[4])
@@ -151,6 +179,23 @@ def _interpolate(start: list[int], target: list[int]) -> list[list[int]]:
 def escape_segment(planner: ColorPlanner, start: list[int]) -> list[list[int]]:
     """Certify every rounded J3 step before allowing the first command."""
     planner.step = ESCAPE_STEP
+    if planner.relaxed:
+        planner.check(start)
+        planner.min_mm = min(planner.min_mm, check_roll_sweep(planner.cal, start[4], start[4]))
+        lo, hi = int(planner.limits[2][0]), int(planner.limits[2][1])
+        goal = list(start)
+        goal[2] = min(hi, start[2] + 100)
+        if planner.tcp(goal)[2] <= planner.tcp(start)[2]:
+            alt = list(start)
+            alt[2] = max(lo, start[2] - 100)
+            if planner.tcp(alt)[2] > planner.tcp(start)[2]:
+                goal = alt
+        planner.check(goal)
+        frames = _interpolate(start, goal)
+        for a, b in zip(frames, frames[1:]):
+            planner.check(b)
+            planner._sweep(np.asarray(a), np.asarray(b))
+        return frames
     escape = ElbowEscape(planner, start)
     escape.check(start)
     frames = _interpolate(start, escape.goal)
@@ -165,7 +210,7 @@ def high_route(
     """Check the complete two-leg exit with no change to the measured aperture."""
     prefix = escape_segment(planner, start)
     planner.step = HIGH_STEP
-    target = anchored_target(HIGH_STEP, start, high)
+    target = anchored_target(HIGH_STEP, start, high, relaxed=planner.relaxed)
     return prefix, segment(planner, prefix[-1], target)
 
 
@@ -195,6 +240,11 @@ def high_target(planner: ColorPlanner, grip: int) -> list[int]:
     target = [*home[:5], grip]
     planner._check_limits(target)
     height = planner.tcp(target)[2]
+    if planner.relaxed:
+        lo, hi = int(planner.limits[2][0]), int(planner.limits[2][1])
+        target[2] = max(lo, min(hi, target[2] + HIGH_HOME_J3_OFFSET))
+        planner._check_limits(target)
+        return target
     target[2] += HIGH_HOME_J3_OFFSET
     planner._check_limits(target)
     if planner.tcp(target)[2] <= height:
@@ -204,6 +254,8 @@ def high_target(planner: ColorPlanner, grip: int) -> list[int]:
 
 def check_fold_entry(planner: ColorPlanner, start: list[int]) -> bool:
     """A self-collision at rest cannot be fixed by skipping to a different stone."""
+    if planner.relaxed:
+        return False
     if candidate(planner, start):
         return True
     reason = blocked_fold(planner, start)
@@ -214,6 +266,8 @@ def check_fold_entry(planner: ColorPlanner, start: list[int]) -> bool:
 
 def needs_high(planner: ColorPlanner, start: list[int], world: TableWorld) -> bool:
     """A tucked shoulder goes via high standby even when its initial gap is ample."""
+    if planner.relaxed:
+        return relaxed_folded(planner, start)
     tight = check_fold_entry(planner, start)
     return deep_shoulder(planner, start) or (
         tight and world.clearance(start)[0] * 1000 <= MOTION_LIMITS["margin_mm"]
@@ -222,6 +276,37 @@ def needs_high(planner: ColorPlanner, start: list[int], world: TableWorld) -> bo
 
 def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: Callable) -> Departure | None:
     """Recognise the measured joint configuration independently of any board perimeter."""
+    if planner.relaxed:
+        if not relaxed_folded(planner, start):
+            return None
+        guard()
+        normal = planner.world
+        if normal is not None:
+            normal.carry(False)
+        sr, tr, extras = normal.shape if normal is not None else (
+            planner.table["stone_radius_mm"], planner.table["tray_radius_mm"], ()
+        )
+        stone = (*scene["stone"]["xy"], sr, stationary_stone_height(planner.table))
+        world = TableWorld(planner.cal, planner.cfg, (sr, tr, (*extras, stone)), planner.reserve)
+        if planner.table.get("board_model") == "u_r1" and isinstance(planner.home, list) and len(planner.home) == 6:
+            high = high_target(planner, start[5])
+            departure = Departure(list(start), [high], world)
+            with departure.checking(planner, guard):
+                try:
+                    departure.lift_frames, _ = high_route(planner, start, high)
+                except ValueError as exc:
+                    raise UnsafeStart(f"{planner.step} · {exc}") from exc
+            planner.check(high)
+            return departure
+        # Non-R1 or missing saved home: lift elbow straight out and move cleanly to upright pre-position.
+        above = planner._ik(
+            np.array([*scene["stone"]["xy"], planner.cfg["transit_z"] + 20]), math.pi / 2, planner.roll, start[5], 0,
+        )
+        departure = Departure(list(start), [above], world)
+        with departure.checking(planner, guard):
+            departure.lift_frames = escape_segment(planner, start)
+            segment(planner, departure.lift_frames[-1], above)
+        return departure
     ordinary = folded(planner, start)
     if not ordinary and not deep_shoulder(planner, start):
         check_fold_entry(planner, start)
@@ -232,8 +317,8 @@ def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: 
     opened = planner.cfg["open_tick"]
     if planner.contact or start[5] < opened - OPEN_TOLERANCE:
         raise UnsafeStart("折叠展开要求空爪，请核实 J6 开度和是否持物。")
-    # Planning the opening never gives permission to execute it. All five arm
-    # joints remain at the measured pose until J6 has opened and been re-read.
+    # Older corner boards open in place. On R1 the jaw must stay at the
+    # measured aperture until the elbow clears and high standby is reached.
     open_first = start[5] > opened + OPEN_TOLERANCE
     ready = [*start[:5], opened] if open_first else start
     # The target stone is also an obstacle until the arm has cleared the
@@ -242,7 +327,7 @@ def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: 
     stone = (*scene["stone"]["xy"], sr, stationary_stone_height(planner.table))
     shape = (sr, tr, (*extras, stone))
     world = TableWorld(planner.cal, planner.cfg, shape, planner.reserve)
-    if needs_high(planner, start, world):
+    if needs_high(planner, start, world) or (ordinary and candidate(planner, start)):
         # Preflight the complete onward route from high home. No opening or
         # base rotation is allowed until the measured elbow is clear.
         high = high_target(planner, start[5])

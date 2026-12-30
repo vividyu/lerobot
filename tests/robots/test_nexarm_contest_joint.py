@@ -20,13 +20,14 @@ from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
 pytestmark = pytest.mark.base
 
 
-def _approve(rig, scene, stones, colors=None):
+def _approve(rig, scene, stones, colors=None, *, allow_folded_open=False):
     cfg = scene.cfg if scene.cfg["table"].get("destinations") else numbered_layout(scene.cfg)
     scene.set_stones(stones)
     saved = rig.post("calibrate", config=cfg, confirmed=True)
     assert saved.status_code == 200, saved.text[:300]
     slots = cfg["table"]["destinations"]
-    request = dict(colors=colors or [slot["color"] for slot in slots], calibration_id=saved.json()["calibration_id"])
+    request = dict(colors=colors or [slot["color"] for slot in slots], calibration_id=saved.json()["calibration_id"],
+                   allow_folded_open=allow_folded_open)
     assert rig.post("auto", confirmed=False, **request).status_code == 409
     assert CMD_WRITE_POS not in rig.sim.history
     # A radio packet cannot displace a PC-controlled follower.

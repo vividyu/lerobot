@@ -461,7 +461,8 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
             <small v-if="returning">J1–J6 · {{ plan.target_ticks.join(' / ') }}</small>
             <div class="stats" v-if="plan.trajectory">
               {{ plan.kind === 'direct' ? '直达' : '绕行' }} · {{ plan.length_mm }} mm ·
-              {{ plan.duration_s?.toFixed(2) }} s<br />{{ plan.elbow_departure ? '脱离后净距' : '净距' }} ≥ {{ plan.min_clearance_mm }} mm · 规划
+              {{ plan.duration_s?.toFixed(2) }} s<br />{{ plan.elbow_departure ? '脱离后净距' : '净距' }}
+              {{ plan.min_clearance_mm != null ? `≥ ${plan.min_clearance_mm} mm` : '未计算' }} · 规划
               {{ plan.planning_ms }} ms
             </div>
             <small v-if="plan.state === 'executing'" class="warn"

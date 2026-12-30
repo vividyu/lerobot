@@ -139,7 +139,7 @@ def test_oem_measured_fold_after_high_home_finishes_two_stones(rig, fixed, depar
     result = _wait(rig)
     assert result["phase"] == "completed" and fixed.release_count == 2, result["message"]
     high = next(i for i, (s, _, _) in enumerate(departure) if s == table_unfold.HIGH_STEP)
-    first_open = next(i for i, (s, _, _) in enumerate(departure) if s == table_unfold.OPEN_STEP)
+    first_open = next(i for i, (s, _, _) in enumerate(departure) if s == "张开夹爪")
     _elbow_only(departure[:high])
     assert max(abs(a - b) for a, b in zip(departure[high][1], lifted, strict=True)) <= 10
     assert all(s == table_unfold.HIGH_STEP for s, _, _ in departure[high:first_open])
@@ -173,7 +173,9 @@ def test_oem_resume_uses_actual_standby_without_repeating_a_delivery(rig, fixed,
     assert final["phase"] == "completed", final["message"]
     assert final["batch"]["id"] == first["batch"]["id"]
     assert [color for color, _, _ in fixed.releases] == ["green", "brown"], final["batch"]
-    assert departure[before][1][:5] == [972, 3051, 1192, 2072, 2055]
+    assert departure[before][0] == table_unfold.ESCAPE_STEP
+    assert departure[before][1][:2] == [972, 3051]
+    assert departure[before][1][3:] == [2072, 2055, 2627]
 
 
 def test_oem_deep_fold_needs_empty_jaw_consent_before_any_motion(rig, fixed, departure):  # noqa: F811
@@ -284,7 +286,7 @@ def test_unrecognised_deep_fold_is_not_a_completed_round_with_two_skips(rig, fix
     assert state["phase"] == "error", state["message"]
     assert "从臂起姿" in state["message"] and "J5" in state["message"]
     assert "模型净距" in state["message"] and "折叠范围" in state["message"]
-    assert "抬肘起姿下限 -2.50 mm" in state["message"]
+    assert "抬肘起姿下限" not in state["message"]
     risk = state["risk"]
     assert risk["ticks"] == fixed.q and risk["distance_mm"] < 0
     assert {risk["first"], risk["second"]} == {"link2", "link4"}

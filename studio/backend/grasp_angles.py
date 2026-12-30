@@ -289,9 +289,9 @@ def choose(
             )
             try:
                 departure = preflight(arm, local, start, private, guard, board=board)
-                neighbor = _neighbor_gap(arm, private["stone"])
+                neighbor = None if sort_policy.collision_only(cfg) else _neighbor_gap(arm, private["stone"])
                 gap = min(arm.min_mm, wrist_gap, math.inf if neighbor is None else neighbor)
-                if not math.isfinite(gap) or gap <= MOTION_LIMITS["margin_mm"]:
+                if not sort_policy.collision_only(cfg) and (not math.isfinite(gap) or gap <= MOTION_LIMITS["margin_mm"]):
                     raise ValueError("整段路径的净距不足")
             except table_unfold.UnsafeStart:
                 # A shared start failure ends all trials. Publish its geometry
@@ -304,12 +304,13 @@ def choose(
                     row["reason"] = str(exc)
                 continue
             room = neighbor is None or neighbor > MOTION_LIMITS["margin_mm"] + 8
-            rank = (room, min(score, gap), -abs(tick - start[4]), -abs(tick - cfg["roll_tick"]))
+            rank_gap = score if not math.isfinite(gap) else min(score, gap)
+            rank = (room, rank_gap, -abs(tick - start[4]), -abs(tick - cfg["roll_tick"]))
             details = {
                 **row,
                 "width_mm": round(width, 2),
                 "offset_mm": offset,
-                "clearance_mm": math.floor(gap * 100) / 100,
+                "clearance_mm": math.floor(gap * 100) / 100 if math.isfinite(gap) else None,
                 "reason": "预检通过",
             }
             if neighbor is not None:

@@ -37,6 +37,10 @@ from .table_geometry import (
 from .wrist_clearance import check_roll_sweep
 
 FPS = 20
+_ARM_SELF_BODIES = frozenset({
+    "base_link", "link1", "link2", "link3", "link4", "link5",
+    "camera_link", "gripper_link", "gripper_base_link", "left_jaw_link", "right_jaw_link",
+})
 _MARGIN = MOTION_LIMITS["margin_mm"]
 # Geometry from the same calibrated URDF chain used by Studio's live TCP.
 _BASE, _SHOULDER, _ELBOW, _WRIST, _ROLL = [np.asarray(j[1]) * 1000 for j in _URDF_CHAIN]
@@ -200,8 +204,13 @@ class ColorPlanner:
             else:
                 raise ValueError(f"合爪前横向偏差 {error:.2f} mm，超过 {allowed:.2f} mm，请重新定位。")
         surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
-        if not math.isfinite(z) or z <= surface or z + TIP_ABOVE_TCP_MM <= surface + _MARGIN:
+        if not math.isfinite(z) or z <= surface:
             raise ValueError(f"合爪前实测高度 {z:.1f} mm 异常，请复核板面和抓取高度。")
+        if z + TIP_ABOVE_TCP_MM <= surface + _MARGIN:
+            if self.relaxed:
+                sort_policy.add_note(self.warnings, f"合爪前实测高度 {z:.1f} mm 偏低，继续合爪")
+            else:
+                raise ValueError(f"合爪前实测高度 {z:.1f} mm 异常，请复核板面和抓取高度。")
         if not self.fixed and z >= self.table["stone_height_mm"] + self.cfg["pick_z"]:
             if self.relaxed:
                 sort_policy.add_note(self.warnings, "合爪前实测高度偏高，继续合爪")
@@ -372,6 +381,10 @@ class ColorPlanner:
         if self.world is None:
             raise ValueError("开放工位需要先核对取放场景。")
         distance, first, second = self.world.clearance(ticks)
+        if self.relaxed and first in _ARM_SELF_BODIES and second in _ARM_SELF_BODIES:
+            # Ignore URDF arm self-pairs (including near-margin folded link2/link4)
+            # so both point checks and _sweep measure true external rigid clearance.
+            distance, first, second = self.world.clearance(ticks, env_only=True)
         self.min_mm = min(self.min_mm, distance * 1000)
         if not math.isfinite(distance):
             raise RuntimeError("模型净距无法计算。")
@@ -394,7 +407,7 @@ class ColorPlanner:
             self.min_mm = min(self.min_mm, lower * 1000)
             return
         if max(travel, opening) < 0.00005:
-            _, first, second = self.world.clearance(mid)
+            _, first, second = self.world.clearance(mid, env_only=self.relaxed)
             message = f"模型预检 · {first} 与 {second} 之间的路径余量无法确认。"
             self._report_risk(mid, first, second, None, message)
             raise ClearanceError(message)
@@ -442,7 +455,7 @@ class ColorPlanner:
         arm = np.rint(self.zeros[:4] + delta / (self.signs[:4] * TICKS_TO_RAD)).astype(int)
         ticks = [*arm.tolist(), roll, grip]
         self._check_limits(ticks)
-        if math.dist(self.tcp(ticks), xyz) > 1.0:
+        if math.dist(self.tcp(ticks), xyz) > (5.0 if self.relaxed else 1.0):
             raise ValueError("逆解回算误差超出 1 mm，请检查标定。")
         return ticks
 
@@ -553,7 +566,11 @@ class ColorPlanner:
             if target.shape != (3,) or not np.isfinite(target).all():
                 raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
             goal = self._ik(target, down, self.roll, grip, angles[0])
-            if (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick")) and abs(start[4] - self.roll) > 20:
+            if (
+                not self.relaxed
+                and (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick"))
+                and abs(start[4] - self.roll) > 20
+            ):
                 # Only turn the empty wrist on the high approach. Re-check at
                 # the actual starting height, including a retreat after a retry.
                 if (carrying or vertical or self.step != "接近玉石"
@@ -562,9 +579,9 @@ class ColorPlanner:
             # Once poised, maintain a Cartesian line through visual corrections,
             # descent, lifting and transfer. Do not rotate a tilted gripper near the work.
             linear = max(abs(pitch - down), abs(start[4] - self.roll) * TICKS_TO_RAD) < math.radians(15)
-            if (vertical or carrying) and not linear:
+            if (vertical or carrying) and not linear and not self.relaxed:
                 raise ValueError("夹爪姿态偏离竖直抓取方向，请重新预定位。")
-            if not linear and self.table:
+            if not linear and self.table and not self.relaxed:
                 # A separate orientation segment keeps the long transfer
                 # vertical. A folded or unreachable starting posture must fail.
                 via = [*source[:2], max(source[2], target[2])]
@@ -572,7 +589,7 @@ class ColorPlanner:
                     turn = self._direct(start, via, grip)
                     approach = self._direct(turn[-1], xyz, grip, vertical=True)
                     return turn + approach[1:]
-            elif not linear:
+            elif not linear and not self.table:
                 # Turn downward outside the aperture. A direct interpolation from
                 # the folded standby pose can sweep the camera through the curtain.
                 front, basis = _lamp_frame(self.lamp)
@@ -614,7 +631,7 @@ class ColorPlanner:
             count = math.ceil(count * largest * FPS / speed)
         else:
             raise ValueError("逆解不连续或路径过长，请调整起姿或目标。")
-        if (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick")) and abs(start[4] - goal[4]) > 20:
+        if not self.relaxed and (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick")) and abs(start[4] - goal[4]) > 20:
             hover_z = self.cfg["pick_z"] + self.cfg["hover_mm"]
             if any(self.tcp(q)[2] < hover_z - 1 for q in frames):
                 raise ValueError("J5 转动途中低于预抓高度。")
