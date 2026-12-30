@@ -702,6 +702,14 @@ class CameraPool:
         if self.fast:
             self.fast.stop()
 
+    def stop_all(self) -> None:
+        """Signal all active fast and standard camera readers to stop without blocking."""
+        with self.lock:
+            if self.fast:
+                self.fast.stop()
+            for cap in self.devices.values():
+                cap.stop()
+
     def stream_status(self) -> dict[str, dict[str, Any]]:
         """Report only already-open readers. Inspecting status never opens a camera."""
         with self.lock:
@@ -882,6 +890,8 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                     return
                 try:
                     async for frame in reader.frames():
+                        if pool.reserved():
+                            break
                         yield frame
                 finally:
                     fast.unsubscribe(reader)
@@ -920,6 +930,8 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
 
         async def images(current: int, version: int) -> AsyncIterator[bytes]:
             while True:
+                if pool.reserved():
+                    return
                 try:
                     if version != pool.preview_revision[cam_name]:
                         version = pool.preview_revision[cam_name]
@@ -930,6 +942,8 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                         seq = 0
                         last_sent = 0.0
                         while version == pool.preview_revision[cam_name]:
+                            if pool.reserved():
+                                return
                             with cap.cv:
                                 stopped = cap.stopped.is_set()
                                 ts = cap.timestamp
@@ -939,7 +953,7 @@ def vision_router(pool: CameraPool, read_hardware: Callable, bus: Any, logs: Any
                                 error = cap.error
                             if stopped:
                                 if version == pool.preview_revision[cam_name]:
-                                    if error and logs is not None:
+                                    if error and not pool.reserved() and logs is not None:
                                         logs.emit(error, "warn")
                                     return
                                 break

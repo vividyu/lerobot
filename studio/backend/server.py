@@ -579,6 +579,7 @@ def create_app(
 
     def _trigger_graceful_exit() -> None:
         shutdown_flag.set()
+        pool.stop_all()
         bus.prepare_shutdown()
         jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)
@@ -633,6 +634,7 @@ def create_app(
             yield
         finally:
             shutdown_flag.set()
+            pool.stop_all()
             with ws_state_lock:
                 t = close_timer["t"]
                 if t is not None:
@@ -646,7 +648,10 @@ def create_app(
             bus.prepare_shutdown()
             jobs.stop()
             bus.shutdown()
-            pool.release()
+            try:
+                await asyncio.to_thread(pool.release)
+            except Exception as exc:
+                _gateway_notice(f"停机释放相机告警 · {exc}")
             await asyncio.to_thread(pick.shutdown, 5.0)
             await asyncio.to_thread(sorting.auto_capture.close)
 
@@ -1429,6 +1434,7 @@ def create_app(
         """供启动器交接或 Ctrl+C 时触发优雅停机。"""
         _gateway_notice("收到显式退出请求 · POST /api/shutdown")
         shutdown_flag.set()
+        pool.stop_all()
         bus.prepare_shutdown()
         jobs.stop()
         srv = getattr(app.state, "uvicorn_server", None)

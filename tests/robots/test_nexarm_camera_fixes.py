@@ -156,3 +156,60 @@ def test_camera_identity_error_guides_usb_rebind(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError) as changed:
         ident.resolve("front", {"front": 3, "wrist": 2})
     assert "配置已变更" in str(changed.value) and "USB 诊断" in str(changed.value)
+
+
+def test_pool_stop_all_ends_standard_and_fast_streams_promptly(rig):
+    """Signalling shutdown (reserved + stop_all) must finish active MJPEG generators before Uvicorn timeout."""
+    async def run():
+        reserved = threading.Event()
+        rig.pool.reserved = reserved.is_set
+
+        # 1) Active standard stream exits promptly on stop_all + reserved.
+        rig.reject = True
+        std = rig.stream("front", framed=True).body_iterator
+        await read(std, "front")
+        started = time.perf_counter()
+        reserved.set()
+        rig.pool.stop_all()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(std), 0.5)
+        assert time.perf_counter() - started < 0.4
+        await until(lambda: all(c.released for c in rig.opened))
+
+        # 2) Active fast-teaching stream exits promptly on stop_all + reserved.
+        reserved.clear()
+        rig.reject = False
+        fast = rig.open("front")
+        await read(fast, "front")
+        started = time.perf_counter()
+        reserved.set()
+        rig.pool.stop_all()
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(fast), 0.5)
+        assert time.perf_counter() - started < 0.4
+        await until(lambda: not rig.pool.fast.active() and all(c.released for c in rig.opened))
+
+    asyncio.run(run())
+
+
+def test_lifespan_shutdown_completes_even_if_camera_release_raises(monkeypatch):
+    """A wedged DirectShow driver on shutdown must never skip pick/auto_capture cleanup."""
+    from fastapi.testclient import TestClient
+
+    from studio.backend import server
+
+    cleaned: list[str] = []
+
+    def failing_release(_pool):
+        raise RuntimeError("模拟相机释放超时")
+
+    monkeypatch.setattr(server.CameraPool, "release", failing_release)
+    monkeypatch.setattr(server.PickRecorder, "shutdown", lambda self, timeout=5.0: cleaned.append("pick"))
+    monkeypatch.setattr(server.ColorSort, "stop", lambda self: cleaned.append("sort"))
+    orig_create = server.create_app
+
+    app = orig_create(auto_connect_on_startup=False, audit_log_path=None)
+    with TestClient(app) as client:
+        assert client.post("/api/shutdown").status_code == 200
+    assert "sort" in cleaned and "pick" in cleaned
+
