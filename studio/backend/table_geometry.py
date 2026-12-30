@@ -936,6 +936,17 @@ class TableWorld(physics.CollisionWorld):
             fixed = (bodies == 0) | (self.model.body_mocapid[bodies] >= 0)
             mask = fixed[self.a] | fixed[self.b]
             self.env_a, self.env_b = self.a[mask], self.b[mask]
+            # Relaxed clearance exempts ONLY arm-to-arm URDF self-pairs while keeping
+            # BOTH all external rigid solids AND held payload ('夹持物') vs active arm links!
+            arm_self = {
+                "base_link", "link1", "link2", "link3", "link4", "link5",
+                "camera_link", "gripper_link", "gripper_base_link", "left_jaw_link", "right_jaw_link",
+            }
+            relaxed_mask = np.array(
+                [not (self.names[i] in arm_self and self.names[j] in arm_self) for i, j in zip(self.a, self.b, strict=True)],
+                dtype=bool,
+            )
+            self.relaxed_a, self.relaxed_b = self.a[relaxed_mask], self.b[relaxed_mask]
             self._mode = mode
             self.cache.clear()
 

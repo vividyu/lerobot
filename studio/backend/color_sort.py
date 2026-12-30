@@ -360,6 +360,7 @@ class ColorSort:
         self.reach = ReachJob()
         self.stress = StressJob()
         pending_load = self.load_marker.exists()
+        pending_jam = pending_load and self._load_marker_jammed()
         self.state = {
             "phase": "idle",
             "scene_type": default_scene or "lightbox",
@@ -378,6 +379,7 @@ class ColorSort:
             "wrist_servo": None,
             "auto_run": False,
             "possible_load": pending_load,
+            "load_jammed": pending_jam,
             "load_id": uuid4().hex if pending_load else "",
             "batch": None,
             "risk": None,
@@ -672,6 +674,8 @@ class ColorSort:
             if self.busy():
                 raise ValueError("分拣任务进行中，无法返程。")
             if self.state["possible_load"] or self.load_marker.exists():
+                if self.state.get("load_jammed") or self._load_marker_jammed():
+                    raise ValueError("上轮夹持后未确认释放，请先人工处理并在分拣页确认空爪后再返程。")
                 if sort_policy.collision_only(self.state.get("config")):
                     # Read-only return query must NEVER clear/consume load_marker.
                     self.emit_warning("pending_load_return", "检测到残留持物标记，已按仅碰撞停机模式允许返程（保留标记待下轮清理）")
@@ -719,18 +723,38 @@ class ColorSort:
                     status["review_reason"] = str(exc)
             return status
 
+    def _load_marker_jammed(self) -> bool:
+        try:
+            return self.load_marker.exists() and self.load_marker.read_text(encoding="utf-8").strip() in {
+                "jammed", "holding",
+            }
+        except OSError:
+            return True
+
     def publish(self, **values) -> None:
         """Update related operator fields atomically."""
         with self.lock:
             # Mark before the first close write and clear only on verified delivery
             # or explicit operator recovery. A gateway restart must keep this fact.
-            if "possible_load" in values and values["possible_load"] != self.state["possible_load"]:
+            contact = values.get("contact")
+            if self.state["possible_load"] and contact and contact.get("contact_detected", True):
+                self.load_marker.write_text("holding\n", encoding="utf-8")
+            if "possible_load" in values:
                 if values["possible_load"]:
+                    jammed = bool(values.get("load_jammed") or self.state.get("load_jammed"))
                     self.load_marker.parent.mkdir(parents=True, exist_ok=True)
-                    self.load_marker.touch()
+                    if jammed:
+                        self.load_marker.write_text("jammed\n", encoding="utf-8")
+                        values["load_jammed"] = True
+                    elif values["possible_load"] != self.state["possible_load"]:
+                        self.load_marker.touch()
+                    if values["possible_load"] != self.state["possible_load"] or not self.state.get("load_id"):
+                        values["load_id"] = uuid4().hex
                 else:
                     self.load_marker.unlink(missing_ok=True)
-                values["load_id"] = uuid4().hex if values["possible_load"] else ""
+                    values["load_jammed"] = False
+                    if values["possible_load"] != self.state["possible_load"]:
+                        values["load_id"] = ""
             self.state.update(values)
             if self.record_feedback and values.get("motion_feedback"):
                 self.record_feedback({
@@ -757,6 +781,8 @@ class ColorSort:
         """Clear pending load flag; returns True when cleared automatically by collision-only policy."""
         if self.state["possible_load"] or self.load_marker.exists():
             if not confirmed:
+                if self.state.get("load_jammed") or self._load_marker_jammed():
+                    raise ValueError("上轮夹持后未确认释放，请人工检查并确认空爪后再启动。")
                 if sort_policy.collision_only(self.state.get("config")):
                     self.publish(possible_load=False)
                     return True
@@ -1468,7 +1494,13 @@ class ColorSort:
             allow_folded_open=allow_folded_open,
         )
         cycle.segmenter = self.segmenter
-        cycle.run(self.start_ticks)
+        try:
+            cycle.run(self.start_ticks)
+        except Exception:
+            # A failed transfer or lost release feedback is just as uncertain as a jammed jaw.
+            if self.state["possible_load"] and self._load_marker_jammed():
+                self.publish(possible_load=True, load_jammed=True)
+            raise
         self.publish(possible_load=False)
         if item:
             table = cfg["table"]

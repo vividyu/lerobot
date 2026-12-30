@@ -1898,19 +1898,41 @@ class NexArmBusManager:
         cancelled: threading.Event, validate: Callable[[], None], finish: Callable[[str], None],
         *, destination: str = "拍照位", feedback: Callable[..., list[list[int]] | None] | None = None,
         checkpoint: int | None = None,
+        relaxed_jaw: bool = False,
     ) -> None:
         generation, device = source
         gen = generation + 1
         label = f"移动至{destination}"
 
         def work() -> None:
-            def guard() -> None:
-                validate()
+            def motion_guard() -> None:
                 if (not self._can_write_motion(gen, cancelled) or self._stop_motion_event.is_set()
                     or self._follower_bus is not device or not self._snapshot.follower_connected
                     or self._snapshot.state != "JOG_CONTROL" or self._snapshot.sync_mode != "pc"
                     or not self._snapshot.torque_enabled or self._snapshot.telemetry_stale):
                     raise RuntimeError(f"{destination}运动已中断")
+
+            def guard() -> None:
+                validate()
+                motion_guard()
+
+            def read_feedback(*, final: bool = False, tick: float | None = None) -> list[int]:
+                started = time.perf_counter()
+                try:
+                    with self._serial_lock:
+                        sample = (
+                            qt.read_verified_pose(device, warmup_discard=False)
+                            if final else device.read_positions(retries=1)
+                        )
+                except Exception as exc:
+                    self._require_v1_feedback(None, read_started=started, cause=exc)
+                    raise
+                if tick is not None and time.perf_counter() - tick > 0.3:
+                    self._require_v1_feedback(None, read_started=started, cause=TimeoutError())
+                    raise RuntimeError("回读超时，已停止发送指令")
+                self._require_v1_feedback(sample, read_started=started)
+                motion_guard()
+                return [int(round(v)) for v in sample[:JOINT_COUNT]]
 
             try:
                 guard()
@@ -1953,23 +1975,19 @@ class NexArmBusManager:
                         guard()
                         tick = time.perf_counter()
                     if i == 1 or i % read_every == 0 or i == checkpoint:
-                        with self._serial_lock:
-                            sample = device.read_positions(retries=1)
-                        if time.perf_counter() - tick > 0.3 or not qt.is_pose_sane(sample):
-                            raise RuntimeError("回读超时或异常，已停止发送指令")
-                        actual = [int(round(v)) for v in sample[:JOINT_COUNT]]
+                        actual = read_feedback(tick=tick)
                         with self._lock:
                             self._snapshot.ts = time.time()
                             self._refresh_kinematics_unlocked(actual)
                         if feedback:
                             if i == checkpoint:
-                                remaining = feedback(target, actual, checkpoint=True)
+                                remaining = feedback(target, actual, checkpoint=True, motion_guard=motion_guard)
                                 guard()
                                 # J1–J5 must reach the approved high pose. Hold the measured
                                 # aperture throughout instead of driving J6 back to preview.
                                 if (not remaining or remaining[0] != actual
                                         or remaining[-1][:5] != frames[-1][:5]
-                                        or abs(actual[5] - frames[-1][5]) > 20
+                                        or (not relaxed_jaw and abs(actual[5] - frames[-1][5]) > 20)
                                         or any(len(q) != JOINT_COUNT or q[5] != actual[5] for q in remaining)):
                                     raise RuntimeError("抬肘后未能从实测姿态保持开度规划至原目标，已停止。")
                                 exec_frames[i + 1:] = remaining[1:]
@@ -1981,8 +1999,7 @@ class NexArmBusManager:
                 guard()
                 wait_until(time.perf_counter() + 0.12)
                 guard()
-                with self._serial_lock:
-                    settled = qt.read_verified_pose(device, warmup_discard=False)
+                settled = read_feedback(final=True)
                 guard()
                 diffs = [settled[j] - exec_frames[-1][j] for j in range(JOINT_COUNT)]
                 error = ""
@@ -2882,7 +2899,12 @@ class NexArmBusManager:
         with self._serial_lock:
             self._check_worker_write()
             assert self._follower_bus is not None
-            actual = qt.read_verified_pose(self._follower_bus, warmup_discard=False, retries=1)
+            started = time.perf_counter()
+            try:
+                actual = qt.read_verified_pose(self._follower_bus, warmup_discard=False, retries=1)
+            except Exception as exc:
+                self._require_v1_feedback(None, read_started=started, cause=exc)
+                raise
             self._check_worker_write()
             with self._lock:
                 self._snapshot.ts = time.time()

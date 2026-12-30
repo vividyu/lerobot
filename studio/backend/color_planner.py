@@ -6,6 +6,7 @@ import math
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from copy import deepcopy
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -35,6 +36,9 @@ from .table_geometry import (
     validate_targets,
 )
 from .wrist_clearance import check_roll_sweep
+
+if TYPE_CHECKING:
+    from .table_unfold import Departure
 
 FPS = 20
 _ARM_SELF_BODIES = frozenset({
@@ -155,6 +159,7 @@ class ColorPlanner:
         ):
             raise ValueError("定点抓放的开合目标与当前夹爪行程标定不符，请核对全开和全合位置。")
         self.world = _SortWorld(cal, lamp) if self.lamp else None
+        self.departure: Departure | None = None
         self._pick: list[float] | None = None
 
     def set_scene(self, scene: dict) -> None:
@@ -382,9 +387,9 @@ class ColorPlanner:
             raise ValueError("开放工位需要先核对取放场景。")
         distance, first, second = self.world.clearance(ticks)
         if self.relaxed and first in _ARM_SELF_BODIES and second in _ARM_SELF_BODIES:
-            # Ignore URDF arm self-pairs (including near-margin folded link2/link4)
-            # so both point checks and _sweep measure true external rigid clearance.
-            distance, first, second = self.world.clearance(ticks, env_only=True)
+            # Ignore ONLY arm-to-arm URDF self-pairs while preserving ALL external
+            # rigid solids AND held payload ('夹持物') vs active arm links!
+            distance, first, second = self.world.clearance(ticks, ignore_arm_self=True)
         self.min_mm = min(self.min_mm, distance * 1000)
         if not math.isfinite(distance):
             raise RuntimeError("模型净距无法计算。")
@@ -407,7 +412,7 @@ class ColorPlanner:
             self.min_mm = min(self.min_mm, lower * 1000)
             return
         if max(travel, opening) < 0.00005:
-            _, first, second = self.world.clearance(mid, env_only=self.relaxed)
+            _, first, second = self.world.clearance(mid, ignore_arm_self=self.relaxed)
             message = f"模型预检 · {first} 与 {second} 之间的路径余量无法确认。"
             self._report_risk(mid, first, second, None, message)
             raise ClearanceError(message)

@@ -1512,9 +1512,315 @@ def test_r10_p1_duplicate_home_and_high_home_produce_zero_moves_and_no_div_zero(
         assert plan["elbow_departure"] is False
         assert len(plan["frames"]) == 1 and plan["duration_s"] == 0.0
         assert plan["min_clearance_mm"] != 99.0
-        # Confirming after real drift away from target rebuilds a full safe route!
+        # Small drift (-4/-5 ticks on J2) keeps already_there no-move without converting to elbow lift!
+        for delta in (-3, -4, -5):
+            drifted = [pose[0], pose[1] + delta, *pose[2:]]
+            frames = list(plan["frames"])
+            ret.confirm(drifted, frames)
+            assert len(frames) == 1 and ret.lift_end is None
+        # Moving far away from an already_there preview requires re-planning instead of silent motion!
         moved_away = [1316, 1791, 1861, 2636, 2048, 1195]
         frames = list(plan["frames"])
-        ret.confirm(moved_away, frames)
-        assert len(frames) > 1 and frames[0] == moved_away and frames[-1][:5] == pose[:5]
+        with pytest.raises(RuntimeError, match="重新规划"):
+            ret.confirm(moved_away, frames)
+
+
+# ============================================================================
+# Review 11 Remediation Counterexamples (P0-1..P0-4, P1-1..P1-4)
+# ============================================================================
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("lift_gain", [100, 15])
+def test_r11_p01_high_leg_frozen_after_lift_blocks_open_jaw(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, lift_gain: int  # noqa: F811
+) -> None:
+    """P0-1: Even if Leg 1 (elbow lift) advances by +15 or +100 ticks, a completely frozen Leg 2 (HIGH_STEP)
+    MUST halt before opening jaws (0 open-jaw writes, 0 approach writes)."""
+    from studio.backend import table_unfold
+
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    start_q = [1024, 3141, 1063, 2191, 2064, 2635]
+    lifted_q = [1024, 3141, 1063 + lift_gain, 2191, 2064, 2635]
+    fixed.q = list(start_q)
+    rig.sim.step("POSE " + " ".join(map(str, start_q)))
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    steps_written: list[str] = []
+    orig_write = rig.sim.write
+    orig_fb = fixed.fixed_feedback
+    orig_read = rig.mgr.sort_read
+
+    def spy_write(data: bytes) -> int:
+        if data[4] == CMD_WRITE_POS:
+            steps_written.append(rig.task.state.get("step", ""))
+        return orig_write(data)
+
+    def freeze_high_fb(step: str, goal: list[int]) -> list[int]:
+        if step == table_unfold.ESCAPE_STEP:
+            capped = list(goal)
+            capped[2] = min(goal[2], lifted_q[2])
+            return orig_fb(step, capped)
+        if step == table_unfold.HIGH_STEP:
+            fixed.q = list(lifted_q)
+            return list(lifted_q)
+        return orig_fb(step, goal)
+
+    def freeze_high_read():
+        if rig.task.state.get("step") == table_unfold.HIGH_STEP:
+            return list(lifted_q)
+        return orig_read()
+
+    monkeypatch.setattr(rig.sim, "write", spy_write)
+    monkeypatch.setattr(fixed, "fixed_feedback", freeze_high_fb)
+    monkeypatch.setattr(rig.mgr, "sort_read", freeze_high_read)
+
+    accepted = rig.post(
+        "auto",
+        colors=["green"],
+        calibration_id=saved.json()["calibration_id"],
+        confirmed=True,
+        allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "error", result
+    assert table_unfold.HIGH_STEP in steps_written
+    assert "张开夹爪" not in steps_written
+    assert "接近玉石" not in steps_written
+
+
+def test_r11_p01_return_second_leg_frozen_fails_honestly() -> None:
+    """P0-1: TableReturn where Leg 1 lifts cleanly and ONLY Leg 2 freezes MUST fail at final=True."""
+    import threading
+    from studio.backend.table_return import TableReturn
+
+    cfg = _r1_relaxed_cfg()
+    home = [968, 3045, 1071, 2073, 2050, 2635]
+    high = [968, 3045, 1231, 2073, 2050, 2635]
+    start = [1024, 3141, 1063, 2191, 2064, 2635]
+    env = {"cal": default_urdf_calibration(), "limits": v1_joint_limits({}), "home": home}
+    ret = TableReturn(env, cfg)
+    plan = ret.plan(start, high, threading.Event(), high_home=True)
+    frames = list(plan["frames"])
+    ret.confirm(start, frames)
+    lifted = [1024, 3141, 1163, 2191, 2064, 2635]
+    suffix = ret.feedback(frames[ret.lift_end], lifted, checkpoint=True)
+    assert suffix
+    # Leg 2 freezes at lifted -> final feedback MUST raise instead of reporting passed!
+    with pytest.raises(RuntimeError, match="未检测到有效位移"):
+        ret.feedback(suffix[-1], lifted, final=True)
+
+
+def test_r11_p02_resume_leg_merges_new_explicit_obstacle_and_avoids_or_blocks() -> None:
+    """P0-2: Camera dropout recovery (_resume_leg) merges newly observed explicit obstacle into planning scene."""
+    import threading
+    from types import SimpleNamespace
+
+    cfg = _r1_relaxed_cfg()
+    paused_q = [1021, 2854, 1327, 2159, 2050, qt.GRIPPER_MIN]
+    stone = {
+        "kind": "stone", "color": "green", "xy": [153.0, -100.0], "uv": [300.0, 220.0],
+        "radius_mm": 15.0, "outer_radius_mm": 15.0, "box": [290, 210, 20, 20],
+    }
+    init_scene = {
+        "stone": deepcopy(stone), "tray": None,
+        "destination": {"kind": "fixed", "xy": list(cfg["table"]["fixed_drop"]["xy"]), "outer_radius_mm": 40.0},
+        "items": [deepcopy(stone)], "reason": "",
+    }
+    new_obstacle = {
+        "kind": "stone", "color": "obstacle", "obstacle": True, "unverified": True, "clipped": False,
+        "xy": [185.0, -70.0], "radius_mm": 14.15, "outer_radius_mm": 14.15, "observed_radius_mm": 14.15,
+        "outline_mm": [[175.0, -80.0], [195.0, -80.0], [195.0, -60.0], [175.0, -60.0]],
+        "box": [290, 162, 20, 20],
+    }
+
+    planner = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, cfg)
+    planner.set_scene(init_scene)
+    bus = SimpleNamespace(
+        sort_read=lambda: list(paused_q),
+        pick_valid=lambda _ev: True,
+        get_calibration=default_urdf_calibration,
+    )
+    cam = SimpleNamespace(stopped=threading.Event(), timestamp=1.0)
+    cycle = color_task.ColorCycle(
+        bus, planner, cfg, deepcopy(init_scene), "green", threading.Event(),
+        lambda **_kw: None, lambda: None, cam, cam, None,
+    )
+    # Simulate _resume_leg receiving a refreshed overhead observation that includes new_obstacle.
+    refreshed = deepcopy(init_scene)
+    refreshed["items"].append(deepcopy(new_obstacle))
+    assert cycle._merge_explicit_obstacles(refreshed) is True
+    assert len(cycle.scene["items"]) == 2
+    assert len(planner.world.shape[2]) == 1
+
+    # Replanning approach to (153, -100, 80) MUST either detour cleanly (>2 mm) or raise ClearanceError!
+    try:
+        frames = planner.segment(paused_q, [153.0, -100.0, 80.0], qt.GRIPPER_MIN, vertical=False, step="接近玉石", replan=True)
+    except ClearanceError:
+        return
+    min_gap = min(planner.world.clearance(q, ignore_arm_self=True)[0] * 1000 for q in frames)
+    assert min_gap > 2.0, f"Replanned resume path penetrated new obstacle: {min_gap:.2f} mm"
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fault_kind", ["release16", "retry_invalid"])
+def test_r11_p03_release_16tick_jam_invalid_reread_and_persistent_jam_marker(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, fault_kind: str  # noqa: F811
+) -> None:
+    """P0-3: J6 stuck at contact-16 (1765) or invalid out-of-limits re-read (1194) halts with persistent
+    load_jammed marker; subsequent auto with confirmed_empty=False is rejected (409)."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0]), ("red", [188.0, -140.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+    cal_id = saved.json()["calibration_id"]
+
+    orig_read = rig.mgr.sort_read
+    orig_fb = fixed.fixed_feedback
+    stuck_j6: list[int] = []
+    release_reads = [0]
+
+    def jam_fb(step: str, goal: list[int]) -> list[int]:
+        out = orig_fb(step, goal)
+        if step == "合爪" and fixed.grasped:
+            stuck_j6[:] = [out[5]]
+        if step == "松爪" and stuck_j6:
+            j6_val = stuck_j6[0] - 16 if fault_kind == "release16" else stuck_j6[0]
+            out[5] = j6_val
+            fixed.q[5] = j6_val
+            fixed.grasped = True
+            fixed._released_grip = False
+        return out
+
+    def jam_read():
+        q = list(orig_read())
+        if rig.task.state.get("step") == "松爪" and stuck_j6:
+            release_reads[0] += 1
+            if fault_kind == "retry_invalid" and release_reads[0] >= 4:
+                q[5] = qt.GRIPPER_MIN - 1  # Out-of-limits 1194 on post-release re-read must NEVER be trusted!
+            else:
+                q[5] = stuck_j6[0] - 16 if fault_kind == "release16" else stuck_j6[0]
+        return q
+
+    monkeypatch.setattr(fixed, "fixed_feedback", jam_fb)
+    monkeypatch.setattr(rig.mgr, "sort_read", jam_read)
+
+    accepted = rig.post(
+        "auto", colors=["green", "red"], calibration_id=cal_id, confirmed=True, allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "error", result
+    assert result["possible_load"] is True and result["load_jammed"] is True
+    assert rig.task.load_marker.exists() and "jammed" in rig.task.load_marker.read_text(encoding="utf-8")
+    assert fixed.grasp_attempts == 1, "Must NEVER start stone 2 after jammed release!"
+
+    # Subsequent auto with confirmed_empty=False MUST be rejected (409) and keep jam marker intact!
+    retry_no_confirm = rig.post(
+        "auto", colors=["red"], calibration_id=cal_id, confirmed=True, confirmed_empty=False, allow_folded_open=True,
+    )
+    assert retry_no_confirm.status_code == 409, retry_no_confirm.text
+    assert rig.task.state["possible_load"] is True and rig.task.state["load_jammed"] is True
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fault_mode", ["jam_base", "no_release_descent"])
+def test_r11_p04_off_tray_or_high_release_fault_never_opens_jaws(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, fault_mode: str  # noqa: F811
+) -> None:
+    """P0-4: Jammed J1 during transport (123 mm off tray) or frozen descent (Z=80 mm) retries once then halts
+    with 0 open-jaw writes and possible_load=True."""
+    _standby(rig, fixed)
+    _configure_relaxed_sim(fixed)
+    fixed.set_stones([("green", [164.0, -180.0])])
+    saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+    assert saved.status_code == 200
+
+    open_writes = [0]
+    frozen_j1: list[int] = []
+    frozen_descent_q: list[int] = []
+    orig_write = rig.sim.write
+    orig_fb = fixed.fixed_feedback
+    orig_read = rig.mgr.sort_read
+
+    def spy_write(data: bytes) -> int:
+        if data[4] == CMD_WRITE_POS and rig.task.state.get("step") == "松爪":
+            open_writes[0] += 1
+        return orig_write(data)
+
+    def inject_fb(step: str, goal: list[int]) -> list[int]:
+        if fault_mode == "jam_base" and step in ("搬运至 B 点", "下降至释放高度", "提起核验") and fixed.grasped:
+            if not frozen_j1:
+                frozen_j1.append(fixed.q[0])
+            mod = list(goal)
+            mod[0] = frozen_j1[0]
+            return orig_fb(step, mod)
+        if fault_mode == "no_release_descent" and step == "下降至释放高度" and fixed.grasped:
+            if not frozen_descent_q:
+                frozen_descent_q.extend(fixed.q)
+            return list(frozen_descent_q)
+        return orig_fb(step, goal)
+
+    def inject_read():
+        q = list(orig_read())
+        step = rig.task.state.get("step", "")
+        if fault_mode == "jam_base" and frozen_j1 and step in ("搬运至 B 点", "下降至释放高度", "松爪"):
+            q[0] = frozen_j1[0]
+        elif fault_mode == "no_release_descent" and frozen_descent_q and step in ("下降至释放高度", "松爪"):
+            q = list(frozen_descent_q)
+        return q
+
+    monkeypatch.setattr(rig.sim, "write", spy_write)
+    monkeypatch.setattr(fixed, "fixed_feedback", inject_fb)
+    monkeypatch.setattr(rig.mgr, "sort_read", inject_read)
+
+    accepted = rig.post(
+        "auto", colors=["green"], calibration_id=saved.json()["calibration_id"],
+        confirmed=True, allow_folded_open=True,
+    )
+    assert accepted.status_code == 200
+    result = _wait(rig)
+    assert result["phase"] == "error", result
+    assert open_writes[0] == 0, f"Must send 0 松爪 writes when off-tray/high, sent {open_writes[0]}"
+    assert result["possible_load"] is True and fixed.grasped is True
+
+
+def test_r11_p1_resume_21tick_j6_reverse_lift_plan_reject_and_held_link1_collision() -> None:
+    """P1-1, P1-3, P1-4: 21-tick J6 drift accepted in relaxed anchored_target; ineffective J3 lift rejected at
+    plan time (0 writes); held payload vs link1 (-4.24 mm) NOT masked by arm-self exemption."""
+    from studio.backend import table_unfold
+
+    # P1-1: anchored_target in relaxed mode accepts 21-tick J6 drift.
+    goal = [968, 3045, 1231, 2073, 2050, 2635]
+    drifted = [968, 3045, 1200, 2073, 2050, 2656]
+    anchored = table_unfold.anchored_target(table_unfold.HIGH_STEP, drifted, goal, relaxed=True)
+    assert anchored[5] == 2656
+
+    # P1-3: synthetic pose where J3 lift yields only 0.9 mm TCP Z gain fails at plan time (0 writes).
+    cfg = _r1_relaxed_cfg()
+    planner = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, cfg)
+    stone = {
+        "kind": "stone", "color": "green", "xy": [153.0, -100.0], "uv": [300.0, 220.0],
+        "radius_mm": 16.0, "outer_radius_mm": 16.0, "box": [290, 210, 20, 20],
+    }
+    scene = {
+        "stone": stone, "tray": None,
+        "destination": {"kind": "fixed", "xy": list(cfg["table"]["fixed_drop"]["xy"]), "outer_radius_mm": 40.0},
+        "items": [stone], "reason": "",
+    }
+    planner.set_scene(scene)
+    with pytest.raises(table_unfold.UnsafeStart, match="无法通过单轴抬肘有效抬升"):
+        table_unfold.escape_segment(planner, [1024, 3310, 1190, 550, 2064, 2635])
+
+    # P1-4: Held payload colliding with link1 (-4.24 mm) MUST STILL raise ClearanceError even when
+    # gripper_link vs link2 (-9.82 mm) is closer!
+    planner.world.carry(True)
+    q_held_hit = [1024, 3093, 1100, 2366, 2048, 1650]
+    with pytest.raises(ClearanceError, match="夹持物.*link1|link1.*夹持物"):
+        planner.check(q_held_hit)
 

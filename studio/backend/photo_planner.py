@@ -6,6 +6,7 @@ import math
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from functools import lru_cache
 from itertools import combinations
 from typing import Any
@@ -237,12 +238,17 @@ class CollisionWorld:
                     hi = test
         return dist
 
-    def clearance(self, ticks: Any, *, env_only: bool = False) -> tuple[float, str, str]:
+    def clearance(self, ticks: Any, *, env_only: bool = False, ignore_arm_self: bool = False) -> tuple[float, str, str]:
         """Return the minimum separation bound and its body pair."""
-        key = (env_only, *ticks)
+        key = (env_only, ignore_arm_self, *ticks)
         if key in self.cache:
             return self.cache[key]
-        pair_a, pair_b = (self.env_a, self.env_b) if env_only else (self.a, self.b)
+        if ignore_arm_self and hasattr(self, "relaxed_a"):
+            pair_a, pair_b = self.relaxed_a, self.relaxed_b
+        elif env_only:
+            pair_a, pair_b = self.env_a, self.env_b
+        else:
+            pair_a, pair_b = self.a, self.b
         bounds = self.pair_bounds(ticks, pair_a, pair_b)
         best = (2.0, "", "")
         for pair in bounds.argsort():
@@ -354,9 +360,12 @@ def plan_motion(
     target: list[int],
     limits: list,
     settings: dict,
-    cancel: threading.Event,
+    cancel: threading.Event | None,
     *,
     env_only: bool = False,
+    ignore_arm_self: bool = False,
+    allow_initial_lift: bool = True,
+    guard: Callable[[], None] | None = None,
 ) -> dict:
     """Search, time-parameterize and revalidate rounded servo commands."""
     begin = time.monotonic()
@@ -368,13 +377,17 @@ def plan_motion(
     force_env_only = bool(env_only)
 
     def check() -> None:
-        if cancel.is_set():
+        if cancel is not None and cancel.is_set():
             raise InterruptedError("规划已取消")
+        if guard is not None:
+            guard()
         if time.monotonic() - begin > 12:
             raise PlanningError("规划超时，请调整起姿或目标")
 
     def distance(q: np.ndarray, *, env_only: bool = False) -> tuple:
         check()
+        if ignore_arm_self:
+            return world.clearance([*q, grip], ignore_arm_self=True)
         return world.clearance([*q, grip], env_only=env_only or force_env_only)
 
     if not np.all((bounds[:, 0] <= [*q0, grip]) & ([*q0, grip] <= bounds[:, 1])):
@@ -383,6 +396,9 @@ def plan_motion(
     q_plan_start = q0
     hit0 = distance(q0)
     if hit0[0] <= margin:
+        if not allow_initial_lift:
+            # The tabletop controller already executed and measured its J3 handover.
+            raise PlanningError(f"起点净距不足：{hit0[1]} / {hit0[2]}", hit0)
         # 起点若与桌面/灯箱净距充足、仅因完全折叠导致连杆自身贴近（如 link4/link2），
         # 自动先单轴抬起 J3 脱离折叠态，再衔接后续避障路径。
         env_hit0 = distance(q0, env_only=True)

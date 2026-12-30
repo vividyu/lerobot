@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 import numpy as np
 
-from . import photo_planner, r1_tray
-from . import table_unfold
+from . import r1_tray, table_unfold
 from .color_planner import FPS, ColorPlanner
 from .motion_feedback import MotionFeedback
-from .photo_pose import MOTION_LIMITS
 from .table_geometry import TableWorld
-from .wrist_clearance import check_roll_sweep, connected_roll_limits
+from .wrist_clearance import check_roll_sweep
 
 
 class TableReturn:
@@ -20,7 +19,7 @@ class TableReturn:
 
     def __init__(self, env: dict, cfg: dict) -> None:
         """Build the static workcell from a private copy of the approved survey."""
-        self.planner = ColorPlanner(env["cal"], env["limits"], None, cfg)
+        self.planner = ColorPlanner(env["cal"], env["limits"], None, cfg, home=env.get("home"))
         table = cfg["table"]
         if r1_tray.enabled(table):
             r1_tray.resolve_trays(table, require_confirmed=True)
@@ -33,31 +32,33 @@ class TableReturn:
         self._relaxed_high_home: bool = False
         self._relaxed_target: list[int] | None = None
         self._relaxed_start: list[int] | None = None
+        self._relaxed_leg_start: list[int] | None = None
         self._relaxed_lift_start: list[int] | None = None
+        self._relaxed_escape_goal: list[int] | None = None
+        self._planned_already_there: bool = False
+        self._planned_elbow_departure: bool = False
 
-    def _plan_relaxed_leg(self, start: list[int], target: list[int], cancel: threading.Event) -> dict:
-        check_roll_sweep(self.planner.cal, start[4], target[4])
-        limits = self.planner.limits.copy()
-        limits[4] = connected_roll_limits(self.planner.cal, start[4], *limits[4])
-        result = photo_planner.plan_motion(
-            self.world, start, target, limits, {**MOTION_LIMITS, "fps": FPS}, cancel, env_only=True,
-        )
-        rolls = [frame[4] for frame in result["frames"]]
-        gap = check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
-        if result.get("min_clearance_mm") is not None:
-            result["min_clearance_mm"] = min(result["min_clearance_mm"], int(gap * 10) / 10)
-        return result
+    def _check_cancel(self) -> None:
+        if self.cancel.is_set():
+            raise InterruptedError("规划已取消")
 
     def plan(
         self, start: list[int], target: list[int], cancel: threading.Event, *, high_home: bool = False,
     ) -> dict:
         """Only an explicit high-home request can start with a guarded elbow lift."""
+        self.cancel = cancel
+        self.planner.guard = self._check_cancel
+        self._check_cancel()
         self.lift_end = None
         self.escape = None
         self._relaxed_high_home = bool(high_home)
         self._relaxed_target = list(target)
         self._relaxed_start = list(start)
+        self._relaxed_leg_start = list(start)
         self._relaxed_lift_start = None
+        self._relaxed_escape_goal = None
+        self._planned_already_there = False
+        self._planned_elbow_departure = False
         already_there = (
             max(abs(a - b) for a, b in zip(start[:5], target[:5], strict=True)) <= 3
             if self.planner.relaxed
@@ -65,7 +66,8 @@ class TableReturn:
         )
         if already_there:
             self.planner.check(start)
-            gap = self.world.clearance(start, env_only=self.planner.relaxed)[0] * 1000
+            self._planned_already_there = True
+            gap = self.world.clearance(start, ignore_arm_self=self.planner.relaxed)[0] * 1000
             return {
                 "frames": [list(start)], "fps": FPS, "kind": "direct",
                 "duration_s": 0.0,
@@ -73,69 +75,24 @@ class TableReturn:
                 "elbow_departure": False,
                 "already_there": True,
             }
-        if self.planner.relaxed:
-            self.planner.check(start)
-            self.planner._check_limits(target)
-            if cancel.is_set():
-                raise InterruptedError("规划已取消")
-            goal = [*target[:5], start[5]]
-            is_folded = high_home and table_unfold.relaxed_folded(self.planner, start)
-            if is_folded:
-                self.planner.min_mm = float("inf")
-                prefix = table_unfold.escape_segment(self.planner, start)
-                suffix_res = self._plan_relaxed_leg(prefix[-1], goal, cancel)
-                self.lift_end = len(prefix) - 1
-                self.high_target = list(goal)
-                self._relaxed_lift_start = list(start)
-                frames = prefix + suffix_res["frames"][1:]
-                min_mm = suffix_res.get("min_clearance_mm")
-                if np.isfinite(self.planner.min_mm):
-                    esc_mm = int(self.planner.min_mm * 10) / 10
-                    min_mm = esc_mm if min_mm is None else min(min_mm, esc_mm)
-                return {
-                    "frames": frames, "fps": FPS, "kind": suffix_res["kind"],
-                    "duration_s": (len(frames) - 1) / FPS,
-                    "min_clearance_mm": min_mm,
-                    "elbow_departure": True,
-                }
-            return self._plan_relaxed_leg(start, goal, cancel)
-        via_high = table_unfold.needs_high(self.planner, start, self.world)
-        if high_home and via_high:
-            def guard():
-                if cancel.is_set():
-                    raise InterruptedError("规划已取消")
+        via_high = table_unfold.start_via_high(self.planner, start, self.world)
+        if not high_home or not via_high:
+            return table_unfold.plan_table_leg(self.planner, start, target, high=high_home, cancel=cancel)
 
-            self.planner.guard = guard
-            try:
-                guard()
-                prefix, suffix = table_unfold.high_route(self.planner, start, target)
-            finally:
-                self.planner.guard = None
-            self.lift_end = len(prefix) - 1
-            frames = prefix + suffix[1:]
-            return {
-                "frames": frames, "fps": FPS, "kind": "direct",
-                "duration_s": (len(frames) - 1) / FPS,
-                "min_clearance_mm": int(self.planner.min_mm * 10) / 10,
-                "elbow_departure": True,
-            }
-        self.planner.check(start)
-        if cancel.is_set():
-            raise InterruptedError("规划已取消")
-        # Camera and tool share the upstream motion, so moving other joints
-        # cannot bypass a blocked J5 angle. Constrain both RRT trees and every
-        # interpolated edge without changing the operator's joint limits.
-        check_roll_sweep(self.planner.cal, start[4], target[4])
-        limits = self.planner.limits.copy()
-        limits[4] = connected_roll_limits(self.planner.cal, start[4], *limits[4])
-        # Validate each rounded edge at the actual write rate, including RRT turns.
-        result = photo_planner.plan_motion(
-            self.world, start, target, limits, {**MOTION_LIMITS, "fps": FPS}, cancel,
-        )
-        rolls = [frame[4] for frame in result["frames"]]
-        gap = check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
-        result["min_clearance_mm"] = min(result["min_clearance_mm"], int(gap * 10) / 10)
-        return result
+        self.planner.min_mm = float("inf")
+        prefix, suffix = table_unfold.high_route(self.planner, start, target, cancel=cancel)
+        self.lift_end = len(prefix) - 1
+        self.high_target = list(target)
+        self._relaxed_lift_start = list(start)
+        self._relaxed_escape_goal = list(prefix[-1])
+        self._planned_elbow_departure = True
+        frames = prefix + suffix["frames"][1:]
+        return {
+            "frames": frames, "fps": FPS, "kind": suffix["kind"],
+            "duration_s": (len(frames) - 1) / FPS,
+            "min_clearance_mm": int(self.planner.min_mm * 10) / 10,
+            "elbow_departure": True,
+        }
 
     def confirm(self, actual: list[int], frames: list[list[int]]) -> None:
         """Only allow encoder chatter and check the actual first swept interval."""
@@ -143,11 +100,25 @@ class TableReturn:
             self.planner.check(actual)
             check_roll_sweep(self.planner.cal, actual[4], actual[4])
             goal = self._relaxed_target or frames[-1]
+            was_already_there = self._planned_already_there
+            was_elbow = self._planned_elbow_departure
+            if was_already_there:
+                if max(abs(a - b) for a, b in zip(actual[:5], goal[:5], strict=True)) <= 15:
+                    frames[:] = [list(actual)]
+                    self.lift_end = None
+                    self._relaxed_start = list(actual)
+                    self._relaxed_leg_start = list(actual)
+                    self.previous = list(actual)
+                    return
+                raise RuntimeError("从臂起姿已明显偏离原预览目标位，请重新规划返程后再执行。")
             if actual != frames[0]:
-                rebuilt = self.plan(actual, [*goal[:5], actual[5]], threading.Event(), high_home=self._relaxed_high_home)
+                rebuilt = self.plan(actual, [*goal[:5], actual[5]], self.cancel, high_home=self._relaxed_high_home)
+                if rebuilt.get("elbow_departure") and not was_elbow:
+                    raise RuntimeError("起姿已进入折叠区，需要重新预演抬肘返程后再执行。")
                 frames[:] = rebuilt["frames"]
             else:
                 self._relaxed_start = list(actual)
+                self._relaxed_leg_start = list(actual)
                 if self.lift_end is not None:
                     self._relaxed_lift_start = list(actual)
             self.previous = list(actual)
@@ -178,6 +149,7 @@ class TableReturn:
 
     def feedback(
         self, target: list[int], actual: list[int], *, final: bool = False, checkpoint: bool = False,
+        motion_guard: Callable[[], None] | None = None,
     ) -> list[list[int]] | None:
         """Validate the actual sweep and replan from the measured elbow handover."""
         if self.planner.relaxed:
@@ -189,17 +161,21 @@ class TableReturn:
             self.previous = list(actual)
             if checkpoint:
                 lift_start = self._relaxed_lift_start or self._relaxed_start or actual
-                if not table_unfold.elbow_lifted(self.planner, lift_start, actual):
+                if not table_unfold.elbow_lifted(
+                    self.planner, lift_start, actual, goal=self._relaxed_escape_goal,
+                ):
                     raise RuntimeError("抬肘未检测到有效上升位移，未启动高位待命。")
                 goal = [*(self.high_target or self._relaxed_target or target)[:5], actual[5]]
-                rebuilt = self._plan_relaxed_leg(actual, goal, threading.Event())
+                rebuilt = table_unfold.plan_table_leg(
+                    self.planner, actual, goal, cancel=self.cancel, motion_guard=motion_guard,
+                )
+                self._relaxed_leg_start = list(actual)
                 return rebuilt["frames"]
-            if final and self._relaxed_start is not None:
-                major_axes = [
-                    i for i in range(5) if abs(target[i] - self._relaxed_start[i]) >= 40
-                ]
-                if major_axes and all(abs(actual[i] - self._relaxed_start[i]) <= 3 for i in major_axes):
-                    raise RuntimeError("返程未检测到有效位移，请检查伺服状态。")
+            if final and self._relaxed_leg_start is not None:
+                if not table_unfold.leg_moved(self._relaxed_leg_start, target, actual):
+                    raise RuntimeError("返程段未检测到有效位移，请检查伺服状态。")
+                if self._planned_elbow_departure and table_unfold.relaxed_folded(self.planner, actual):
+                    raise RuntimeError("高位待命后仍处于折叠区，请核实从臂姿态。")
             return None
         self.monitor.sample(target, actual, final=final)
         if abs(actual[5] - target[5]) > 20:
@@ -212,9 +188,9 @@ class TableReturn:
             self.previous = list(actual)
             if checkpoint:
                 # Never bridge a gravity offset with the first frame of the old preview.
-                self.planner.step = table_unfold.HIGH_STEP
-                target = table_unfold.anchored_target(table_unfold.HIGH_STEP, actual, self.high_target)
-                path = table_unfold.segment(self.planner, actual, target)
+                path = table_unfold.plan_table_leg(
+                    self.planner, actual, self.high_target, cancel=self.cancel, motion_guard=motion_guard,
+                )["frames"]
                 self.escape = None
                 self.monitor = MotionFeedback(table_unfold.HIGH_STEP, actual)
                 return path

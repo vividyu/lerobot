@@ -31,6 +31,18 @@ DESTINATIONS = {"photo": "拍照位", "home": "待命位", "high_home": "高位�
 MOTION_LIMITS = {"speed": 240, "acceleration": 300, "margin_mm": 5}
 
 
+def high_home_target(home: list[int], grip: int, cal: dict, limits) -> list[int]:
+    """Resolve the same taught pose and live jaw aperture for both desktop entry points."""
+    target = [*home[:5], grip]
+    original = compute_tcp_pose(ticks_to_urdf_joints(target, cal))
+    target[2] += HIGH_HOME_J3_OFFSET
+    if target[2] > limits[2][1]:
+        raise ValueError("高位待命超出 J3 限位，请复核待命位")
+    if compute_tcp_pose(ticks_to_urdf_joints(target, cal))["z_mm"] <= original["z_mm"]:
+        raise ValueError("当前待命位不适用抬高方案，请重新示教")
+    return target
+
+
 class StrictModel(BaseModel):
     """Reject unexpected inputs such as client-supplied waypoint lists."""
 
@@ -106,13 +118,15 @@ class PhotoService:
 
     def environment(self) -> dict:
         """Capture all calibration and limit inputs to the collision model."""
-        limits = v1_joint_limits(qt.load_sorting_config(self.bus.config_path))
+        sorting_cfg = qt.load_sorting_config(self.bus.config_path)
+        limits = v1_joint_limits(sorting_cfg)
         return {
             "cal": self.bus.get_calibration(),
             "lamp": self.bus.get_lightbox_config(),
             # Only the in-flight plan is connection-specific. USB port names can change.
             "port": self.bus.get_snapshot()["follower_port"],
             "limits": limits,
+            "home": sorting_cfg.get("poses", {}).get("home"),
         }
 
     def signature(self) -> tuple:
@@ -234,20 +248,17 @@ class PhotoService:
         return fallback if fallback is not None else target
 
     def _return_target(self, destination: str, grip: int, env: dict) -> list[int]:
-        home = qt.load_sorting_config(self.bus.config_path)["poses"].get("home")
+        home = env["home"]
         if not isinstance(home, list) or len(home) != 6 or any(type(x) is not int for x in home):
             raise HTTPException(409, "未保存有效待命位，请先在控制页示教待命位")
         target = [*home[:5], grip]
         if any(not lo <= t <= hi for t, (lo, hi) in zip(target, env["limits"], strict=True)):
             raise HTTPException(409, "待命位或当前夹爪开度超出关节限位")
         if destination == "high_home":
-            original = compute_tcp_pose(ticks_to_urdf_joints(target, env["cal"]))
-            target[2] += HIGH_HOME_J3_OFFSET
-            if target[2] > env["limits"][2][1]:
-                raise HTTPException(409, "高位待命超出 J3 限位，请复核待命位")
-            raised = compute_tcp_pose(ticks_to_urdf_joints(target, env["cal"]))
-            if raised["z_mm"] <= original["z_mm"]:
-                raise HTTPException(409, "当前待命位不适用抬高方案，请重新示教")
+            try:
+                return high_home_target(home, grip, env["cal"], env["limits"])
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
         elif destination == "home" and not env.get("survey"):
             adjusted = self._resolve_nearby_home(target, env)
             if adjusted != target:
@@ -430,6 +441,7 @@ class PhotoService:
                     destination=plan["destination_label"],
                     feedback=self.return_motion.feedback if self.return_motion else None,
                     checkpoint=self.return_motion.lift_end if self.return_motion else None,
+                    relaxed_jaw=bool(self.return_motion and self.return_motion.planner.relaxed),
                 )
             except Exception as exc:
                 self.finish(str(exc))

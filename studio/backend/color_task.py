@@ -753,7 +753,40 @@ class ColorCycle:
         check_neighbors(self.reviewed, neighbors, self.cfg, warnings=nbr_warnings)
         for msg in nbr_warnings:
             self.warn("neighbors", msg)
+        if self.relaxed and self.table:
+            self._merge_explicit_obstacles(neighbors)
         return image, result
+
+    def _merge_explicit_obstacles(self, latest_scene: dict) -> bool:
+        """Merge newly observed rigid obstacles into planning scene and rebuild TableWorld safely."""
+        if not self.table or not isinstance(latest_scene, dict):
+            return False
+        incoming = [
+            o for o in latest_scene.get("items", [])
+            if o.get("obstacle") or o.get("color") == "obstacle"
+        ]
+        # Also keep previously reviewed explicit obstacles that may now be occluded by the tool.
+        prior = [
+            o for o in self.reviewed.get("items", [])
+            if o.get("obstacle") or o.get("color") == "obstacle"
+        ]
+        existing = self.scene.setdefault("items", [])
+        reviewed = self.reviewed.setdefault("items", [])
+        changed = False
+        for obs in (*prior, *incoming):
+            if obs not in reviewed:
+                reviewed.append(deepcopy(obs))
+            if obs not in existing:
+                existing.append(deepcopy(obs))
+                changed = True
+        if changed:
+            saved_mode = self.planner.world._mode if self.planner.world is not None else 0
+            self.planner.set_scene(self.scene)
+            if self.planner.departure is not None:
+                self.planner.departure.refresh(self.planner, self.scene)
+            if self.planner.world is not None:
+                self.planner.world.carry(saved_mode > 0, lifting=(saved_mode == 1))
+        return changed
 
     def wrist_frame(self, context="wrist_pick", *, released=False):
         """Sample the wrist using the profile for the current phase."""
@@ -932,13 +965,16 @@ class ColorCycle:
             actual = self.settled_read(start)
         else:
             raise RuntimeError("双摄复核期间机械臂持续移动，已停止抓放。")
-        if step in table_unfold.STEPS or step == table_unfold.HIGH_STEP:
-            target = table_unfold.anchored_target(step, start, goal)
+        if step == table_unfold.HIGH_STEP:
+            frames = table_unfold.plan_table_leg(self.planner, start, goal, cancel=self.cancel)["frames"]
+        elif step in table_unfold.STEPS:
+            target = table_unfold.anchored_target(step, start, goal, relaxed=self.relaxed)
             frames = table_unfold.segment(self.planner, start, target)
         else:
             if step not in ("张开夹爪", table_unfold.OPEN_STEP, "接近玉石") and self.planner.grasp_plan:
                 if abs(start[4] - self.planner.roll) > 20:
                     raise RuntimeError("恢复时 J5 已偏离选定档位，已停止。")
+            # segment() selects the support-contact exception only for a measured vertical pickup.
             grip = self.cfg["close_tick" if loaded else "open_tick"]
             vertical = step not in ("接近玉石", "搬运至 B 点") and xyz is not None
             frames = self.planner.segment(start, xyz, grip, vertical=vertical, step=step, replan=True)
@@ -953,12 +989,13 @@ class ColorCycle:
         self.guard()
         self.publish(step=step, message=step, **data)
 
-    def feedback(self, target: list, actual: list) -> None:
+    def feedback(self, target: list, actual: list, *, check_grip: bool = True) -> None:
         """Check measured geometry and tracking error during a segment."""
         self.planner.check(actual)
         if not self.table and max(abs(a - b) for a, b in zip(target[:5], actual[:5], strict=True)) > 110:
             raise RuntimeError("机械臂未跟上分拣轨迹，请检查路径和关节受阻情况。")
-        self.check_grip(actual)
+        if check_grip:
+            self.check_grip(actual)
 
     def execute_segment(
         self, step: str, frames: list[list[int]], xyz: list | None = None, *, unfolding: bool = False,
@@ -1000,7 +1037,7 @@ class ColorCycle:
                         if any(type(q) is not int for q in actual[4:]):
                             raise
                         raise _WristFeedbackOutlier(str(exc)) from exc
-                self.feedback(target, actual)
+                self.feedback(target, actual, check_grip=(step != "松爪"))
             else:
                 escape.check(actual, measured=True, final=final)
                 self.check_grip(actual)
@@ -1320,30 +1357,37 @@ class ColorCycle:
             self._flush_planner_warnings()
             self.planner.set_scene(self.scene)
             return closed
-        prior_contact = self.planner.contact if (self.fixed and step == "松爪") else None
-        if self.fixed and step == "松爪":
+        releasing = self.fixed and step == "松爪"
+        prior_contact = self.planner.contact if releasing else None
+        if releasing and not self.relaxed:
             self.planner.contact = None
         actual = self.execute_segment(step, frames, xyz)
-        if (
-            self.relaxed
-            and self.fixed
-            and step == "松爪"
-            and prior_contact
-            and prior_contact.get("contact_detected", True) is not False
-        ):
-            contact_j6 = int(prior_contact["actual"])
-            open_tick = int(self.cfg["open_tick"])
-            if actual[5] >= contact_j6 - 15 and abs(actual[5] - open_tick) > table_unfold.OPEN_TOLERANCE:
-                # Re-read once to rule out a single stale telemetry sample before hard-stopping.
-                self.cancel.wait(0.08)
-                self._control()
-                actual = self.bus.sort_read()
-                if actual[5] >= contact_j6 - 15 and abs(actual[5] - open_tick) > table_unfold.OPEN_TOLERANCE:
-                    self.planner.contact = prior_contact
-                    self.publish(possible_load=True)
+        if releasing and self.relaxed:
+            if prior_contact and prior_contact.get("contact_detected", True) is not False:
+                contact_j6 = int(prior_contact["actual"])
+                stroke = max(0, contact_j6 - int(self.cfg["open_tick"]))
+                required_j6 = contact_j6 - max(80, round(0.35 * stroke))
+                # A single false "open" sample must not authorise retreat or the next empty-arm return.
+                consecutive = int(actual[5] <= required_j6)
+                for _ in range(2):
+                    self.cancel.wait(0.06)
+                    self.guard()
+                    sample = self.bus.sort_read()
+                    self.guard()
+                    self.planner.check(sample)
+                    check_roll_sweep(self.planner.cal, actual[4], sample[4])
+                    if sample != actual:
+                        self.planner._sweep(np.asarray(actual), np.asarray(sample))
+                    actual = sample
+                    consecutive = consecutive + 1 if actual[5] <= required_j6 else 0
+                    if consecutive >= 2:
+                        break
+                if consecutive < 2:
                     raise MotionStallError(
-                        f"松爪后 J6 仍滞留在 {actual[5]} ticks（接触值 {contact_j6}），疑似卡爪未释放，已停止并保留持物标记。"
+                        f"松爪后 J6 仍为 {actual[5]} ticks（接触值 {contact_j6}，需张开至 ≤{required_j6}），"
+                        "疑似卡爪，未确认释放，已停止并保留持物标记。"
                     )
+            self.planner.contact = None
         if not self.table and xyz is not None:
             pos = self.planner.tcp(actual)
             if abs(pos[2] - xyz[2]) > 9 or math.dist(pos[:2], xyz[:2]) > 16:
@@ -2671,40 +2715,6 @@ class ColorCycle:
         if not self.allow_folded_open or self.planner.contact:
             raise table_unfold.UnsafeStart("经高位待命展开前，请核实空爪后重新确认抓放。")
         self.allow_folded_open = False
-        if self.relaxed:
-            self.report(table_unfold.ESCAPE_STEP)
-            self.validate()
-            with departure.checking(self.planner, self.guard):
-                actual = self.bus.sort_read()
-                self._control()
-                frames = table_unfold.escape_segment(self.planner, actual)
-                lifted = self.execute_segment(table_unfold.ESCAPE_STEP, frames, unfolding=True)
-                if not table_unfold.elbow_lifted(self.planner, actual, lifted):
-                    # Re-read once before rejecting to rule out a single stale sample.
-                    self.cancel.wait(0.06)
-                    self._control()
-                    lifted = self.bus.sort_read()
-                    if not table_unfold.elbow_lifted(self.planner, actual, lifted):
-                        raise table_unfold.UnsafeStart(
-                            f"单轴抬肘未检测到有效上升位移（J3 {actual[2]} → {lifted[2]}），已停止，禁止进入高位待命或张爪。"
-                        )
-                self.report(table_unfold.HIGH_STEP)
-                self.planner.step = table_unfold.HIGH_STEP
-                target = table_unfold.anchored_target(
-                    table_unfold.HIGH_STEP, lifted, departure.targets[-1], relaxed=True,
-                )
-                frames = table_unfold.segment(self.planner, lifted, target)
-                self._control()
-                self.validate()
-                previous = self.execute_segment(table_unfold.HIGH_STEP, frames, unfolding=True)
-                if not table_unfold.elbow_lifted(self.planner, actual, previous):
-                    raise table_unfold.UnsafeStart(
-                        f"高位待命后仍未脱离折叠姿态（J3 {actual[2]} → {previous[2]}），禁止张开夹爪。"
-                    )
-            self._control()
-            self.validate()
-            self.planner.check(previous)
-            return previous
         self.report(table_unfold.ESCAPE_STEP)
         self.validate()
         with departure.checking(self.planner, self.guard):
@@ -2712,23 +2722,52 @@ class ColorCycle:
                 raise table_unfold.UnsafeStart("缺少与起姿匹配的单轴抬肘预检。")
             actual = self.bus.sort_read()
             self.guard()
-            frames, monitor, _ = table_unfold.anchor_lift(
-                self.planner, departure.lift_frames, actual, departure.targets[-1],
-            )
+            monitor = None
+            high = departure.targets[-1]
+            if self.relaxed:
+                frames = table_unfold.escape_segment(self.planner, actual)
+            else:
+                frames, monitor, _ = table_unfold.anchor_lift(self.planner, departure.lift_frames, actual, high)
             self.guard()
             self.validate()
             lifted = self.execute_segment(table_unfold.ESCAPE_STEP, frames, unfolding=True, escape=monitor)
+            if self.relaxed and not table_unfold.elbow_lifted(self.planner, actual, lifted, goal=frames[-1]):
+                lifted = self._recheck_departure(lifted)
+                if not table_unfold.elbow_lifted(self.planner, actual, lifted, goal=frames[-1]):
+                    raise table_unfold.UnsafeStart(
+                        f"单轴抬肘未检测到有效上升位移（J3 {actual[2]} → {lifted[2]}），已停止，禁止进入高位待命或张爪。"
+                    )
+
             self.report(table_unfold.HIGH_STEP)
-            self.planner.step = table_unfold.HIGH_STEP
-            target = table_unfold.anchored_target(table_unfold.HIGH_STEP, lifted, departure.targets[-1])
-            frames = table_unfold.segment(self.planner, lifted, target)
+            # Discard the preview suffix. The measured handover is the only start of this new search.
+            path = table_unfold.plan_table_leg(self.planner, lifted, high, cancel=self.cancel)["frames"]
             self.guard()
             self.validate()
-            previous = self.execute_segment(table_unfold.HIGH_STEP, frames, unfolding=True)
+            previous = self.execute_segment(table_unfold.HIGH_STEP, path, unfolding=True)
+            if self.relaxed:
+                if not table_unfold.leg_moved(lifted, high, previous):
+                    previous = self._recheck_departure(previous)
+                    if not table_unfold.leg_moved(lifted, high, previous):
+                        raise table_unfold.UnsafeStart(
+                            f"高位待命段未检测到有效运动位移（{lifted[:5]} → {previous[:5]}，目标 {high[:5]}），禁止张开夹爪。"
+                        )
+                if table_unfold.relaxed_folded(self.planner, previous):
+                    raise table_unfold.UnsafeStart("高位待命后仍处于折叠区，禁止张开夹爪。")
         self.guard()
         self.validate()
         self.planner.check(previous)
         return previous
+
+    def _recheck_departure(self, previous: list[int]) -> list[int]:
+        """A second handover sample must pass the same geometry checks as streamed feedback."""
+        self.cancel.wait(0.06)
+        self.guard()
+        actual = self.bus.sort_read()
+        self.guard()
+        self.planner.check(actual)
+        check_roll_sweep(self.planner.cal, previous[4], actual[4])
+        self.planner._sweep(np.asarray(previous), np.asarray(actual))
+        return actual
 
     def unfold(self, departure: table_unfold.Departure) -> None:
         """Recheck every leg against live feedback, including an approved J6-only opening."""
@@ -2862,6 +2901,56 @@ class ColorCycle:
         except ValueError as exc:
             raise Unavailable(str(exc)) from exc
 
+    def _ensure_release_pose(self, place: list[int]) -> list[int]:
+        """Verify measured release TCP is inside bowl/drop bounds before opening; attempt 1 recovery if off."""
+        tray = destination(self.scene)
+        tx, ty = tray["xy"]
+        grasp_z = self.scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
+        release_z = route(self.cfg, self.scene["stone"]["xy"], tray["xy"], grasp_z=grasp_z)["下降至释放高度"][0][2]
+        if self.table and r1_tray.enabled(self.table):
+            spec = r1_tray.resolve_tray(self.table, xy=tray["xy"], require_confirmed=True)
+            max_xy_err = max(spec.inner_radius_mm - 5.0, 22.0)
+        else:
+            max_xy_err = max(DROP_RADIUS_MM - 5.0, 22.0)
+        max_z = release_z + 25.0
+
+        def _err(pose: list[int]) -> tuple[float, float]:
+            tcp = self.planner.tcp(pose)
+            return math.hypot(tcp[0] - tx, tcp[1] - ty), tcp[2]
+
+        radial, rz = _err(place)
+        if radial <= max_xy_err and rz <= max_z:
+            return place
+        # Re-read once before triggering recovery.
+        self._control()
+        place = self.bus.sort_read()
+        self.planner.check(place)
+        radial, rz = _err(place)
+        if radial <= max_xy_err and rz <= max_z:
+            return place
+        self.warn(
+            "release_replan",
+            f"松爪前实测位置偏离落点（横向 {radial:.1f} mm，高度 {rz:.1f} mm），正在尝试单次自动修正",
+        )
+        # Attempt at most 1 corrective transfer/descent from live pose.
+        if radial > max_xy_err:
+            if rz < self.cfg["transit_z"] - 15.0:
+                cur_tcp = self.planner.tcp(place)
+                lift_frames = self.planner.segment(
+                    place, [cur_tcp[0], cur_tcp[1], self.cfg["transit_z"]], self.cfg["close_tick"],
+                    vertical=True, step="提起核验", replan=True,
+                )
+                self.execute_segment("提起核验", lift_frames, [cur_tcp[0], cur_tcp[1], self.cfg["transit_z"]])
+            self.move("搬运至 B 点")
+        place = self.move("下降至释放高度")
+        radial, rz = _err(place)
+        if radial > max_xy_err or rz > max_z:
+            self.publish(possible_load=True)
+            raise MotionStallError(
+                f"松爪前实测位置仍偏离目标盘（横向 {radial:.1f} mm / 允许 {max_xy_err:.1f} mm，高度 {rz:.1f} mm / 目标 {release_z:.1f} mm），已保持持物停止，未松爪。"
+            )
+        return place
+
     def run(self, start: list) -> None:
         """Revalidate the reviewed scene and verify the visible result after retreat."""
         try:
@@ -2952,6 +3041,7 @@ class ColorCycle:
                 ),
             )
             place = self.move("下降至释放高度")
+            place = self._ensure_release_pose(place)
             place_tcp = self.planner.tcp(place)
             self.planner.check_release_target(place_tcp[:2], self.scene, release_z=place_tcp[2])
             self._flush_planner_warnings()
