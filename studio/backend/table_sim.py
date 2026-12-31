@@ -186,7 +186,7 @@ class TableSimulation:
         # pixel supplied by the operator (a bad survey must still be testable).
         r1 = cfg["table"].get("board_model") == "u_r1"
         angled = r1 and cfg["table"].get("contest_stones")
-        self.contact_uv = np.array([306., 398.] if angled else [320., 240.])
+        self.contact_uv = np.array([318.55, 324.44] if angled else [320., 240.])
         if r1 and not angled and "contact_center" not in cfg["wrist"]:
             cfg = {**cfg, "wrist": {**cfg["wrist"], "contact_center": self.contact_uv.tolist()}}
         self.cfg = cfg

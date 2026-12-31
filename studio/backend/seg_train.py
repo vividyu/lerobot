@@ -372,6 +372,13 @@ def _verify(model: dict, raw: bytes) -> Any:
         raise ValueError("请导入 NexArm 分割模型包。")
     _identifier(model.get("version"))
     counts, size, single = model.get("counts"), model.get("imgsz"), model.get("single_class")
+    pick_colors = model.get("wrist_pick_colors")
+    if pick_colors is not None and (
+        single or not isinstance(pick_colors, list) or not pick_colors
+        or any(color not in COLORS for color in pick_colors)
+        or len(set(pick_colors)) != len(pick_colors)
+    ):
+        raise ValueError("夹爪预抓模型需要明确且不重复的玉石颜色。")
     if (
         type(single) is not bool
         or model.get("classes") != class_names(single, model.get("classes"))
@@ -554,15 +561,19 @@ class SegTrain:
                     run.update(status="failed", message=f"模型发布失败：{exc}")
             _write(path, run)
 
-    def _selection(self) -> dict:
+    def _selection(self, *, stored: bool = False) -> dict:
         path = self.root / "selection.json"
         data = _read(path) if path.exists() else {}
-        return {
+        result = {
             "active": data.get("active", "opencv"),
             "previous": data.get("previous", "opencv"),
             "wrist_active": data.get("wrist_active", "opencv"),
             "wrist_previous": data.get("wrist_previous", "opencv"),
         }
+        # Earlier gateways must never apply a pregrasp-only model to every phase.
+        if "wrist_pick_active" in data:
+            result["wrist_pick_active" if stored else "wrist_active"] = _identifier(data["wrist_pick_active"])
+        return result
 
     def active(self, target: str = "front") -> str:
         """Return the selection persisted by the last explicit activation."""
@@ -628,16 +639,22 @@ class SegTrain:
         with self._lock:
             if self._pending:
                 raise ValueError("训练中禁止切换模型。")
+            scoped = False
             if model_id != "opencv":
                 loaded = self.load_runtime(model_id, activating=True)
+                scoped = bool(loaded[1].get("wrist_pick_colors"))
+                if scoped and target != "wrist":
+                    raise ValueError("该模型仅适用于夹爪预抓，不能用于全局摄像头。")
                 if prepare is not None:
                     prepare(*loaded)
-            sel = self._selection()
+            sel = self._selection(stored=True)
             key = "wrist_active" if target == "wrist" else "active"
             prev_key = "wrist_previous" if target == "wrist" else "previous"
-            previous = sel[key]
+            previous = sel.pop("wrist_pick_active", sel[key]) if target == "wrist" else sel[key]
             if previous != model_id:
-                sel[key] = model_id
+                sel[key] = "opencv" if scoped else model_id
+                if scoped:
+                    sel["wrist_pick_active"] = model_id
                 sel[prev_key] = previous
                 _write(self.root / "selection.json", sel)
 
@@ -656,7 +673,10 @@ class SegTrain:
                 if not _ID.fullmatch(path.parent.name):
                     continue
                 model = self.info(path.parent.name)
-                models.append({k: model[k] for k in fields})
+                row = {k: model[k] for k in fields}
+                if model.get("wrist_pick_colors"):
+                    row["wrist_pick_colors"] = model["wrist_pick_colors"]
+                models.append(row)
             return {
                 **self._selection(),
                 "available": bool(env["devices"]),

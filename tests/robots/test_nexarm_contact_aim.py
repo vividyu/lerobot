@@ -29,7 +29,7 @@ HOVER = [1299, 1712, 1818, 2516, 2045, 1199]
 def test_contact_plane_is_pick_only_and_does_not_mutate_the_survey() -> None:
     cfg = _r1_relaxed_cfg()
     original = deepcopy(cfg)
-    for z, expected in [(80, [320, 240]), (45, [320, 240]), (25, [313, 319]), (5, [306, 398])]:
+    for z, expected in [(80, [320, 240]), (45, [320, 240]), (25, [319.5, 282]), (5, [319, 324])]:
         view = wrist_servo.pick_view(cfg, z)
         assert view["wrist"]["center"] == expected
         assert view["wrist"]["hold_box"] == cfg["wrist"]["hold_box"]
@@ -80,7 +80,7 @@ def test_legacy_oblique_camera_does_not_chase_the_cross_at_hover(color, xy, pose
     assert 0 < math.hypot(*delta) <= 8
     assert math.dist(planned["stone"]["xy"], xy) < 1
     assert z == planner.tcp(pose)[2]
-    assert cycle._pick_view(5)["wrist"]["center"] == [306, 398]
+    assert cycle._pick_view(5)["wrist"]["center"] == [319, 324]
     assert cfg == original
 
 
@@ -144,7 +144,9 @@ def test_missed_rose_levels_before_descent_and_never_overrides_a_fault(fault: st
 
 
 def test_bottom_crop_needs_one_supported_match_and_visible_center() -> None:
-    cfg = wrist_servo.pick_view(_r1_relaxed_cfg(), 5)
+    cfg = _r1_relaxed_cfg()
+    cfg["wrist"]["contact_center"] = [306, 398]  # earlier mount with bottom cropping
+    cfg = wrist_servo.pick_view(cfg, 5)
     full = cv2.circle(np.zeros((480, 640), np.uint8), (320, 240), 85, 255, -1)
     contour = cv2.findContours(full, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0][0]
     ref = wrist_servo.Reference.at_hover(((None, contour, {}),), [ROSE], ROSE)
@@ -168,21 +170,28 @@ def test_bottom_crop_needs_one_supported_match_and_visible_center() -> None:
 
 
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
-def test_oem_two_stones_with_low_plane_parallax(rig, fixed, monkeypatch) -> None:  # noqa: F811
+@pytest.mark.parametrize("legacy", [False, True])
+def test_oem_two_stones_with_low_plane_parallax(rig, fixed, monkeypatch, legacy) -> None:  # noqa: F811
     """Project the physical sightline independently from the loaded legacy survey."""
     _standby(rig, fixed)
     _configure_relaxed_sim(fixed)
-    fixed.contact_uv = np.array([306., 398.])
-    fixed.cfg["wrist"].pop("contact_center")
+    if legacy:
+        fixed.contact_uv = np.array([306., 398.])
+        fixed.cfg["wrist"]["contact_center"] = [306, 398]
+    else:
+        fixed.contact_uv = np.array([318.55, 324.44])
+        fixed.cfg["wrist"].pop("contact_center")
     trace = _trace(rig, fixed, monkeypatch)
     _approve(rig, fixed, [("green", GREEN), ("red", ROSE)], ["green", "red"], allow_folded_open=True)
     state = _wait(rig)
     assert state["phase"] == "completed", (state["step"], state["message"])
-    assert state["wrist_contact_uv"] == [306, 398]
+    assert state["wrist_contact_uv"] == ([306, 398] if legacy else [319, 324])
     assert [e["slot_id"] for e in fixed.release_events] == [1, 2]
     assert all(e["detached"] and e["independent_contained"] for e in fixed.release_events)
     assert fixed.grasp_attempts == fixed.release_count == 2
-    assert sum(w["step"] == "下降抓取" for w in trace["wrist"]) >= 4
+    # Cropped bottom edges require double matching on the legacy mount.
+    # Both fully visible targets must be checked even on the fast path.
+    assert sum(w["step"] == "下降抓取" for w in trace["wrist"]) >= (4 if legacy else 2)
     assert trace["feedback"] and not state["possible_load"]
 
 

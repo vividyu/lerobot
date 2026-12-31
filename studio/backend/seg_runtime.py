@@ -133,6 +133,7 @@ class _Runtime:
     single: bool
     session: Any
     classes: list[str] | None = None
+    wrist_pick_colors: tuple[str, ...] = ()
 
     def infer(self, image: np.ndarray) -> list[dict]:
         """Use only the current frame, including during the synthetic warm-up."""
@@ -168,8 +169,21 @@ class Segmenter:
         except TypeError:
             return "opencv"
 
+    def wrist_pick_colors(self, model_id: str) -> tuple[str, ...]:
+        """An unscoped model retains full wrist coverage."""
+        if model_id == "opencv":
+            return ()
+        with self._wrist_lock:
+            live = self._wrist_live
+            if live and live.stamp[0] == model_id:
+                return live.wrist_pick_colors
+        return tuple(self.models.info(model_id).get("wrist_pick_colors") or ())
+
     def _warm(self, stamp: tuple, info: dict, session: Any) -> _Runtime:
-        runtime = _Runtime(stamp, info["imgsz"], info["single_class"], session, info.get("classes"))
+        runtime = _Runtime(
+            stamp, info["imgsz"], info["single_class"], session, info.get("classes"),
+            tuple(info.get("wrist_pick_colors") or ()),
+        )
         runtime.infer(np.full((480, 640, 3), 114, dtype=np.uint8))
         if self.models.runtime_stamp(info["id"]) != stamp:
             raise ValueError("预热期间模型发生变化，请重新选择。")
@@ -177,6 +191,8 @@ class Segmenter:
 
     def prepare_loaded(self, stamp: tuple, info: dict, session: Any) -> None:
         """Complete a dry run before publishing an operator's new selection."""
+        if info.get("wrist_pick_colors"):
+            raise ValueError("预抓模型不能用于全局摄像头。")
         with self._live_lock:
             self._live = self._warm(stamp, info, session)
 
@@ -192,6 +208,8 @@ class Segmenter:
             with self._live_lock:
                 if self._live is None or self._live.stamp != self.models.runtime_stamp(model_id):
                     self._live = self._warm(*self.models.load_runtime(model_id, activating=True))
+                if self._live.wrist_pick_colors:
+                    raise ValueError("预抓模型不能用于全局摄像头。")
             if model_id != self.active():
                 raise ValueError("预热期间识别版本已变化，请重新识别。")
         self.prepare_active_wrist()
@@ -212,6 +230,8 @@ class Segmenter:
         with self._live_lock:
             if self._live is None:
                 self._live = self._warm(*self.models.load_runtime(model_id, activating=True))
+            if self._live.wrist_pick_colors:
+                raise ValueError("预抓模型不能用于全局摄像头。")
             if self._live.stamp != self.models.runtime_stamp(model_id):
                 raise ValueError("识别模型文件已变化，请重新核验模型并重新识别。")
             result = self._live.infer(image)

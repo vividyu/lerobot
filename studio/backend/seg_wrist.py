@@ -15,11 +15,16 @@ import numpy as np
 from . import color_vision, contest_stones
 
 
-def active_model(segmenter: Any) -> str:
-    """Return the active wrist model ID, defaulting safely to OpenCV."""
+def active_model(segmenter: Any, *, pregrasp_color: str | None = None) -> str:
+    """Do not let a hover model change exposure, descent, carry or release checks."""
     if segmenter is None or not hasattr(segmenter, "active_wrist"):
         return "opencv"
-    return str(segmenter.active_wrist() or "opencv")
+    model_id = str(segmenter.active_wrist() or "opencv")
+    if model_id != "opencv" and hasattr(segmenter, "wrist_pick_colors"):
+        colors = segmenter.wrist_pick_colors(model_id)
+        if colors and pregrasp_color not in colors:
+            return "opencv"
+    return model_id
 
 
 def inspect_wrist_yolo(
@@ -32,6 +37,7 @@ def inspect_wrist_yolo(
     *,
     delivery: bool = False,
     pick_align: bool = False,
+    pregrasp: bool = False,
     descent_reference_area: float | None = None,
 ) -> dict[str, Any] | None:
     """Run wrist YOLO-Seg on the raw wrist exposure when a wrist model is active.
@@ -39,14 +45,21 @@ def inspect_wrist_yolo(
     Returns None when wrist segmentation is set to 'opencv', allowing the caller
     to fall back cleanly to the classical HSV/Lab pipeline.
     """
-    model_id = active_model(segmenter)
+    use_pick = bool(pick_align and not delivery and box is None)
+    hover = (
+        pregrasp and use_pick and descent_reference_area is None
+        and (cfg or {}).get("table", {}).get("board_model") == "u_r1"
+    )
+    model_id = active_model(segmenter, pregrasp_color=color if hover else None)
     if model_id == "opencv":
         return None
+    scoped = bool(hasattr(segmenter, "wrist_pick_colors") and segmenter.wrist_pick_colors(model_id))
+    if scoped and raw_frame is None:
+        raise ValueError("夹爪预抓模型需要当前曝光的腕摄原图。")
     source = raw_frame if raw_frame is not None else norm_frame
     color_vision._check_frame(source)
     color_vision._check_frame(norm_frame)
 
-    use_pick = bool(pick_align and not delivery and box is None)
     max_box = 640 * 480 / 4
     if use_pick and descent_reference_area and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
         max_box = max(max_box, min(640 * 480 / 2, 3 * descent_reference_area))
@@ -68,7 +81,7 @@ def inspect_wrist_yolo(
             continue
         if float(obj.get("score", 0.0)) < 0.50:
             continue
-        if obj_color is not None and obj_color != color:
+        if (scoped or obj_color is not None) and obj_color != color:
             continue
         stone_objs.append({"contour": contour, "score": float(obj.get("score", 0.0)), "color": obj_color})
 
@@ -201,6 +214,7 @@ def inspect_wrist_yolo(
         "error": error,
         "detector": "yolo",
         "model_id": model_id,
+        "pregrasp_only": scoped,
         "pick_align": use_pick,
         "delivery": bool(delivery),
         "color": color,

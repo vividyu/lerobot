@@ -130,6 +130,7 @@ class Automatic(StrictModel):
     colors: list[SortColor] | None = Field(default=None, min_length=1, max_length=6)
     resume_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     seg_model_id: str | None = Field(default=None, pattern="^(opencv|[a-f0-9]{32})$")
+    wrist_seg_model_id: str | None = Field(default=None, pattern="^(opencv|[a-f0-9]{32})$")
     confirmed: bool
     confirmed_empty: bool = False
     allow_folded_open: bool = Field(default=False, strict=True)
@@ -724,6 +725,10 @@ class ColorSort:
                 status["wrist_contact_uv"] = wrist_servo.contact_aim(self.state["config"])
                 try:
                     status["seg_model_id"] = self._seg_model()
+                    wrist_id = self._wrist_seg_model()
+                    status["wrist_seg_model_id"] = wrist_id
+                    if wrist_id != "opencv" and hasattr(self.segmenter, "wrist_pick_colors"):
+                        status["wrist_pick_colors"] = list(self.segmenter.wrist_pick_colors(wrist_id)) or None
                 except (ValueError, OSError) as exc:
                     status["review_reason"] = str(exc)
             if (self.state["config"] or {}).get("table") and not self.busy() and not self.state["needs_review"]:
@@ -1188,6 +1193,8 @@ class ColorSort:
                 raise ValueError("请选择单个颜色或提交本轮颜色列表。")
             if req.seg_model_id and req.seg_model_id != self._seg_model():
                 raise ValueError("分拣识别版本已变化，请重新确认本轮操作。")
+            if req.wrist_seg_model_id and req.wrist_seg_model_id != self._wrist_seg_model():
+                raise ValueError("夹爪识别版本已变化，请重新确认本轮操作。")
             if req.resume_id:
                 relaxed = sort_policy.collision_only(cfg)
                 if (not self.round or self.round.id != req.resume_id or self.state["phase"] != "completed"

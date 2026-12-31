@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Camera, Database, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert, ChartNoAxesColumn } from 'lucide-vue-next'
-import { colorSort, colorsFor, usesContestStones, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk, type GrabConfirmation } from '../services/colorSort'
+import { colorSort, colorsFor, usesContestStones, wristScope, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk, type GrabConfirmation } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
 import { describeDrop, fixedDraft, graspProblem, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
 import SortGuide from './SortGuide.vue'
@@ -53,11 +53,20 @@ const color = computed(() => state.value?.color || selected.value)
 const contestStones = computed(() => usesContestStones(state.value?.config?.table))
 const colors = computed(() => colorsFor(state.value?.config?.table))
 const useSegmentation = computed(() => !!state.value?.seg_model_id && state.value.seg_model_id !== 'opencv')
+const wristModel = computed(() => state.value?.wrist_seg_model_id)
 const engineLabel = computed(() => {
   const id = state.value?.seg_model_id
   if (!id) return '识别引擎待确认'
+  if (wristModel.value && wristModel.value !== 'opencv') {
+    const scope = wristScope(state.value?.wrist_pick_colors, state.value?.config?.table)
+    return `全局 ${id === 'opencv' ? 'OpenCV' : 'YOLO'} · ${scope} YOLO`
+  }
   return (contestStones.value ? '标准玉石 · ' : '') + (id === 'opencv' ? 'OpenCV' : 'YOLO ' + id.slice(0, 6))
 })
+const engineTitle = computed(() => wristModel.value && wristModel.value !== 'opencv'
+  ? `全局 ${state.value?.seg_model_id}\n腕摄 ${wristModel.value}` +
+    (state.value?.wrist_pick_colors?.length ? '\n腕摄仅在指定颜色预抓时使用 YOLO，其他情况使用 OpenCV。' : '')
+  : state.value?.seg_model_id)
 const rankBatch = computed(() => isR1(state.value?.config?.table) && (state.value?.config?.adaptive_pick||useSegmentation.value))
 const collisionOnly = computed(() => state.value?.collision_only_mode ?? state.value?.config?.collision_only_mode ?? true)
 const sortWarnings = computed(() => state.value?.warnings ?? [])
@@ -670,6 +679,7 @@ async function autoPick() {
 async function runBatch(resume = false){
   const id=state.value?.calibration_id
   const model=state.value?.seg_model_id
+  const wrist=wristModel.value
   const previous = resume ? resumable.value : undefined
   const blocked = () => resume ? scanReason.value || controlReason.value || !resumable.value : autoReason.value
   if(!id||!contest.value||!props.active||!live.value||locked.value||blocked()||!saved.value)return
@@ -690,14 +700,14 @@ async function runBatch(resume = false){
   if(!check)return
   if(!props.active||!live.value||locked.value||blocked()||source!==session.value||
      devices!==cameras.value||id!==state.value?.calibration_id||
-     model!==state.value?.seg_model_id ||
+     model!==state.value?.seg_model_id || wrist!==wristModel.value ||
      (previous ? previous.id!==resumable.value?.id || JSON.stringify(previous.items)!==JSON.stringify(resumable.value?.items)
        : selection.join()!==chosen.value.map(d=>d.color).join())){
     problem.value='勾选项、工位或控制状态已变化，请重新确认。'
     return
   }
   invalidate()
-  await send('auto',()=>colorSort.batch(selection,id,previous ? {...check,confirmed_empty:true} : check,previous?.id,model))
+  await send('auto',()=>colorSort.batch(selection,id,previous ? {...check,confirmed_empty:true} : check,previous?.id,model,wrist))
 }
 async function start() {
   if (!live.value || locked.value || reason.value || !approved.value || phase.value !== 'ready') return
@@ -881,7 +891,7 @@ async function toggleCollisionOnly() {
             <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide">开始三步设置<ChevronRight/></button>
           </section>
           <section v-if="contest" data-testid="contest">
-            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small class="engine" :title="state?.seg_model_id">{{ isR1(state?.config?.table) ? engineLabel : activeTask ? '按编号执行' : '每种颜色只抓一块' }}</small></h3>
+            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small class="engine" :title="engineTitle">{{ isR1(state?.config?.table) ? engineLabel : activeTask ? '按编号执行' : '每种颜色只抓一块' }}</small></h3>
             <label class="choice" v-for="d in slots" :key="d.id" :class="{picked:checked.includes(d.color),running:slotResult(d.id)?.state==='running'}">
               <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked" :data-testid="'check-'+d.color"/>
               <i :style="{background:colors[d.color].swatch}"/>

@@ -348,10 +348,21 @@ async function run() {
           sample_gap_mm:8.9, nearest:['左夹指','底板']},
       ]}
       Object.assign(health, {scene_type:'open_table', sort_table:r1.table})
+      r1.table.contest_stones = true
       Object.assign(state, {scene_type:'open_table', config:r1, scene:fixedScene(r1.table),
-        phase:'planning', auto_run:true, path_summary:[plan], calibration_id:'mock-r1'})
+        phase:'planning', auto_run:true, path_summary:[plan], calibration_id:'mock-r1', seg_model_id:'opencv'})
       await page.goto('https://studio.invalid/')
       await id('nav-sorting').click()
+      const engine = id('contest').locator('.engine')
+      await engine.filter({hasText:'标准玉石 · OpenCV'}).waitFor()
+      Object.assign(state, {wrist_seg_model_id:'e'.repeat(32),wrist_pick_colors:['green']})
+      await engine.filter({hasText:'全局 OpenCV · 浅绿预抓 YOLO'}).waitFor()
+      assert.ok((await engine.getAttribute('title')).includes(state.wrist_seg_model_id))
+      await shot('r1-wrist-pregrasp')
+      state.wrist_pick_colors = null
+      await engine.filter({hasText:'全局 OpenCV · 腕摄 YOLO'}).waitFor()
+      state.wrist_seg_model_id = 'opencv'
+      await engine.filter({hasText:'标准玉石 · OpenCV'}).waitFor()
       const panel = id('sort-path')
       await panel.locator('summary').waitFor()
       assert.equal(await panel.getAttribute('open'), null)
@@ -369,25 +380,39 @@ async function run() {
         return canvas.toDataURL('image/png')
       })
       const aim = id('contact-aim')
-      async function expectContactAim(u = 306, v = 398, label = '合爪高度瞄准点') {
+      async function expectContactAim(u = 319, v = 324, label = '低位抓取参考点') {
         await aim.locator(`g[transform="translate(${u} ${v})"]`).waitFor()
         assert.equal(await aim.getAttribute('viewBox'), '0 0 640 480')
         assert.equal(await aim.getAttribute('aria-label'), label)
         assert.equal(await aim.locator('path').evaluate(el => getComputedStyle(el).stroke), 'rgb(255, 69, 69)')
       }
-      Object.assign(state, {step:'夹爪视觉纠偏', wrist_image:wrist, wrist_contact_uv:[306,398]})
+      Object.assign(state, {step:'夹爪视觉纠偏', wrist_image:wrist, wrist_contact_uv:[319,324]})
       await expectContactAim()
       // The first recorded reference in the 13th review is well above contact.
       state.wrist_servo = {stage:state.step, state:'correcting', message:'复核预抓', aim_uv:[273.24,192.19], z_mm:43}
       await expectContactAim(273.24,192.19,'本帧动态瞄准点')
       const heading = aim.locator('xpath=ancestor::section[1]/h3')
       assert.match(await heading.innerText(), /本帧瞄准点\s*Z 43\.0 mm/)
-      assert.doesNotMatch(await heading.innerText(), /合爪中心/)
+      assert.doesNotMatch(await heading.innerText(), /低位抓取参考/)
+      // The photo is no longer current while feedback is controlling the arm.
+      const servo = id('sort-wrist-servo')
+      Object.assign(state.wrist_servo, {z_mm:37.8, target_z_mm:42.5, compensation_ticks:[0,8]})
+      await servo.filter({hasText:'目标高度 42.5 mm'}).waitFor()
+      assert.match(await servo.innerText(), /实测高度 37.8 mm.*J2 \/ J3 补偿.*0 \/ \+8 ticks/s)
+      assert.equal(await aim.count(),0)
+      state.step = '恢复预抓高度'
+      state.wrist_servo = {stage:state.step,state:'correcting',message:'正在抬升',
+        z_mm:39.2, target_z_mm:45, compensation_ticks:[6,-1]}
+      await servo.filter({hasText:'抬升中'}).waitFor()
+      assert.match(await servo.innerText(), /实测高度 39.2 mm.*目标高度 45.0 mm.*\+6 \/ -1 ticks/s)
+      assert.equal(await aim.count(),0)
+      assert.ok(await id('estop').isEnabled())
       // Keep the old picture while a new observation is pending, without an old aim.
       state.step = '近距复核'
       await aim.waitFor({state:'detached'})
       state.wrist_servo = {stage:state.step, state:'retry', message:'等待重拍', z_mm:36.3}
       await page.getByText('等待重拍',{exact:true}).waitFor()
+      assert.doesNotMatch(await servo.innerText(), /抬升中|目标高度|补偿/)
       assert.equal(await aim.count(), 0)
       state.wrist_servo = {...state.wrist_servo, aim_uv:[280.2,232.6], state:'aligned', message:'重拍完成'}
       await expectContactAim(280.2,232.6,'本帧动态瞄准点')
@@ -402,6 +427,10 @@ async function run() {
       Object.assign(state, {phase:'idle', step:'', wrist_image:'', auto_run:false})
       await click('查看双摄')
       await expectContactAim()
+      assert.match(await heading.innerText(), /低位抓取参考\s*实时预览/)
+      // Explicitly saved calibrations retain priority over the R1 default.
+      state.wrist_contact_uv = [306,398]
+      await expectContactAim(306,398)
       await click('退出双摄预览')
       await aim.waitFor({state:'detached'})
       assert.equal(writes.length, 0)
@@ -1531,6 +1560,19 @@ async function run() {
     await id('table-setup').click()
     await click('抓取参数')
     assert.equal(await id('grasp-profile').count(),0)
+    await click('调整红十字')
+    const aimU = page.getByLabel('横向 U',{exact:true})
+    const aimV = page.getByLabel('纵向 V',{exact:true})
+    assert.equal(await aimU.inputValue(),'319')
+    assert.equal(await aimV.inputValue(),'324')
+    await aimU.fill('306')
+    await aimV.fill('398')
+    await click('恢复默认')
+    assert.equal(await aimU.count(),0)
+    await click('调整红十字')
+    assert.equal(await aimU.inputValue(),'319')
+    assert.equal(await aimV.inputValue(),'324')
+    await click('恢复默认')
     assert.ok(!await id('adaptive-pick').isChecked())
     await id('adaptive-pick').check()
     await id('adaptive-pick').uncheck()
@@ -1558,6 +1600,8 @@ async function run() {
     await click('完整草稿')
     const rawProfile=page.getByLabel('完整标定 JSON')
     const imported=JSON.parse(await rawProfile.inputValue())
+    assert.ok(!('contact_center' in imported.wrist))
+    imported.wrist.contact_center=[310,327]
     assert.ok(!('grasp_profiles' in imported))
     assert.ok(!('adaptive_pick' in imported))
     imported.grasp_profiles=[{roll_tick:2220,hold_box:[168,242,307,215],verified:true}]
@@ -1575,6 +1619,7 @@ async function run() {
     await id('contest').waitFor()
     assert.deepEqual(writes.slice(beforeAngle).map(w=>w.action),['simulate','calibrate'])
     assert.deepEqual(writes.at(-1).body.config.grasp_profiles,imported.grasp_profiles)
+    assert.deepEqual(writes.at(-1).body.config.wrist.contact_center,[310,327])
     assert.equal(writes.at(-1).body.config.adaptive_pick,true)
     Object.assign(state,{phase:'running',batch:null,grasp_plan:graspPlan,order_plan:{order:[3,1,2],reason:'优先释放近邻抓取空间'}})
     await id('sort-order').filter({hasText:'优先释放近邻抓取空间'}).waitFor()

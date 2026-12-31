@@ -66,14 +66,14 @@ def test_projection_uses_height_and_link4_pitch_but_not_finger_roll():
     task._hover_tilt = task._wrist_tilt(POSES[0])
     original = deepcopy(task.cfg)
     assert task._pick_view(43, POSES[0])["wrist"]["center"] == pytest.approx(task._hover_uv)
-    assert task._pick_view(5, POSES[3])["wrist"]["center"] == [306., 398.]
+    assert task._pick_view(5, POSES[3])["wrist"]["center"] == [319., 324.]
     pose = POSES[1]
     tilt_delta = math.radians(17 * 360 / 4096)
     x = (36.3 - 5) / 38
     aim = task._pick_view(36.3, pose)["wrist"]["center"]
-    assert aim[1] == pytest.approx(398 + x * (192.185 - 398))
+    assert aim[1] == pytest.approx(324 + x * (192.185 - 324))
     dx = 31.3 * (math.tan(task._hover_tilt + tilt_delta) - math.tan(task._hover_tilt)) / .2
-    assert aim[0] == pytest.approx(306 + x * (273.239 - 306) + dx, abs=.01)
+    assert aim[0] == pytest.approx(319 + x * (273.239 - 319) + dx, abs=.01)
     assert task._pick_view(36.3, [*pose[:4], 2390, pose[-1]])["wrist"]["center"] == aim
     assert task.cfg == original
     with pytest.raises(ValueError):
@@ -235,4 +235,4 @@ def test_real_report_13_frames_replay_until_the_paths_diverge():
             obs, _ = color_task.vision.correction_report(image, view, "green", yaw, pick_align=True, raw_frame=raw)
             assert obs["uv"] == pytest.approx(data["samples"][idx]["center_uv"], abs=.4)
         if q != POSES[0]:
-            assert math.dist(view["wrist"]["center"], task._hover_uv) > 30
+            assert math.dist(view["wrist"]["center"], task._hover_uv) > 20

@@ -6,11 +6,13 @@ import {
   type Confirm, type Sample, type SegStatus, type Suggestion, type Task,
 } from '../../services/segmentation'
 import MaskCanvas from './MaskCanvas.vue'
+import { wristScope, type TableConfig } from '../../services/colorSort'
 
 const props = defineProps<{
   active: boolean
   deploy: boolean
   status?: SegStatus
+  contestTable?: TableConfig | null
   samples: Sample[]
   pending: boolean
   blocked: string
@@ -21,6 +23,10 @@ const props = defineProps<{
 const modelId = defineModel<string>({ required: true })
 const emit = defineEmits<{ step: [key:'train'|'collect'|'validate'|'deploy'] }>()
 const model = computed(() => props.status?.models.find(item => item.id === modelId.value))
+const wristOnly = (id?: string, status = props.status) =>
+  status?.models.find(m => m.id === id)?.wrist_pick_colors
+const wristNotice = computed(() => model.value?.wrist_pick_colors
+  ? `仅用于腕摄${wristScope(model.value.wrist_pick_colors, props.contestTable)}。其余颜色和阶段使用 OpenCV。` : '')
 const fileInput = ref<HTMLInputElement>()
 const sampleId = ref('')
 const samples = computed(() => props.samples.filter(s => s.reviewed && s.split === 'test'))
@@ -43,6 +49,7 @@ const table = computed(() => [
 const reason = computed(() => {
   if (props.blocked) return props.blocked
   if (!model.value) return '尚无候选模型，请先完成训练或导入模型。'
+  if (wristNotice.value) return wristNotice.value
   if (props.status?.active === modelId.value) return '此模型已用于分拣。'
   if (!model.value.verified) return 'ONNX 兼容性校验未通过。'
   if (!(model.value.metrics.test_map > 0)) return '缺少有效留出成绩。掩膜 mAP50–95 必须大于 0，当前仅可离线复核。'
@@ -77,18 +84,20 @@ function compare() {
 
 async function activate(target: string, rollback = false, camera: 'front' | 'wrist' = 'front') {
   const current = camera === 'wrist' ? wristActive.value : props.status?.active
-  if (!current || props.blocked || !target || target===current) return
+  if (!current || props.blocked || !target || target===current || (camera==='front' && wristOnly(target))) return
   const command = rollback ? '确认回滚' : '确认启用'
   const scope = camera === 'wrist' ? '夹爪闭环识别' : '全景分拣识别'
   if (!await props.confirmControl(scope + '将从 ' + modelLabel(current) + ' 切换至 ' + modelLabel(target) +
-    '，下一轮生效。请先核对版本、留出表现和现场适用性。此操作不会启动抓放。', command, '切换' + scope + '模型')) return
+    '，下一轮生效。' + (wristOnly(target) ? wristNotice.value : '请先核对版本、留出表现和现场适用性。') +
+    '此操作不会启动抓放。', command, '切换' + scope + '模型')) return
   const liveNow = camera === 'wrist' ? wristActive.value : props.status?.active
   if (!props.active || props.blocked || liveNow !== current) return
   await props.task('正在切换' + scope + '模型', async () => {
     const fresh = await segmentation.status()
     const freshActive = camera === 'wrist' ? (fresh.wrist_active ?? 'opencv') : fresh.active
     const freshPrev = camera === 'wrist' ? (fresh.wrist_previous ?? 'opencv') : fresh.previous
-    if (props.blocked || freshActive !== current || (rollback && freshPrev !== target)) {
+    if (props.blocked || freshActive !== current || (rollback && freshPrev !== target) ||
+        (camera === 'front' && wristOnly(target, fresh))) {
       await props.refreshStatus()
       throw new Error('当前版本已变化，请重新核对。')
     }
@@ -126,7 +135,7 @@ async function upload(event: Event) {
         <div><small>全景当前生效</small><h3 class="jade-row" :title="status?.active"><i class="led" :class="{on:!!status}"/>{{ modelLabel(status?.active) }}</h3></div>
         <div><small>夹爪当前生效</small><h3 class="jade-row" :title="wristActive"><i class="led" :class="{on:!!status}"/>{{ modelLabel(wristActive) }}</h3></div>
         <div><small>全景上个版本</small><h3>{{ status?.active===status?.previous?'—':modelLabel(status?.previous) }}</h3></div>
-        <button class="jade-action" data-testid="jade-rollback" :disabled="pending || !!blocked || !status?.previous || status.previous===status.active"
+        <button class="jade-action" data-testid="jade-rollback" :disabled="pending || !!blocked || !status?.previous || status.previous===status.active || !!wristOnly(status.previous)"
                 @click="status && activate(status.previous,true,'front')"><RotateCcw/>回滚全景</button>
       </div>
       <div v-if="status?.models.length" class="model-rows">
@@ -135,7 +144,7 @@ async function upload(event: Event) {
                 :disabled="pending" @click="modelId=m.id">
           <span>{{ shorten(m.id) }}</span><span>{{ shorten(m.version) }}</span><span>{{ metric(m.metrics.test_map) }}</span>
           <span>{{ localDate(m.created) }}</span>
-          <span :class="{ok:m.id===status.active}">{{ m.id===status.active?'生效中':'候选' }}</span>
+          <span :class="{ok:m.id===status.active || m.id===wristActive}">{{ m.id===status.active ? (m.id===wristActive ? '双摄' : '全景') : m.id===wristActive ? '腕摄' : '候选' }}</span>
         </button>
       </div>
       <div v-else class="jade-empty">

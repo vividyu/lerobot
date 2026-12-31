@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { CheckCircle2, RefreshCw, Square, X } from 'lucide-vue-next'
 import { studioApi } from '../../services/studioApi'
 import { segmentation, modelLabel, type Confirm, type Sample, type SegStatus, type Task, type Version } from '../../services/segmentation'
-import type { TableConfig } from '../../services/colorSort'
+import { wristScope, type TableConfig } from '../../services/colorSort'
 import type { JobStatus, LogEntry } from '../../types/studio'
 import SamplePanel from './SamplePanel.vue'
 import TrainPanel from './TrainPanel.vue'
@@ -41,6 +41,13 @@ const reviewing = computed(() => step.value === 'validate' || step.value === 'de
 const editing = computed(() => step.value === 'collect' || step.value === 'annotate')
 const reviewed = computed(() => samples.value.filter(s => s.reviewed).length)
 const run = computed(() => status.value?.runs[0])
+const activeLabel = computed(() => {
+  if (statusError.value) return '状态待确认'
+  const wrist = status.value?.wrist_active
+  if (!wrist || wrist === 'opencv') return (props.contestTable ? '标准玉石 · ' : '') + modelLabel(status.value?.active)
+  const picks = status.value?.models.find(m => m.id === wrist)?.wrist_pick_colors
+  return `全局 ${modelLabel(status.value?.active)} · ${wristScope(picks, props.contestTable)} YOLO`
+})
 const errorText = (err: unknown) => err instanceof Error ? err.message : String(err)
 
 let timer: number | undefined
@@ -167,10 +174,10 @@ async function stop() {
                 :confirm-control="confirmControl" :refresh-status="refreshStatus" @job="emit('job',$event)"
                 @validate="model=$event; step='validate'" @step="step=$event"/>
     <ReviewPanel v-show="reviewing" v-model="model" :active="active&&reviewing" :deploy="step==='deploy'"
-                 :samples="samples" :status="status" :pending="pending" :blocked="blocked" :task="task"
+                 :samples="samples" :status="status" :contest-table="contestTable" :pending="pending" :blocked="blocked" :task="task"
                  :confirm-control="confirmControl" :refresh-status="refreshStatus" @step="step=$event"/>
     <footer class="jade-row between">
-      <span class="jade-row"><i class="led" :class="{on:!!status && !statusError}"/>分拣使用中　<b>{{ statusError ? '状态待确认' : (contestTable ? '标准玉石 · ' : '') + modelLabel(status?.active) }}</b></span>
+      <span class="jade-row"><i class="led" :class="{on:!!status && !statusError}"/>分拣使用中　<b>{{ activeLabel }}</b></span>
       <span role="status" :class="{warn:dirty&&!pending}">{{ taskLabel || (dirty?'有未保存的标注 · 切页保留，刷新浏览器前请保存':'训练结果保存为候选，需手动启用') }}</span>
       <span>{{ versions.length }} 个数据版本　·　{{ status?.models.length ?? '—' }} 个模型</span>
     </footer>

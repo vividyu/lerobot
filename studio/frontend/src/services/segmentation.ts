@@ -1,4 +1,5 @@
 import { requestJson } from './studioApi'
+import type { Color } from './colorSort'
 import type { JobStatus } from '../types/studio'
 
 export const splits = { train: '训练集', val: '验证集', test: '留出集' } as const
@@ -51,6 +52,7 @@ export interface Model {
   version: string
   single_class: boolean
   classes?: string[]
+  wrist_pick_colors?: Color[] | null
   verified: boolean
   metrics: Record<string, number>
 }

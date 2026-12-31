@@ -18,6 +18,7 @@ const pages=['底板与区域','标记与相机','照明校色','抓取参数','
 const step=ref(0)
 const table=computed(()=>config.value.table)
 const r1=computed(()=>isR1(table.value))
+const r1LowAim = [319, 324] as const
 const contestStones=computed({
   get:()=>usesContestStones(table.value),
   set:(enabled:boolean)=>setContestStones(table.value,enabled),
@@ -524,16 +525,16 @@ function save(){
           </template>
           <template v-if="r1">
             <div class="spread">
-              <h3>合爪中心 · 640 × 480 px</h3>
+              <h3>低位抓取参考 · 640 × 480 px</h3>
               <button v-if="config.wrist.contact_center" @click="delete config.wrist.contact_center">恢复默认</button>
-              <button v-else @click="config.wrist.contact_center = [306,398]">调整红十字</button>
+              <button v-else @click="config.wrist.contact_center = [...r1LowAim]">调整红十字</button>
             </div>
             <div v-if="config.wrist.contact_center" class="fields two">
               <label v-for="(axis,i) in ['横向 U','纵向 V']" :key="axis">{{ axis }}
                 <input type="number" min="0" :max="i===0?639:479" v-model.number="config.wrist.contact_center[i]">
               </label>
             </div>
-            <p>实时预览中的红十字标出两指之间的合爪位置，标准工位默认 U 306、V 398。取料快照的瞄准点随拍摄时的实测高度和夹爪姿态调整。</p>
+            <p>实时预览的红十字标出低位抓正时的玉石中心，标准工位默认 U {{ r1LowAim[0] }}、V {{ r1LowAim[1] }}。取料快照按拍摄时的实测高度和夹爪姿态调整瞄准点。</p>
           </template>
           <h3>预抓平面像素换算</h3>
           <label>参考 J1 ° <input type="number" step="any" v-model.number="config.wrist.yaw_deg"></label>

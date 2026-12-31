@@ -22,9 +22,10 @@ MAX_RETAKES = 2
 HOVER_SAG_MM = 3.0
 RESTORE_HOVER = "恢复预抓高度"
 
-# Pixel in the 640 x 480 wrist image between the open finger pads on the
-# competition rig. It is a CLOSE-plane landmark, never a hover displacement.
-R1_CONTACT_UV = (306.0, 398.0)
+# Centroid of the operator-verified, straight-down grasp in the R1 image.
+# The screenshot has no synchronous Z. Use this near-field landmark only
+# as an endpoint of the per-pick sightline, never as a hover displacement.
+R1_CONTACT_UV = (319.0, 324.0)
 
 
 def contact_aim(cfg: dict) -> list[float] | None:

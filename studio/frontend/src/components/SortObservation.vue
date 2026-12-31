@@ -44,7 +44,7 @@ const contactAim = computed(() => {
     const sample = state.wrist_servo
     if (sample) {
       // Never position a snapshot using later telemetry or a previous stage's pose.
-      if (sample.stage !== state.step || !validAim(sample.aim_uv)) return
+      if (sample.stage !== state.step || sample.target_z_mm != null || !validAim(sample.aim_uv)) return
       const z = sample.z_mm
       return { uv: sample.aim_uv, dynamic: true, z: z != null && Number.isFinite(z) ? z : undefined }
     }
@@ -57,6 +57,21 @@ const xyz = (point: number[]) => point.map(v => v.toFixed(1)).join(' / ')
 const servoLabels = {
   observing: '观察中', retry: '重新观察', correcting: '纠偏中', aligned: '已对准', blocked: '纠偏受阻',
 }
+const servoLabel = computed(() => {
+  const sample = servo.value
+  if (!sample) return ''
+  if (sample.stage === '恢复预抓高度') {
+    if (sample.state === 'correcting') return '抬升中'
+    if (sample.state === 'aligned') return '已恢复'
+    if (sample.state === 'blocked') return '抬升受阻'
+  }
+  return servoLabels[sample.state]
+})
+const compensation = computed(() => {
+  const ticks = servo.value?.compensation_ticks
+  if (ticks?.length !== 2 || !ticks.every(Number.isInteger)) return
+  return ticks.map(v => v > 0 ? '+' + v : String(v)).join(' / ')
+})
 const contact=computed(()=>props.state?.contact)
 const grasp=computed(()=>props.state?.grasp_plan)
 const order = computed(() => props.state?.order_plan)
@@ -176,7 +191,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 <template v-if="contactAim.z != null">Z {{ contactAim.z.toFixed(1) }} mm</template>
               </small>
               <small v-else>
-                <span v-if="contactAim" class="aim-key">＋ 合爪中心</span>
+                <span v-if="contactAim" class="aim-key">＋ 低位抓取参考</span>
                 {{ livePreview?'实时预览':state?.wrist_image ? '最近一次复核' : '等待复核' }}
               </small>
             </h3>
@@ -192,7 +207,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               </svg>
               <div v-else class="empty"><Camera />接近玉石后更新画面</div>
               <svg v-if="contactAim" class="jaw-aim" viewBox="0 0 640 480"
-                   :aria-label="contactAim.dynamic ? '本帧动态瞄准点' : '合爪高度瞄准点'" data-testid="contact-aim">
+                   :aria-label="contactAim.dynamic ? '本帧动态瞄准点' : '低位抓取参考点'" data-testid="contact-aim">
                 <g :transform="`translate(${contactAim.uv[0]} ${contactAim.uv[1]})`">
                   <path d="M-34 0H-6 M6 0H34 M0 -26V-6 M0 6V26" />
                   <circle r="3" fill="#ff5252" />
@@ -300,13 +315,17 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <div>
                 <strong>{{ servo.stage }}</strong>
                 <span :class="{ ok: servo.state==='aligned', warn: servo.state==='retry', err: servo.state==='blocked' }">
-                  {{ servoLabels[servo.state] }}
+                  {{ servoLabel }}
                 </span>
               </div>
-              <div v-if="servo.z_mm!=null || servo.error_mm!=null || servo.attempt">
-                <span v-if="servo.z_mm!=null">高度 {{ servo.z_mm.toFixed(1) }} mm</span>
+              <div v-if="servo.z_mm!=null || servo.target_z_mm!=null || servo.error_mm!=null || servo.attempt">
+                <span v-if="servo.z_mm!=null">{{ servo.target_z_mm!=null ? '实测高度' : '高度' }} {{ servo.z_mm.toFixed(1) }} mm</span>
+                <span v-if="servo.target_z_mm!=null">目标高度 {{ servo.target_z_mm.toFixed(1) }} mm</span>
                 <span v-if="servo.error_mm!=null">偏差 {{ servo.error_mm.toFixed(1) }} mm</span>
                 <span v-if="servo.attempt">第 {{ servo.attempt }} 次</span>
+              </div>
+              <div v-if="compensation">
+                <span>J2 / J3 补偿</span><b>{{ compensation }} ticks</b>
               </div>
               <div v-if="servo.delta_mm?.length===2">
                 <span>本次 ΔX / ΔY</span><b>{{ xy(servo.delta_mm) }} mm</b>

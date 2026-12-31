@@ -929,8 +929,26 @@ def wrist_mask(frame: np.ndarray, color: str, cfg: dict | None) -> tuple[np.ndar
     return merged, dark
 
 
+def _pale_green_center(
+    image: np.ndarray, support: np.ndarray, pocket: np.ndarray, u: int, v: int, area: float,
+) -> bool:
+    """A small enclosed mineral patch must itself be green, even at the centroid."""
+    if cv2.countNonZero(pocket.astype(np.uint8)) > area * 0.02:
+        return False
+    # Never use the closed silhouette here. A neutral hole, even one pixel
+    # wide, must not borrow colour from the surrounding stone.
+    patch = support[v - 4 : v + 5, u - 4 : u + 5]
+    if patch.shape != (9, 9) or cv2.countNonZero(patch) < 0.6 * patch.size:
+        return False
+    weak = contest_stones.direct(image, cv2.cvtColor(image, cv2.COLOR_BGR2HSV), "green")
+    b, g, r = cv2.split(image.astype(np.int16))
+    green = (weak != 0) & (g - r >= 6) & (g - b >= 3)
+    return bool(green[v, u] and green[pocket].mean() >= 0.75)
+
+
 def _direct_wrist_support(
     frame: np.ndarray, direct: np.ndarray, mask: np.ndarray, contour: np.ndarray, center: np.ndarray,
+    *, pale_green: bool = False,
 ) -> tuple[bool, bool]:
     """Return center support and a split flag using unfiltered pixels inside the contour."""
     x, y, w, h = cv2.boundingRect(contour)
@@ -961,6 +979,14 @@ def _direct_wrist_support(
     if voids[0, 0] == 127:
         return False, split
     pocket = voids[1:-1, 1:-1] == 127
+    # Even a small independent island can be merged by morphology. Do not
+    # extend centre support when there is a second coherent patch nearby.
+    if (
+        pale_green and not split
+        and np.count_nonzero(areas >= max(32, areas.sum() * 0.01)) == 1
+        and _pale_green_center(frame[crop], support, pocket, u, v, cv2.contourArea(contour))
+    ):
+        return True, False
     level = np.max(frame[y : y + h, x : x + w][pocket], axis=1)
     short, long = sorted(cv2.minAreaRect(cv2.findNonZero(pocket.astype(np.uint8)))[1])
     vein = long >= 3 * max(short, 1) and short < min(w, h) * 0.10 and 4 <= np.median(level) < 35
@@ -997,6 +1023,8 @@ def inspect_wrist(
     delivery: bool = False,
     pick_align: bool = False,
     descent_reference_area: float | None = None,
+    hover_reference_area: float | None = None,
+    pregrasp: bool = False,
     raw_frame: np.ndarray | None = None,
     segmenter: Any = None,
 ) -> dict[str, Any]:
@@ -1006,11 +1034,17 @@ def inspect_wrist(
 
         yolo_report = seg_wrist.inspect_wrist_yolo(
             raw_frame, frame, color, box, cfg, segmenter,
-            delivery=delivery, pick_align=pick_align, descent_reference_area=descent_reference_area,
+            delivery=delivery, pick_align=pick_align, pregrasp=pregrasp,
+            descent_reference_area=descent_reference_area,
         )
         if yolo_report is not None:
             return yolo_report
     use_pick = bool(pick_align and not delivery and box is None)
+    green_pick = bool(
+        use_pick and color == "green" and contest_stones.enabled(cfg)
+        and cfg["table"].get("fixed_drop") and descent_reference_area is None
+        and cfg["table"].get("profiles", {}).get("wrist_pick", {}).get("board_neutral")
+    )
     max_box = 640 * 480 / 4
     if use_pick and descent_reference_area and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
         # Only an already identified stone may grow in the near view. Edges,
@@ -1101,8 +1135,12 @@ def inspect_wrist(
                 ("blur", f"夹爪画面中目标轮廓模糊（边缘梯度 {sharp['edge_median']:.1f}，要求至少 18）")
             )
         if center_filled and cfg and (cfg.get("table") or {}).get("fixed_drop"):
-            supported, split = _direct_wrist_support(frame, direct, mask, contour, center)
+            supported, split = _direct_wrist_support(
+                frame, direct, mask, contour, center, pale_green=green_pick,
+            )
             entry.update(center_supported=supported, split=split)
+            if green_pick and supported and not direct[round(center[1]), round(center[0])]:
+                entry["enclosed_texture"] = True
             if split:
                 entry["failed_checks"].append(("split", "夹爪画面目标有贯通间隙或多个独立色块"))
             center_filled = supported
@@ -1115,6 +1153,23 @@ def inspect_wrist(
         else:
             valid.append((np.asarray(center), contour, entry))
         candidates.append(entry)
+
+    # During a stationary recheck only, a tiny rejected fleck must not
+    # override one valid stone matching the previously confirmed scale.
+    # Never discard a second valid object, a split or a central hole in the stone.
+    if green_pick and hover_reference_area and len(valid) == 1 and len(rejected) == 1:
+        body, fleck = valid[0][2], rejected[0]
+        if (
+            0.75 * hover_reference_area <= body["area"] <= 1.33 * hover_reference_area
+            and fleck["area"] < min(144, 0.01 * body["area"])
+            and max(fleck["bbox"][2:]) <= 20
+            and fleck["reject_code"] in {"shape_solidity", "blur"}
+            and {code for code, _ in fleck["failed_checks"]} <= {"shape_solidity", "blur", "center_empty"}
+            and fleck["strong_ratio"] < 0.1
+            and fleck.get("focus_dist_mm", 0) > body.get("focus_dist_mm", 0)
+        ):
+            fleck.update(status="ignored", reject_code="hover_speck", reject_reason="已复核主体外的微小碎斑")
+            rejected.clear()
 
     outcome = "ok"
     reject_code = ""
@@ -1193,6 +1248,7 @@ def correction_report(
     yaw_deg: float,
     *,
     pick_align: bool = False,
+    hover_reference_area: float | None = None,
     raw_frame: np.ndarray | None = None,
     segmenter: Any = None,
 ) -> tuple[dict, dict[str, Any]]:
@@ -1200,6 +1256,7 @@ def correction_report(
     center, matrix = wrist_plane(cfg, yaw_deg)
     report = inspect_wrist(
         frame, color, cfg=cfg, pick_align=pick_align, raw_frame=raw_frame, segmenter=segmenter,
+        hover_reference_area=hover_reference_area, pregrasp=pick_align,
     )
     if not report["ok"]:
         raise WristVisionError(report["error"], report)

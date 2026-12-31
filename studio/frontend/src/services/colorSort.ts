@@ -27,6 +27,10 @@ export function colorsFor(table?: TableConfig | null) {
   if (!usesContestStones(table)) return colors
   return table?.contest_third === 'taupe' ? taupePalette : contestPalette
 }
+export function wristScope(picks?: Color[] | null, table?: TableConfig | null) {
+  const palette = colorsFor(table)
+  return picks?.length ? picks.map(color => palette[color]?.name ?? color).join('、') + '预抓' : '腕摄'
+}
 export type SceneType = 'lightbox' | 'open_table'
 type Plane = 'pick' | 'place'
 interface PlaneDraft {
@@ -279,6 +283,8 @@ export interface SortState extends TableCheck {
     steps?: {number: number; feasible: boolean; stone_xy?: number[]; gap_mm: number|null}[]
   } | null
   seg_model_id?: string
+  wrist_seg_model_id?: string
+  wrist_pick_colors?: Color[] | null
   scene_type?: SceneType
   needs_review?: boolean
   review_reason?: string
@@ -316,6 +322,8 @@ export interface SortState extends TableCheck {
     message: string
     aim_uv?: [number, number] | null
     z_mm?: number
+    target_z_mm?: number
+    compensation_ticks?: [number, number]
     error_mm?: number
     delta_mm?: number[]
     attempt?: number
@@ -479,7 +487,8 @@ export const colorSort = {
   start: (plan_id: string, confirmation: GrabConfirmation) => post('/start', { plan_id, confirmed: true, ...confirmation }),
   auto: (color: Color, calibration_id: string, confirmation: GrabConfirmation) =>
     post('/auto', { color, calibration_id, confirmed: true, ...confirmation }),
-  batch: (colors: Color[], calibration_id: string, confirmation: GrabConfirmation, resume_id?: string, seg_model_id?: string) =>
-    post('/auto', { colors, calibration_id, confirmed: true, ...confirmation, resume_id, seg_model_id }),
+  batch: (colors: Color[], calibration_id: string, confirmation: GrabConfirmation, resume_id?: string,
+          seg_model_id?: string, wrist_seg_model_id?: string) =>
+    post('/auto', { colors, calibration_id, confirmed: true, ...confirmation, resume_id, seg_model_id, wrist_seg_model_id }),
   stop: () => post('/stop', {}, 5000),
 }

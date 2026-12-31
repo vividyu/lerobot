@@ -96,8 +96,13 @@ async function mock(route) {
       return json(idle)
     }
     if (url==='/api/seg/activate') {
-      status.previous=status.active
-      status.active=body.model_id
+      if(body.target==='wrist') {
+        status.wrist_previous=status.wrist_active ?? 'opencv'
+        status.wrist_active=body.model_id
+      } else {
+        status.previous=status.active
+        status.active=body.model_id
+      }
       return json({ok:true})
     }
   }
@@ -331,6 +336,26 @@ async function run() {
     assert.equal(await canvas.locator('polygon').count(),2)
     await shot('obstacle')
     await noOverflow()
+    status.models.push({...status.models[1],id:'f'.repeat(32),classes:['green','red','brown'],wrist_pick_colors:['green']})
+    await click('jade-deploy')
+    await refresh()
+    await waitReady()
+    await workspace.locator('button.model-row[title="'+status.models[2].id+'"]').click()
+    await workspace.getByText(/仅用于腕摄浅绿预抓/).waitFor()
+    assert.ok(await id('jade-activate').isDisabled())
+    assert.ok(await id('jade-activate-wrist').isEnabled())
+    await click('jade-activate-wrist')
+    await click('confirm-action')
+    await waitReady()
+    assert.equal(status.active,status.models[1].id)
+    assert.equal(status.wrist_active,status.models[2].id)
+    await workspace.locator('footer').filter({hasText:'浅绿预抓 YOLO'}).waitFor()
+    await shot('wrist-pregrasp')
+    await click('jade-opencv-wrist')
+    await click('confirm-action')
+    await waitReady()
+    assert.equal(status.active,status.models[1].id)
+    assert.equal(status.wrist_active,'opencv')
     assert.deepEqual(errors,[])
     console.log('PASS jade UI: offline import, resume drawing, edit, split, undo, save, review, sessions, four-class freeze, job interlocks, comparison, R1 activation and rollback')
   } catch(err) {
