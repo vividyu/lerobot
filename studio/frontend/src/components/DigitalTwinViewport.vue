@@ -62,6 +62,7 @@ const props = withDefaults(
     ghostUrdfJoints: Record<string, number> | null
     ghostActive: boolean
     previewTrajectory: TrajectoryDetail | null
+    singlePreview?: boolean
     lightboxConfig?: LightboxConfig
   }>(),
   {
@@ -309,7 +310,7 @@ watch([() => props.photo, () => props.plan?.plan_id, () => props.plan?.collision
 
 const lightboxMetrics = computed(() => lightboxBuiltRef.value?.metrics ?? null)
 const isPlanPreview = computed(
-  () => !!(props.plan?.state === 'ready' && props.plan.trajectory && props.previewTrajectory === props.plan.trajectory),
+  () => props.singlePreview || !!(props.plan?.state === 'ready' && props.plan.trajectory && props.previewTrajectory === props.plan.trajectory),
 )
 const PREVIEW_SPEED_MULTIPLIER = 1.68
 
@@ -831,6 +832,7 @@ function initScene() {
     .then(() => {
       for (const key of JOINT_KEYS) realRobotRef.value?.setJointValue(key, targetJointValues[key])
       loading.value = false
+      if (props.singlePreview) rebuildPlannedTrajectoryLine(props.previewTrajectory)
       setCameraPreset('iso')
     })
     .catch((err) => {
@@ -898,7 +900,8 @@ function initScene() {
           (!isPlanPreview.value || (props.armVisible && !document.hidden)) &&
           traj.sampled_urdf.length > 1
         ) {
-          const stepHz = (traj.sampled_urdf.length / Math.max(0.1, traj.duration_s)) * PREVIEW_SPEED_MULTIPLIER
+          const stepHz = props.singlePreview ? traj.fps :
+            (traj.sampled_urdf.length / Math.max(0.1, traj.duration_s)) * PREVIEW_SPEED_MULTIPLIER
           previewAccum += dt * stepHz
           if (previewAccum >= 1) {
             const steps = Math.floor(previewAccum)
