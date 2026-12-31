@@ -181,6 +181,14 @@ class TableSimulation:
                 raise ValueError("折叠起姿演练只适用于缺口底板定点抓放。")
             cfg["table"].setdefault("unfold", {"left_mm": 300, "height_mm": 500})
             cfg["table"]["start_ticks"] = [972, 3044, 1071, 2078, 2052, 1198]
+        # Model the competition mount separately from the original coaxial
+        # virtual camera. Never read the physical projection from an estimated
+        # pixel supplied by the operator (a bad survey must still be testable).
+        r1 = cfg["table"].get("board_model") == "u_r1"
+        angled = r1 and cfg["table"].get("contest_stones")
+        self.contact_uv = np.array([306., 398.] if angled else [320., 240.])
+        if r1 and not angled and "contact_center" not in cfg["wrist"]:
+            cfg = {**cfg, "wrist": {**cfg["wrist"], "contact_center": self.contact_uv.tolist()}}
         self.cfg = cfg
         self.segmenter = None
         self.table = cfg["table"]
@@ -250,7 +258,7 @@ class TableSimulation:
             "steps": FIXED_STEPS if self.fixed else OPEN_STEPS,
             "scan_id": "",
             "plan_id": "",
-            "config": requested if scenario == "angle" else cfg,
+            "config": requested if scenario == "angle" else {**cfg, "wrist": requested["wrist"]},
             "color": color,
             "corrections": [],
             "drop_corrections": [],
@@ -461,6 +469,8 @@ class TableSimulation:
                     # wrist matrix. The nominal stone fits the FOV at pickup.
                     scale *= 1 + (position[2] - survey) / 260
                     physical += self.wrist_bias_mm
+                    fraction = np.clip((survey - position[2]) / self.cfg["hover_mm"], 0.0, 1.0)
+                    pos = pos + fraction * (self.contact_uv - pos)
                 if self.stones and not self.grasped:
                     if not descending:
                         # Bind only at hover. A neighbour cannot become the
@@ -721,6 +731,8 @@ class TableSimulation:
                 "离线演练完成，已复核 A 点取走和 B 点放下。"
                 if self.fixed else "离线演练完成，已按模拟释放位置复核落盘。"
             )
+            if self.fixed and not self.release_count:
+                message = "离线演练动作结束，模拟器未检测到玉石落盘。"
             result.update(phase="completed", message=message, possible_load=False)
         except (ValueError, RuntimeError, cv2.error) as error:
             if not result.get("raw_image"):

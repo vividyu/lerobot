@@ -42,7 +42,7 @@ def _safe_config(cfg: dict | None) -> dict[str, Any]:
             out[key] = cfg[key]
     wrist = cfg.get("wrist")
     if isinstance(wrist, dict):
-        out["wrist"] = {k: wrist[k] for k in ("center", "matrix", "yaw_deg", "hold_box") if k in wrist}
+        out["wrist"] = {k: wrist[k] for k in ("center", "contact_center", "matrix", "yaw_deg", "hold_box") if k in wrist}
     table = cfg.get("table")
     if isinstance(table, dict):
         safe_table: dict[str, Any] = {}

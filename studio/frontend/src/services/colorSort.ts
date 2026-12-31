@@ -215,7 +215,7 @@ export interface SortConfig {
   table?: TableConfig
   pick: number[][]
   place: number[][]
-  wrist: { center: number[]; matrix: number[][]; yaw_deg: number; hold_box: number[] }
+  wrist: { center: number[]; contact_center?: number[]; matrix: number[][]; yaw_deg: number; hold_box: number[] }
   pick_z: number
   place_z: number
   hover_mm: number
@@ -309,6 +309,7 @@ export interface SortState extends TableCheck {
     lighting_artifacts?: { kind: 'glare' | 'shadow'; box: [number, number, number, number] }[]
   } | null
   wrist_image: string
+  wrist_contact_uv?: number[] | null
   wrist_servo?: {
     stage: string
     state: 'observing' | 'retry' | 'correcting' | 'aligned' | 'blocked'

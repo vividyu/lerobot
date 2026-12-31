@@ -816,27 +816,14 @@ class WristVisionError(ValueError):
         self.report = report
 
 
-def _contest_shadow_recover(
-    frame: np.ndarray, hsv: np.ndarray, pigment: str, base: np.ndarray
-) -> np.ndarray:
-    """Recover gripper-shadowed interior pixels strictly attached to confirmed contest pigment.
-
-    Prevents hollow or notched contours when descending without wrist LED lighting,
-    without ever admitting black fingers or pure neutral cast shadows.
-    """
-    if pigment not in ("green", "red", "taupe") or not base.any():
+def _taupe_shadow_recover(frame: np.ndarray, hsv: np.ndarray, base: np.ndarray) -> np.ndarray:
+    """Recover shadowed interior pixels strictly attached to confirmed taupe pigment."""
+    if not base.any():
         return np.zeros_like(base)
     lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-    b, g, r = cv2.split(frame.astype(np.int16))
-    if pigment == "green":
-        low = cv2.inRange(hsv, (40, 18, 16), (88, 255, 42))
-        low[(lab[:, :, 1] > 125) | (g - r < 3)] = 0
-    elif pigment == "red":
-        low = cv2.inRange(hsv, (130, 40, 16), (179, 255, 40)) | cv2.inRange(hsv, (0, 40, 16), (10, 255, 40))
-        low[(lab[:, :, 1] < 135) | (r - g < 5)] = 0
-    else:  # taupe
-        low = cv2.inRange(hsv, (0, 8, 18), (28, 70, 46))
-        low[(lab[:, :, 1] < 125) | (lab[:, :, 1] > 137) | (lab[:, :, 2] < 128) | (lab[:, :, 2] > 142) | (r - b < 4)] = 0
+    b, _, r = cv2.split(frame.astype(np.int16))
+    low = cv2.inRange(hsv, (0, 8, 18), (28, 70, 46))
+    low[(lab[:, :, 1] < 125) | (lab[:, :, 1] > 137) | (lab[:, :, 2] < 128) | (lab[:, :, 2] > 142) | (r - b < 4)] = 0
     if not low.any():
         return np.zeros_like(base)
     combined = cv2.morphologyEx(base | low, cv2.MORPH_CLOSE, _KERNEL, iterations=1)
@@ -854,18 +841,22 @@ def _wrist_layers(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
     """Preserve direct evidence separately from the reconstructed wrist silhouette."""
     hsv = _image(frame, color)
-    base = _stone_mask(frame, hsv, color, cfg)
     if contest_stones.enabled(cfg) and color in ("green", "red", "brown"):
         pigment = contest_stones.pigment(cfg, color)
-        raw_direct = contest_stones.direct(frame, hsv, pigment)
-        board_neutral = bool(
+        neutral_pick = pick_align and not transport and bool(
             (cfg or {}).get("table", {}).get("profiles", {}).get("wrist_pick", {}).get("board_neutral")
         )
-        if pick_align and not transport and board_neutral:
-            shaded = _contest_shadow_recover(frame, hsv, pigment, base)
+        if neutral_pick and pigment in ("green", "red"):
+            merged, base, raw_direct = contest_stones.wrist_pick(frame, hsv, pigment)
+            return merged, base, merged & ~base, None, raw_direct
+        base = _stone_mask(frame, hsv, color, cfg)
+        raw_direct = contest_stones.direct(frame, hsv, pigment)
+        if neutral_pick and pigment == "taupe":
+            shaded = _taupe_shadow_recover(frame, hsv, base)
             if shaded.any():
                 return base | shaded, base, shaded, None, raw_direct | shaded
         return base, base, None, None, raw_direct
+    base = _stone_mask(frame, hsv, color, cfg)
     direct = _direct_mask(hsv, color)
     if color != "green" or not cfg or not (cfg.get("table") or {}).get("fixed_drop"):
         return base, base, None, None, direct
@@ -1047,7 +1038,9 @@ def inspect_wrist(
         sharp = _sharp_metrics(frame, contour, band=6 if shadow else 1)
         if not sharp["sharp_ok"] and contest_stones.enabled(cfg):
             pigment = contest_stones.pigment(cfg, color)
-            sharp["sharp_ok"] = contest_stones.supported(frame, contour, pigment, None, wrist=True)
+            sharp["sharp_ok"] = contest_stones.supported(
+                frame, contour, pigment, None, wrist=True, wrist_evidence=direct if use_pick else None,
+            )
         center_filled = bool(mask[round(center[1]), round(center[0])])
         entry: dict[str, Any] = {
             "index": index,

@@ -353,14 +353,38 @@ async function run() {
       await panel.locator('summary').waitFor()
       assert.equal(await panel.getAttribute('open'), null)
       await panel.locator('summary').click()
-      assert.match(await panel.innerText(), /分段预检.*高位摆直.*垂直升降.*等高横移.*8.9 mm/s)
+      assert.match(await panel.innerText(), /分段预检.*高位接近与摆正.*垂直升降.*等高横移.*8.9 mm/s)
       Object.assign(state, {phase:'running', step:plan.step,
         motion_feedback:[{...plan,measured_xyz_mm:[163.9,-179.9,80.1]}]})
       await panel.getByText(/实测终点/).waitFor()
       assert.match(await panel.innerText(), /执行记录.*163.9 \/ -179.9 \/ 80.1/s)
+      // Both the snapshot and the mock preview share a 640×480 wrist image plane.
+      image = wrist = await page.evaluate(() => {
+        const canvas = document.createElement('canvas')
+        canvas.width = 640
+        canvas.height = 480
+        return canvas.toDataURL('image/png')
+      })
+      const aim = id('contact-aim')
+      async function expectContactAim() {
+        await aim.waitFor()
+        assert.equal(await aim.getAttribute('viewBox'), '0 0 640 480')
+        assert.equal(await aim.locator('g').getAttribute('transform'), 'translate(306 398)')
+        assert.equal(await aim.locator('path').evaluate(el => getComputedStyle(el).stroke), 'rgb(255, 69, 69)')
+      }
+      Object.assign(state, {step:'夹爪视觉纠偏', wrist_image:wrist, wrist_contact_uv:[306,398]})
+      await expectContactAim()
+      state.step = '下降至释放高度'
+      await aim.waitFor({state:'detached'})
+      assert.equal(await page.getByLabel('夹爪复核快照').isVisible(), true)
+      Object.assign(state, {phase:'idle', step:'', wrist_image:'', auto_run:false})
+      await click('查看双摄')
+      await expectContactAim()
+      await click('退出双摄预览')
+      await aim.waitFor({state:'detached'})
       assert.equal(writes.length, 0)
       assert.deepEqual(errors, [])
-      console.log('PASS vertical planning and measured pose details with no control writes')
+      console.log('PASS vertical planning, measured pose and wrist contact aim with no control writes')
       return
     }
     // A configured scene without a survey is a visual preview only. Visiting

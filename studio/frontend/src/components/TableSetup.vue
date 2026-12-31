@@ -179,6 +179,7 @@ function checkShape(next:OpenConfig) {
     (t.marker_corners!=null&&(!Array.isArray(t.marker_corners)||t.marker_corners.length!==9||
       !t.marker_corners.every(row=>Array.isArray(row)&&row.length===4&&row.every(p=>numeric(p,3)))))||
     !t.camera_controls?.front || !t.camera_controls?.wrist || !numeric(next.wrist?.hold_box,4) ||
+    (next.wrist.contact_center != null && !numeric(next.wrist.contact_center,2)) ||
     ![next.wrist,t.release?.hover,t.release?.lower].every(plane) ||
     !Object.keys(contexts).every(k=>{
       const p=t.profiles?.[k as Context]
@@ -520,6 +521,19 @@ function save(){
               <label class="check"><input type="checkbox" v-model="item.verified" :disabled="simulation||!!profileShapeError">
                 已实测本档净距，夹爪视觉纠偏、持料和释放复核均有效</label>
             </div>
+          </template>
+          <template v-if="r1">
+            <div class="spread">
+              <h3>合爪中心 · 640 × 480 px</h3>
+              <button v-if="config.wrist.contact_center" @click="delete config.wrist.contact_center">恢复默认</button>
+              <button v-else @click="config.wrist.contact_center = [306,398]">调整红十字</button>
+            </div>
+            <div v-if="config.wrist.contact_center" class="fields two">
+              <label v-for="(axis,i) in ['横向 U','纵向 V']" :key="axis">{{ axis }}
+                <input type="number" min="0" :max="i===0?639:479" v-model.number="config.wrist.contact_center[i]">
+              </label>
+            </div>
+            <p>红十字标出两指之间的合爪位置。原装比赛工位默认 U 306、V 398。预抓时目标会在十字上方，下降时按实测高度换算。</p>
           </template>
           <h3>预抓平面像素换算</h3>
           <label>参考 J1 ° <input type="number" step="any" v-model.number="config.wrist.yaw_deg"></label>

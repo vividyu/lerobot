@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import Field
 
 from . import color_vision as vision, fixed_vision, r1_tray, seg_perception, sort_policy, table_unfold, table_vision
+from . import wrist_servo
 from .auto_capture import AutoCapture, CaptureRun, CaptureSettings
 from .bus_manager import (
     STUDIO_ROOT,
@@ -63,6 +64,7 @@ class WristCalibration(StrictModel):
     """Describe the empty-jaw alignment plane and the in-hand image region."""
 
     center: list[float]
+    contact_center: list[float] | None = Field(default=None, min_length=2, max_length=2)
     matrix: list[list[float]]
     yaw_deg: float
     hold_box: list[float]
@@ -163,6 +165,9 @@ def checked():
 def validate_config(data: SortConfig) -> dict:
     """Validate geometry, camera parameters and the order of motion heights."""
     cfg = data.model_dump(exclude_none=True)
+    if (uv := data.wrist.contact_center) is not None:
+        if not (0 <= uv[0] < 640 and 0 <= uv[1] < 480):
+            raise ValueError("合爪瞄准点必须在 640 × 480 画面内。")
     if data.table:
         validate_open(cfg)
         vision._wrist(cfg)
@@ -716,6 +721,7 @@ class ColorSort:
             )
             status = dict(self.state, expires_in_ms=remaining, auto_capture=self.auto_capture.indicator())
             if ((self.state.get("config") or {}).get("table") or {}).get("board_model") == "u_r1":
+                status["wrist_contact_uv"] = wrist_servo.contact_aim(self.state["config"])
                 try:
                     status["seg_model_id"] = self._seg_model()
                 except (ValueError, OSError) as exc:

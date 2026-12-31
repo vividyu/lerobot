@@ -30,7 +30,13 @@ const alignment=computed(()=>props.state?.alignment)
 const servo = computed(() => props.state?.wrist_servo)
 const movements = computed(() => props.state?.motion_feedback?.filter(row => row.legs?.length) ?? [])
 const path = computed(() => movements.value.length ? movements.value : props.state?.path_summary ?? [])
-const legNames = { orient: '高位摆直', level: '等高横移', vertical: '垂直升降', jaw: '原地开合', direct: '过渡' }
+const legNames = { orient: '高位接近与摆正', level: '等高横移', vertical: '垂直升降', jaw: '原地开合', direct: '过渡' }
+const contactAim = computed(() => {
+  const state = props.state
+  if (!state || state.simulated || (!livePreview.value && (!state.wrist_image ||
+    !['夹爪视觉纠偏', '下降至观察高度', '近距复核', '下降抓取', '合爪前预检'].includes(state.step)))) return
+  return state.wrist_contact_uv ?? state.config?.wrist.contact_center
+})
 const xyz = (point: number[]) => point.map(v => v.toFixed(1)).join(' / ')
 const servoLabels = {
   observing: '观察中', retry: '重新观察', correcting: '纠偏中', aligned: '已对准', blocked: '纠偏受阻',
@@ -148,7 +154,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
         </section>
         <div class="side">
           <section class="feed">
-            <h3>{{ state?.simulated ? '腕部模拟' : '夹爪摄像头' }} <small>{{ livePreview?'实时预览':state?.wrist_image ? '最近一次复核' : '等待复核' }}</small></h3>
+            <h3>{{ state?.simulated ? '腕部模拟' : '夹爪摄像头' }} <small><span v-if="contactAim" class="aim-key">＋ 合爪中心</span> {{ livePreview?'实时预览':state?.wrist_image ? '最近一次复核' : '等待复核' }}</small></h3>
             <div class="canvas">
               <CameraStream v-if="livePreview&&yaml&&!activeTask" camera="wrist" :yaml="yaml" alt="无法读取夹爪摄像头"/>
               <svg v-else-if="state?.wrist_image" viewBox="0 0 640 480" role="img" aria-label="夹爪复核快照">
@@ -160,6 +166,12 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 </g>
               </svg>
               <div v-else class="empty"><Camera />接近玉石后更新画面</div>
+              <svg v-if="contactAim" class="jaw-aim" viewBox="0 0 640 480" aria-label="合爪高度瞄准点" data-testid="contact-aim">
+                <g :transform="`translate(${contactAim[0]} ${contactAim[1]})`">
+                  <path d="M-34 0H-6 M6 0H34 M0 -26V-6 M0 6V26" />
+                  <circle r="3" fill="#ff5252" />
+                </g>
+              </svg>
             </div>
           </section>
           <section class="readings">
@@ -349,6 +361,9 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .canvas .chosen polygon, .canvas .chosen rect { stroke: var(--target); stroke-width: 3; stroke-dasharray: none; filter: drop-shadow(0 1px 2px #000); }
 .canvas text { fill: white; paint-order: stroke; stroke: #131b25; stroke-width: 4px; font-size: 15px; }
 .canvas path { stroke: white; stroke-width: 2; filter: drop-shadow(0 1px 1px #000); }
+.aim-key { color: #ff817b; margin-right: 6px; }
+.canvas .jaw-aim { pointer-events: none; }
+.canvas .jaw-aim path { stroke: #ff4545; stroke-width: 5; stroke-linecap: round; }
 .side { min-height: 0; display: grid; grid-template-rows: minmax(145px,1.4fr) minmax(163px,1fr); gap: 12px; }
 .readings { overflow-y: auto; padding: 4px 12px 8px; }
 .readings h3 { padding: 5px 0; }

@@ -42,6 +42,52 @@ def direct(frame: np.ndarray, hsv: np.ndarray, color: str) -> np.ndarray:
     return candidate & cv2.inRange(cv2.cvtColor(frame, cv2.COLOR_BGR2LAB), low_lab, high_lab)
 
 
+def wrist_pick(
+    frame: np.ndarray, hsv: np.ndarray, color: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """R1, board-balanced pickup only. Return silhouette, lit support and unfiltered evidence."""
+    hue, sat, value = cv2.split(hsv)
+    b, g, r = cv2.split(frame.astype(np.int16))
+    if color == "green":
+        # The neutral gain can push grey board pixels across the overhead
+        # HSV boundary. Require signed channel separation even in pale jade.
+        a = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)[:, :, 1]
+        pigment = (
+            (hue >= 44) & (hue <= 86) & (value >= 12) & (value <= 250)
+            & (g - r >= 8) & (g >= b) & ((sat >= 60) | ((a <= 120) & (g - r >= 16)))
+        )
+        # Under the fingers, clipping of both other channels makes Lab nearly
+        # neutral. Such pixels alone cannot seed a stone.
+        pigment |= (g <= 20) & (g - r >= 3) & (g - b >= 3) & (g >= 2 * (r + b))
+        median = 5
+    elif color == "red":
+        # Shaded rose crosses OpenCV's 179 -> 0 hue boundary when both B
+        # and G clip. Confine the extension to dark, saturated red pixels.
+        pigment = direct(frame, hsv, color) != 0
+        pigment |= (
+            ((hue >= 135) | (hue <= 8)) & (sat >= 80)
+            & (value >= 6) & (value <= 105) & (r - g >= 6)
+        )
+        median = 3
+    else:
+        raise ValueError("Unsupported wrist pigment")
+
+    # Filtering proposes the boundary only. The split and centre checks
+    # still see the original pixels, including single-pixel gaps and holes.
+    evidence = pigment.astype(np.uint8) * 255
+    silhouette = cv2.morphologyEx(cv2.medianBlur(evidence, median), cv2.MORPH_CLOSE, _KERNEL, iterations=3)
+    silhouette = cv2.morphologyEx(silhouette, cv2.MORPH_OPEN, _KERNEL)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(silhouette)
+    lit = pigment & (value >= 30)
+    # Require independent bright support in *each* component. Dark jaw noise
+    # and nearly black shadows cannot borrow the stone's colour elsewhere.
+    seeds = np.bincount(labels[lit], minlength=count)
+    keep = seeds >= 0.20 * stats[:, cv2.CC_STAT_AREA]
+    keep[0] = False
+    silhouette = (keep.astype(np.uint8) * 255)[labels]
+    return silhouette, silhouette & (lit.astype(np.uint8) * 255), evidence
+
+
 def mask(frame: np.ndarray, hsv: np.ndarray, color: str, *, overhead: bool) -> np.ndarray:
     pixels = direct(frame, hsv, color)
     pixels = cv2.morphologyEx(pixels, cv2.MORPH_CLOSE, _KERNEL, iterations=2 if overhead else 1)
@@ -202,6 +248,7 @@ def same_board_tint(image: np.ndarray, contour: np.ndarray) -> bool:
 
 def supported(
     image: np.ndarray, contour: np.ndarray, color: str, history: tuple | None, *, wrist: bool = False,
+    wrist_evidence: np.ndarray | None = None,
 ) -> bool:
     """Check a weak edge against surrounding board and recent independent exposures.
 
@@ -226,7 +273,12 @@ def supported(
             return False
         min_slope = max(9, 0.18 * contrast)
     else:
-        raw = direct(crop, cv2.cvtColor(crop, cv2.COLOR_BGR2HSV), color)
+        # Keep weak-edge validation on the same unfiltered evidence as the
+        # split check, even when the overhead palette also matches the board.
+        if wrist and wrist_evidence is not None:
+            raw = wrist_evidence[top : top + crop.shape[0], left : left + crop.shape[1]]
+        else:
+            raw = direct(crop, cv2.cvtColor(crop, cv2.COLOR_BGR2HSV), color)
         if np.mean(raw[core] > 0) < 0.76 or np.mean(raw[ring] > 0) > 0.10:
             return False
         lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)

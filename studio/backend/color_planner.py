@@ -550,8 +550,51 @@ class ColorPlanner:
             leg.update(sample_gap_mm=round(distance * 1000, 2), nearest=[first, second])
         self.last_legs.append(leg)
 
-    def _stage(self, start: list[int], grip: int) -> list[list[int]]:
-        """Turn the empty wrist in a high, target-independent preparation area."""
+    def _approach_turn(self, start: list[int], target: list[float]) -> list[list[int]] | None:
+        """Bring an empty tilted hand over the pick area while turning it down."""
+        from . import table_unfold
+
+        if not self.fixed or self.table.get("board_model") != "u_r1":
+            return None
+        if self.world is None:
+            raise ValueError("开放工位需要先核对取放场景。")
+        source = np.asarray(self.tcp(start)[:2])
+        pick = np.asarray(target[:2])
+        offset = source - pick
+        distance = np.linalg.norm(offset)
+        if distance < 1:
+            return None
+        # Leave only a short, level alignment stroke. The high handover stays
+        # inside the surveyed pick box even when the stone is near an edge.
+        low, high = np.asarray(self.table["pick_bounds"]).reshape(2, 2)
+        handover = np.clip(pick + offset * min(0.2, 35 / distance), low, high)
+        z = self.cfg["transit_z"]
+        self.world.carry(False)
+        self.check(start)
+        saved = self.min_mm
+        searching = self._searching
+        self._searching = True
+        try:
+            # Use the high-standby MuJoCo planner, without another elbow lift
+            # or any jaw motion. A rejected candidate never reaches the bus.
+            self._nearest_sample = None
+            goal = self._ik(np.r_[handover, z], math.pi / 2, self.roll, start[5], self._angles(start)[0])
+            turn = table_unfold.plan_table_leg(self, start, goal, high=False)["frames"]
+            for frame in turn:
+                self.check(frame)
+                if self.tcp(frame)[2] < z - 1:
+                    raise ValueError("接近抓取区时低于横移高度。")
+            return turn
+        except ValueError:
+            # The staging point is optional. Retain the original checked
+            # alternatives for an unreachable or obstructed pick-area entry.
+            self.min_mm = saved
+            return None
+        finally:
+            self._searching = searching
+
+    def _stage(self, start: list[int], grip: int, target: list[float]) -> list[list[int]]:
+        """Coordinate shoulder, elbow and wrist on the high empty-hand approach."""
         source = self.tcp(start)
         high = self.cfg["transit_z"]
         angles = self._angles(start)
@@ -566,6 +609,10 @@ class ColorPlanner:
             prefix = self._direct(start, [*source[:2], high], start[5], vertical=True, preserve=True)
             self._record_leg("vertical", prefix, 0)
             source = self.tcp(prefix[-1])
+        turn = self._approach_turn(prefix[-1], target)
+        if turn is not None:
+            self._record_leg("orient", turn, len(prefix) - 1)
+            return prefix + turn[1:]
         # A low, tucked shoulder cannot always rotate around the current TCP.
         # Try the measured XY first, then clear staging points along the base ray.
         yaw = angles[0]
@@ -600,7 +647,7 @@ class ColorPlanner:
     def _transfer(self, start: list[int], target: list[float], grip: int, replan: bool) -> list[list[int]]:
         """Try the nominal level path, then independently checked height/XY alternatives."""
         step = self.step
-        prefix = self._stage(start, grip) if step == "接近玉石" else [start]
+        prefix = self._stage(start, grip, target) if step == "接近玉石" else [start]
         source = self.tcp(prefix[-1])
         prepared = list(self.last_legs)
         baseline = self.min_mm

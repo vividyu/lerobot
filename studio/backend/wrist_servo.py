@@ -18,6 +18,44 @@ MAX_CORRECTIONS = 4
 MAX_RETREATS = 2
 MAX_RETAKES = 2
 
+# Pixel in the 640 x 480 wrist image between the open finger pads on the
+# competition rig. It is a CLOSE-plane landmark, never a hover displacement.
+R1_CONTACT_UV = (306.0, 398.0)
+
+
+def contact_aim(cfg: dict) -> list[float] | None:
+    """Resolve the pickup-only second plane without rewriting a saved survey."""
+    table, wrist = cfg.get("table") or {}, cfg.get("wrist") or {}
+    if table.get("board_model") != "u_r1" or not table.get("fixed_drop"):
+        return None
+    if wrist.get("contact_center") is not None:
+        return list(wrist["contact_center"])
+    # Older R1 competition surveys used the generic optical centre at every
+    # distance. Preserve personally measured planes and other wrist mounts.
+    if (table.get("contest_stones") and wrist.get("center") == [320, 240]
+            and wrist.get("matrix") == [[0.2, 0], [0, -0.2]]
+            and wrist.get("hold_box") == [164, 242, 307, 215]):
+        return list(R1_CONTACT_UV)
+    return None
+
+
+def pick_view(
+    cfg: dict, z: float, hover_uv: list[float] | None = None, hover_z: float | None = None,
+) -> dict:
+    """Interpolate the sightline at measured TCP height for pickup images only."""
+    contact = contact_aim(cfg)
+    if contact is None:
+        return cfg
+    if not math.isfinite(z):
+        raise ValueError("夹爪实测高度无效。")
+    span = cfg["hover_mm"] if hover_z is None else hover_z - cfg["pick_z"]
+    if not math.isfinite(span) or span <= 0:
+        raise ValueError("预抓参考高度无效。")
+    t = max(0.0, min(1.0, (z - cfg["pick_z"]) / span))
+    hover = cfg["wrist"]["center"] if hover_uv is None else hover_uv
+    center = [a + t * (b - a) for a, b in zip(contact, hover, strict=True)]
+    return {**cfg, "wrist": {**cfg["wrist"], "center": center}}
+
 
 class ReobserveError(RuntimeError):
     """Only transient optical/pose uncertainty may request a fresh stationary pair."""
@@ -72,6 +110,45 @@ class Reference:
             raise ValueError("夹爪预抓参考轮廓无效。")
         return cls(area, np.mean(centers, axis=0), pair[0][1].copy(), list(origin))
 
+    def match_lower_edge(self, report: dict, view: dict) -> bool:
+        """Fit the known hover silhouette when only its bottom leaves the contact image.
+
+        Use the two sides and top to infer scale/translation. Require direct
+        support in the visible footprint, then a second independent image.
+        Never extrapolate an unknown target, a void or a neighbouring mask.
+        """
+        if report.get("reject_code") != "clipped_or_large" or not report.get("pick_align"):
+            return False
+        candidates = [c for c in report["candidates"] if c["status"] != "ignored"]
+        if len(candidates) != 1 or len(candidates[0]["failed_checks"]) != 1:
+            return False
+        entry = candidates[0]
+        x, y, w, h = entry["bbox"]
+        if min(x, y, 640 - x - w) < 3 or y + h != 480 or w * h > 640 * 480 // 2:
+            return False
+        x0, y0, w0, _ = cv2.boundingRect(self.contour)
+        zoom = (w - 1) / max(w0 - 1, 1)
+        if not 1.0 <= zoom <= 2.2:
+            return False
+        contour = np.rint((self.contour - [x0, y0]) * zoom + [x, y]).astype(np.int32)
+        uv = np.asarray(vision._centroid(contour))
+        u, v = np.rint(uv).astype(int)
+        mask = report["masks"]["merged"]
+        if not (0 <= u < 640 and 0 <= v < 480 and mask[v, u]):
+            return False
+        if math.dist(uv, view["wrist"]["center"]) > 32:
+            return False
+        visible = cv2.drawContours(np.zeros_like(mask), [contour], -1, 255, -1)
+        if cv2.countNonZero(visible) < 0.75 * cv2.contourArea(contour):
+            return False
+        region = np.s_[y:y + h, x:x + w]
+        match = cv2.countNonZero((visible & mask)[region]) / max(cv2.countNonZero((visible | mask)[region]), 1)
+        if match < 0.90:
+            return False
+        report.update(ok=True, outcome="matched_bottom", selected=(uv, contour, entry), reject_code="", error="")
+        entry.update(bottom_match=round(match, 4), status="matched_bottom")
+        return True
+
     def observe(self, cfg: dict, yaw: float, xy: list, pair: tuple, offset: list) -> Observation:
         """Scale-normalised image error around the surveyed aim, rotated using measured J1.
 
@@ -110,7 +187,7 @@ class DescentWatch:
     """Cheap motion hint on cached frames. Only fresh, stationary imagery may direct a move.
 
     Track features *inside the observed target* relative to the last aligned
-    exposure. Zoom on descent changes the feature radius, not the aim point.
+    exposure. Account for magnification and displacement of the sightline.
     There is no camera read, encoder write or segmentation inference here.
     """
 
@@ -139,7 +216,9 @@ class DescentWatch:
         aim, matrix = vision.wrist_plane(cfg, yaw)
         return cls(gray, points, np.asarray(aim) / 2, matrix * 2, timestamp)
 
-    def shifted(self, stamp: float, raw: np.ndarray, now: float) -> bool:
+    def shifted(
+        self, stamp: float, raw: np.ndarray, now: float, *, aim_uv: list[float] | None = None,
+    ) -> bool:
         """Use only causal new exposures. Ignore blur, lost features and single-frame jitter."""
         if stamp <= self.timestamp or not 0 <= now - stamp < 0.18:
             return False
@@ -154,7 +233,8 @@ class DescentWatch:
             self.suspect = 0
             return False
         a = self.points[valid, 0] - self.aim
-        b = points[valid, 0] - self.aim
+        # Subtract the expected parallax before testing for lateral slip.
+        b = points[valid, 0] - (self.aim if aim_uv is None else np.asarray(aim_uv) / 2)
         # Estimate isotropic zoom from median pair distances. An affine fit
         # to the whole frame would follow the background or the jaw tips.
         i, j = np.triu_indices(len(a), k=1)
