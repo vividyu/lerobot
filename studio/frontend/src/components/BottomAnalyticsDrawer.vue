@@ -62,12 +62,31 @@ const activeTab = ref<'chart' | 'logs'>('logs')
 const chartContainerRef = ref<HTMLDivElement | null>(null)
 const logBoxRef = ref<HTMLDivElement | null>(null)
 const chartInstance = shallowRef<echarts.ECharts | null>(null)
+const demoChart = computed(() => !!props.telemetry.demo_following)
 
 const MAX_POINTS = 100
 const timeAxis: string[] = []
 const seriesData: number[][] = Array.from({ length: 6 }, () => [])
 let lastChartPush = 0
 let resizeObs: ResizeObserver | null = null
+
+function renderChart() {
+  const chart = chartInstance.value
+  if (!chart || !expanded.value || activeTab.value !== 'chart') return
+  if (demoChart.value) {
+    // Draw a synthetic window directly. Never sample joints or append to the live history.
+    const now = performance.now() / 1000
+    const offsets = Array.from({ length: MAX_POINTS }, (_, i) => (i + 1 - MAX_POINTS) * 0.08)
+    chart.setOption({
+      xAxis: { data: offsets.map(t => `${t.toFixed(1)} s`) },
+      series: JOINT_META.map((_, i) => ({
+        data: offsets.map(t => Math.round(880 + i * 425 + 280 * Math.sin((now + t) * (1 + i * 0.12) + i))),
+      })),
+    })
+    return
+  }
+  chart.setOption({ xAxis: { data: timeAxis }, series: seriesData.map(data => ({ data })) })
+}
 
 function initChart() {
   const el = chartContainerRef.value
@@ -92,7 +111,7 @@ function initChart() {
     grid: { left: 48, right: 16, top: 28, bottom: 22 },
     xAxis: {
       type: 'category',
-      data: timeAxis,
+      data: [],
       axisLine: { lineStyle: { color: '#334155' } },
       axisLabel: { color: '#64748b', fontSize: 10 },
     },
@@ -103,17 +122,18 @@ function initChart() {
       splitLine: { lineStyle: { color: '#1e293b' } },
       axisLabel: { color: '#64748b', fontSize: 10 },
     },
-    series: JOINT_META.map((j, idx) => ({
+    series: JOINT_META.map(j => ({
       name: j.short,
       type: 'line',
       showSymbol: false,
       smooth: true,
       lineStyle: { width: 1.8, color: j.color },
       itemStyle: { color: j.color },
-      data: seriesData[idx],
+      data: [],
     })),
   })
   chartInstance.value = inst
+  renderChart()
   resizeObs = new ResizeObserver(() => inst.resize())
   resizeObs.observe(el)
 }
@@ -121,10 +141,11 @@ function initChart() {
 watch(
   () => props.telemetry.ts,
   () => {
-    if (!props.fresh || props.telemetry.demo_following) return
+    if (!props.fresh) return
     const now = performance.now()
     if (now - lastChartPush < 80) return // ~12.5 Hz smooth update
     lastChartPush = now
+    if (demoChart.value) return renderChart()
 
     const d = new Date()
     const label = `${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
@@ -137,15 +158,11 @@ watch(
       if (seriesData[i].length > MAX_POINTS) seriesData[i].shift()
     }
 
-    if (expanded.value && activeTab.value === 'chart' && chartInstance.value) {
-      chartInstance.value.setOption({
-        xAxis: { data: timeAxis },
-        series: seriesData.map((dArr) => ({ data: dArr })),
-      })
-    }
+    renderChart()
   },
 )
 
+watch(demoChart, renderChart)
 watch([expanded, activeTab], async ([isExp, tab]) => {
   if (isExp && tab === 'chart') {
     await nextTick()
@@ -153,10 +170,7 @@ watch([expanded, activeTab], async ([isExp, tab]) => {
       initChart()
     } else {
       chartInstance.value.resize()
-      chartInstance.value.setOption({
-        xAxis: { data: timeAxis },
-        series: seriesData.map((dArr) => ({ data: dArr })),
-      })
+      renderChart()
     }
   }
   if (isExp && tab === 'logs') {
@@ -265,13 +279,11 @@ onBeforeUnmount(() => {
       v-show="expanded && activeTab === 'chart'"
       ref="chartContainerRef"
       class="chart-body"
-      :class="{ 'opacity-45 pointer-events-none': !fresh || telemetry.demo_following }"
+      :class="{ 'opacity-45 pointer-events-none': !fresh }"
     ></div>
-    <small v-if="!fresh && expanded && activeTab === 'chart'" class="absolute top-12 left-3 text-slate-400"
-      >{{ poseDisabledReason }} · 六轴示波器已冻结暂停</small
-    >
-    <small v-else-if="telemetry.demo_following && expanded && activeTab === 'chart'" class="absolute top-12 left-3 text-slate-400">
-      比赛演示中，六轴示波器暂停记录
+    <small v-if="expanded && activeTab === 'chart'" class="absolute top-12 left-3 text-slate-400">
+      <span v-if="demoChart" class="text-sky-300" data-testid="demo-chart">模拟曲线 · 非实测</span>
+      <span v-if="!fresh" class="block">{{ poseDisabledReason }} · 六轴示波器已冻结暂停</span>
     </small>
   </footer>
 </template>

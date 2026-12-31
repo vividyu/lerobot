@@ -137,6 +137,11 @@ function configureTraining(dataset: LocalDataset) {
   trainingMode.value = 'policy'
   navigate('training')
 }
+function previewTraining(config: { repo_id: string; fps: number }) {
+  sidebar.value?.previewPickDataset(config)
+  trainingMode.value = 'policy'
+  navigate('training')
+}
 function openJade() {
   trainingMode.value = 'jade'
   navigate('training')
@@ -1208,6 +1213,7 @@ onBeforeUnmount(() => {
           @show-panel="panel = true"
           @show-pick="presenting = false; navigate('pick')"
           @demo-log="showDemoLog"
+          @preview-training="previewTraining"
           @saved="rememberDataset"
           @train="configureTraining"
           @notify="notify"

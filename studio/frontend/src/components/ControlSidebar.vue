@@ -89,22 +89,25 @@ const selfTestProfile = ref<'two_axis' | 'full'>('two_axis')
 const selfTestIncludeBase = ref(false)
 
 // External jobs form state
-const repoId = ref('local/nexarm_pick')
-const trainPolicy = ref('act')
-const trainSteps = ref(100000)
-const trainBatch = ref(16)
-const trainOutput = ref('outputs/train/nexarm_act')
-const pickFps = computed(() => trainPolicy.value === 'act'
-  ? props.datasets.find(d => d.repo_id === repoId.value.trim())?.pick_fps
+const training = ref({ repoId: 'local/nexarm_pick', policy: 'act', steps: 100000, batch: 16, output: 'outputs/train/nexarm_act' })
+// A preview never replaces the operator's real training draft, even for a matching dataset ID.
+const preview = ref<(typeof training.value & { fps: number }) | null>(null)
+const form = computed(() => preview.value ?? training.value)
+const pickFps = computed(() => form.value.policy === 'act'
+  ? preview.value?.fps ?? props.datasets.find(d => d.repo_id === training.value.repoId.trim())?.pick_fps
   : undefined)
-function selectPickDataset(dataset: LocalDataset) {
-  repoId.value = dataset.repo_id
-  trainPolicy.value = 'act'
-  trainBatch.value = 2
-  trainSteps.value = 100
-  trainOutput.value = 'outputs/train/' + dataset.repo_id.split('/').pop() + '_' + Date.now()
+function pickSettings(repoId: string) {
+  return { repoId, policy: 'act', batch: 2, steps: 100, output: 'outputs/train/' + repoId.split('/').pop() + '_' + Date.now() }
 }
-defineExpose({ selectPickDataset })
+function selectPickDataset(dataset: LocalDataset) {
+  preview.value = null
+  training.value = pickSettings(dataset.repo_id)
+}
+function previewPickDataset(config: { repo_id: string; fps: number }) {
+  preview.value = { ...pickSettings(config.repo_id), fps: config.fps }
+}
+watch(() => props.workspace, page => { if (page !== 'training') preview.value = null })
+defineExpose({ selectPickDataset, previewPickDataset })
 
 // Keep edits separate from the last pairing confirmed by the server.
 const pairingDraft = ref('')
@@ -338,39 +341,44 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
     </datalist>
     <section v-if="workspace === 'training'">
       <h3>训练参数</h3>
-      <label>数据集 ID<input v-model="repoId" list="datasets" /></label>
+      <p v-if="preview" class="blue" data-testid="pick-train-preview">模拟采集参数预览 · 未写入数据集，无法启动真实训练。</p>
+      <label>数据集 ID<input v-model="form.repoId" list="datasets" :disabled="!!preview" /></label>
       <label
         >策略模型
         <select
-          v-model="trainPolicy"
+          v-model="form.policy" :disabled="!!preview"
           class="bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-xs text-slate-200"
         >
           <option value="act">ACT</option>
           <option value="diffusion">Diffusion</option>
         </select>
       </label>
-      <label>模型输出目录<input v-model="trainOutput" /></label>
-      <label>批大小<input v-model.number="trainBatch" min="1" type="number" /></label>
-      <label>训练步数<input v-model.number="trainSteps" min="1" type="number" /></label>
+      <label>模型输出目录<input v-model="form.output" :disabled="!!preview" /></label>
+      <label>批大小<input v-model.number="form.batch" min="1" type="number" :disabled="!!preview" /></label>
+      <label>训练步数<input v-model.number="form.steps" min="1" type="number" :disabled="!!preview" /></label>
       <p v-if="pickFps" class="meta" data-testid="pick-train-options">
         抓取示教 · {{ pickFps }} Hz · 双摄 PyAV<br />
         ACT 每次预测 2 秒（{{ pickFps * 2 }} 帧），每次执行 1 帧。
         若无本地 ResNet18 权重，将离线从头训练。
       </p>
       <p class="meta">自动混合精度 · 图像增强</p>
+      <button v-if="preview" class="btn-industrial w-full" data-testid="pick-end-preview" @click="preview = null">
+        退出模拟预览，恢复训练参数
+      </button>
       <button
+        v-else
         class="btn-industrial w-full primary"
         :disabled="!canStartJob"
         @click="
           emit('start-job', {
             kind: 'train',
             params: {
-              repo_id: repoId.trim(),
+              repo_id: training.repoId.trim(),
               ...(pickFps ? { pick_fps: pickFps } : {}),
-              policy: trainPolicy,
-              output_dir: trainOutput,
-              batch_size: trainBatch,
-              steps: trainSteps,
+              policy: training.policy,
+              output_dir: training.output,
+              batch_size: training.batch,
+              steps: training.steps,
               use_amp: true,
               image_transforms: true,
             },

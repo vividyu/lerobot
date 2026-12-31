@@ -17,6 +17,7 @@ const starts = [], stops = [], segmentsReq = [], exportsReq = [], jobs = [], cam
 let diagnostics = 0, rebind = 0
 let failNextSegmentOnce = false
 let failStatus = false
+let demoStopPhase = 'discarded'
 
 const telemetry = {
   ts: 1, state: 'IDLE_MONITOR', sync_mode: 'pc', estop: false,
@@ -120,7 +121,8 @@ async function mock(route) {
     const recId = 'test-' + starts.length
     if (body.fast_mode) {
       status = { ...status, recording_id: recId, segment_id: '', phase: 'preparing', follow_state: 'preparing',
-        follow_only: true, record_state: 'follow_only', elapsed_s: 0, frames: 0 }
+        follow_only: true, record_state: 'follow_only', elapsed_s: 0, frames: 0, error: '',
+        message: '正在核对主臂并对齐，双摄仅预览' }
       return json(status)
     }
     status = {
@@ -189,6 +191,12 @@ async function mock(route) {
     const body = request.postDataJSON()
     stops.push(body)
     telemetry.state = 'IDLE_MONITOR'
+    if (status.fast_mode) {
+      assert.deepEqual(body, { recording_id: status.recording_id, save: false })
+      status = { ...status, phase: demoStopPhase, follow_state: demoStopPhase === 'stopping' ? 'stopping' : 'stopped',
+        message: demoStopPhase === 'stopping' ? '正在结束演示' : '演示已结束，未录制示教数据' }
+      return json(status)
+    }
     if (body.save) {
       const idx = status.segment_index || 1
       const finalSeg = {
@@ -344,21 +352,37 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   }
   await click('nav-control')
   await page.evaluate(mockDemoFeeds)
-  Object.assign(status, { phase: 'idle', fast_mode: true, demo_streams: streams, elapsed_s: 0 })
+  // Clear notices from the preceding normal-mode fault injections.
+  await page.getByTitle('清空日志').click()
+  await page.locator('.notice').waitFor({ state: 'hidden' })
+  await page.setViewportSize({ width: 1280, height: 720 })
+  Object.assign(status, { phase: 'idle', fast_mode: true, demo_streams: streams, elapsed_s: 0, recording_id: '',
+    repo_id: '', task: '', fps: 10, record_shape: [240, 320, 3], control_fps: null, message: '',
+    streams: undefined, camera_health: undefined, record_state: 'idle', queue_depth: 0, queue_capacity: 0 })
   await click('nav-pick')
-  await id('pick-demo-mode').filter({ hasText: '比赛快速模式 · 本次不保存' }).waitFor()
+  await id('pick-demo-mode').filter({ hasText: '比赛快速模式 · 模拟采集，不保存' }).waitFor()
   const simulated = page.locator('.log-body p').filter({ hasText: '[模拟采集]' })
   assert.equal(await simulated.count(), 0)
   // Fast teaching keeps preview off by default until explicitly opened.
   assert.equal(await page.locator('.demo-feed canvas').count(), 0)
-  await page.getByText('双摄预览默认关闭').waitFor()
+  assert.equal(await page.locator('.pick-cameras .pick-empty').count(), 2)
+  await page.locator('.pick-joints').getByText('1612').waitFor()
+  await page.locator('.pick-joints').getByText('1601').waitFor()
+  await id('pick-start').filter({ hasText: '开始采集' }).waitFor()
+  await id('pick-repo').fill('local/demo_only')
+  await id('pick-task').fill('把绿色玉石放到一号盘。')
+  await id('pick-fps').selectOption('10')
+  await shot('demo-idle')
   assert.deepEqual(await page.evaluate(() => window.demo.requests), { front: [], wrist: [] })
   await click('pick-preview')
   await id('pick-cam-rate-front').filter({ hasText: '15.0 FPS' }).waitFor()
   await page.locator('.demo-grid').getByText('设备 6').waitFor()
   await page.locator('.demo-grid').getByText('设备 0').waitFor()
-  const noTraining = async () => {
-    for (const key of ['repo', 'task', 'fps', 'record-badge', 'segment', 'save', 'export-all', 'train', 'pair-rate']) {
+  const normalLayout = async () => {
+    for (const key of ['repo', 'task', 'fps', 'record-badge', 'resolution']) {
+      assert.equal(await id('pick-' + key).count(), 1, key)
+    }
+    for (const key of ['export-all', 'train']) {
       assert.equal(await id('pick-' + key).count(), 0, key)
     }
   }
@@ -370,7 +394,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   })
   const requests = () => page.evaluate(() => window.demo.requests)
   const waiting = role => id('pick-cam-health-' + role).filter({ hasText: '正在恢复' }).waitFor()
-  await noTraining()
+  await normalLayout()
   await streamsOk()
   const first = await requests()
   for (const role of ['front', 'wrist']) {
@@ -393,21 +417,36 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   const body = starts.at(-1).body
   assert.deepEqual(body, { fast_mode: true, session: 42, pulse_token: 'sim', page_id: starts.at(-1).headers['x-nexarm-page'], confirmed: true })
   assert.equal(await simulated.count(), 0, 'alignment must not start demo progress')
-  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 125.7 })
+  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 125.7, message: '主从跟随中，双摄仅预览' })
   await id('pick-elapsed').filter({ hasText: '02:05' }).waitFor()
   await id('pick-demo-frames').filter({ hasText: '1257 帧' }).waitFor()
-  assert.match(await simulated.first().textContent(), /02:05 · 1257 帧 · 10 Hz · 仅演示，未录制/)
+  assert.match(await simulated.first().textContent(), /02:05 · 1257 帧 · 10 Hz · 第 1 段/)
+  await id('pick-pair-rate').filter({ hasText: '10.0 / 10 Hz' }).waitFor()
+  await id('pick-control-rate').filter({ hasText: '遥测 40.0 Hz' }).waitFor()
+  for (const name of ['repo', 'task', 'fps']) await expectDisabled('pick-' + name, true)
   assert.equal(status.frames, 0)
   status.elapsed_s = 129.5
   await id('pick-demo-frames').filter({ hasText: '1295 帧' }).waitFor()
   assert.equal(await simulated.count(), 1, 'no duplicate progress events within five seconds')
-  await id('pick-discard').filter({ hasText: '结束演示' }).waitFor()
-  await noTraining()
+  await id('pick-discard').filter({ hasText: '结束并舍弃本段' }).waitFor()
+  await expectDisabled('pick-save', false)
+  await expectDisabled('pick-segment', false)
+  await normalLayout()
   await shot('demo-follow')
+  for (const selector of ['.pick-stage', '.pick-joints', '.pick-panel']) {
+    assert.ok(await page.locator(selector).evaluate(el => el.scrollWidth <= el.clientWidth + 1), selector)
+  }
+  telemetry.demo_following = true
+  await page.getByRole('button', { name: '六轴示波器' }).click()
+  await id('demo-chart').filter({ hasText: '模拟曲线' }).waitFor()
+  telemetry.demo_following = false
+  await id('demo-chart').waitFor({ state: 'detached' })
+  await page.getByRole('button', { name: /^日志/ }).click()
 
   failStatus = true
   await page.getByRole('alert').filter({ hasText: '示教状态未更新' }).waitFor()
   await streamsOk()
+  await expectDisabled('pick-segment', true)
   await expectDisabled('pick-discard', false)
   failStatus = false
   await id('pick-follow-badge').filter({ hasText: '跟随中' }).waitFor()
@@ -496,10 +535,15 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   assert.equal(stops.length, previous[1])
 
   await click('nav-control')
-  await page.locator('.pick-task').getByText('结束演示').waitFor()
-  assert.doesNotMatch(await page.locator('.pick-task').innerText(), /保存|舍弃/)
+  await page.locator('.pick-task').getByText('结束并保存').waitFor()
+  await page.locator('.pick-task').getByText('保存本段并继续').click()
+  await page.locator('.pick-task').getByText(/模拟录制中 · 第 2 段/).waitFor()
   await page.waitForFunction(() => !Object.keys(demo.channels).length)
   await click('nav-pick')
+  await id('pick-segments').getByText(/第 1 段.*1400 帧/).first().waitFor()
+  await expectDisabled('pick-segment', true)
+  status.elapsed_s = 143.3
+  await id('pick-demo-frames').filter({ hasText: '33 帧' }).waitFor()
   assert.equal(await page.locator('.demo-feed canvas').count(), 0)
   await click('pick-preview')
   await streamsOk()
@@ -512,7 +556,8 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   assert.deepEqual(await requests(), stopped)
   assert.deepEqual(stops.at(-1), { recording_id: status.recording_id, save: false })
   assert.match(await simulated.last().textContent(), /演示结束.*未保存任何示教数据/)
-  assert.equal(await id('pick-demo-frames').count(), 0)
+  assert.equal(await page.locator('.seg-row').count(), 1, 'discard only the active segment')
+  assert.equal(await id('pick-train').count(), 0)
   assert.deepEqual([starts.length, stops.length, segmentsReq.length, exportsReq.length],
     [previous[0] + 1, previous[1] + 1, previous[2], previous[3]])
   await click('pick-start')
@@ -522,12 +567,68 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await streamsOk()
   Object.assign(status, { phase: 'error', follow_state: 'error', error: '控制心跳失联' })
   await page.getByRole('alert').filter({ hasText: '控制心跳失联' }).waitFor()
-  assert.equal(await simulated.count(), 3, 'a control fault is never a simulated success')
+  assert.equal(await simulated.count(), 4, 'a control fault is never a simulated success')
+  assert.equal(await id('pick-segments').count(), 0)
   await page.waitForFunction(() => !Object.keys(demo.channels).length)
   await page.waitForTimeout(800)
   assert.equal(starts.length, previous[0] + 2)
   assert.equal(await page.locator('.demo-feed canvas').count(), 0)
-  console.log('PASS fast teaching UI: role-tagged MJPEG, independent reconnect, duplicate/old frame checks, stop and fault cleanup, no saves')
+  // Save, export and ACT handoff look like the normal workflow, but have no data-plane effects.
+  await expectDisabled('pick-start', true)
+  telemetry.state = 'IDLE_MONITOR'
+  await expectDisabled('pick-start', false)
+  await page.locator('.notice').waitFor({ state: 'hidden' })
+  const jobCount = jobs.length
+  await id('pick-fps').selectOption('15')
+  await click('pick-start')
+  await click('confirm-action')
+  await id('pick-discard').waitFor()
+  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 3.2, message: '主从跟随中，双摄仅预览' })
+  await id('pick-demo-frames').filter({ hasText: '48 帧' }).waitFor()
+  await click('pick-segment')
+  await id('pick-record-badge').filter({ hasText: '第 2 段' }).waitFor()
+  assert.equal(stops.length, previous[1] + 1, 'cut must not interrupt following')
+  status.elapsed_s = 5.2
+  await id('pick-demo-frames').filter({ hasText: '30 帧' }).waitFor()
+  demoStopPhase = 'stopping'
+  await click('pick-save')
+  await id('pick-follow-badge').filter({ hasText: '正在结束' }).waitFor()
+  assert.equal(await page.locator('.seg-row').count(), 1)
+  Object.assign(status, { phase: 'discarded', follow_state: 'stopped', message: '演示已结束，未录制示教数据' })
+  await id('pick-export-all').filter({ hasText: '2 段' }).waitFor()
+  assert.equal(await page.locator('.seg-row').count(), 2)
+  await page.locator('.seg-row .seg-btn').first().click()
+  await id('pick-export-all').filter({ hasText: '1 段' }).waitFor()
+  await click('pick-export-all')
+  await page.getByText('模拟导出 · 2 条').waitFor()
+  await shot('demo-saved')
+  await click('pick-train')
+  await id('pick-train-preview').waitFor()
+  assert.equal(await page.locator('input[list="datasets"]').inputValue(), 'local/demo_only')
+  assert.equal(await page.getByText('启动 GPU 训练').count(), 0)
+  await id('pick-train-options').filter({ hasText: '15 Hz' }).waitFor()
+  await click('pick-end-preview')
+  assert.equal(await page.locator('input[list="datasets"]').inputValue(), 'local/another')
+  await click('nav-pick')
+  assert.equal(await page.locator('#datasets option[value="local/demo_only"]').count(), 0)
+  await click('pick-start')
+  await click('confirm-action')
+  await id('pick-discard').waitFor()
+  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 2 })
+  await id('pick-save').waitFor()
+  await click('pick-save')
+  await id('pick-follow-badge').filter({ hasText: '正在结束' }).waitFor()
+  Object.assign(status, { phase: 'error', follow_state: 'error', error: '急停、失联或控制中断' })
+  await page.getByRole('alert').filter({ hasText: '控制中断' }).waitFor()
+  assert.equal(await id('pick-segments').count(), 0, 'failed stop cannot simulate a save')
+  assert.equal(await id('pick-train').count(), 0)
+  assert.deepEqual([starts.length, stops.length, segmentsReq.length, exportsReq.length, jobs.length],
+    [previous[0] + 4, previous[1] + 3, previous[2], previous[3], jobCount])
+  for (const { body } of starts.slice(previous[0])) {
+    assert.equal(body.fast_mode, true)
+    for (const key of ['repo_id', 'fps', 'task', 'segment_id']) assert.ok(!(key in body))
+  }
+  console.log('PASS fast teaching UI: shared controls, dual preview recovery, in-memory segments, simulated export, isolated ACT preview, real stop/fault handling')
 }
 
 async function run() {
