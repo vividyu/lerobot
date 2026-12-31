@@ -96,7 +96,14 @@ def folded(planner: ColorPlanner, start: list[int]) -> bool:
     return bool(ORDINARY_SHOULDER_MIN <= angles[1] <= -82 and -6 <= angles[2] <= 14)
 
 
-def _targets(planner: ColorPlanner, start: list[int], pick: list[float]) -> list[list[int]]:
+def _upright_ready(planner: ColorPlanner, grip: int) -> list[int]:
+    """Finish legacy unfolding on the base centreline, independent of the chosen stone."""
+    return planner._ik(
+        np.array([150.0, 0.0, planner.cfg["transit_z"] + 20]), math.pi / 2, planner.roll, grip, 0,
+    )
+
+
+def _targets(planner: ColorPlanner, start: list[int]) -> list[list[int]]:
     # Joint angles, not home ticks or map poses. Keep J1 and the wrist still
     # until the elbow and shoulder have both lifted clear of the pedestal.
     def tick(axis: int, degrees: float) -> int:
@@ -110,10 +117,7 @@ def _targets(planner: ColorPlanner, start: list[int], pick: list[float]) -> list
     shoulder = [start[0], tick(1, -79), tick(2, -22), *start[3:]]
     straight = [tick(0, 0), *shoulder[1:]]
     inside = [straight[0], tick(1, 4), tick(2, -76.5), *start[3:]]
-    above = planner._ik(
-        np.array([*pick, planner.cfg["transit_z"] + 20]), math.pi / 2, planner.roll, start[5], 0,
-    )
-    return [elbow, shoulder, straight, inside, above]
+    return [elbow, shoulder, straight, inside, _upright_ready(planner, start[5])]
 
 
 def relaxed_folded(planner: ColorPlanner, start: list[int]) -> bool:
@@ -373,9 +377,7 @@ def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: 
             planner.check(high)
             return departure
         # Older boards use the upright pre-position as the second leg.
-        above = planner._ik(
-            np.array([*scene["stone"]["xy"], planner.cfg["transit_z"] + 20]), math.pi / 2, planner.roll, start[5], 0,
-        )
+        above = _upright_ready(planner, start[5])
         departure = Departure(list(start), [above], world)
         with departure.checking(planner, guard):
             departure.lift_frames, _ = high_route(planner, start, above)
@@ -409,7 +411,7 @@ def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: 
                 raise UnsafeStart(f"{planner.step} · {exc}") from exc
         planner.check(high)
         return departure
-    targets = _targets(planner, ready, scene["stone"]["xy"])
+    targets = _targets(planner, ready)
     departure = Departure(list(start), targets, world, open_first)
     current = start
     if open_first:

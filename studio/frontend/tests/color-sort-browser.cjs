@@ -337,6 +337,32 @@ async function run() {
       await click('退出双摄预览')
     }
     const shot = async name => { if (out) await page.screenshot({path:path.join(out, name + '.png')}) }
+    if (process.env.NEXARM_TEST_VERTICAL_UI === '1') {
+      const plan = {step:'接近玉石', legs:[
+        {kind:'orient', start:0, end:98, from_xyz:[0,0,228], to_xyz:[0,0,110]},
+        {kind:'vertical', start:98, end:120, from_xyz:[0,0,110], to_xyz:[0,0,80]},
+        {kind:'level', start:120, end:155, from_xyz:[0,0,80], to_xyz:[164,-180,80],
+          sample_gap_mm:8.9, nearest:['左夹指','底板']},
+      ]}
+      Object.assign(health, {scene_type:'open_table', sort_table:r1.table})
+      Object.assign(state, {scene_type:'open_table', config:r1, scene:fixedScene(r1.table),
+        phase:'planning', auto_run:true, path_summary:[plan], calibration_id:'mock-r1'})
+      await page.goto('https://studio.invalid/')
+      await id('nav-sorting').click()
+      const panel = id('sort-path')
+      await panel.locator('summary').waitFor()
+      assert.equal(await panel.getAttribute('open'), null)
+      await panel.locator('summary').click()
+      assert.match(await panel.innerText(), /分段预检.*高位摆直.*垂直升降.*等高横移.*8.9 mm/s)
+      Object.assign(state, {phase:'running', step:plan.step,
+        motion_feedback:[{...plan,measured_xyz_mm:[163.9,-179.9,80.1]}]})
+      await panel.getByText(/实测终点/).waitFor()
+      assert.match(await panel.innerText(), /执行记录.*163.9 \/ -179.9 \/ 80.1/s)
+      assert.equal(writes.length, 0)
+      assert.deepEqual(errors, [])
+      console.log('PASS vertical planning and measured pose details with no control writes')
+      return
+    }
     // A configured scene without a survey is a visual preview only. Visiting
     // classification and setup must keep the same preview without saving it.
     for (const scene_type of ['open_table','lightbox']) {

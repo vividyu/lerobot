@@ -123,10 +123,10 @@ def test_r1_waits_for_three_uninterrupted_exposures(tilted_board, monkeypatch, g
     else:
         detect = vision._table_marks
 
-        def read_marks(image, config):
+        def read_marks(image, config, *, relaxed=False):
             if image is frames[gap]:
                 raise vision.MissingMarks("缺少独立复核码 09")
-            return detect(image, config)
+            return detect(image, config, relaxed=relaxed)
 
         monkeypatch.setattr(vision, "_table_marks", read_marks)
     sample = vision.sample_front(iter(frames).__next__, table)

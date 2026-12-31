@@ -79,7 +79,7 @@ def test_median_uses_tag_id_and_corner_order_without_changing_measurements(board
     noisy = dict(reversed(deepcopy(detected).items()))
     noisy[2][3] += (5, -4)
     frames = iter([noisy, detected, noisy, detected, detected])
-    monkeypatch.setattr(vision, "_read_marks", lambda _: next(frames))
+    monkeypatch.setattr(vision, "_read_marks", lambda _, *, relaxed=False: next(frames))
     burst = sample(cfg, [clear] * 5)
     np.testing.assert_array_equal(burst.corners[2], detected[2])
     assert vision.locate(burst, cfg["table"])["fit_errors_mm"]["2"] < 2
@@ -90,7 +90,7 @@ def test_only_multi_frame_hand_placed_fitting_corners_gain_extra_allowance(board
     table = cfg["table"]
     detected = vision._read_marks(clear)
     detected[2][3, 0] += 3
-    monkeypatch.setattr(vision, "_read_marks", lambda _: detected)
+    monkeypatch.setattr(vision, "_read_marks", lambda _, *, relaxed=False: detected)
     with pytest.raises(ValueError, match="02 复核误差"):
         vision.locate(clear, table)
     burst = sample(cfg, [clear] * 5)
@@ -119,7 +119,7 @@ def test_bad_witness_motion_or_duplicate_cannot_be_averaged_away(board, monkeypa
             points[:, 0] += 5
     frames = iter([marks] * 4 + [changed] if fault == "last" else [changed] * 5)
 
-    def read(_):
+    def read(_, *, relaxed=False):
         if fault == "duplicate":
             raise ValueError("底板标记 02 重复")
         return next(frames)

@@ -28,6 +28,10 @@ const fixed=computed(()=>!!props.state?.config?.table?.fixed_drop||!!dest.value)
 const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scene?.stone:null),dest.value??tray.value])
 const alignment=computed(()=>props.state?.alignment)
 const servo = computed(() => props.state?.wrist_servo)
+const movements = computed(() => props.state?.motion_feedback?.filter(row => row.legs?.length) ?? [])
+const path = computed(() => movements.value.length ? movements.value : props.state?.path_summary ?? [])
+const legNames = { orient: '高位摆直', level: '等高横移', vertical: '垂直升降', jaw: '原地开合', direct: '过渡' }
+const xyz = (point: number[]) => point.map(v => v.toFixed(1)).join(' / ')
 const servoLabels = {
   observing: '观察中', retry: '重新观察', correcting: '纠偏中', aligned: '已对准', blocked: '纠偏受阻',
 }
@@ -271,6 +275,23 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               </div>
               <p v-if="servo.message" class="muted">{{ servo.message }}</p>
             </section>
+            <details v-if="path.length && !stale" class="alternatives sort-path" data-testid="sort-path">
+              <summary>{{ movements.length ? '执行记录' : '分段预检' }} · {{ path.length }} 段</summary>
+              <p>夹持中心 X / Y / Z · mm</p>
+              <section v-for="(row, i) in path" :key="i">
+                <strong>{{ i + 1 }} · {{ row.step }}</strong>
+                <div v-for="(leg, j) in row.legs" :key="j">
+                  <span>{{ legNames[leg.kind] }} · {{ leg.end - leg.start }} 帧</span>
+                  <div>{{ xyz(leg.from_xyz) }} → {{ xyz(leg.to_xyz) }}</div>
+                  <small v-if="leg.nearest && leg.sample_gap_mm != null">
+                    模型采样最近 {{ leg.sample_gap_mm.toFixed(1) }} mm · {{ leg.nearest.join(' 与 ') }}
+                  </small>
+                </div>
+                <div v-if="row.measured_xyz_mm" class="measured">
+                  {{ state?.simulated ? '模拟回读' : '实测终点' }} {{ xyz(row.measured_xyz_mm) }}
+                </div>
+              </section>
+            </details>
             <template v-if="!compact">
             <div v-for="(d,i) in state?.corrections" :key="i">
               <span>第 {{ i+1 }} 次</span><b>{{ xy(d) }}</b>
@@ -340,6 +361,11 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
 .alternatives { color:var(--muted); border-bottom:1px solid var(--line); padding:4px 0 8px; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
 .alternatives summary { cursor:pointer; color:#a9ceff; }
 .alternatives p { margin-top:6px; }
+.sort-path section { border-top:1px solid var(--line); margin-top:6px; padding-top:6px; font-variant-numeric:tabular-nums; }
+.sort-path strong { color:var(--text); }
+.sort-path section > div { margin-top:4px; }
+.sort-path span { color:#a9ceff; }
+.sort-path .measured { color:#83dbca; }
 .progress { display: grid; gap: 6px; font-size: 13px; line-height: 1.5; }
 .progress > div { display: flex; flex-wrap: wrap; gap: 4px 6px; }
 .progress span { font-size: 12px; color: #b4bfcc; padding: 3px 6px; background: var(--panel); border-radius: 4px; }

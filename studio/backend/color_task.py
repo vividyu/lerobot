@@ -86,6 +86,7 @@ FAST_FIXED_STEPS = [
 
 _RESUME_EMPTY = {
     *table_unfold.STEPS, table_unfold.HIGH_STEP, table_unfold.OPEN_STEP, "张开夹爪", "接近玉石", "移至预抓高度",
+    *wrist_servo.STAGES, "高位对中", "垂直撤离",
 }
 _RESUME_LOADED = {"提起核验", "搬运至 B 点", "释放前缓降", "下降至释放高度"}
 
@@ -409,12 +410,14 @@ def preflight(
         departure = table_unfold.plan_departure(planner, start, scene, guard)
     current = departure.targets[-1] if departure else start
     saved_mode = planner.world._mode if (cfg.get("table") and planner.world is not None) else None
+    path_summary = []
     try:
         for step in list(stages)[list(stages).index(first) :]:
             guard()
             xyz, grip, straight = stages[step]
             try:
                 current = planner.segment(current, xyz, grip, vertical=straight, step=step)[-1]
+                path_summary.append({"step": step, "legs": planner.last_legs})
                 if planner.contact and xyz is not None and grip == cfg["close_tick"]:
                     # Next segment (especially opening) starts at the obstructed encoder reading.
                     current = [*current[:5], planner.contact["actual"]]
@@ -428,6 +431,7 @@ def preflight(
         if saved_mode is not None and planner.world is not None:
             planner.world.carry(saved_mode > 0, lifting=(saved_mode == 1))
     guard()
+    planner.path_summary = path_summary
     return departure
 
 
@@ -455,6 +459,10 @@ def drop_change(before: np.ndarray, after: np.ndarray, tray: dict, stone: dict) 
 
 class _WristFeedbackOutlier(ValueError):
     """Abort the open-jaw correction stream before any read-only revalidation."""
+
+
+class _RestageWrist(RuntimeError):
+    """The measured hand is still tilted at the end of the high turn."""
 
 
 class _AlignmentRejected(RuntimeError):
@@ -527,6 +535,7 @@ class ColorCycle:
         self._front_raw: np.ndarray | None = None
         self._front_board: dict | None = None
         self._front_step = ""
+        self._captured_before_pick = False
         self._released_at: float | None = None
         self._last_contact_detected: bool | None = None
 
@@ -575,7 +584,7 @@ class ColorCycle:
 
     def _capture(self, event: str, camera: str, reason: str = "") -> None:
         """Offer one raw exposure to a nonblocking queue, never request another frame."""
-        if self.capture is None:
+        if self.capture is None or (event == "before_pick" and self._captured_before_pick):
             return
         with suppress(Exception):
             step = self._capture_step
@@ -601,6 +610,8 @@ class ColorCycle:
                 meta = {"step": step, "reason": reason}
                 if board is not None:
                     meta["board"] = deepcopy(board)
+                if event == "before_pick":
+                    self._captured_before_pick = True
                 self.capture(event, camera, raw.copy(), **meta)
 
     def _record_wrist(
@@ -844,7 +855,8 @@ class ColorCycle:
     def _control(self) -> None:
         """Cancellation, a stale lease or an emergency stop always end recovery."""
         if self.cancel.is_set() or not self.bus.pick_valid(self.cancel):
-            raise RuntimeError("分拣已停止或电脑控制已失效。")
+            hint = "已松爪，请人工复核夹爪与落点。" if self._released_at is not None else ""
+            raise RuntimeError(f"分拣已停止或电脑控制已失效。{hint}")
 
     def guard(self) -> None:
         """Unwind the stream before waiting, so old waypoints cannot be sent in a burst."""
@@ -965,6 +977,15 @@ class ColorCycle:
             actual = self.settled_read(start)
         else:
             raise RuntimeError("双摄复核期间机械臂持续移动，已停止抓放。")
+        if step in wrist_servo.STAGES:
+            # The old observation no longer authorises a descent at the new
+            # measured XY. Return control to the stationary wrist loop first.
+            if not getattr(self, "_watching_descent", False) or self._reference is None:
+                raise CameraRecoveryFailedError("下降中断后缺少腕摄参考，无法恢复。")
+            self.guard()
+            self.validate()
+            self._camera_message(f"{step} · 双摄已恢复，重新观察实测位置。")
+            raise wrist_servo.PauseDescent("双摄恢复后须重新对准")
         if step == table_unfold.HIGH_STEP:
             frames = table_unfold.plan_table_leg(self.planner, start, goal, cancel=self.cancel)["frames"]
         elif step in table_unfold.STEPS:
@@ -1010,12 +1031,17 @@ class ColorCycle:
             and not unfolding and escape is None
         )
         peak = [0] * 5
+        restaged = False
 
         def measured(target: list[int], actual: list[int], *, final: bool = False) -> None:
             nonlocal last_target
             last_target = target
             self.guard()
             assess(target, actual, final=final)
+            if turn_exit and target in turn_exit and not self.planner.can_traverse(actual):
+                raise _RestageWrist("高位摆直尚未完成")
+            if not unfolding and escape is None and step in wrist_servo.STAGES and self.servo_enabled:
+                self._watch_descent(step, target, actual, final=final)
 
         def observe() -> list[int]:
             self._control()
@@ -1072,6 +1098,14 @@ class ColorCycle:
             previous = list(actual)
 
         while True:
+            # Studio and the simulator sample every third waypoint. Check the
+            # last feedback window of the turn before sending the next leg.
+            turn_exit = []
+            if step == "接近玉石" and self.table:
+                for leg in self.planner.last_legs:
+                    if leg["kind"] == "orient":
+                        end = leg["end"]
+                        turn_exit = frames[max(leg["start"] + 1, end - 2) : end + 1]
             rolls = [q[4] for q in frames]
             check_roll_sweep(self.planner.cal, min(rolls), max(rolls))
             monitor = MotionFeedback(step, previous, relaxed=self.relaxed) if self.table else None
@@ -1082,6 +1116,21 @@ class ColorCycle:
                 actual = self.bus.sort_read()
                 measured(frames[-1], actual, final=True)
                 break
+            except _RestageWrist as exc:
+                self.guard()
+                self.cancel.wait(0.18)
+                self.guard()
+                start = observe()
+                if restaged and not self.planner.can_traverse(start):
+                    raise MotionStallError("夹爪仍未摆直，已暂停在准备区，未横移。") from exc
+                if restaged:
+                    raise MotionStallError("高位摆直时姿态反复变化，已暂停在准备区。") from exc
+                restaged = True
+                self.warn("restage", "夹爪尚未摆直，从实测姿态重新规划高位接近")
+                frames = self.planner.segment(start, xyz, self.cfg["open_tick"], step=step, replan=True)
+                last_target = frames[0]
+                self.guard()
+                self.validate()
             except _WristFeedbackOutlier as exc:
                 # The previous stream has unwound. Check two fresh readings and
                 # both sweeps from the last valid pose before rebuilding this leg.
@@ -1120,7 +1169,14 @@ class ColorCycle:
                 report["peak_arm_error_ticks"] = list(peak)
             if xyz is not None:
                 pos = self.planner.tcp(actual)
-                report.update(xy_error_mm=math.dist(pos[:2], xyz[:2]), z_error_mm=pos[2] - xyz[2])
+                planned = self.planner.tcp(frames[-1])
+                report.update(
+                    xy_error_mm=math.dist(pos[:2], planned[:2]), z_error_mm=pos[2] - planned[2],
+                    nominal_xyz_mm=list(xyz), planned_xyz_mm=planned, measured_xyz_mm=pos,
+                    legs=self.planner.last_legs,
+                )
+            elif step in ("张开夹爪", "合爪", "松爪", "空夹张开") and not unfolding:
+                report.update(legs=self.planner.last_legs, measured_xyz_mm=self.planner.tcp(actual))
             for msg in monitor.warnings:
                 self.warn("motion_drift", msg)
             self.record_motion(report)
@@ -1251,7 +1307,7 @@ class ColorCycle:
             return actual
         raise RuntimeError("机械臂在复核期间持续移动，无法确认稳定的操作姿态。")
 
-    def move(self, step: str, correction: list | None = None) -> list[int]:
+    def move(self, step: str, correction: list | None = None, *, level: bool = False) -> list[int]:
         """Validate the segment against current feedback and verify its endpoint."""
         before = {"合爪": "合爪前预检"} if self.fast else {"合爪": "合爪前预检", "松爪": "松爪前复核"}
         post_release = self._released_at is not None
@@ -1262,7 +1318,7 @@ class ColorCycle:
             p = self.scene["stone"]["xy"]
             t = self.release_xy or destination(self.scene)["xy"]
             if correction is not None:
-                if step not in ("夹爪视觉纠偏", "带载视觉纠偏", "空夹撤离", "重新观察 A 点") and not (
+                if step not in ("高位对中", "夹爪视觉纠偏", "带载视觉纠偏", "空夹撤离", "重新观察 A 点") and not (
                     self.servo_enabled and step in wrist_servo.STAGES
                 ):
                     raise RuntimeError("纠偏阶段不匹配。")
@@ -1293,7 +1349,7 @@ class ColorCycle:
                         # Keep the measured XY throughout the low part of the stroke.
                         xyz = [*source[:2], xyz[2]]
             if self.table and step == "合爪":
-                if not self.relaxed and self.servo_enabled:
+                if self.servo_enabled and (not self.relaxed or self._reference is not None):
                     self._verify_final_read(start)
                 # Decide whether the actual pickup can be lifted before taking the load.
                 measured = self.planner.measured_pick(start, self.scene)
@@ -1322,7 +1378,7 @@ class ColorCycle:
             self._flush_planner_warnings()
             if self.table and step == "松爪":
                 start = self.final_release_check(start)
-            frames = self.planner.segment(start, xyz, grip, vertical=straight, step=step)
+            frames = self.planner.segment(start, xyz, grip, vertical=straight, step=step, level=level)
             if self.table and step == "带载视觉纠偏":
                 preflight(
                     self.planner,
@@ -1426,10 +1482,15 @@ class ColorCycle:
                 raise RuntimeError("纠偏时夹爪开度发生变化。")
         if self._servo_pose is not None:
             near = self.planner.tcp(self._servo_pose)
-            if math.dist(near, self.planner.tcp(actual)) > 0.8 or abs(actual[0] - self._servo_pose[0]) > 4:
-                if self.relaxed:
-                    self.warn("servo_pose", "双帧观察后实测姿态略有微动，继续执行")
-                    return
+            measured = self.planner.tcp(actual)
+            if self.relaxed:
+                # Minor encoder drift is expected. Do not apply a correction
+                # measured at a different lateral position or camera scale.
+                if math.dist(near[:2], measured[:2]) > wrist_servo.ALIGN_MM or (
+                    abs(near[2] - measured[2]) > max(2.0, self.table["uncertainty_mm"])
+                ):
+                    raise wrist_servo.ReobserveError("腕摄观察后实测姿态已变化")
+            elif math.dist(near, measured) > 0.8 or abs(actual[0] - self._servo_pose[0]) > 4:
                 raise wrist_servo.ReobserveError("双帧观察后实测姿态已变化")
 
     def _verify_final_read(self, actual: list) -> None:
@@ -1440,7 +1501,7 @@ class ColorCycle:
             and too_high_to_close(self.table, z)
             and not too_high_to_close(self.table, self.planner.tcp(self._servo_pose)[2])
         ):
-            if self.relaxed:
+            if self.relaxed and self._reference is None:
                 self.warn("final_read", "合爪前实测姿态存在轻微偏差，继续合爪")
                 return
             raise wrist_servo.ReobserveError("合爪前姿态发生变化")
@@ -1450,8 +1511,10 @@ class ColorCycle:
             raise exc
         if attempt > wrist_servo.MAX_RETAKES:
             raise RuntimeError(f"{exc}，连续复测未能确认对准。") from exc
-        if isinstance(exc, vision.WristVisionError) and exc.report["reject_code"] != "blur":
-            raise exc
+        if isinstance(exc, vision.WristVisionError):
+            code = exc.report["reject_code"]
+            if code != "blur" and not (self.fast and code == "missing"):
+                raise exc
         self.guard()
         self._servo(step, "retry", f"{exc}，保持姿态重新拍摄", attempt=attempt + 1)
         self.cancel.wait(0.08)
@@ -1463,13 +1526,21 @@ class ColorCycle:
         if origin is None:
             origin = self.scene["stone"]["xy"].copy()
         self._reference = self._servo_pose = None
+        self._descent_watch: wrist_servo.DescentWatch | None = None
+        self._watching_descent = False
         self._last_hover_error = math.inf
-        max_attempts = 1 if self.fast else (2 if self.relaxed else wrist_servo.MAX_RETAKES + 1)
+        max_attempts = wrist_servo.MAX_RETAKES + 1
         name = "夹爪视觉纠偏"
         if self.servo_enabled:
             # Even a fixed-direction grasp needs an immutable pre-correction
             # centre. Keep the observed contour in that same reference frame.
             self.scene["stone"].setdefault("observed_xy", list(self.reviewed["stone"]["xy"]))
+            x, y, height = self.planner.tcp(actual)
+            if not wrist_servo.above_stone(self.cfg, height):
+                raised = self.cfg["pick_z"] + self.cfg["hover_mm"]
+                if not wrist_servo.above_stone(self.cfg, raised):
+                    raise RuntimeError("预抓净空不足，不能横移。")
+                actual = self.move(wrist_servo.STAGES[-1], [x, y, raised])
         attempt = 1
         while True:
             try:
@@ -1488,30 +1559,29 @@ class ColorCycle:
                 self._control()
                 retryable = (
                     self.servo_enabled and not isinstance(exc, (table_vision.ExposureError, _AlignmentRejected))
-                    and (not isinstance(exc, vision.WristVisionError) or exc.report["reject_code"] == "blur")
                 )
                 if retryable and (not self.relaxed or attempt < max_attempts):
                     self._retake(name, exc, attempt)
                     actual = self.settled_read(actual)
                     attempt += 1
                     continue
-                if not self.relaxed:
+                if not self.relaxed or self.corrections or isinstance(
+                    exc, (_AlignmentRejected, wrist_servo.ReobserveError),
+                ):
                     raise
                 self.warn("wrist_align", f"夹爪视觉纠偏跳过（{exc}），沿用当前目标坐标继续下降")
-                self._servo(name, "aligned", "视觉告警，直接下降抓取")
+                self._servo(name, "retry", "腕摄未建立目标参考，按全局定位和实测姿态预检")
                 return
             if proposal is None:
                 return
             planned, d, error, z = proposal
             candidate = planned["stone"]["xy"]
-            actual = self.move(name, [*candidate, self.cfg["pick_z"] + self.cfg["hover_mm"]])
+            actual = self.move(name, [*candidate, self.planner.tcp(actual)[2] if z is None else z])
             self.scene = planned
             self._last_hover_error = error
             self.corrections.append(d)
             self._run_at_rest(name, lambda: self.report(name, corrections=list(self.corrections)))
-            if self.fast:
-                if self.servo_enabled:
-                    self._servo(name, "aligned", "单次纠偏完成，直接下降", error_mm=error, z_mm=z)
+            if self.fast and not self.servo_enabled:
                 return
 
     def _align(self, actual: list, origin: list) -> tuple[dict, list, float, float | None] | None:
@@ -1525,6 +1595,21 @@ class ColorCycle:
             # in base coordinates so alignment does not undo the chosen grasp.
             return [d + shift for d, shift in zip(delta, offset, strict=True)]
 
+        def check_correction(planned: dict, candidate: list) -> None:
+            # A vertical descent deliberately ignores the old requested XY.
+            # Simulate the horizontal correction first or the payload would
+            # appear to leave the support at the pre-correction coordinates.
+            start = self.bus.sort_read()
+            height = self.planner.tcp(start)[2]
+            if self.table and not wrist_servo.above_stone(self.cfg, height):
+                raise RuntimeError("预抓净空已改变，不能横移。")
+            self.planner.set_scene(planned)
+            end = self.planner.segment(
+                start, [*candidate, height], self.cfg["open_tick"], vertical=True, step=name,
+            )[-1]
+            first = wrist_servo.STAGES[-1] if self.fast else wrist_servo.STAGES[0]
+            preflight(self.planner, self.cfg, end, planned, self.guard, first, board=self.latest_board)
+
         last = self._last_hover_error
         pick_align = bool(self.fixed)
         r1 = self.servo_enabled
@@ -1537,8 +1622,6 @@ class ColorCycle:
                 self._check_servo_pose(actual)
             z = self.planner.tcp(actual)[2]
             if not wrist_servo.above_stone(self.cfg, z):
-                if self.fast:
-                    raise _AlignmentRejected("预抓高度偏低，跳过横向纠偏。")
                 raise RuntimeError("预抓高度不足，不能横向纠偏。")
             self._servo(name, "observing", "正在采集腕摄画面" if self.fast else "正在建立双帧参考", z_mm=z)
         self._wrist_pair = uuid4().hex
@@ -1630,9 +1713,15 @@ class ColorCycle:
             wrist_quality=first_quality, extra={"confirm_requested": need_confirm},
         )
         if self.fast:
+            if r1:
+                self._servo_pose = actual
+                self._check_servo_pose(self.settled_read(actual))
             if error <= 2.0:
                 if r1:
-                    self._servo(name, "aligned", "单帧腕摄已对准，直接下降", error_mm=error, z_mm=z)
+                    center = np.add(self.planner.tcp(actual)[:2], obs["delta"]).tolist()
+                    self._reference = wrist_servo.Reference.at_hover((report["selected"],), [center], origin)
+                    self._anchor_watch(report["selected"][1], yaw)
+                    self._servo(name, "aligned", "预抓已对准，下降中跟踪玉石", error_mm=error, z_mm=z)
                 return
             gain = min(0.85, 8 / max(error, 1e-9))
             d = [math.trunc(v * gain * 100) / 100 if r1 else round(v * gain, 2) for v in delta]
@@ -1655,10 +1744,7 @@ class ColorCycle:
                 grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=candidate, warnings=align_warnings)
                 for msg in align_warnings:
                     self.warn("wrist_align", msg)
-                preflight(
-                    self.planner, self.cfg, self.bus.sort_read(), planned, self.guard,
-                    "移至预抓高度", board=self.latest_board,
-                )
+                check_correction(planned, candidate)
             except (ValueError, RuntimeError) as exc:
                 if self._is_hard_fault(exc):
                     raise
@@ -1755,6 +1841,7 @@ class ColorCycle:
                 self._reference = wrist_servo.Reference.at_hover(
                     (report["selected"], report2["selected"]), self.scene["stone"]["wrist_centers_xy"], origin,
                 )
+                self._anchor_watch(report2["selected"][1], yaw)
                 self._servo(name, "aligned", "预抓参考已确认", error_mm=error, z_mm=z)
             self.report(name, wrist_image=encode(confirm))
             return
@@ -1796,10 +1883,7 @@ class ColorCycle:
         check_scene(planned, cfg=self.cfg)
         grasp_angles.recheck(self.planner, self.reviewed["stone"], pick=candidate)
         if self.fixed:
-            preflight(
-                self.planner, self.cfg, self.bus.sort_read(), planned, self.guard,
-                "移至预抓高度", board=self.latest_board,
-            )
+            check_correction(planned, candidate)
         if r1:
             self._check_servo_pose(self.bus.sort_read())
             self._servo(name, "correcting", "按实测姿态调整预抓点", error_mm=error, delta_mm=d, z_mm=z)
@@ -2275,8 +2359,35 @@ class ColorCycle:
             self.report("复核落点", verification=proof.copy())
         self.validate()
 
-    def observe_descent(self, step: str = "近距复核") -> tuple:
-        """Compare two images at this height. The hover XY calibration does not apply here."""
+    def _anchor_watch(self, contour: np.ndarray, yaw: float) -> None:
+        """Bind the motion-only tracker to the same fresh image as the segmentation."""
+        self._descent_watch = None
+        if self.latest_wrist_raw is not None and hasattr(self.wrist, "latest_causal"):
+            self._descent_watch = wrist_servo.DescentWatch.anchored(
+                self.latest_wrist_raw, contour, self.cfg, yaw, time.perf_counter(),
+            )
+
+    def _watch_descent(self, step: str, target: list, actual: list, *, final: bool) -> None:
+        """Never block the command stream for an exposure or run the segmenter on a moving frame."""
+        if final or step not in wrist_servo.STAGES or not getattr(self, "_watching_descent", False):
+            return
+        # Allow servo lag along Z. A lateral deviation is a request to
+        # re-observe from rest, never an instruction to chase the old line.
+        xy = self.planner.tcp(actual)[:2]
+        if math.dist(xy, self.planner.tcp(target)[:2]) > wrist_servo.ALIGN_MM:
+            raise wrist_servo.PauseDescent("下降时横向位置变化")
+        watch = self._descent_watch
+        if watch is None:
+            return
+        now = time.perf_counter()
+        sample, _, stopped, _, _ = self.wrist.latest_causal(now)
+        if stopped:
+            raise RuntimeError("下降期间夹爪摄像头已停止。")
+        if sample is not None and watch.shifted(*sample, now):
+            raise wrist_servo.PauseDescent("腕摄连续观察到目标偏移")
+
+    def observe_descent(self, step: str = "近距复核", *, single: bool = False) -> tuple:
+        """Use one fresh endpoint view on the fast path. Require a pair for correction."""
         def _observe() -> tuple:
             self._wrist_pair = uuid4().hex
             first = None
@@ -2296,6 +2407,8 @@ class ColorCycle:
                         code = report["reject_code"]
                         raise vision.WristVisionError(report["error"], report)
                     center, contour, _ = report["selected"]
+                    if single:
+                        return (report["selected"],)
                     if first is None:
                         first = (self.latest_wrist_raw, frame, report, self.latest_wrist_quality)
                         continue
@@ -2330,7 +2443,9 @@ class ColorCycle:
 
         return self._run_at_rest(step, _observe)
 
-    def _measure_descent(self, step: str, actual: list) -> tuple[list, wrist_servo.Observation]:
+    def _measure_descent(
+        self, step: str, actual: list, *, single: bool = False,
+    ) -> tuple[list, wrist_servo.Observation]:
         """Bracket each pair with feedback so neither image predates its pose."""
         for attempt in range(1, wrist_servo.MAX_RETAKES + 2):
             def _bracket() -> tuple[list, wrist_servo.Observation]:
@@ -2343,11 +2458,13 @@ class ColorCycle:
                 x, y, z = self.planner.tcp(actual)
                 self.report(step)
                 self._servo(step, "observing", "重新测量玉石与夹指的相对位置", z_mm=z, attempt=attempt)
-                pair = self.observe_descent(step)
+                pair = self.observe_descent(step, single=single and attempt == 1)
                 self._check_servo_pose(self.settled_read(actual))
                 yaw = math.degrees(ticks_to_urdf_joints(actual, self.planner.cal)["joint1"])
                 offset = self.scene["stone"].get("pick_offset_mm", [0.0, 0.0])
                 measurement = self._reference.observe(self.cfg, yaw, [x, y], pair, offset)
+                if measurement.error <= wrist_servo.ALIGN_MM:
+                    self._anchor_watch(pair[-1][1], yaw)
                 return actual, measurement
 
             try:
@@ -2379,8 +2496,11 @@ class ColorCycle:
         self.planner.set_scene(planned)
         end = actual
         if not centered:
-            end = self.planner.segment(actual, [*candidate, z], self.cfg["open_tick"], vertical=True, step=step)[-1]
-        preflight(self.planner, self.cfg, end, planned, self.guard, wrist_servo.STAGES[1], board=self.latest_board)
+            end = self.planner.segment(
+                actual, [*candidate, z], self.cfg["open_tick"], vertical=True, step=step, level=True,
+            )[-1]
+        next_stage = wrist_servo.STAGES[-1] if self.fast else wrist_servo.STAGES[1]
+        preflight(self.planner, self.cfg, end, planned, self.guard, next_stage, board=self.latest_board)
         self._check_servo_pose(self.bus.sort_read())
         if centered:
             grasp_angles.recheck(
@@ -2392,7 +2512,7 @@ class ColorCycle:
             return actual
         self._servo(step, "correcting", "已复核余下路径，按实测姿态微调", z_mm=z,
                     error_mm=obs.error, delta_mm=delta)
-        updated = self.move(step, [*candidate, z])
+        updated = self.move(step, [*candidate, z], level=True)
         self.scene = planned
         self.corrections.append(delta)
         self.publish(corrections=list(self.corrections))
@@ -2414,13 +2534,15 @@ class ColorCycle:
         return self.move("合爪")
 
     def _servo_grasp(self) -> list:
-        """Close only on fresh evidence. Never retry a close, collision or transport failure."""
-        steps = wrist_servo.STAGES
+        """Reobserve on drift. Never replay a gripper command or a failed movement."""
         if self._reference is None:
-            if self.relaxed:
-                self.warn("wrist_servo", "缺少预抓双帧参考，按实测姿态预检后直接下降抓取")
+            if self.relaxed and not self.corrections:
+                # Existing competition policy for a missing wrist detection at
+                # the outset. Never downgrade a failed correction to this case.
+                self.warn("wrist_servo", "未建立腕摄参考，沿用全局定位，仅按实测姿态预检直降")
                 return self._direct_descend_and_close()
-            raise RuntimeError("缺少预抓双帧参考。")
+            raise RuntimeError("缺少预抓参考。")
+        steps = wrist_servo.STAGES[-1:] if self.fast else wrist_servo.STAGES
         start = self.bus.sort_read()
         plan = route(self.cfg, self.scene["stone"]["xy"], destination(self.scene)["xy"])
         clear_z = plan[steps[0]][0][2]
@@ -2430,23 +2552,40 @@ class ColorCycle:
             steps[0],
             lambda: preflight(self.planner, self.cfg, start, self.scene, self.guard, steps[0], board=self.latest_board),
         )
-        retreats = retakes = rebases = depth_retries = 0
-        index = -1
+        retreats = retakes = rebases = depth_retries = pauses = 0
+        index = 0
         actual = start
-        fallback_reason: str | None = None
+        descend = True
+        interrupted = False
         while True:
-            # Keep every motion write outside visual exception downgrades so collisions,
-            # stalls, and mid-close camera interruptions always propagate unmodified.
-            if index < 0:
-                actual = self.move(steps[0])
-                index = 0
             step = steps[index]
+            if descend:
+                if self._descent_watch is not None:
+                    self._descent_watch.timestamp = time.perf_counter()
+                    self._descent_watch.suspect = 0
+                self._watching_descent = True
+                try:
+                    actual = self.move(step)
+                    interrupted = False
+                except wrist_servo.PauseDescent as exc:
+                    # The bus stream has unwound. Discard its remaining frames
+                    # and let the last issued waypoint settle before observation.
+                    pauses += 1
+                    if pauses > wrist_servo.MAX_CORRECTIONS:
+                        raise RuntimeError("下降时反复偏移，无法稳定对准玉石。") from exc
+                    self.guard()
+                    self._servo(step, "retry", f"{exc}，暂停下降并复测", attempt=pauses)
+                    self.cancel.wait(0.18)
+                    self.guard()
+                    actual = self.settled_read(actual)
+                    interrupted = True
+                finally:
+                    self._watching_descent = False
+                descend = False
             try:
-                actual, obs = self._measure_descent(step, actual)
+                actual, obs = self._measure_descent(step, actual, single=self.fast and not interrupted)
                 x, y, z = self.planner.tcp(actual)
                 error = math.dist([x, y], self.scene["stone"]["xy"])
-                # The approved command is independently checked again before closing.
-                # When either signal disagrees, look again before changing direction.
                 if max(obs.error, error) > wrist_servo.ALIGN_MM:
                     self._servo(step, "retry", "复测偏差，暂不继续下降", error_mm=max(obs.error, error),
                                 z_mm=z, attempt=2)
@@ -2457,50 +2596,33 @@ class ColorCycle:
                     x, y, z = self.planner.tcp(actual)
                     error = math.dist([x, y], self.scene["stone"]["xy"])
             except wrist_servo.ReobserveError as exc:
-                if self.relaxed:
-                    fallback_reason = str(exc)
-                    break
                 retakes += 1
-                self._retake(self._servo_stage, exc, retakes)
-                self.planner.set_scene(self.scene)
+                self._retake(step, exc, retakes)
                 actual = self.settled_read(actual)
                 continue
-            except (vision.WristVisionError, table_vision.FocusError, table_vision.ExposureError) as exc:
-                if not self.relaxed or self._is_hard_fault(exc):
-                    raise
-                fallback_reason = str(exc)
-                break
 
             if max(obs.error, error) > wrist_servo.ALIGN_MM:
-                if index == 0 and wrist_servo.above_stone(self.cfg, z):
+                if wrist_servo.above_stone(self.cfg, z):
                     if obs.error <= wrist_servo.ALIGN_MM:
                         if rebases:
-                            if self.relaxed:
-                                fallback_reason = "夹爪实测位置重复变化"
-                                break
                             raise RuntimeError("夹爪实测位置重复变化，请检查关节或目标。")
                         rebases += 1
                     try:
                         actual = self._adjust_pick(step, actual, obs)
                     except wrist_servo.ReobserveError as exc:
-                        if self.relaxed:
-                            fallback_reason = str(exc)
-                            break
                         retakes += 1
-                        self._retake(self._servo_stage, exc, retakes)
+                        self._retake(step, exc, retakes)
                         self.planner.set_scene(self.scene)
                         actual = self.settled_read(actual)
                     continue
                 if retreats >= wrist_servo.MAX_RETREATS or z >= clear_z:
-                    if self.relaxed:
-                        fallback_reason = "低位重复观察仍未对准"
-                        break
                     raise RuntimeError("低位重复观察仍未对准，请检查夹爪标定或玉石位置。")
                 retreats += 1
                 self._servo(step, "correcting", "保持实测横向位置，垂直抬升后复测", z_mm=z,
                             error_mm=max(error, obs.error), attempt=retreats)
                 actual = self.move(steps[0], [x, y, clear_z])
                 index = 0
+                interrupted = self.fast
                 continue
 
             self.scene["stone"]["wrist_centers_xy"] = obs.centers
@@ -2512,22 +2634,30 @@ class ColorCycle:
                 )
                 for msg in recheck_warnings:
                     self.warn("grasp_angle", msg)
-            self._servo(step, "aligned", "双帧与实测姿态已核对", z_mm=z, error_mm=obs.error)
-            if index == len(steps) - 1:
-                short = z > self.cfg["pick_z"] + self.table["uncertainty_mm"]
-                if (short or too_high_to_close(self.table, z)) and depth_retries < 1:
-                    depth_retries += 1
-                    self._servo(step, "correcting", "指尖仍偏高，按实测位置垂直补降", z_mm=z)
-                    actual = self.move(step, [x, y, self.cfg["pick_z"]])
-                    continue
-                # Final closure runs completely outside any visual exception handler.
+            self._servo(step, "aligned", "腕摄与实测姿态已核对", z_mm=z, error_mm=obs.error)
+            if interrupted and z > plan[step][0][2] + 1:
+                descend = True
+                continue
+            if index < len(steps) - 1:
+                index += 1
+                descend = True
+                continue
+            short = z > self.cfg["pick_z"] + self.table["uncertainty_mm"]
+            if (short or too_high_to_close(self.table, z)) and depth_retries < 1:
+                depth_retries += 1
+                self._servo(step, "correcting", "指尖仍偏高，按实测位置垂直补降", z_mm=z)
+                descend = True
+                continue
+            if too_high_to_close(self.table, z):
+                raise RuntimeError("垂直补降后仍未到达可夹持高度。")
+            try:
                 return self.move("合爪")
-            actual = self.move(steps[index + 1])
-            index += 1
-
-        self.warn("wrist_servo", f"近距视觉伺服告警（{fallback_reason}），按实测姿态预检后直接下降抓取")
-        self._servo(self._servo_stage or steps[-1], "aligned", "视觉告警，直接下降合爪")
-        return self._direct_descend_and_close()
+            except wrist_servo.ReobserveError as exc:
+                # Only the still-open, pre-write pose checks can raise this.
+                # Transport, contact, camera and emergency errors propagate.
+                retakes += 1
+                self._retake(step, exc, retakes)
+                actual = self.settled_read(actual)
 
     def descend(self, original: dict) -> None:
         """Replan from the aligned pose, then check feedback at every approach height."""
@@ -2604,6 +2734,7 @@ class ColorCycle:
         self._source_view = frame
         self.corrections.clear()
         self.recovered = True
+        self._captured_before_pick = False
         self.report(
             "重新观察 A 点", corrections=[], recovery_count=1,
             recovery_message="已复核空爪、新 A 点和 B 点，重新规划后仅重抓一次。",
@@ -2655,16 +2786,24 @@ class ColorCycle:
                 # command and elbow departure must never be replayed.
                 self._run_at_rest("张爪后重新识别", self._observe_after_open)
             original = deepcopy(self.reviewed["stone"])
-            self.move("接近玉石")
+            arrival = self.move("接近玉石")
+            if self.table:
+                # A large tracking offset can put the stone outside the wrist
+                # field of view at hover. Recenter once at travel height, then
+                # start a separate vertical stroke from fresh feedback.
+                tcp = self.planner.tcp(arrival)
+                pick = self.scene["stone"]["xy"]
+                if math.dist(tcp[:2], pick) > wrist_servo.MAX_TRAVEL_MM:
+                    self.move("高位对中", [*pick, tcp[2]])
             hover = self.move("移至预抓高度")
             if self.table and not self.fast:
                 self._run_at_rest("预抓复核", lambda: self.tray_frame(over_pick=hover))
             try:
                 self.align(hover)
-                if self.fast:
-                    closed = self._direct_descend_and_close()
-                elif self.servo_enabled:
+                if self.servo_enabled:
                     closed = self._servo_grasp()
+                elif self.fast:
+                    closed = self._direct_descend_and_close()
                 else:
                     self.descend(original)
                     closed = self.move("合爪")
@@ -3016,7 +3155,9 @@ class ColorCycle:
                 departure = self._run_at_rest("抓取前复核", lambda: self._review_path(latest, self.latest_board))
         self._run_at_rest("抓取前复核", self.guard)
         self.validate()
-        if not self.servo_enabled:
+        # Keep the unobstructed frame before motion. For folded R1 starts
+        # the first unobstructed capture is the mandatory post-open rescan.
+        if not self.servo_enabled or not departure:
             self._capture("before_pick", "front")
         self.publish(phase="running")
         if departure:

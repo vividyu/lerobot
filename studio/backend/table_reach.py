@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import product
+
+import numpy as np
 
 from . import r1_tray
 from .color_planner import ColorPlanner, validate_table_geometry
@@ -56,24 +58,41 @@ def _probe_corrections(
     place = destination(scene)["xy"]
     target = [pick[0] + dx, pick[1] + dy]
     drop = place if scene.get("destination") else [place[0] + dx, place[1] + dy]
-    planner.set_scene({**scene, "stone": {**scene["stone"], "xy": target}})
-    planner.check_release_target(drop, scene)
+    corrected = {**scene, "stone": {**scene["stone"], "xy": target}}
+    planner.set_scene(corrected)
+    steps = route(cfg, target, drop)
+    planner.check_release_target(drop, corrected, release_z=steps["下降至释放高度"][0][2])
     current = start
-    for step, (xyz, grip, vertical) in route(cfg, target, drop).items():
+    for step, (xyz, grip, vertical) in steps.items():
         try:
-            if step == "接近玉石":
+            if step in ("接近玉石", "移至预抓高度"):
                 xyz = [*pick, xyz[2]]
-            elif step in ("移至预抓高度", "搬运至同色盘"):
-                # Observe above the nominal point before the lateral adjustment.
-                center = pick if step == "移至预抓高度" else place
-                current = planner.segment(current, [*center, xyz[2]], grip, vertical=vertical)[-1]
-                vertical = True
+            elif step == "搬运至同色盘":
+                xyz = [*place, xyz[2]]
             current = planner.segment(current, xyz, grip, vertical=vertical, step=step)[-1]
+            if step in ("移至预抓高度", "搬运至同色盘"):
+                # Correct at the height actually reached, including IK quantisation
+                # and a detour's chosen transit height. Keep the tray itself fixed.
+                loaded = step == "搬运至同色盘"
+                correction = "带载视觉纠偏" if loaded else "夹爪视觉纠偏"
+                goal = [*(drop if loaded else target), planner.tcp(current)[2]]
+                current = planner.segment(current, goal, grip, step=correction)[-1]
         except ValueError as exc:
             raise ValueError(f"纠偏余量不足 · {step} · {exc}") from exc
 
 
-def build_map(cfg: dict, cal: dict, limits: list, step_mm: float, cancel: threading.Event) -> Iterator[dict]:
+def _point_ik(planner: ColorPlanner, xyz: list[float], grip: int) -> bool:
+    """Nominal downward IK only. This says nothing about clearance or the connecting path."""
+    try:
+        planner._ik(np.asarray(xyz), math.pi / 2, planner.roll, grip, 0.0)
+    except ValueError:
+        return False
+    return True
+
+
+def build_map(
+    cfg: dict, cal: dict, limits: list, step_mm: float, cancel: threading.Event, *, home: list[int] | None = None,
+) -> Iterator[dict]:
     """Single-stone/single-plate bound for the nominal route and optional axis probes.
 
     Grid values never certify an unsampled offset or replace the real preflight.
@@ -90,12 +109,15 @@ def build_map(cfg: dict, cal: dict, limits: list, step_mm: float, cancel: thread
         local = cfg
         if table.get("destinations"):
             local = {**cfg, "table": {**table, "fixed_drop": {"xy": place}}}
-        yield from _pairs(local, cal, limits, reserve, guard, cancel, picks, place)
+        yield from _pairs(local, cal, limits, reserve, guard, cancel, picks, place, home)
 
 
-def _pairs(cfg, cal, limits, reserve, guard, cancel, picks, place):
+def _pairs(
+    cfg: dict, cal: dict, limits: list, reserve: float, guard: Callable[[], None],
+    cancel: threading.Event, picks: list[list[float]], place: list[float], home: list[int] | None,
+) -> Iterator[dict]:
     table = cfg["table"]
-    planner = ColorPlanner(cal, limits, None, cfg, reserve_mm=reserve, guard=guard)
+    planner = ColorPlanner(cal, limits, None, cfg, reserve_mm=reserve, guard=guard, home=home)
     for pick in picks:
         if cancel.is_set():
             return
@@ -125,9 +147,17 @@ def _pairs(cfg, cal, limits, reserve, guard, cancel, picks, place):
                     "kind": "fixed", "xy": place, "radius_mm": DROP_RADIUS_MM, "outer_radius_mm": DROP_RADIUS_MM,
                 }
         planner.min_mm = math.inf
+        # A cached detour from the last source is not the first choice for a new pair.
+        planner._routes.clear()
+        if planner.world is not None:
+            planner.world.carry(False)
         reason = ""
+        pick_ik = _point_ik(planner, [*pick, cfg["pick_z"]], cfg["open_tick"])
+        release_ik = None
         try:
-            check_scene(scene)
+            release_xyz = route(cfg, pick, place)["下降至释放高度"][0]
+            release_ik = _point_ik(planner, release_xyz, cfg["close_tick"])
+            check_scene(scene, cfg=cfg)
             departure = preflight(planner, cfg, table["start_ticks"], scene, guard)
             if reserve:
                 start = departure.targets[-1] if departure else table["start_ticks"]
@@ -139,9 +169,13 @@ def _pairs(cfg, cal, limits, reserve, guard, cancel, picks, place):
             return
         except ValueError as exc:
             reason = str(exc)
+            if pick_ik and release_ik:
+                reason = f"取放两点逆解可达，完整路径未通过 · {reason}"
         yield {
             "pick": pick,
             "place": place,
+            "pick_ik_ok": pick_ik,
+            "release_ik_ok": release_ik,
             "ok": not reason,
             "min_mm": round(float(planner.min_mm), 3) if math.isfinite(planner.min_mm) else None,
             "reason": reason,

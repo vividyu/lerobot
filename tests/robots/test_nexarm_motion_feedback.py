@@ -86,8 +86,8 @@ def test_measured_pose_after_large_transit_offset_is_the_next_start(monkeypatch)
 
     def offset(frames, guard, feedback):
         step = sim.result["step"]
-        if step == "移至预抓高度":
-            recorded.append(frames[0])
+        if step in ("高位对中", "移至预抓高度"):
+            recorded.append((step, frames))
         send(frames, guard, feedback)
         if step == "接近玉石":
             sim.q[0] += 125
@@ -97,7 +97,14 @@ def test_measured_pose_after_large_transit_offset_is_the_next_start(monkeypatch)
     assert result["phase"] == "completed", result["message"]
     leg = next(row for row in result["motion_feedback"] if row["step"] == "接近玉石")
     assert leg["error_ticks"][0] == 125 and leg["xy_error_mm"] > 16
-    assert recorded == [leg["actual"]]
+    assert [name for name, _ in recorded] == ["高位对中", "移至预抓高度"]
+    center, descent = (frames for _, frames in recorded)
+    assert center[0] == leg["actual"] and descent[0] == center[-1]
+    xy_path = [sim.planner.tcp(q) for q in center]
+    assert max(abs(p[2] - xy_path[0][2]) for p in xy_path) <= 1
+    assert max(abs(a - b) for a, b in zip(xy_path[-1][:2], xy_path[0][:2])) > 10
+    for q in descent:
+        assert sim.planner.tcp(q)[:2] == pytest.approx(xy_path[-1][:2], abs=1)
     assert sim.release_count == 1
 
 

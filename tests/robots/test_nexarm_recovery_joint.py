@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 
 from lerobot.motors.nexarm.nexarm import CMD_READ_POS, CMD_WRITE_POS
-from studio.backend import table_unfold
 from studio.backend.color_planner import FPS
 from studio.backend.photo_pose import MOTION_LIMITS
 from studio.backend.table_sim import TableSimulation
@@ -21,10 +20,12 @@ from tests.robots import test_nexarm_v1 as v1
 from tests.robots.test_nexarm_color_joint import Scene
 from tests.robots.test_nexarm_contest_joint import _wait
 from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
+from tests.robots.test_nexarm_folded_open import _standby
 
 pytestmark = [pytest.mark.base, pytest.mark.parametrize("fixed", ["r1"], indirect=True)]
 
-POSITION = table_unfold.STEPS[-1]
+# R1 positions the upright jaws after the shared high-standby handover.
+POSITION = "接近玉石"
 STONES = [("green", [218.1, -95.8]), ("brown", [162.1, -179.1])]
 
 
@@ -58,6 +59,7 @@ class _Capture:
 
 
 def _start(rig: Scene, scene: TableSimulation, stones: list[tuple[str, list[float]]]) -> None:  # noqa: F811
+    _standby(rig, scene)
     scene.q = [972, 3051, 1072, 2072, 2057, 2627]
     rig.sim.step("POSE " + " ".join(map(str, scene.q)))
     scene.table.update(contest_stones=True, contest_third="taupe")
@@ -106,7 +108,9 @@ def test_oem_wrist_dropout(
         if data[4] == CMD_WRITE_POS and len(packets) == before_pause:
             # Only count new frames actually received before the first resumed write.
             front.resumed = wrist.resumed = 0.0
-        if data[4] != CMD_WRITE_POS or rig.task.state["step"] != step:
+        # A second approach follows a complete intermediate pickup and release.
+        # Its first command is not adjacent to the end of the interrupted leg.
+        if data[4] != CMD_WRITE_POS or rig.task.state["step"] != step or fixed.release_count:
             return write(data)
         goal = list(struct.unpack("<6h", data[5:-1]))
         packets.append((goal, len(sim.history)))
@@ -178,7 +182,8 @@ def test_oem_wrist_dropout(
     assert CMD_WRITE_POS not in sim.history[index + 1 : resumed_at]
     assert CMD_READ_POS in sim.history[restart:resumed_at]
     previous = actual
-    speed = MOTION_LIMITS["speed"] if loaded else min(180, MOTION_LIMITS["speed"])
+    # Both are now ColorPlanner transfers, not legacy joint-unfold arcs.
+    speed = MOTION_LIMITS["speed"]
     for goal, _ in packets[before_pause:]:
         delta = max(abs(a - b) for a, b in zip(goal[:5], previous[:5], strict=True))
         assert delta <= math.ceil(speed / FPS) + 1

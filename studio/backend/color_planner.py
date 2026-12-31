@@ -22,7 +22,7 @@ from .bus_manager import (
     ticks_to_urdf_joints,
 )
 from .photo_pose import MOTION_LIMITS
-from .sort_paths import TRANSFERS, ClearanceError, alternatives, risk_geometry
+from .sort_paths import CORRECTIONS, TRANSFERS, ClearanceError, alternatives, risk_geometry
 from .table_geometry import (
     DROP_RADIUS_MM,
     TIP_ABOVE_TCP_MM,
@@ -46,6 +46,7 @@ _ARM_SELF_BODIES = frozenset({
     "camera_link", "gripper_link", "gripper_base_link", "left_jaw_link", "right_jaw_link",
 })
 _MARGIN = MOTION_LIMITS["margin_mm"]
+_DOWN_RANGE = math.radians(15)
 # Geometry from the same calibrated URDF chain used by Studio's live TCP.
 _BASE, _SHOULDER, _ELBOW, _WRIST, _ROLL = [np.asarray(j[1]) * 1000 for j in _URDF_CHAIN]
 _L1, _L2 = (math.hypot(v[0], v[2]) for v in (_ELBOW, _WRIST))
@@ -135,6 +136,9 @@ class ColorPlanner:
         self.risk: dict | None = None
         self.step = ""
         self._routes: dict[str, list[list[float]]] = {}
+        self.last_legs: list[dict] = []
+        self.path_summary: list[dict] = []
+        self._nearest_sample: tuple[float, str, str] | None = None
         self._searching = False
         self.reserve = reserve_mm
         self.lamp = None if self.table else lamp
@@ -393,6 +397,8 @@ class ColorPlanner:
         self.min_mm = min(self.min_mm, distance * 1000)
         if not math.isfinite(distance):
             raise RuntimeError("模型净距无法计算。")
+        if self._nearest_sample is None or distance < self._nearest_sample[0]:
+            self._nearest_sample = (float(distance), first, second)
         if distance * 1000 <= _MARGIN:
             kind = "净距不足（模型重叠）" if distance < 0 else "净距不足"
             message = f"模型预检 · {first} 与 {second} {kind}，估计净距 {distance * 1000:.2f} mm。"
@@ -426,6 +432,10 @@ class ColorPlanner:
 
     def _angles(self, ticks: list[int]) -> np.ndarray:
         return self.offsets + (np.asarray(ticks[:5]) - self.zeros) * self.signs * TICKS_TO_RAD
+
+    def can_traverse(self, ticks: list[int]) -> bool:
+        """Use the same attitude envelope at the staging exit and at Cartesian entry."""
+        return abs(sum(self._angles(ticks)[1:4]) - math.pi / 2) <= _DOWN_RANGE
 
     def _ik(
         self,
@@ -466,58 +476,194 @@ class ColorPlanner:
 
     def segment(
         self, start: list[int], xyz: list[float] | None, grip: int, *,
-        vertical: bool = False, step: str = "", replan: bool = False,
+        vertical: bool = False, step: str = "", replan: bool = False, level: bool = False,
     ) -> list[list[int]]:
-        """Recheck saved waypoints from real feedback before committing any frame."""
+        """Plan from actual feedback. Each named table leg has one Cartesian constraint."""
         self.step = step
-        if replan:
-            # A resumed transfer may already have passed an old detour.
-            self._routes.pop(step, None)
-        if not self.table or xyz is None or step not in TRANSFERS:
-            return self._direct(start, xyz, grip, vertical=vertical)
+        self.last_legs = []
+        if xyz is None or not step:
+            kind = "jaw" if xyz is None else "vertical" if vertical else "direct"
+            frames = self._direct(start, xyz, grip, vertical=vertical)
+            self._record_leg(kind, frames, 0)
+            return frames
+        self._check_limits(start)
+        source = self.tcp(start)
+        if len(xyz) != 3 or not all(math.isfinite(x) for x in xyz):
+            raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
+        if step in TRANSFERS:
+            return self._transfer(start, list(xyz), grip, replan)
+        # Wrist corrections may occur at several survey heights. Never chase a
+        # stale hover Z; never drag the fingers sideways during a low stroke.
+        if step in CORRECTIONS or level:
+            if self.table and grip == self.cfg["open_tick"]:
+                surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
+                if source[2] + TIP_ABOVE_TCP_MM <= surface + self.table["stone_height_mm"] + self.table["uncertainty_mm"]:
+                    raise ValueError("指尖未离开玉石，须先竖直抬升再纠偏。")
+            target = [*xyz[:2], source[2]]
+            kind = "level"
+        elif vertical:
+            target = [*source[:2], xyz[2]]
+            kind = "vertical"
+        else:
+            raise ValueError(f"未定义的分拣路径类型 · {step}")
+        if (
+            self.table and kind == "vertical" and step in ("提起核验", "垂直撤离", "空夹撤离")
+            and target[2] == self.cfg["transit_z"] and source[2] < target[2]
+        ):
+            target = self._reachable_lift(start, target, grip)
+        frames = self._direct(start, target, grip, vertical=True)
+        self._record_leg(kind, frames, 0)
+        return frames
 
-        def through(points):
-            frames = [start]
-            for point in points:
-                leg = self._direct(frames[-1], point, grip, vertical=vertical)
+    def _transfer_floor(self) -> float:
+        """Never choose an alternate traverse below an observation or release waypoint."""
+        return max(
+            self.cfg["place_z"] + (16 if self.fixed and not self.relaxed else 0),
+            self.cfg["pick_z"] + self.cfg["hover_mm"],
+            self.cfg["transit_z"] - 30,
+        )
+
+    def _reachable_lift(self, start: list[int], target: list[float], grip: int) -> list[float]:
+        # Resolve an unreachable high *endpoint* before any commands. A collision
+        # on the resulting lift still goes through the full sweep and fails closed.
+        source_z = self.tcp(start)[2]
+        for dz in (0, 10, 20, 30):
+            z = target[2] - dz
+            if dz and (z < self._transfer_floor() or z <= source_z):
+                break
+            try:
+                point = [*target[:2], z]
+                self._ik(np.asarray(point), math.pi / 2, start[4], grip, self._angles(start)[0])
+                return point
+            except ValueError:
+                continue
+        return target
+
+    def _record_leg(self, kind: str, frames: list[list[int]], index: int) -> None:
+        leg = dict(
+            kind=kind, start=index, end=index + len(frames) - 1,
+            from_xyz=self.tcp(frames[0]), to_xyz=self.tcp(frames[-1]),
+            from_ticks=list(frames[0]), to_ticks=list(frames[-1]),
+        )
+        if self._nearest_sample is not None:
+            distance, first, second = self._nearest_sample
+            leg.update(sample_gap_mm=round(distance * 1000, 2), nearest=[first, second])
+        self.last_legs.append(leg)
+
+    def _stage(self, start: list[int], grip: int) -> list[list[int]]:
+        """Turn the empty wrist in a high, target-independent preparation area."""
+        source = self.tcp(start)
+        high = self.cfg["transit_z"]
+        angles = self._angles(start)
+        if abs(sum(angles[1:4]) - math.pi / 2) < math.radians(0.2) and start[4] == self.roll:
+            return [start]
+        if self.contact or grip != self.cfg["open_tick"]:
+            raise ValueError("只有空爪可以在准备区摆直。")
+        # Raise along the measured tool axis attitude before repositioning a
+        # low empty hand. No wrist sweep below the transfer plane.
+        prefix = [start]
+        if source[2] < high - 1:
+            prefix = self._direct(start, [*source[:2], high], start[5], vertical=True, preserve=True)
+            self._record_leg("vertical", prefix, 0)
+            source = self.tcp(prefix[-1])
+        # A low, tucked shoulder cannot always rotate around the current TCP.
+        # Try the measured XY first, then clear staging points along the base ray.
+        yaw = angles[0]
+        choices = [[*source[:2], max(high, source[2])]]
+        if source[2] > high + 30:
+            choices.insert(0, [*source[:2], high + 30])
+        for radius in (180, 225, 155):
+            choices.append([
+                radius * math.cos(yaw) - BASE_RIGHT_MID_X_MM,
+                -radius * math.sin(yaw), high + 30,
+            ])
+        if not self.table:
+            front, basis = _lamp_frame(self.lamp)
+            entry = self.lamp["threshold_depth_mm"] + 55.0
+            choices = [choices[0], [*(front - entry * basis[0]), high]]
+        saved = self.min_mm
+        first_error = None
+        for point in choices:
+            self.min_mm = saved
+            try:
+                turn = self._direct(prefix[-1], point, grip, orient=True)
+                if min(self.tcp(q)[2] for q in turn) < high - 1:
+                    raise ValueError("摆直夹爪途中低于横移高度。")
+            except ValueError as exc:
+                if first_error is None:
+                    first_error = exc
+                continue
+            self._record_leg("orient", turn, len(prefix) - 1)
+            return prefix + turn[1:]
+        raise first_error
+
+    def _transfer(self, start: list[int], target: list[float], grip: int, replan: bool) -> list[list[int]]:
+        """Try the nominal level path, then independently checked height/XY alternatives."""
+        step = self.step
+        prefix = self._stage(start, grip) if step == "接近玉石" else [start]
+        source = self.tcp(prefix[-1])
+        prepared = list(self.last_legs)
+        baseline = self.min_mm
+
+        def through(points: list[list[float]]) -> list[list[int]]:
+            self.last_legs = list(prepared)
+            self.min_mm = baseline
+            frames = prefix.copy()
+            z = points[0][2]
+            if abs(source[2] - z) > 0.5:
+                lift = self._direct(frames[-1], [*source[:2], z], grip, vertical=True)
+                self._record_leg("vertical", lift, len(frames) - 1)
+                frames.extend(lift[1:])
+            for xy in points:
+                leg = self._direct(frames[-1], [*xy[:2], z], grip, vertical=True)
+                self._record_leg("level", leg, len(frames) - 1)
                 frames.extend(leg[1:])
             return frames
 
-        target = list(xyz)
-        # Cache only the particular route preflight selected for this target.
-        previous = self._routes.get(step)
-        source = self.tcp(start)
-        if previous and previous[0] == target:
+        previous = self._routes.pop(step, None)
+        if not replan and previous and previous[0] == target and previous[1] == source:
             try:
-                return through(previous[1:])
+                frames = through(previous[2:])
+                self._routes[step] = previous
+                return frames
             except ValueError:
-                self._routes.pop(step)
-        baseline = self.min_mm
+                pass
         try:
-            return self._direct(start, xyz, grip, vertical=vertical)
-        except ClearanceError as collision:
-            if xyz[2] < self.cfg["transit_z"] or source[2] < max(self.cfg["place_z"], self.cfg["pick_z"] + self.cfg["hover_mm"]):
+            return through([target])
+        except ValueError as exc:
+            if not self.table:
                 raise
-            warning = self.risk
-            self._searching = True
-            try:
-                for path in alternatives(source, target, step):
-                    if self.guard:
-                        self.guard()
-                    self.min_mm = baseline
+            failure = exc
+        warning = self.risk if isinstance(failure, ClearanceError) else None
+        self._searching = True
+        try:
+            blocked_heights: set[float] = set()
+            for path in alternatives(source, target, step, min_z=self._transfer_floor()):
+                if self.guard:
+                    self.guard()
+                z = path[0][2]
+                if z in blocked_heights:
+                    continue
+                if abs(source[2] - z) > 0.5:
                     try:
-                        frames = through(path)
+                        self._ik(np.array([*source[:2], z]), math.pi / 2, prefix[-1][4],
+                                 grip, self._angles(prefix[-1])[0])
                     except ValueError:
+                        blocked_heights.add(z)
                         continue
-                    self._routes[step] = [target, *path]
-                    if warning:
-                        self.risk = {**warning, "resolved": True, "message": "已通过其他路径的模型预检。"}
-                        if self.on_risk:
-                            self.on_risk(self.risk)
-                    return frames
-                raise collision
-            finally:
-                self._searching = False
+                try:
+                    frames = through(path)
+                except ValueError:
+                    continue
+                self._routes[step] = [target, source, *path]
+                if warning:
+                    self.risk = {**warning, "resolved": True, "message": "已通过其他路径的模型预检。"}
+                    if self.on_risk:
+                        self.on_risk(self.risk)
+                return frames
+            raise failure
+        finally:
+            self._searching = False
 
     def _direct(
         self,
@@ -527,8 +673,11 @@ class ColorPlanner:
         *,
         vertical: bool = False,
         empty_exit: bool = False,
+        orient: bool = False,
+        preserve: bool = False,
     ) -> list[list[int]]:
         """Return the complete checked 20 Hz command sequence, including the measured start."""
+        self._nearest_sample = None
         self._check_limits(start)
         self._check_limits([*start[:5], grip])
         # A held stone prevents the fingers reaching their closed setpoint. Keep the
@@ -552,9 +701,13 @@ class ColorPlanner:
             lift = (
                 carrying
                 and vertical
-                and math.dist(xyz[:2], self._pick) < 0.01
+                and self.step in ("", "试提核验", "提起核验")
+                and math.dist(xyz[:2], source[:2]) <= 1
+                and (self.step or math.dist(xyz[:2], self._pick) < 0.01)
                 and math.dist(source[:2], self._pick) <= 2
-                and (xyz[2] >= self.cfg["transit_z"] or (self.fixed and xyz[2] == self.cfg["pick_z"] + 21))
+                and (xyz[2] >= self.cfg["transit_z"] or (
+                    self.step == "提起核验" and xyz[2] >= self._transfer_floor()
+                ) or (self.fixed and xyz[2] == self.cfg["pick_z"] + 21))
                 and (not self.fixed or source[2] <= self.world.grasp_z + 2)
                 and xyz[2] > source[2]
             )
@@ -567,8 +720,8 @@ class ColorPlanner:
         angles = self._angles(start)
         pitch = sum(angles[1:4])
         # Straight withdrawal must not reorient the wrist next to a loose stone.
-        down = pitch if empty_exit else math.pi / 2
-        roll = start[4] if empty_exit else self.roll
+        down = pitch if empty_exit or preserve else math.pi / 2
+        roll = start[4] if empty_exit or preserve or (self.table and self.step and not orient) else self.roll
         linear = False
         if xyz is None:
             goal = [*start[:5], grip]
@@ -577,39 +730,24 @@ class ColorPlanner:
             if target.shape != (3,) or not np.isfinite(target).all():
                 raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
             goal = self._ik(target, down, roll, grip, angles[0])
-            if (
-                not self.relaxed
-                and (self.cfg.get("grasp_profiles") or self.cfg.get("adaptive_pick"))
-                and abs(start[4] - self.roll) > 20
-            ):
-                # Only turn the empty wrist on the high approach. Re-check at
-                # the actual starting height, including a retreat after a retry.
-                if (carrying or vertical or self.step != "接近玉石"
-                        or min(source[2], target[2]) < self.cfg["transit_z"] - 1):
-                    raise ValueError("备用 J5 档位只能在空爪高位接近时切换。")
-            # Once poised, maintain a Cartesian line through visual corrections,
-            # descent, lifting and transfer. Do not rotate a tilted gripper near the work.
-            linear = max(abs(pitch - down), abs(start[4] - roll) * TICKS_TO_RAD) < math.radians(15)
-            if (vertical or carrying) and not linear and not self.relaxed:
-                raise ValueError("夹爪姿态偏离竖直抓取方向，请重新预定位。")
-            if not linear and self.table and not self.relaxed:
-                # A separate orientation segment keeps the long transfer
-                # vertical. A folded or unreachable starting posture must fail.
-                via = [*source[:2], max(source[2], target[2])]
-                if math.dist(via, target) > 1:
-                    turn = self._direct(start, via, grip)
-                    approach = self._direct(turn[-1], xyz, grip, vertical=True)
-                    return turn + approach[1:]
-            elif not linear and not self.table:
-                # Turn downward outside the aperture. A direct interpolation from
-                # the folded standby pose can sweep the camera through the curtain.
-                front, basis = _lamp_frame(self.lamp)
-                entry = self.lamp["threshold_depth_mm"] + 55.0
-                if (source[:2] - front) @ basis[0] < -entry and (target[:2] - front) @ basis[0] > 0:
-                    via = front - entry * basis[0]
-                    approach = self.segment(start, [*via, target[2]], grip)
-                    ingress = self.segment(approach[-1], xyz, grip, vertical=True)
-                    return approach + ingress[1:]
+            linear = not orient
+            if orient and (carrying or vertical or self.step != "接近玉石"):
+                raise ValueError("只允许接近前在高位调整夹爪朝向。")
+            if not self.step and not vertical and not carrying and not self.table:
+                linear = max(abs(pitch - down), abs(start[4] - roll) * TICKS_TO_RAD) < math.radians(15)
+                if not linear:
+                    front, basis = _lamp_frame(self.lamp)
+                    entry = self.lamp["threshold_depth_mm"] + 55.0
+                    if (source[:2] - front) @ basis[0] < -entry and (target[:2] - front) @ basis[0] > 0:
+                        via = front - entry * basis[0]
+                        approach = self._direct(start, [*via, target[2]], grip)
+                        ingress = self._direct(approach[-1], xyz, grip, vertical=True)
+                        return approach + ingress[1:]
+            elif not orient and not preserve and not empty_exit:
+                # A measured perturbation is absorbed by the Cartesian IK. Do
+                # not fall back to a sweeping joint arc on the competition path.
+                if abs(pitch - down) > _DOWN_RANGE or abs(start[4] - roll) * TICKS_TO_RAD > _DOWN_RANGE:
+                    raise ValueError("夹爪姿态偏离竖直抓取方向，请重新预定位。")
         # The world omits adjacent camera/tool mesh pairs. J5 interpolation
         # is monotone here, including the Cartesian IK branch below.
         self.min_mm = min(self.min_mm, check_roll_sweep(self.cal, start[4], goal[4]))

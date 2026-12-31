@@ -21,7 +21,10 @@ def _empty_cycle() -> color_task.ColorCycle:
     arm = TableSimulation(fixed_template("r1"))
     _configure_relaxed_sim(arm)
     arm.q[5] = arm.cfg["open_tick"]
-    planner = SimpleNamespace(grasp_plan=None, contact=None, check=lambda _pose: None, guard=None)
+    planner = SimpleNamespace(
+        grasp_plan=None, contact=None, check=lambda _pose: None, guard=None,
+        tcp=lambda _pose: [*arm.pick, arm.cfg["pick_z"] + arm.cfg["hover_mm"]],
+    )
     return color_task.ColorCycle(
         arm, planner, arm.cfg, {"stone": {"xy": list(arm.pick)}},
         "green", arm.cancel, arm.result.update, lambda: None, arm.front, arm.wrist,
@@ -173,11 +176,14 @@ def test_fast_gap_reobserves_without_spending_the_single_correction(
     if shift != 0:
         monkeypatch.setattr(sort_camera, "wait_for_pair", recover)
     result = _green_round(rig, fixed)
-    assert attempts and len(set(attempts)) == 1, result["message"]
+    # The interrupted exposure and retry precede any correction. After
+    # horizontal correction the wrist must establish a new anchor before descent.
+    assert len(attempts) >= 2 and attempts[0] == attempts[1], result["message"]
     if shift is None:
-        assert result["phase"] == "error" and len(attempts) == 3
+        assert result["phase"] == "error" and attempts == [attempts[0]] * 3
         assert rig.sim.history.count(CMD_WRITE_POS) == attempts[0]
         assert fixed.grasp_attempts == fixed.release_count == 0
     else:
-        assert result["phase"] == "completed" and len(attempts) == 2, result["message"]
+        assert result["phase"] == "completed" and len(attempts) == 3, result["message"]
+        assert attempts[2] > attempts[1]
         assert len(result["corrections"]) == fixed.grasp_attempts == fixed.release_count == 1

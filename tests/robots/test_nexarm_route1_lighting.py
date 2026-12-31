@@ -412,6 +412,8 @@ def test_real_20261230_glare_and_colored_trays_pass_with_default_7pct_clip_limit
     if not (cfg_path.exists() and f1.exists() and f2.exists()):
         pytest.skip("2026-12-30 live field captures not present")
     saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    # Reuse the camera calibration, not the operator's last competition switch.
+    saved["config"]["collision_only_mode"] = False
     cfg = color_sort.validate_config(color_sort.SortConfig.model_validate(saved["config"]))
     assert cfg["table"]["profiles"]["front_pick"]["max_clip_pct"] == 7
     assert cfg["table"].get("colored_trays") is True
@@ -444,6 +446,10 @@ def test_real_20261230_glare_and_colored_trays_pass_with_default_7pct_clip_limit
         assert brown_scene["stone"] is not None
         assert brown_scene["stone"]["xy"] == pytest.approx([207.2, -115.0], abs=2.5)
         assert "落点已被占用" in brown_scene["reason"]
+
+        fast, _ = color_sort.preview(sample, {**cfg, "collision_only_mode": True}, "brown")
+        assert not fast["reason"] and fast["stone"] is not None
+        assert any("落点已被占用" in warning for warning in fast["warnings"])
 
 
 def test_colored_trays_detect_empty_occupied_same_color_and_obstruction() -> None:

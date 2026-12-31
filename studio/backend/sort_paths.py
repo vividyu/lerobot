@@ -15,23 +15,34 @@ class ClearanceError(ValueError):
     """A particular swept path is not clear. Replanning may be appropriate."""
 
 
-TRANSFERS = {"搬运至 B 点", "接近玉石", "搬运至同色盘", "移出落点", "移出盘面"}
+TRANSFERS = {"搬运至 B 点", "接近玉石", "搬运至同色盘", "移出落点", "移出盘面", "重新观察 A 点"}
+CORRECTIONS = {"高位对中", "夹爪视觉纠偏", "带载视觉纠偏"}
 
 
-def alternatives(source: list, target: list, step: str) -> Iterator[list[list[float]]]:
-    """Only change high traverses. Preserve target and vertical pick/place legs."""
+def alternatives(
+    source: list, target: list, step: str, *, min_z: float = 0,
+) -> Iterator[list[list[float]]]:
+    """Candidate horizontal waypoints. Only the planner may insert a separate Z leg."""
     a, b = np.asarray(source, dtype=float), np.asarray(target, dtype=float)
     delta = b[:2] - a[:2]
     length = np.linalg.norm(delta)
     if length < 1:
         return
-    for height in (30, 60):
-        z = max(a[2], b[2]) + height
-        yield [[*a[:2], z], [*b[:2], z], target]
     normal = np.array([-delta[1], delta[0]]) / length
-    for offset in (65, -65, 110, -110):
-        middle = (a[:2] + b[:2]) / 2 + normal * offset
-        yield [[*middle, max(a[2], b[2]) + 10], target]
+    # Bypass a low obstacle first. Keep candidate heights independent of
+    # source feedback so replanning doesn't ratchet up.
+    yield [[*b[:2], b[2] + 30]]
+    for dz in (0, 30, 60, -10, -20, -30):
+        z = b[2] + dz
+        if z < min_z:
+            continue
+        if dz not in (0, 30):
+            yield [[*b[:2], z]]
+        if dz in (-10, -30):
+            continue
+        for offset in (65, -65, 110, -110):
+            middle = (a[:2] + b[:2]) / 2 + normal * offset
+            yield [[*middle, z], [*b[:2], z]]
     # A different final withdrawal direction is valid only after release.
     if step in {"移出落点", "移出盘面"}:
         for sign in (1, -1):

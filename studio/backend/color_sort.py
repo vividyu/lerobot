@@ -626,9 +626,11 @@ class ColorSort:
         return self.stress.get(job_id, stop=True)
 
     def _map_environment(self) -> dict:
+        config = qt.load_sorting_config(self.bus.config_path)
         return {
             "cal": self.bus.get_calibration(),
-            "limits": v1_joint_limits(qt.load_sorting_config(self.bus.config_path)),
+            "limits": v1_joint_limits(config),
+            "home": config.get("poses", {}).get("home"),
             "config_id": fingerprint(self.state["config"]),
             "saved": fingerprint(read(self.path)),
         }
@@ -641,6 +643,8 @@ class ColorSort:
                 raise ValueError("组合图步长应为 0 或 5～50 mm。")
             if req.simulate:
                 env = {"cal": default_urdf_calibration(), "limits": v1_joint_limits({})}
+                if cfg["table"].get("board_model") == "u_r1":
+                    env["home"] = qt.load_sorting_config()["poses"].get("home")
             else:
                 self.require_saved(cfg)
                 env = self._map_environment()
@@ -793,7 +797,7 @@ class ColorSort:
     def clear_observation(self, message: str, **updates: Any) -> None:
         """Forget camera-dependent images and approvals, keeping the saved survey."""
         self.round = None
-        updates.update(batch=None, risk=None, motion_feedback=None, order_plan=None)
+        updates.update(batch=None, risk=None, motion_feedback=None, order_plan=None, path_summary=None)
         if self.state.get("config"):
             updates.setdefault("steps", _steps(self.state["config"]))
         self.publish(
@@ -1130,11 +1134,12 @@ class ColorSort:
                 self.state.update(
                     phase="ready", plan_id=uuid4().hex,
                     grasp_plan=self.planner.grasp_plan,
+                    path_summary=self.planner.path_summary,
                     steps=[*departure.steps, *_steps(config)] if departure else _steps(config),
                     message=(
                         "将先单独抬肘，经高位待命张爪后重新识别。" if departure and departure.via_high
                         else "将先从左侧展开。" if departure else ""
-                    ) + "轨迹预检通过。请核对场景并在 60 秒内确认。",
+                    ) + "轨迹预检通过。高位摆直、等高横移、垂直抓放。请在 60 秒内核对并确认。",
                 )
         except Exception as exc:
             if capture:
@@ -1457,6 +1462,7 @@ class ColorSort:
                 phase="planning", step="轮末复查" if item["rechecks"] else "识别玉石与落点",
                 risk=None, scene=None, contact=None, verification=None, recovery_count=0, grasp_plan=None,
                 recovery_message="", drop_corrections=[], corrections=[], motion_feedback=None, wrist_servo=None,
+                path_summary=None,
                 steps=_steps(cfg), wrist_image="", message=f"正在核对 {item['number']} 号落点。",
             )
         if capture:

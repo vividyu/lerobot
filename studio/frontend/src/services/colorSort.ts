@@ -251,7 +251,25 @@ export interface FixedDestination extends Omit<SortItem, 'color'|'kind'> {
   outer_radius_mm: number
 }
 
+export interface SortLeg {
+  kind: 'orient' | 'level' | 'vertical' | 'jaw' | 'direct'
+  start: number
+  end: number
+  from_xyz: number[]
+  to_xyz: number[]
+  sample_gap_mm?: number
+  nearest?: string[]
+}
+
+export interface SortPath {
+  step: string
+  legs?: SortLeg[]
+  measured_xyz_mm?: number[]
+}
+
 export interface SortState extends TableCheck {
+  path_summary?: SortPath[] | null
+  motion_feedback?: SortPath[] | null
   auto_capture?: 'off'|'on'|'warning'|'paused'
   grasp_plan?: GraspPlan | null
   order_plan?: {

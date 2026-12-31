@@ -156,7 +156,8 @@ def test_unfold_treats_the_selected_stone_as_an_obstacle_including_vertical_unce
     sim = TableSimulation(cfg)
     table = cfg["table"]
     scene = _scene(table, [180, -140])
-    arm = ColorPlanner(sim.cal, sim.limits, None, cfg)
+    # The R1 folded departure now uses the same saved home as manual high standby.
+    arm = ColorPlanner(sim.cal, sim.limits, None, cfg, home=[968, 3045, 1071, 2073, 2050, 2599])
     arm.set_scene(scene)
     folded = [972, 3044, 1071, 2078, 2052, 1198]
     departure = table_unfold.plan_departure(arm, folded, scene, lambda: None)

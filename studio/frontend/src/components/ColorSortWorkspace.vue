@@ -64,7 +64,7 @@ const sortWarnings = computed(() => state.value?.warnings ?? [])
 const warningsOpen = ref(false)
 const batchHint = computed(() => {
   if (collisionOnly.value) {
-    return '仅碰撞停机模式：盘内占位、邻石间距、过曝、纠偏偏差或抓空均只记警报并继续执行，仅机械碰撞或急停会停机。'
+    return '高位摆直后等高横移，垂直抓放。普通偏差自动复测纠偏。碰撞风险、急停、失联或无法确认抓放状态时会暂停。'
   }
   if (!isR1(state.value?.config?.table)) return '确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'
   const order = rankBatch.value ? '优先评估整轮抓放顺序。' : '按编号抓放。'

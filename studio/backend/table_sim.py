@@ -700,6 +700,7 @@ class TableSimulation:
             self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg, home=home)
             self.planner, _ = choose(self.planner, self.q.copy(), scene, lambda: None, board, preflight)
             result["grasp_plan"] = self.planner.grasp_plan
+            result["path_summary"] = self.planner.path_summary
             cycle = ColorCycle(
                 self,
                 self.planner,

@@ -29,7 +29,7 @@ def board(monkeypatch):
         tvec = np.array([-140.3 + shift, -190.0, 600.0])
         uv = cv2.projectPoints(xyz, rvec, tvec, k, dist)[0].reshape(-1, 4, 2)
         detected = {i: q for i, q in enumerate(uv, 1) if i not in missing}
-        monkeypatch.setattr(vision, "_read_marks", lambda _: detected)
+        monkeypatch.setattr(vision, "_read_marks", lambda _, *, relaxed=False: detected)
         return vision.locate(frame, table, reference)
 
     return table, world, observe

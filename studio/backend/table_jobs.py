@@ -74,7 +74,7 @@ class ReachJob:
 
     def _compute(self, cfg, env, step):
         try:
-            for row in build_map(cfg, env["cal"], env["limits"], step, self.cancel):
+            for row in build_map(cfg, env["cal"], env["limits"], step, self.cancel, home=env.get("home")):
                 with self.lock:
                     if self.cancel.is_set():
                         break
