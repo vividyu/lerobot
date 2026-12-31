@@ -26,6 +26,7 @@ from .bus_manager import (
     v1_joint_limits,
 )
 from .color_planner import ColorPlanner
+from .fixed_pick import FixedPick, FixedRequest
 from .grasp_angles import choose, enabled
 from .color_task import (
     OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fixed_steps, fresh,
@@ -127,6 +128,7 @@ class Automatic(StrictModel):
     """One confirmed round, or a legacy single-colour request."""
 
     color: SortColor | None = None
+    fixed_plan_id: Id | None = None
     colors: list[SortColor] | None = Field(default=None, min_length=1, max_length=6)
     resume_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     seg_model_id: str | None = Field(default=None, pattern="^(opencv|[a-f0-9]{32})$")
@@ -347,6 +349,7 @@ class ColorSort:
     def __init__(
         self, bus: NexArmBusManager, cameras: CameraPool, hardware: Callable, logs: Any,
         *, default_scene: SceneType | None = None,
+        fixed_pick_mode: bool = False,
         record_feedback: Callable[[dict], None] | None = None,
         samples: VisionSampleStore | None = None,
     ) -> None:
@@ -424,7 +427,11 @@ class ColorSort:
                     )
         except (KeyError, TypeError, ValueError, OSError):
             self.state.update(message="分拣标定文件异常，请重新核对标定。")
+        self.fixed_pick = FixedPick(self, fixed_pick_mode)
         self.router = router = APIRouter(prefix=PREFIX)
+        router.post("/fixed/teach")(self.teach_fixed)
+        router.post("/fixed/plan")(self.plan_fixed)
+        router.get("/fixed/preview")(self.preview_fixed)
         router.get("/status")(self.status)
         router.post("/mode")(self.set_mode)
         router.get("/template")(template)
@@ -447,6 +454,21 @@ class ColorSort:
         router.post("/draft/{plane}")(self.save_draft)
         for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "auto", "stop"):
             router.post("/" + endpoint)(getattr(self, endpoint))
+
+    def teach_fixed(self, req: FixedRequest) -> dict:
+        """Capture the observed grab axis, without a servo write."""
+        with checked(), self.lock:
+            return self.fixed_pick.teach(req.calibration_id)
+
+    def plan_fixed(self, req: FixedRequest) -> dict:
+        """Prepare the entire route while leaving status and stop available."""
+        with checked():
+            return self.fixed_pick.plan(req.calibration_id)
+
+    def preview_fixed(self) -> dict:
+        """Read only the stored nominal trajectory."""
+        with checked(), self.lock:
+            return self.fixed_pick.preview()
 
     def emit_warning(
         self, code: str, message: str, step: str = "", *, color: str | None = None, number: int | None = None,
@@ -740,6 +762,7 @@ class ColorSort:
                 max(0, int((self.expires - time.monotonic()) * 1000)) if self.state["phase"] == "ready" else 0
             )
             status = dict(self.state, expires_in_ms=remaining, auto_capture=self.auto_capture.indicator())
+            status["fixed_pick"] = self.fixed_pick.status()
             if ((self.state.get("config") or {}).get("table") or {}).get("board_model") == "u_r1":
                 status["wrist_contact_uv"] = wrist_servo.contact_aim(self.state["config"])
                 try:
@@ -844,6 +867,7 @@ class ColorSort:
             mask_image="",
             image="",
             wrist_image="",
+            wrist_observation=None,
             scene=None,
             scan_id="",
             plan_id="",
@@ -1116,6 +1140,8 @@ class ColorSort:
     def plan(self, req: Plan) -> dict:
         """Begin read-only preflight against the reviewed scene."""
         with checked(), self.lock:
+            if self.fixed_pick.enabled:
+                raise ValueError("请从本轮抓放入口执行已示教的绿色玉石任务。")
             if self.state["phase"] != "scanned" or self.state["scan_id"] != req.scan_id:
                 raise ValueError("请重新识别并核对玉石和落点。")
             self.cancel = threading.Event()
@@ -1188,6 +1214,8 @@ class ColorSort:
     def start(self, req: Start) -> dict:
         """Recheck ownership and consume the approval before launching motion."""
         with checked(), self.lock:
+            if self.fixed_pick.enabled:
+                raise ValueError("请从本轮抓放入口执行已示教的绿色玉石任务。")
             if not req.confirmed or self.status()["phase"] != "ready" or self.state["plan_id"] != req.plan_id:
                 raise ValueError("请核对并确认当前有效的分拣预检。")
             self.validate()
@@ -1214,6 +1242,10 @@ class ColorSort:
                 raise ValueError("分拣识别版本已变化，请重新确认本轮操作。")
             if req.wrist_seg_model_id and req.wrist_seg_model_id != self._wrist_seg_model():
                 raise ValueError("夹爪识别版本已变化，请重新确认本轮操作。")
+            if self.fixed_pick.enabled:
+                return self.fixed_pick.start(req)
+            if req.fixed_plan_id is not None:
+                raise ValueError("分拣方式已改变，请刷新后重新确认。")
             if req.resume_id:
                 relaxed = sort_policy.collision_only(cfg)
                 if (not self.round or self.round.id != req.resume_id or self.state["phase"] != "completed"
@@ -1661,4 +1693,4 @@ class ColorSort:
                 self.state.update(message="正在停止分拣，不自动松爪或回位。")
             elif self.state["phase"] in ("ready", "scanned"):
                 self.state.update(phase="stopped", message="已取消，需重新识别。", plan_id="", scan_id="")
-            return dict(self.state)
+            return self.status() if self.fixed_pick.enabled else dict(self.state)

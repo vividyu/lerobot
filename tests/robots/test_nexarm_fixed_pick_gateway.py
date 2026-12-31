@@ -1,0 +1,401 @@
+"""Run the prepared green-stone route through Studio, fake cameras and the C++ OEM follower."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
+from studio.backend import photo_planner
+from studio.backend.bus_manager import qt
+from studio.backend.color_planner import ColorPlanner
+from studio.backend.table_sim import TableSimulation
+from tests.robots import test_nexarm_v1 as v1
+from tests.robots.test_nexarm_color_joint import PREFIX
+from tests.robots.test_nexarm_contest_joint import _wait
+from tests.robots.test_nexarm_default_scene import studio  # noqa: F401
+from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
+
+pytestmark = pytest.mark.base
+KEY = "NEXARM_FIXED_PICK_MODE"
+PICK = [185.0, -125.0]
+
+
+@pytest.fixture(autouse=True)
+def _studio_defaults(monkeypatch, tmp_path):
+    # Neither the workstation's .env nor a developer's physical USB IDs should enter the fixture.
+    monkeypatch.setattr("backend.server.PROJECT_ENV", tmp_path / ".env")
+    monkeypatch.setenv("NEXARM_DEFAULT_SCENE", "open_table")
+    monkeypatch.setenv(KEY, "true")
+
+
+@pytest.mark.parametrize(
+    "file_value,override,enabled",
+    [
+        (None, None, False),
+        ("bad", None, False),
+        ("true", None, True),
+        ("true", "false", False),
+        ("false", "true", True),
+    ],
+)
+def test_switch_is_resolved_once_without_hardware(
+    studio, tmp_path, monkeypatch, file_value, override, enabled  # noqa: F811
+):
+    monkeypatch.delenv(KEY)
+    if file_value is not None:
+        (tmp_path / ".env").write_text(f"\ufeff{KEY} = {file_value} # R1\n", encoding="utf-8")
+    if override is not None:
+        monkeypatch.setenv(KEY, override)
+    with studio() as api:
+        monkeypatch.setenv(KEY, "false" if enabled else "true")
+        info = api.get(PREFIX + "/status").json()["fixed_pick"]
+        assert info["enabled"] is enabled
+        assert not info["ready"] and not info["taught"]
+        assert api.get(PREFIX + "/fixed/preview").status_code == 409
+        assert api.post(PREFIX + "/fixed/plan", json={"calibration_id": "a" * 32}).status_code == 409
+
+
+def _pose(station, ticks):
+    """Move the virtual servo readings without sending any Studio motion request."""
+    station.sim.step("POSE " + " ".join(map(str, ticks)))
+    assert station.api.post(v1.PULSE, json=station.identity()).json()["ok"]
+    assert station.mgr.read_position()["follower_ticks"] == ticks
+
+
+def _with_pulses(station, fn, *args, **kwargs):
+    # Cold MuJoCo/ONNX loading can exceed the V1 control lease. As in Studio,
+    # maintain the page heartbeat independently of a synchronous request.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(fn, *args, **kwargs)
+        while not job.done():
+            assert station.api.post(v1.PULSE, json=station.identity()).json()["ok"]
+            station.mgr._service_v1()
+            time.sleep(0.08)
+        return job.result()
+
+
+def _taught_ticks(scene):
+    cfg = scene.cfg
+    hover = np.array([*PICK, cfg["pick_z"] + cfg["hover_mm"]])
+    return scene.planner._ik(hover, math.pi / 2, cfg["roll_tick"], cfg["open_tick"], 0)
+
+
+@pytest.fixture
+def approved(rig, fixed, tmp_path):  # noqa: F811
+    if photo_planner.mj is None:
+        pytest.skip("MuJoCo required to prepare a complete route")
+    cfg = fixed.cfg
+    home = fixed.table["start_ticks"]
+    assert rig.mgr.config_path.parent == rig.task.path.parent == tmp_path
+    qt.save_sorting_config({"poses": {"home": home}}, rig.mgr.config_path)
+    fixed.set_stones([("green", PICK)])
+    fixed.planner = ColorPlanner(fixed.cal, fixed.limits, None, cfg, home=home)
+    # A repeatable fixture places the stone under the taught tool. No wrist correction is expected.
+    fixed.tool_offset_mm = [0.0, 0.0]
+    _pose(rig, _taught_ticks(fixed))
+    calibration = rig.task.status()["calibration_id"]
+    body = {"calibration_id": calibration}
+    assert rig.api.post(PREFIX + "/fixed/teach", json=body).status_code == 409
+    taught = rig.post("fixed/teach", **body)
+    assert taught.status_code == 200, taught.text
+    assert taught.json()["taught"] and not taught.json()["ready"]
+    plan = _with_pulses(rig, rig.post, "fixed/plan", **body)
+    assert plan.status_code == 200, plan.text
+    info = plan.json()
+    assert info["ready"] and info["plan_id"] and info["number"] == 1
+    assert info["pick_xy"] == pytest.approx(PICK, abs=0.5)
+    assert info["place_xy"] == fixed.destination.tolist()
+    assert info["duration_s"] > 0
+    _pose(rig, home)
+    assert CMD_WRITE_POS not in rig.sim.history
+    return dict(**body, fixed_plan_id=info["plan_id"], colors=["green"], confirmed=True, confirmed_empty=True)
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_dual_camera_preview_single_pick_and_return(rig, fixed, approved, monkeypatch):  # noqa: F811
+    preview = rig.api.get(PREFIX + "/fixed/preview").json()
+    home = fixed.table["start_ticks"]
+    assert preview["fps"] == 20 and preview["plan_id"] == approved["fixed_plan_id"]
+    assert preview["frames"][0][:5] == preview["frames"][-1][:5] == home[:5]
+    assert CMD_WRITE_POS not in rig.sim.history
+
+    captured = []
+    render = rig.render
+    # Only the overhead estimate is offset. The actual stone stays at the taught point.
+    optical = TableSimulation(fixed.cfg)
+    optical.set_stones([("green", [PICK[0] + 8.0, PICK[1]])])
+
+    def record(front):
+        writes = rig.sim.history.count(CMD_WRITE_POS)
+        captured.append((front, writes, fixed.grasp_attempts))
+        if front:
+            return optical.render_front()
+        frame = render(front)
+        if writes:
+            # No usable optical target at the pickup. This image is for the operator only.
+            return np.full_like(frame, 37)
+        return frame
+
+    monkeypatch.setattr(rig, "render", record)
+    accepted = rig.post("auto", **approved)
+    assert accepted.status_code == 200, accepted.text[:300]
+    assert rig.post("auto", **approved).status_code == 409
+    state = _wait(rig)
+    assert state["phase"] == "completed", (state["step"], state["message"])
+    assert {front for front, n, _ in captured if not n} == {True, False}
+    assert any(not front and n and not attempts for front, n, attempts in captured)
+    assert state["image"] and state["wrist_image"] and state["scene"]["stone"]["color"] == "green"
+    assert math.dist(state["scene"]["stone"]["xy"], PICK) > 5
+    assert fixed.pick_eccentricity < 1
+    assert not state["corrections"] and not state["drop_corrections"] and not state["possible_load"]
+    assert not state["verification"]["cleared"] and state["verification"]["delivery_status"] == "unverified"
+    items = state["batch"]["items"]
+    assert len(items) == 1 and items[0]["color"] == "green" and items[0]["delivery_status"] == "unverified"
+    assert fixed.grasp_attempts == fixed.release_count == 1
+    assert math.dist(fixed.drop, fixed.destination) < 7
+    goals = [struct.unpack("<6h", data) for cmd, data in rig.sim.payloads if cmd == CMD_WRITE_POS]
+    assert list(goals[-1]) == [*home[:5], fixed.cfg["open_tick"]]
+    assert rig.sim.step("STEP 20")["pos"] == list(goals[-1])
+    assert not rig.task.load_marker.exists()
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_only_the_approved_green_request_is_accepted(rig, fixed, approved):  # noqa: F811
+    for patch in (
+        {"confirmed": False},
+        {"confirmed_empty": False},
+        {"colors": ["red"]},
+        {"colors": ["green", "red"]},
+        {"colors": ["green", "green"]},
+        {"resume_id": "a" * 32},
+        {"fixed_plan_id": "b" * 32},
+        {"calibration_id": "c" * 32},
+        {"frames": [fixed.table["start_ticks"]]},
+    ):
+        response = rig.post("auto", **(approved | patch))
+        assert response.status_code in (409, 422), (patch, response.text[:300])
+    assert rig.post("auto", **{k: v for k, v in approved.items() if k != "fixed_plan_id"}).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history
+    changed = fixed.table["start_ticks"].copy()
+    changed[0] += 25
+    qt.save_sorting_config({"poses": {"home": changed}}, rig.mgr.config_path)
+    assert not rig.task.status()["fixed_pick"]["ready"]
+    assert rig.post("auto", **approved).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("yolo,missing_markers", [(True, False), (True, True), (False, True)])
+def test_registered_or_raw_inference_before_playback(
+    rig, fixed, approved, monkeypatch, yolo, missing_markers  # noqa: F811
+):
+    if yolo and not os.getenv("NEXARM_TEST_SEG_PACKAGE"):
+        pytest.skip("Synthetic R1 ONNX package required")
+    engine = rig.task.segmenter
+
+    def deploy():
+        model = engine.models.import_model(Path(os.environ["NEXARM_TEST_SEG_PACKAGE"]).read_bytes())
+        engine.models.activate(model["id"])
+        return model["id"]
+
+    model_id = _with_pulses(rig, deploy) if yolo else "opencv"
+    if missing_markers:
+        monkeypatch.setattr(fixed, "render_front", lambda: np.full((480, 640, 3), 35, np.uint8))
+    predictions = []
+    predict = engine.predict
+
+    def trace(image, model_id):
+        result = predict(image, model_id)
+        predictions.append((model_id, rig.sim.history.count(CMD_WRITE_POS)))
+        return result
+
+    monkeypatch.setattr(engine, "predict", trace)
+    accepted = rig.post("auto", **approved, seg_model_id=model_id)
+    assert accepted.status_code == 200, accepted.text[:300]
+    result = _wait(rig)
+    assert result["phase"] == "completed", result["message"]
+    if yolo:
+        assert predictions and set(predictions) == {(model_id, 0)}
+    else:
+        assert not predictions
+    assert result["raw_image"] and result["wrist_image"]
+    if missing_markers:
+        assert result["mask_image"]
+        assert not (result.get("scene") or {}).get("stone")
+        assert any(note["code"] == "front_view" for note in result["warnings"])
+    else:
+        assert result["scene"]["stone"]["color"] == "green"
+    assert fixed.release_count == fixed.grasp_attempts == 1
+    assert fixed.q[:5] == fixed.table["start_ticks"][:5]
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_cancel_during_replanning_does_not_replace_the_saved_trajectory(rig, fixed, approved, monkeypatch):  # noqa: F811
+    entered = threading.Event()
+
+    def await_cancel(cfg, env, ticks, cancel):
+        entered.set()
+        assert cancel.wait(4)
+        raise InterruptedError("规划已取消。")
+
+    monkeypatch.setattr("backend.fixed_pick_motion.build_plan", await_cancel)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(rig.post, "fixed/plan", calibration_id=approved["calibration_id"])
+        assert entered.wait(4)
+        assert rig.task.status()["fixed_pick"]["planning"]
+        assert rig.post("auto", **approved).status_code == 409
+        assert rig.post("stop").status_code == 200
+        assert job.result(timeout=4).status_code == 409
+    status = rig.task.status()
+    assert status["phase"] == "stopped" and not status["fixed_pick"]["planning"]
+    assert status["fixed_pick"]["plan_id"] == approved["fixed_plan_id"]
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_reteaching_invalidates_previous_plan_even_if_point_is_unchanged(rig, fixed, approved):  # noqa: F811
+    _pose(rig, _taught_ticks(fixed))
+    taught = rig.post("fixed/teach", calibration_id=approved["calibration_id"])
+    assert taught.status_code == 200, taught.text
+    info = taught.json()
+    assert info["taught"] and not info["ready"] and not info["plan_id"]
+    assert rig.api.get(PREFIX + "/fixed/preview").status_code == 409
+    assert rig.post("auto", **approved).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fault", ["stale", "occupied"])
+def test_startup_camera_failure_or_occupied_target_never_moves(rig, fixed, approved, fault):  # noqa: F811
+    if fault == "stale":
+        rig.fail = "stale"
+    else:
+        fixed.scenario = "occupied"
+    accepted = rig.post("auto", **approved)
+    assert accepted.status_code == 200, accepted.text[:300]
+    result = _wait(rig)
+    assert result["phase"] == "error", result["message"]
+    assert not fixed.grasp_attempts
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_saved_plan_survives_a_new_station_and_is_inert_when_disabled(rig, fixed, approved):  # noqa: F811
+    source = rig.task
+    for enabled in (True, False):
+        station = type(source)(
+            source.bus,
+            source.cameras,
+            source.hardware,
+            source.logs,
+            default_scene="open_table",
+            fixed_pick_mode=enabled,
+        )
+        info = station.status()["fixed_pick"]
+        assert info["enabled"] is enabled and info["ready"] is enabled
+        if enabled:
+            assert info["plan_id"] == approved["fixed_plan_id"]
+        station.auto_capture.close()
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_tampered_return_frame_invalidates_entire_plan(rig, fixed, approved, tmp_path):  # noqa: F811
+    path = tmp_path / "fixed_pick_plan.json"
+    edited = json.loads(path.read_text(encoding="utf-8"))
+    edited["segments"][-1]["frames"][-1][0] += 10
+    path.write_text(json.dumps(edited), encoding="utf-8")
+    assert rig.api.get(PREFIX + "/fixed/preview").status_code == 409
+    assert rig.post("auto", **approved).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_actual_pose_changed_after_preparation_cannot_start_motion(rig, fixed, approved):  # noqa: F811
+    moved = fixed.table["start_ticks"].copy()
+    moved[0] += 60
+    _pose(rig, moved)
+    accepted = rig.post("auto", **approved)
+    if accepted.status_code == 200:
+        assert _wait(rig)["phase"] == "error"
+    else:
+        assert accepted.status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_cached_route_needs_the_physics_engine_and_cannot_use_legacy_start(rig, fixed, approved, monkeypatch):  # noqa: F811
+    assert rig.post("start", plan_id=approved["fixed_plan_id"], confirmed=True).status_code == 409
+    monkeypatch.setattr("backend.photo_planner.mj", None)
+    info = rig.task.status()["fixed_pick"]
+    assert not info["ready"] and "MuJoCo" in info["reason"]
+    assert rig.post("auto", **approved).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+def test_grab_view_is_nonblocking_and_never_keeps_a_stale_frame(rig, fixed):  # noqa: F811
+    class Stream:
+        age = 0.02
+
+        def latest_before(self, now):
+            return now - self.age, np.full((240, 320, 3), 75, np.uint8)
+
+    camera = Stream()
+    rig.task.fixed_pick._show_wrist(camera)
+    assert rig.task.status()["wrist_image"]
+    camera.age = 1.0
+    rig.task.fixed_pick._show_wrist(camera)
+    assert not rig.task.status()["wrist_image"]
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("estop", [False, True])
+def test_stop_while_gripping_never_automatically_releases_or_returns(
+    rig, fixed, approved, monkeypatch, estop  # noqa: F811
+):
+    sim = rig.sim
+    write = sim.write
+
+    def pause_in_transit(data):
+        if data[4] == CMD_WRITE_POS and fixed.grasped and rig.task.state["step"] != "合爪":
+            sim.pause = CMD_WRITE_POS
+        return write(data)
+
+    monkeypatch.setattr(sim, "write", pause_in_transit)
+    emergency = threading.Thread(target=rig.api.post, args=(v1.STOP,))
+    try:
+        assert rig.post("auto", **approved).status_code == 200
+        _wait(rig, until_pause=True)
+        assert sim.paused.is_set(), rig.task.state["message"]
+        writes = sim.history.count(CMD_WRITE_POS)
+        if estop:
+            emergency.start()
+            assert rig.mgr._estop_requested.wait(2)
+        else:
+            assert rig.post("stop").status_code == 200
+    finally:
+        sim.pause = None
+        sim.resume.set()
+    if estop:
+        emergency.join(5)
+        assert not emergency.is_alive() and rig.mgr.get_snapshot()["estop"]
+    rig.mgr._motion_thread.join(5)
+    assert not rig.mgr._motion_thread.is_alive()
+    assert rig.task.status()["phase"] in (("stopped", "error") if estop else ("stopped",))
+    assert sim.history.count(CMD_WRITE_POS) == writes
+    assert fixed.grasped and not fixed.release_count
+    assert rig.task.status()["possible_load"] and rig.task.load_marker.exists()
+    assert rig.post("auto", **approved).status_code == 409
+    assert sim.history.count(CMD_WRITE_POS) == writes

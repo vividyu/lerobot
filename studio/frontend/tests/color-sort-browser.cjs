@@ -163,7 +163,7 @@ async function mock(route) {
   const json = data => route.fulfill({ json: data })
   if (url === '/' || url.startsWith('/assets/')) return route.fulfill({ path: path.join(dist, url === '/' ? 'index.html' : url) })
   // Render the risk snapshot against bundled model assets. All I/O stays inside this fixture.
-  if (state.risk && (url === '/urdf/nexarm.urdf' || /^\/urdf\/meshes\/[a-z0-9_]+\.STL$/i.test(url))) {
+  if ((state.risk || state.fixed_pick?.ready) && (url === '/urdf/nexarm.urdf' || /^\/urdf\/meshes\/[a-z0-9_]+\.STL$/i.test(url))) {
     return route.fulfill({ path:path.join(__dirname,'../../assets',url),
       contentType:url.endsWith('.urdf')?'text/xml':'application/octet-stream' })
   }
@@ -218,6 +218,10 @@ async function mock(route) {
     })
     return json({...state, auto_capture:captureState.paused?'paused':captureState.settings.enabled?'on':'off'})
   }
+  if (url === root+'/fixed/preview' && request.method()==='GET') {
+    return json({plan_id:state.fixed_pick.plan_id, fps:20,
+      frames:Array.from({length:21},(_,i)=>[ticks[0]+Math.min(i,20-i)*12,...ticks.slice(1)])})
+  }
   if (request.method() !== 'POST' || !url.startsWith(root)) {
     if (url !== '/favicon.ico') errors.push('Unexpected request ' + url)
     return route.abort()
@@ -225,6 +229,16 @@ async function mock(route) {
   const body = request.postDataJSON()
   const action = url.slice(root.length + 1)
   writes.push({action, body, headers:request.headers()})
+  if (action==='fixed/teach') {
+    Object.assign(state.fixed_pick,{taught:true,ready:false,pick_xy:[180,-100],plan_id:'',reason:'请生成轨迹。'})
+    return json(state.fixed_pick)
+  }
+  if (action==='fixed/plan') {
+    await new Promise(resolve=>setTimeout(resolve,850))
+    Object.assign(state.fixed_pick,{ready:true,plan_id:'d'.repeat(32),place_xy:[-63.7,-172],number:2,
+      duration_s:12.5,min_clearance_mm:6.354,reason:''})
+    return json(state.fixed_pick)
+  }
   if(action==='auto-capture'){
     if(body.session==='验证场')return route.fulfill({status:409,json:{detail:'该场次不属于训练集'}})
     Object.assign(captureState,{settings:body,active_session:body.session||'auto-20261226'})
@@ -340,6 +354,88 @@ async function run() {
       await click('退出双摄预览')
     }
     const shot = async name => { if (out) await page.screenshot({path:path.join(out, name + '.png')}) }
+    if (process.env.NEXARM_TEST_FIXED_PICK_UI === '1') {
+      // Chromium can be using software WebGL on machines without a GPU.
+      page.setDefaultTimeout(30000)
+      const station=structuredClone(r1)
+      station.table.surveyed=true
+      station.table.contest_stones=true
+      // The selected stone follows the mapped green slot, not the first number.
+      station.table.destinations[0].color='red'
+      station.table.destinations[1].color='green'
+      const pick={enabled:true,ready:false,taught:false,plan_id:'',reason:'请读取抓取位。'}
+      Object.assign(health,{scene_type:'open_table',sort_table:station.table})
+      Object.assign(state,{scene_type:'open_table',config:station,fixed_pick:pick,phase:'idle',
+        calibration_id:'mock-r1',seg_model_id:'opencv',wrist_seg_model_id:'opencv',message:'已加载工位配置'})
+      await page.goto('https://studio.invalid/')
+      await id('nav-sorting').click()
+      await id('contest').waitFor()
+      const start=id('start-batch')
+      const setup=id('pick-setup')
+      assert.equal(await setup.count(),0)
+      for(const color of ['red','green','brown']){
+        assert.equal(await id('check-'+color).isChecked(),color==='green')
+        assert.equal(await id('check-'+color).isDisabled(),true)
+      }
+      assert.match(await start.innerText(),/开始抓放 · 1 项/)
+      assert.equal(await start.isDisabled(),true)
+      await id('sort-advanced').click()
+      await setup.locator('summary').click()
+      assert.equal(await id('sort-plan').count(),0)
+      await id('teach-pick').click()
+      await setup.getByText('180.0 / -100.0 mm').waitFor()
+      assert.equal(writes[0].headers['x-nexarm-session'],String(telemetry.firmware.session))
+      assert.equal(writes[0].body.calibration_id,state.calibration_id)
+      await id('plan-pick').click()
+      await id('sort-stop').waitFor()
+      await page.waitForRequest('**/api/follower/pulse')
+      await setup.getByText('6.35 mm').waitFor()
+      await shot('pick-ready')
+      await id('preview-pick').click()
+      const preview=id('pick-preview')
+      await preview.waitFor()
+      await preview.getByText(/重播/).waitFor()
+      assert.equal(await preview.getByText(/加载失败/).count(),0)
+      await shot('pick-preview')
+      await id('pick-preview-close').click()
+      assert.deepEqual(writes.map(w=>w.action),['fixed/teach','fixed/plan'])
+      await id('sort-advanced').click()
+      assert.doesNotMatch(await page.locator('body').innerText(),/固定路径/)
+      await start.click()
+      await page.getByText(/浅绿 → 2 号.*示教位置.*人工核对落盘/).waitFor()
+      await id('cancel-action').click()
+      assert.equal(writes.length,2)
+      await start.click()
+      await id('confirm-action').click()
+      await id('sort-stop').waitFor()
+      assert.deepEqual(writes.at(-1).body,{colors:['green'],confirmed:true,confirmed_empty:true,
+        allow_folded_open:true,calibration_id:'mock-r1',seg_model_id:'opencv',wrist_seg_model_id:'opencv',
+        fixed_plan_id:pick.plan_id})
+      image=wrist=await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png'))
+      Object.assign(state,{phase:'running',step:'下降抓取',image,wrist_image:wrist,scene:fixedScene(station.table)})
+      await page.getByLabel('夹爪摄像头快照').waitFor()
+      Object.assign(state.batch.items[0],{state:'completed',delivery_status:'unverified'})
+      Object.assign(state,{phase:'completed',message:'动作完成，落盘未核实。',step:'回待命位',
+        verification:{delivery_status:'unverified',cleared:false}})
+      await id('contest').getByText('落盘待核实').waitFor()
+      assert.doesNotMatch(await page.locator('body').innerText(),/已放好/)
+      await shot('pick-complete')
+      await id('sort-advanced').click()
+      await page.getByText('请人工核对玉石是否落盘。').waitFor()
+      assert.equal(await id('release-check').count(),0)
+      await id('sort-advanced').click()
+      await start.click()
+      await id('confirm-action').click()
+      await id('sort-stop').click()
+      await start.waitFor()
+      assert.equal(writes.at(-1).action,'stop')
+      Object.assign(state,{possible_load:true,load_id:'e'.repeat(32)})
+      await id('possible-load').waitFor()
+      assert.ok(await start.isDisabled())
+      assert.deepEqual(errors,[])
+      console.log('PASS green selection, teach/plan/preview without motion, heartbeat, confirmation, wrist frame, stop, unverified result')
+      return
+    }
     if (process.env.NEXARM_TEST_VERTICAL_UI === '1') {
       const plan = {step:'接近玉石', legs:[
         {kind:'orient', start:0, end:98, from_xyz:[0,0,228], to_xyz:[0,0,110]},

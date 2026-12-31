@@ -271,7 +271,28 @@ export interface SortPath {
   measured_xyz_mm?: number[]
 }
 
+export interface FixedPickStatus {
+  enabled: boolean
+  taught: boolean
+  ready: boolean
+  planning?: boolean
+  reason: string
+  plan_id: string
+  pick_xy?: number[] | null
+  place_xy?: number[] | null
+  number?: number | null
+  duration_s?: number | null
+  min_clearance_mm?: number | null
+}
+
+export interface FixedPickPreview {
+  plan_id: string
+  frames: number[][]
+  fps: number
+}
+
 export interface SortState extends TableCheck {
+  fixed_pick?: FixedPickStatus
   path_summary?: SortPath[] | null
   motion_feedback?: SortPath[] | null
   auto_capture?: 'off'|'on'|'warning'|'paused'
@@ -331,8 +352,8 @@ export interface SortState extends TableCheck {
   wrist_quality?: Quality
   verification?: {
     source?: 'wrist'
-    empty_frames: number
-    tray_frames: number
+    empty_frames?: number
+    tray_frames?: number
     cleared: boolean
     landed_xy?: number[]
     landed_source?: 'wrist' | 'planned'
@@ -476,6 +497,11 @@ export const colorSort = {
   reachStatus: (id:string) => requestJson<Reach>(root+'/reachability/'+encodeURIComponent(id), {cache:'no-store',signal:AbortSignal.timeout(8000)}),
   reachCancel: (id:string) => post<Reach>('/reachability/'+encodeURIComponent(id)+'/cancel',{}),
   status: () => requestJson<SortState>(root + '/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
+  teachPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/teach', { calibration_id }),
+  planPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/plan', { calibration_id }, 120000),
+  previewPick: () => requestJson<FixedPickPreview>(root + '/fixed/preview', {
+    cache: 'no-store', signal: AbortSignal.timeout(10000),
+  }),
   setMode: (collision_only_mode: boolean) => post<SortState>('/mode', { collision_only_mode }),
   loadPlane: (plane: Plane) => requestJson<PlaneDraft>(root + '/draft/' + plane, { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   savePlane: (plane: Plane, points: number[][]) => post<PlaneDraft>('/draft/' + plane, { points }),
@@ -488,7 +514,7 @@ export const colorSort = {
   auto: (color: Color, calibration_id: string, confirmation: GrabConfirmation) =>
     post('/auto', { color, calibration_id, confirmed: true, ...confirmation }),
   batch: (colors: Color[], calibration_id: string, confirmation: GrabConfirmation, resume_id?: string,
-          seg_model_id?: string, wrist_seg_model_id?: string) =>
-    post('/auto', { colors, calibration_id, confirmed: true, ...confirmation, resume_id, seg_model_id, wrist_seg_model_id }),
+          seg_model_id?: string, wrist_seg_model_id?: string, fixed_plan_id?: string) =>
+    post('/auto', { colors, calibration_id, confirmed: true, ...confirmation, resume_id, seg_model_id, wrist_seg_model_id, fixed_plan_id }),
   stop: () => post('/stop', {}, 5000),
 }

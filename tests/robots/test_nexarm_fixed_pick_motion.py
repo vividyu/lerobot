@@ -1,0 +1,243 @@
+"""Stored R1 trajectory tests with MuJoCo, virtual contact and no serial/camera I/O."""
+
+import json
+import math
+import os
+import threading
+from copy import deepcopy
+
+import numpy as np
+import pytest
+
+from studio.backend import fixed_pick_motion as motion, photo_planner, r1_tray
+from studio.backend.color_planner import ColorPlanner
+from studio.backend.photo_pose import MOTION_LIMITS, fingerprint
+from studio.backend.table_config import template
+from studio.backend.table_sim import TableSimulation
+
+pytestmark = [
+    pytest.mark.base,
+    pytest.mark.skipif(photo_planner.mj is None, reason="MuJoCo required for collision sweeps"),
+]
+
+
+class Clock(threading.Event):
+    """Sample every commanded waypoint; skip only waits for real servos to settle."""
+
+    def wait(self, timeout=None):
+        return self.is_set()
+
+
+def _station(*, folded=True, physical=True):
+    cfg = template("r1")
+    cfg["collision_only_mode"] = True
+    table = cfg["table"]
+    table["surveyed"] = True
+    if physical:
+        table.update(colored_trays=True, **r1_tray.CURVED_BOWL_PRESET)
+        cfg["place_z"] = 34.0
+    bus = TableSimulation(cfg)
+    home = [968, 3045, 1071, 2073, 2050, 1550] if folded else list(bus.q)
+    env = {"home": home, "limits": bus.limits, "cal": bus.cal, "lamp": None}
+    arm = ColorPlanner(**env, cfg=cfg)
+    taught = arm._ik(np.array([185, -125, 45]), math.pi / 2, arm.roll, cfg["open_tick"], 0)
+    return cfg, env, taught
+
+
+@pytest.fixture(scope="module")
+def prepared():
+    cfg, env, taught = _station()
+    plan = motion.build_plan(cfg, env, taught, Clock())
+    return cfg, env, json.loads(json.dumps(plan, allow_nan=False))
+
+
+class Station:
+    def __init__(self, prepared, scenario="normal"):
+        self.cfg, self.env, self.plan = deepcopy(prepared)
+        self.bus = sim = TableSimulation(self.cfg, scenario=scenario)
+        sim.q = list(self.env["home"])
+        sim.planner = ColorPlanner(**self.env, cfg=self.cfg)
+        sim.pick = np.array(self.plan["pick_xy"]) + sim.tool_offset_mm
+        self.clock = Clock()
+        self.events = []
+        self.load = []
+
+    def publish(self, **data):
+        self.bus.result.update(data)
+        if "step" in data:
+            self.events.append(data["step"])
+
+    def guard(self):
+        if self.clock.is_set():
+            raise InterruptedError("停止")
+
+    def run(self):
+        motion.execute_plan(
+            self.plan,
+            self.cfg,
+            self.env,
+            self.bus,
+            self.guard,
+            self.publish,
+            self.load.append,
+            cancel=self.clock,
+        )
+
+
+def test_closed_loop_with_real_bowl_and_folded_standby(prepared, monkeypatch):
+    cfg, env, plan = prepared
+    assert cfg["collision_only_mode"]
+    assert plan["duration_s"] > 0 and plan["fps"] == 20
+    assert plan["min_clearance_mm"] >= MOTION_LIMITS["margin_mm"]
+    assert plan["number"] == 1
+    assert plan["pick_xy"] == pytest.approx([185, -125], abs=0.3)
+    assert plan["place_xy"] == cfg["table"]["destinations"][0]["xy"]
+    assert plan["segments"][0]["step"] == "展开 · 单轴抬肘脱离"
+    assert plan["segments"][-1]["step"] == "回待命位"
+
+    def no_search(*args, **kwargs):
+        pytest.fail("execution must not search for a new trajectory")
+
+    monkeypatch.setattr(photo_planner, "plan_motion", no_search)
+    monkeypatch.setattr(ColorPlanner, "_ik", no_search)
+    final = list(env["home"])
+    for _ in range(int(os.environ.get("NEXARM_FIXED_PICK_ROUNDS", 2))):
+        station = Station(prepared)
+        station.bus.q = list(final)
+        station.run()
+        final = station.bus.q
+        assert station.events == [s["step"] for s in plan["segments"]]
+        assert station.load == [True, False]
+        assert station.bus.release_count == station.bus.grasp_attempts == 1
+        release = station.bus.release_events[0]
+        assert release["slot_id"] == 1 and release["detached"] and release["independent_contained"]
+        assert release["independent_rim_clearance_mm"] > 0
+        assert final == [*env["home"][:5], cfg["open_tick"]]
+        assert station.plan == plan
+
+
+def test_elbow_lift_holds_other_axes_at_measured_start(prepared, monkeypatch):
+    station = Station(prepared)
+    station.bus.q[0] += 2
+    initial = station.bus.q.copy()
+    segment = station.bus.sort_segment
+    lifts = []
+
+    def inspect(frames, guard, feedback):
+        if station.events[-1] == motion.table_unfold.ESCAPE_STEP:
+            lifts.append(frames)
+            assert all(q[:2] == initial[:2] and q[3:] == initial[3:] for q in frames)
+        return segment(frames, guard, feedback)
+
+    monkeypatch.setattr(station.bus, "sort_segment", inspect)
+    station.run()
+    assert len(lifts) == 1 and lifts[0][-1][2] > initial[2]
+    assert station.bus.release_count == 1
+
+
+def test_remapped_green_goes_to_the_confirmed_destination():
+    cfg, env, taught = _station(folded=False, physical=False)
+    green, red, _ = cfg["table"]["destinations"]
+    green["color"], red["color"] = red["color"], green["color"]
+    plan = motion.build_plan(cfg, env, taught, Clock())
+    assert plan["number"] == 2 and plan["place_xy"] == red["xy"]
+    station = Station((cfg, env, plan))
+    station.run()
+    assert math.dist(station.bus.drop, red["xy"]) < 10
+    assert station.bus.q[:5] == env["home"][:5]
+
+
+@pytest.mark.parametrize("fault", ["home", "pitch", "roll", "bounds", "tray", "blocked", "cancel"])
+def test_reject_before_compiling_an_unusable_pick(fault):
+    cfg, env, taught = _station()
+    token = Clock()
+    if fault == "home":
+        env["home"] = None
+    elif fault == "pitch":
+        taught[3] += 300
+    elif fault == "roll":
+        taught[4] += 100
+    elif fault == "bounds":
+        taught[0] += 500
+    elif fault == "tray":
+        del cfg["table"]["floor_height_mm"]
+    elif fault == "blocked":
+        cfg["table"]["obstacles"] = [[166, -150, 0, 195, -100, 35]]
+    else:
+        token.set()
+    with pytest.raises((ValueError, InterruptedError)):
+        motion.build_plan(cfg, env, taught, token)
+
+
+@pytest.mark.parametrize(
+    "fault", ["changed", "limit", "gap", "elbow", "no_return", "j6", "moved", "start_jaw", "cancel"]
+)
+def test_stale_or_corrupt_trajectory_cannot_send_even_one_write(prepared, fault):
+    station = Station(prepared)
+    plan = station.plan
+    legs = plan["segments"]
+    if fault == "limit":
+        legs[-1]["frames"][-1][1] = 0
+    elif fault == "changed":
+        legs[-1]["frames"][-3][1] += 1
+    elif fault == "gap":
+        legs[-1]["frames"][3][0] += 60
+    elif fault == "elbow":
+        legs[0]["frames"][3][0] += 1
+    elif fault == "no_return":
+        legs.pop()
+    elif fault == "j6":
+        legs[-1]["frames"][3][5] += 4
+    elif fault == "moved":
+        station.bus.q[0] += 32
+    elif fault == "start_jaw":
+        station.bus.q[5] += 350
+    else:
+        station.clock.set()
+    if fault != "changed":
+        plan["trajectory_digest"] = fingerprint(legs)
+    with pytest.raises((ValueError, RuntimeError, InterruptedError)):
+        station.run()
+    assert not station.bus.writes and not station.load
+
+
+@pytest.mark.parametrize("scenario", ["empty", "blocked"])
+def test_no_contact_or_jammed_gripper_never_transfers(prepared, scenario):
+    station = Station(prepared, scenario)
+    with pytest.raises(RuntimeError, match="空夹|卡住|卡滞"):
+        station.run()
+    assert station.load == [True]
+    assert not station.bus.release_count and station.events[-1] == "合爪"
+
+
+@pytest.mark.parametrize("fault", ["cancel", "feedback", "slip", "stuck", "drift"])
+def test_loaded_fault_preserves_interlock_and_never_auto_returns(prepared, fault):
+    station = Station(prepared)
+    bus = station.bus
+    send = bus.fixed_feedback
+    fails_at = "松爪" if fault == "stuck" else "搬运至 B 点"
+    sent_after_cancel = []
+
+    def write(step, goal):
+        if step != fails_at:
+            return send(step, goal)
+        if station.clock.is_set():
+            sent_after_cancel.append(goal)
+        if fault == "cancel":
+            station.clock.set()
+        if fault == "feedback":
+            raise RuntimeError("反馈中断")
+        if fault == "stuck":
+            return bus.q
+        send(step, goal)
+        if fault == "slip":
+            bus.q[5] += 60
+        if fault == "drift":
+            bus.q[1] += 40
+        return bus.q
+
+    bus.fixed_feedback = write
+    with pytest.raises((ValueError, RuntimeError, InterruptedError)):
+        station.run()
+    assert station.load == [True] and not sent_after_cancel
+    assert station.events[-1] == fails_at and not bus.release_count

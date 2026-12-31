@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Camera, Database, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert, ChartNoAxesColumn } from 'lucide-vue-next'
-import { colorSort, colorsFor, usesContestStones, wristScope, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk, type GrabConfirmation } from '../services/colorSort'
+import { colorSort, colorsFor, usesContestStones, wristScope, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk, type GrabConfirmation, type FixedPickPreview } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
 import { describeDrop, fixedDraft, graspProblem, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
 import SortGuide from './SortGuide.vue'
 import SortRiskPreview from './SortRiskPreview.vue'
+import SortPickPreview from './SortPickPreview.vue'
 import { LINK_LABELS } from '../utils/lightboxGeometry'
 import TableSetup from './TableSetup.vue'
 import TableReach from './TableReach.vue'
@@ -44,6 +45,8 @@ const labels = {
   completed: '已完成', stopped: '已停止', error: '未完成',
 }
 const state = shallowRef<SortState>()
+const taughtPick = computed(() => state.value?.fixed_pick?.enabled ? state.value.fixed_pick : undefined)
+const pickPreview = shallowRef<FixedPickPreview>()
 const useTable = computed(() => state.value?.config ? !!state.value.config.table :
   state.value?.scene_type ? state.value.scene_type === 'open_table' : props.openTable)
 const selected = ref<Color>('green')
@@ -72,6 +75,7 @@ const collisionOnly = computed(() => state.value?.collision_only_mode ?? state.v
 const sortWarnings = computed(() => state.value?.warnings ?? [])
 const warningsOpen = ref(false)
 const batchHint = computed(() => {
+  if (taughtPick.value) return '按示教位置和朝向摆好玉石。抓放后从臂自动返回待命位，请核对落盘。'
   if (collisionOnly.value) {
     return '先到取料区上方，水平对中后垂直抓放。普通偏差自动复测纠偏。碰撞风险、急停、失联或无法确认抓放状态时会暂停。'
   }
@@ -86,13 +90,14 @@ const problem = ref('')
 const statusError = ref('')
 const session = computed(() => props.telemetry.firmware?.session)
 const motion = computed(() => props.telemetry.state === 'JOG_CONTROL' && props.telemetry.motion_label === '按颜色分拣')
-const taskRequests = ['plan','start','auto','stop']
+const taskRequests = ['plan','start','auto','stop','plan-pick']
 const activeTask = computed(() => ['planning','running'].includes(phase.value) || motion.value ||
   uncertain.value || taskRequests.includes(pending.value))
 const taskProgress = computed(() => {
   if (pending.value === 'stop') return '正在停止分拣…'
   if (pending.value === 'auto') return '正在启动一键抓放…'
   if (pending.value === 'plan') return '正在预检路径…'
+  if (pending.value === 'plan-pick') return '正在生成抓放和返程轨迹…'
   if (pending.value === 'start') return '正在启动抓放…'
   if (uncertain.value || statusError.value) return '分拣状态待确认'
   const current = state.value?.step || labels[phase.value]
@@ -110,6 +115,7 @@ const contest=computed(()=>!!fixed.value&&slots.value.length>0)
 const checked=ref<Color[]>([])
 const chosen=computed(()=>slots.value.filter(d=>checked.value.includes(d.color)))
 const resumable = computed(() => {
+  if (taughtPick.value) return
   const batch = state.value?.batch
   return phase.value === 'completed' && !state.value?.possible_load && batch?.can_resume && batch.id &&
     batch.items.some(item => item.state === 'skipped') ? batch : undefined
@@ -126,7 +132,7 @@ const slotStatus=(id:number)=>{
   if(!item)return activeTask.value?'未选':''
   if(item.state==='completed'){
     if(item.delivery_status==='empty_grip')return '空夹已过'
-    if(item.delivery_status==='unverified')return '未核实完成'
+    if(item.delivery_status==='unverified')return taughtPick.value?'落盘待核实':'未核实完成'
     return '已放好'
   }
   return (item.rechecks?'复查 · ':'')+resultLabels[item.state]
@@ -136,8 +142,8 @@ const firstRun=computed(()=>!!state.value&&!state.value.config&&useTable.value)
 const simple=computed(()=>contest.value||firstRun.value)
 // Preserve user-checked colours across mode toggles (which only update calibration_id);
 // reset selection only when the destination slots themselves change.
-watch(()=>JSON.stringify(slots.value),()=>{
-  checked.value=slots.value.map(d=>d.color)
+watch([()=>JSON.stringify(slots.value),()=>!!taughtPick.value],()=>{
+  checked.value=taughtPick.value?['green']:slots.value.map(d=>d.color)
   selected.value=checked.value[0]??'green'
   riskPreview.value=undefined
   editing.value=false
@@ -184,9 +190,20 @@ const scanReason = computed(() => {
 const controlReason = computed(() => (!props.canOperate || !session.value)
   ? props.disabledReason || '请先在控制页切到电脑控制、上电并等待就绪。'
   : '')
-const autoReason = computed(() => state.value?.review_reason || (contest.value&&!chosen.value.length?'请至少勾选一种颜色。':scanReason.value || (!state.value?.calibration_id
-  ? '无法核对已保存的标定，请检查网关版本并刷新页面。'
-  : controlReason.value)))
+const autoReason = computed(() => {
+  const pick = taughtPick.value
+  if (pick) {
+    if (!contest.value || !isR1(state.value?.config?.table)) return '请先保存 R1 三色工位。'
+    if (state.value?.possible_load) return '请先人工核实上轮夹持状态。'
+    if (scanReason.value) return scanReason.value
+    if (chosen.value.length !== 1 || chosen.value[0].color !== 'green') return '请核对绿色玉石的编号落点。'
+    if (!pick.ready || !pick.plan_id || pick.planning)
+      return pick.reason || '请先在「高级设置 → 示教与预演」生成抓放轨迹。'
+  }
+  return state.value?.review_reason || (contest.value&&!chosen.value.length?'请至少勾选一种颜色。':scanReason.value || (!state.value?.calibration_id
+    ? '无法核对已保存的标定，请检查网关版本并刷新页面。'
+    : controlReason.value))
+})
 const reason = computed(() => {
   if (scanReason.value) return scanReason.value
   if (!selectedHere.value) return '已更换颜色，请重新识别。'
@@ -333,6 +350,9 @@ watch(()=>JSON.stringify(state.value?.config),invalidate)
 watch(activeTask,running=>{
   if(running) { mode.value='live'; setup.value=false; captureOpen.value=false }
 })
+watch([activeTask, live, editing, captureOpen, () => props.active, () => state.value?.calibration_id,
+  () => taughtPick.value?.plan_id, () => taughtPick.value?.ready, () => JSON.stringify(props.calibration)],
+  () => { pickPreview.value = undefined })
 
 // Reuse an existing survey in its own frame. Only an empty open station
 // starts on R1, never an old L-shaped or rectangular survey relabelled R1.
@@ -486,8 +506,8 @@ function apply(next: SortState) {
   if(riskPreview.value&&JSON.stringify(next.risk)!==JSON.stringify(riskPreview.value))riskPreview.value=undefined
   if (next.phase === 'planning' || next.phase === 'running') {
     setup.value = false
-    if(next.batch)checked.value=next.batch.items.map(item=>item.color)
-    if (next.color) selected.value = next.color
+    if(next.batch&&!taughtPick.value)checked.value=next.batch.items.map(item=>item.color)
+    if (next.color&&!taughtPick.value) selected.value = next.color
   }
   if (next.phase === 'ready' && plan.value && !plan.value.id && plan.value.scan === next.scan_id) {
     now.value = Date.now()
@@ -550,7 +570,8 @@ async function send(action: string, submit: () => Promise<SortState>) {
   try {
     const next = await submit()
     if (id !== revision) return
-    apply(next)
+    // Some command responses are partial snapshots. Only /status may clear a missing policy.
+    apply(next.fixed_pick === undefined && state.value?.fixed_pick ? {...next, fixed_pick: state.value.fixed_pick} : next)
     if (action === 'scan' && next.phase === 'scanned') currentScan.value = next.scan_id
     if (action === 'calibrate' && next.phase !== 'error') {
       setup.value = false
@@ -607,10 +628,52 @@ function scan() {
   void send('scan', () => colorSort.scan(selected.value))
 }
 function preview() {
-  if (!live.value || locked.value || reason.value || phase.value !== 'scanned' || !session.value) return
+  if (taughtPick.value || !live.value || locked.value || reason.value || phase.value !== 'scanned' || !session.value) return
   const scan = currentScan.value
   plan.value = { id: '', session: session.value, scan, until: 0 }
   void send('plan', () => colorSort.plan(scan))
+}
+
+const setupBlocked = computed(() => locked.value || !saved.value || !state.value?.calibration_id ||
+  !!state.value.review_reason || !!state.value.possible_load || unsavedFixed.value || !!taughtPick.value?.planning)
+const canTeach = computed(() => !!session.value && props.telemetry.state === 'IDLE_MONITOR' &&
+  props.telemetry.sync_mode === 'pc' && props.telemetry.follower_connected && !props.telemetry.estop &&
+  props.telemetry.firmware?.fresh)
+const pointLabel = (xy: number[]) => xy.map(n => n.toFixed(1)).join(' / ') + ' mm'
+
+async function preparePick(action: 'teach-pick' | 'plan-pick' | 'preview-pick') {
+  const pick = taughtPick.value
+  const snapshot = state.value
+  if (!pick || !snapshot || setupBlocked.value || !props.active || !live.value || !editing.value) return
+  if (action === 'teach-pick' && !canTeach.value) return
+  if (action === 'plan-pick' && !pick.taught) return
+  if (action === 'preview-pick' && (!pick.ready || !pick.plan_id)) return
+  pickPreview.value = undefined
+  invalidate()
+  await send(action, async () => {
+    if (action === 'preview-pick') {
+      const preview = await colorSort.previewPick()
+      if (preview.plan_id !== pick.plan_id || !Array.isArray(preview.frames) || preview.frames.length < 2 ||
+          preview.frames.some(frame => !Array.isArray(frame) || frame.length !== 6 || !frame.every(Number.isInteger)) ||
+          !Number.isFinite(preview.fps) || preview.fps <= 0) {
+        throw new Error('轨迹已变化或预演数据不完整，请重新载入。')
+      }
+      if (props.active && live.value && editing.value && !activeTask.value) {
+        captureOpen.value = false
+        riskPreview.value = undefined
+        await nextTick()
+        pickPreview.value = preview
+      }
+      return snapshot
+    }
+    const result = action === 'teach-pick' ? await colorSort.teachPick(snapshot.calibration_id)
+      : await colorSort.planPick(snapshot.calibration_id)
+    if (pending.value === action && (action === 'teach-pick' ? result.taught : result.ready)) {
+      emit('notify', action === 'teach-pick' ? '已读取抓取位，请重新生成轨迹。' : '抓放和返程轨迹已生成。', 'ok')
+    }
+    return { ...snapshot, fixed_pick: result }
+  })
+  schedule(0)
 }
 const fixedReview = '夹爪分步合拢，接触后保持。确认空抓后重新观察，通过检查后最多重抓一次。松爪后由夹爪摄像头复核落点和脱爪情况。'
 async function acknowledgeEmpty() {
@@ -626,7 +689,8 @@ async function acknowledgeEmpty() {
   if (!state.value?.possible_load && !problem.value) emit('notify', '已人工确认空爪，未启动运动。', 'ok')
 }
 // This permission applies only to the operation confirmed here. It is never saved in the survey.
-const foldedNotice=computed(()=>saved.value?.table.corner && saved.value.table.fixed_drop
+const foldedNotice=computed(()=>taughtPick.value ? '请确认从臂在待命位，夹爪空置，托盒不承重，展开和返程通道无障碍。' :
+  saved.value?.table.corner && saved.value.table.fixed_drop
   ? '请确认夹爪空置、托盒不承重、展开路径无障碍。' + (saved.value.table.board_model === 'u_r1'
     ? '折叠起姿会先单独抬肘，再到高位待命。张爪后将重新识别玉石，按实测姿态规划抓取。'
     : '折叠待命位会先自动张开夹爪，再抬肘、抬肩展开。')
@@ -678,6 +742,8 @@ async function autoPick() {
 }
 async function runBatch(resume = false){
   const id=state.value?.calibration_id
+  const taughtPlan = taughtPick.value?.plan_id
+  if (resume && taughtPick.value) return
   const model=state.value?.seg_model_id
   const wrist=wristModel.value
   const previous = resume ? resumable.value : undefined
@@ -692,24 +758,27 @@ async function runBatch(resume = false){
     ? '继续上轮，重新识别跳过项（' + skipped + '），保留已完成项。请确认玉石已人工分开、夹爪空置、从臂待命、待处理落点空置'
     : chosen.value.map(d=>colors.value[d.color].name+' → '+d.id+' 号').join('、')
   const order = rankBatch.value ? '在每次抓取前按可抓数量和夹爪净距重新排序' : '按编号连续运动'
-  const check=await confirmGrab(
-    summary+'。从臂将'+order+'，每色最多一块，跳过的目标最后复查一次。'+
+  const instructions = taughtPlan
+    ? '请确认底板和底座未移位，只放一块玉石，按示教位置和朝向摆好，目标盘留空。双摄识别后按已生成的轨迹抓放，画面不参与纠偏。动作结束自动回待命位，请人工核对落盘。确认人员已离开运动范围，并准备随时急停。'
+    : '从臂将'+order+'，每色最多一块，跳过的目标最后复查一次。'+
     '松爪后由夹爪摄像头复核落点。请确认' + (previous ? '' : '夹爪和所选落点空置、') +
-    '底板与底座未移动、人员已离开运动范围，并准备随时急停。',
+    '底板与底座未移动、人员已离开运动范围，并准备随时急停。'
+  const check=await confirmGrab(summary+'。'+instructions,
     previous ? '已核对，继续本轮' : '确认并开始', previous ? '继续本轮抓放？' : '开始本轮抓放？')
   if(!check)return
   if(!props.active||!live.value||locked.value||blocked()||source!==session.value||
      devices!==cameras.value||id!==state.value?.calibration_id||
-     model!==state.value?.seg_model_id || wrist!==wristModel.value ||
+      model!==state.value?.seg_model_id || wrist!==wristModel.value || taughtPlan!==taughtPick.value?.plan_id ||
      (previous ? previous.id!==resumable.value?.id || JSON.stringify(previous.items)!==JSON.stringify(resumable.value?.items)
        : selection.join()!==chosen.value.map(d=>d.color).join())){
     problem.value='勾选项、工位或控制状态已变化，请重新确认。'
     return
   }
   invalidate()
-  await send('auto',()=>colorSort.batch(selection,id,previous ? {...check,confirmed_empty:true} : check,previous?.id,model,wrist))
+  await send('auto',()=>colorSort.batch(selection,id,previous || taughtPlan ? {...check,confirmed_empty:true} : check,previous?.id,model,wrist,taughtPlan))
 }
 async function start() {
+  if (taughtPick.value) return
   if (!live.value || locked.value || reason.value || !approved.value || phase.value !== 'ready') return
   const expected = plan.value!
   const review = fixed.value ? fixedReview : state.value?.config?.table
@@ -852,7 +921,7 @@ async function toggleCollisionOnly() {
           </p>
           <p>{{reviewRisk.message}}</p>
         </div>
-        <button v-if="reviewRisk.ticks?.length===6&&!riskPreview" class="ml-auto" data-testid="inspect-risk" @click="riskPreview=reviewRisk">查看位置</button>
+        <button v-if="reviewRisk.ticks?.length===6&&!riskPreview" class="ml-auto" data-testid="inspect-risk" @click="pickPreview=undefined; riskPreview=reviewRisk">查看位置</button>
       </section>
       <section v-if="sortWarnings.length" class="sort-warnings" data-testid="sort-warnings" role="status">
         <div class="warn-head">
@@ -869,7 +938,9 @@ async function toggleCollisionOnly() {
           </li>
         </ul>
       </section>
-      <SortRiskPreview v-if="riskPreview&&state?.config?.table" :risk="riskPreview" :table="state.config.table" :calibration="calibration" :telemetry="telemetry" @close="riskPreview=undefined"/>
+      <SortPickPreview v-if="pickPreview&&state?.config?.table&&!activeTask" :preview="pickPreview" :table="state.config.table"
+                       :calibration="calibration" :telemetry="telemetry" @close="pickPreview=undefined"/>
+      <SortRiskPreview v-else-if="riskPreview&&state?.config?.table" :risk="riskPreview" :table="state.config.table" :calibration="calibration" :telemetry="telemetry" @close="riskPreview=undefined"/>
       <SortAutoCapture v-else-if="captureAvailable&&captureOpen" :readonly="locked" :running="activeTask"
                        @annotate="emit('annotate-auto')"/>
       <SortObservation v-else :state="state" :compact="contest&&!editing" :first-run="firstRun" :yaml="yaml" :stale="stale" :active-task="activeTask" :locked="locked"
@@ -893,10 +964,11 @@ async function toggleCollisionOnly() {
           <section v-if="contest" data-testid="contest">
             <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small class="engine" :title="engineTitle">{{ isR1(state?.config?.table) ? engineLabel : activeTask ? '按编号执行' : '每种颜色只抓一块' }}</small></h3>
             <label class="choice" v-for="d in slots" :key="d.id" :class="{picked:checked.includes(d.color),running:slotResult(d.id)?.state==='running'}">
-              <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked" :data-testid="'check-'+d.color"/>
+              <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked||!!taughtPick" :data-testid="'check-'+d.color"/>
               <i :style="{background:colors[d.color].swatch}"/>
               <b>{{colors[d.color].name}}</b><span>→ {{d.id}} 号</span>
-              <small :class="{ok:slotResult(d.id)?.state==='completed',warn:['skipped','deferred','interrupted'].includes(slotResult(d.id)?.state??'')}">{{slotStatus(d.id)}}</small>
+              <small :class="{ok:slotResult(d.id)?.state==='completed'&&!taughtPick,
+                warn:(taughtPick&&slotResult(d.id)?.delivery_status==='unverified')||['skipped','deferred','interrupted'].includes(slotResult(d.id)?.state??'')}">{{slotStatus(d.id)}}</small>
               <p v-if="slotResult(d.id)?.reason">{{slotResult(d.id)?.reason}}</p>
             </label>
             <template v-if="!activeTask">
@@ -915,6 +987,32 @@ async function toggleCollisionOnly() {
               <p class="meta">换页后仍在执行。停止后不会自动松爪或回位。</p>
             </template>
           </section>
+          <details v-if="contest&&taughtPick&&editing" v-show="!activeTask" class="pick-setup" data-testid="pick-setup">
+            <summary>示教与预演</summary>
+            <section>
+              <p class="meta">将空爪竖直对准{{colors.green.name}}玉石正上方。示教只记录抓点，下降高度取已保存的工位设置。</p>
+              <p class="meta" v-if="state?.config">垂直偏差 ≤ 15°，J5 对准 {{state.config.roll_tick}} ± 20 ticks，指尖高度在板面至 {{state.config.transit_z}} mm 之间。</p>
+              <p v-if="!canTeach" class="meta">读取抓取位需要从臂空闲、电脑控制且反馈正常。</p>
+              <button class="btn-industrial" data-testid="teach-pick" :disabled="setupBlocked||!canTeach" @click="preparePick('teach-pick')">
+                <MapPin/>{{pending==='teach-pick'?'正在读取…':taughtPick.taught?'用当前姿态更新抓取位':'读取当前姿态为抓取位'}}
+              </button>
+              <div v-if="taughtPick.pick_xy"><span>抓点 X / Y</span><b>{{pointLabel(taughtPick.pick_xy)}}</b></div>
+              <div v-if="taughtPick.place_xy"><span>{{taughtPick.number}} 号 X / Y</span><b>{{pointLabel(taughtPick.place_xy)}}</b></div>
+              <div v-if="taughtPick.ready&&taughtPick.duration_s!=null">
+                <span>预计用时</span><b>{{taughtPick.duration_s.toFixed(1)}} s</b>
+              </div>
+              <div v-if="taughtPick.ready&&taughtPick.min_clearance_mm!=null">
+                <span>预检最小净距</span><b>{{taughtPick.min_clearance_mm.toFixed(2)}} mm</b>
+              </div>
+              <p v-if="taughtPick.reason" class="meta">{{taughtPick.reason}}</p>
+              <button class="btn-industrial" data-testid="plan-pick" :disabled="setupBlocked||!taughtPick.taught" @click="preparePick('plan-pick')">
+                <Route/>生成抓放与返程轨迹
+              </button>
+              <button class="btn-industrial" data-testid="preview-pick" :disabled="setupBlocked||!taughtPick.ready||!taughtPick.plan_id" @click="preparePick('preview-pick')">
+                <Play/>3D 预演 · 不移动
+              </button>
+            </section>
+          </details>
           <section v-if="!simple||(editing&&!activeTask)">
             <button v-if="!activeTask && useTable" class="btn-industrial" data-testid="sort-jade" @click="emit('train-jade')">
               玉石识别 · YOLO 训练与部署<ChevronRight/>
@@ -929,6 +1027,7 @@ async function toggleCollisionOnly() {
               已保存 B 点{{ describeDrop(saved.table) }}。<template v-if="!activeTask">开始前请确认落点空置。</template>
             </p>
             <button v-if="unsavedFixed&&!needsReview&&!activeTask&&!contest" :disabled="toolsLocked" data-testid="restore-saved" @click="restoreSaved">放弃草稿，恢复已保存设置</button>
+            <template v-if="!taughtPick">
             <h3>{{contest?'单步控制':'目标颜色'}} <small>{{ fixed?'识别 A 点，放到指定 B 点':'只抓一块，放入同色盘' }}</small></h3>
             <div class="palette">
               <button v-for="(option, key) in colors" v-show="!contest||slots.some(s=>s.color===key)" :key="key" :aria-pressed="selected === key" :disabled="locked"
@@ -964,6 +1063,7 @@ async function toggleCollisionOnly() {
             <template v-else>
               <strong role="status" data-testid="sort-progress">{{ taskProgress }}</strong>
               <p class="warn">切换页面不会停止任务。停止后不自动松爪或回位，有危险请用顶栏急停。</p>
+            </template>
             </template>
           </section>
           <section v-if="state?.config&&(!contest||editing)">
@@ -1005,6 +1105,10 @@ async function toggleCollisionOnly() {
 .sort-controls section { gap: 10px; }
 .sort-controls .engine { display: inline-block; }
 .sort-controls p { line-height: 1.5; font-size: 13px; }
+.pick-setup summary { cursor:pointer; padding:14px 0; color:#d4e6ff; font-size:14px; font-weight:600 }
+.pick-setup section { padding-top:0 }
+.pick-setup section div { display:flex; justify-content:space-between; gap:8px; font-size:13px }
+.pick-setup section b { font-variant-numeric:tabular-nums }
 .palette { display: grid; grid-template-columns: repeat(3,1fr); gap: 6px; }
 .palette button { border: 1px solid var(--line); font-size: 13px; }
 .palette button.chosen { background: #1c3151; border-color: #5c99f8; color: #ebf2ff; }

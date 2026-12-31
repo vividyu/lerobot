@@ -499,20 +499,29 @@ def _usb_models(logs: LogHub) -> dict[str, str]:
     return models
 
 
-def read_teach_fast_mode(logs: LogHub) -> bool:
-    """A missing or invalid setting must never silently discard a demonstration."""
-    key = "NEXARM_TEACH_FAST_MODE"
+def _read_opt_in(logs: LogHub, key: str, fallback: str) -> bool:
+    """Only an explicit true in the process or project .env enables an alternate workflow."""
     value = os.environ.get(key)
     if value is None:
         try:
             value = dotenv_values(PROJECT_ENV, encoding="utf-8-sig", interpolate=False).get(key)
         except (OSError, UnicodeError):
-            logs.emit("无法读取 .env，抓取示教使用普通录制模式。", "warn")
+            logs.emit(f"无法读取 .env，{fallback}", "warn")
             return False
     normalized = (value or "").strip().lower()
     if normalized not in ("", "true", "false"):
-        logs.emit(f"{key} 应为 true 或 false，抓取示教使用普通录制模式。", "warn")
+        logs.emit(f"{key} 应为 true 或 false，{fallback}", "warn")
     return normalized == "true"
+
+
+def read_teach_fast_mode(logs: LogHub) -> bool:
+    """A missing or invalid setting must never silently discard a demonstration."""
+    return _read_opt_in(logs, "NEXARM_TEACH_FAST_MODE", "抓取示教使用普通录制模式。")
+
+
+def read_fixed_pick_mode(logs: LogHub) -> bool:
+    """Only an explicit opt-in at gateway startup may select the taught route."""
+    return _read_opt_in(logs, "NEXARM_FIXED_PICK_MODE", "使用常规视觉分拣。")
 
 
 def create_app(
@@ -567,6 +576,7 @@ def create_app(
     sorting = ColorSort(
         bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub,
         default_scene=read_default_scene(log_hub),
+        fixed_pick_mode=read_fixed_pick_mode(log_hub),
         record_feedback=lambda data: _record_audit(SORT_PREFIX, "motion_feedback", data, visible=False),
     )
     photos = PhotoService(bus, log_hub, sorting)
@@ -709,6 +719,7 @@ def create_app(
     session_paths = {
         sample_path,
         SORT_PREFIX + "/plan", SORT_PREFIX + "/start", SORT_PREFIX + "/auto",
+        SORT_PREFIX + "/fixed/teach",
         "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
         "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute",
         "/api/pick/start", "/api/pick/segment",
@@ -744,6 +755,7 @@ def create_app(
         if path.startswith(SORT_PREFIX + "/stress/") and path.endswith("/stop"):
             return await call_next(request)
         if sorting.stress.running() and path in session_paths | {
+            SORT_PREFIX + "/fixed/plan",
             "/api/jobs/start", "/api/photo-pose/plan", SORT_PREFIX + "/stress", SORT_PREFIX + "/reachability/build",
         }:
             return JSONResponse({"detail": "请先结束分拣压力测试。"}, status_code=409)
