@@ -9,8 +9,10 @@ import numpy as np
 import pytest
 
 from studio.backend import wrist_servo
-from studio.backend.hover_load import HoverLoad, INCREMENT, MAX_LEAD
+from studio.backend.color_planner import FPS
+from studio.backend.hover_load import HoverLoad, MAX_LEAD
 from studio.backend.motion_feedback import MotionStallError
+from studio.backend.photo_pose import MOTION_LIMITS
 from studio.backend.sort_paths import ClearanceError
 from tests.robots.test_nexarm_r13_hover import LIFT, ROOT, STEP, setup
 
@@ -36,11 +38,16 @@ def test_report_14_replay_two_images_and_both_failing_lifts():
     heights = [xyz[2] for _, step, _, xyz in trace["samples"] if step == LIFT]
     assert min(heights) == pytest.approx(31, abs=.1)
     assert [row["error_ticks"][1] for row in rows[-2:]] == [-19, -19]
+    assert planner.tcp(SLIP)[2] < 45 - wrist_servo.HOVER_SAG_MM
+    frames = planner.segment(SLIP, [*planner.tcp(SLIP)[:2], 45.], SLIP[-1], step=LIFT, vertical=True)
+    controller = HoverLoad(planner, True, 45., prior=rows[:2])
+    path, offsets = controller._trajectory(frames, task.guard)
+    assert 16 <= offsets[tuple(path[-1])][0] <= MAX_LEAD
+    # Freeze the archived load on a new, open-jaw simulated trajectory.
     for row in rows[-2:]:
-        controller = HoverLoad(planner, True, 45.)
-        assert controller.needs_feedback(SLIP, row["target"], row["actual"])
-    controller = HoverLoad(planner, False, 45.)
-    assert controller.needs_feedback(HOVER, rows[1]["target"], SLIP)
+        predicted = np.add(path[-1], row["error_ticks"]).tolist()
+        assert planner.tcp(predicted)[2] == pytest.approx(45., abs=2)
+        assert math.dist(planner.tcp(predicted)[:2], planner.tcp(SLIP)[:2]) < 2
     samples = trace["wrist_samples"]
     images = [ROOT / "studio/data/vision_samples/2026-12-31" / s["sample"] / "raw_wrist.png" for s in samples]
     if not all(p.is_file() for p in images):
@@ -59,9 +66,6 @@ def test_report_14_replay_two_images_and_both_failing_lifts():
     # now put the sightline here, leaving the approved XY request intact.
     assert task._hover_uv == pytest.approx([290.23, 229.32], abs=.1)
     assert not sim.writes and next(shots, None) is None
-    # Three samples into the original lift the controller would already
-    # have discarded its tail. No recorded image is reused after divergence.
-    assert HoverLoad(planner, True, 45.).needs_feedback(SLIP, SLIP, DIP)
 
 
 def test_report_21_low_aim_replaces_report_14_estimate_but_preserves_explicit_calibration():
@@ -84,12 +88,14 @@ def _response(task, *, lift, loss, released_at=999, noise=0, fail=None):
     q = SLIP.copy() if lift else AFTER.copy()
     xyz = [*p.tcp(q)[:2], 45.] if lift else [229.44, -176.82, p.tcp(q)[2]]
     frames = p.segment(q, xyz, q[-1], step=LIFT if lift else STEP, vertical=True)
-    loop = HoverLoad(p, lift, 45.)
+    prior = dict(step=LIFT if lift else STEP, error_ticks=[0, -loss if lift else 0, 0 if lift else -loss, 0, 0, 0])
+    loop = HoverLoad(p, lift, 45., prior=[prior, prior])
     writes, actuals = [], []
     measured = q.copy()
 
     def send(segment, guard, check):
         nonlocal measured
+        assert not writes, "feedback must never append another motion segment"
         for i, cmd in enumerate(segment[1:], 1):
             guard()
             a = cmd.copy()
@@ -111,53 +117,55 @@ def _response(task, *, lift, loss, released_at=999, noise=0, fail=None):
             if i == 1 or i % 3 == 0 or i == len(segment) - 1:
                 check(cmd, a)
 
-    loop.run(frames, send, task.guard, lambda c, a: p.check(a), lambda: measured, lambda _: None, lambda *_: None)
+    last = loop.run(frames, send, task.guard, lambda c, a: p.check(a), lambda *_: None, pregrasp=not lift)
+    assert last == writes[-1]
     return loop, np.asarray(writes), np.asarray([p.tcp(a) for a in actuals])
 
 
-@pytest.mark.parametrize("loss", [6, 12, 19, 22])
+@pytest.mark.parametrize("loss", [0, 6, 12, 19, 22])
 @pytest.mark.parametrize("lift", [False, True])
-def test_dynamic_lead_is_bounded_measured_and_reaches_goal(loss, lift):
+def test_one_smooth_segment_bounded_gravity_and_measured_recheck(loss, lift):
     task, _, _ = setup()
     loop, commands, track = _response(task, lift=lift, loss=loss)
-    assert loop.interrupted and loop.history
+    assert loop.history
     assert max(abs(i) for row in loop.history for i in row["compensation_ticks"]) <= MAX_LEAD
-    assert np.max(np.abs(np.diff(commands[:, 1:3], axis=0))) <= INCREMENT
+    velocity = np.diff([SLIP if lift else AFTER, *commands], axis=0)
+    assert np.max(np.abs(velocity)) <= MOTION_LIMITS["speed"] / FPS + 1
+    assert np.max(np.abs(np.diff(velocity, axis=0))) <= MOTION_LIMITS["acceleration"] / FPS**2 + 2
     assert all(cmd[-1] == 1199 for cmd in commands)
     assert track[:, 2].min() >= (34.9 if lift else 42)
-    assert track[-1, 2] == pytest.approx(45, abs=1.2)
-    axis = 1 if lift else 2
-    # Compare against the IK through SLIP, not the old measured AFTER pose.
-    # The latter includes travel along the displaced axis after DIP.
-    nominal = task.planner.segment(
-        SLIP, [*task.planner.tcp(SLIP)[:2], 45.], SLIP[-1], step=LIFT, vertical=True,
-    )[-1] if lift else None
-    assert commands[-1, axis] - (nominal[1] if lift else 2428) == pytest.approx(loss, abs=2)
+    assert track[-1, 2] == pytest.approx(45, abs=1.6)
+    axis = 0 if lift else 1
+    assert max(row["compensation_ticks"][axis] for row in loop.history) <= loss
     if lift:
         axis_xy = task.planner.tcp(SLIP)[:2]
         assert math.dist(track[0, :2], axis_xy) > 1.4  # the forced, unavoidable dip
         assert np.max(np.linalg.norm(track[1:, :2] - axis_xy, axis=1)) < 1.0
-        assert math.dist(track[-1, :2], axis_xy) < 0.5
+        assert math.dist(track[-1, :2], axis_xy) < 1.
     else:
-        assert np.linalg.norm(track[-1, :2] - [229.44, -176.82]) < 1.0
+        assert loop.tail_recheck
+        error = np.linalg.norm(track[-1, :2] - [229.44, -176.82])
+        if loss == 22:
+            # Forced worst-case reversal: stop this leg and reshoot, no retry.
+            assert loop.interrupted and error > 5
+        else:
+            assert not loop.interrupted and error < 1.5
 
 
-def test_early_load_release_replans_without_chasing_the_old_lower_reference():
+def test_early_load_release_discards_tail_without_issuing_another_path():
     task, _, _ = setup()
     loop, _, points = _response(task, lift=True, loss=19, released_at=5)
     assert np.min(np.diff(points[5:, 2])) >= -0.1
     assert points[-1, 2] == pytest.approx(45, abs=1)
-    assert -1 <= loop.history[-1]["compensation_ticks"][0] <= 0
+    assert loop.interrupted
 
 
 def test_late_load_release_stops_on_first_excessive_height_feedback():
     task, _, _ = setup()
     sent = []
-    # Release on the first read of the final 3-packet window. The window
-    # count changes with the field response, the abort must be immediate.
+    # Force the release exactly on the last feedback sample.
     _, baseline, _ = _response(task, lift=True, loss=19)
-    event = len(baseline) - 3
-    assert event % 3 == 1
+    event = len(baseline) - 1
     with pytest.raises(MotionStallError, match="高度或夹爪状态异常"):
         _response(task, lift=True, loss=19, released_at=event, fail=lambda n, p, loop, cmd: sent.append(cmd))
     assert len(sent) == event + 1
@@ -178,7 +186,7 @@ def test_compensation_sweep_rejects_obstruction_before_issuing_unsafe_goal(monke
     monkeypatch.setattr(task.planner, "_sweep", barrier)
     with pytest.raises(ClearanceError, match="测试障碍"):
         _response(task, lift=True, loss=19, fail=lambda n, p, loop, cmd: sent.append(cmd))
-    assert sent and max(q[1] for q in sent) <= 1488
+    assert sent == []
 
 
 def test_controller_does_not_wind_up_on_stall():

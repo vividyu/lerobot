@@ -18,6 +18,7 @@ from .bus_manager import default_urdf_calibration, qt, ticks_to_urdf_joints, v1_
 from .color_planner import ColorPlanner
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
 from .grasp_angles import choose, closing_axis
+from .round_order import _FINGER_HALF_WIDTH_MM
 from .table_geometry import R1_BOUNDS, R1_CUT, R1_RELIEF_MM, R1_WING_MM, TIP_ABOVE_TCP_MM
 
 PAINT = {
@@ -214,6 +215,8 @@ class TableSimulation:
         # Extra R1 descent-only camera bias in base XY. Positive X shifts
         # the physical TCP used for rendering toward +X, never the stone.
         self.wrist_bias_mm = [0.0, 0.0]
+        # True virtual tool offset affects both the view and physical contact.
+        self.tool_offset_mm = [-4.0, 2.0]
         self.pick = _mid(self.table["pick_bounds"])
         self.tray = None if self.fixed else _mid(self.table["place_bounds"])
         self.destination = np.array(self.fixed["xy"], dtype=float) if self.fixed else self.tray
@@ -467,7 +470,7 @@ class TableSimulation:
                 and step in {"下降至观察高度", "近距复核", "下降抓取"}
             )
             if step == "夹爪视觉纠偏" or descending:
-                physical = tcp + [-4, 2]
+                physical = tcp + self.tool_offset_mm
                 if descending:
                     # Independent of the estimated wrist matrix. A close
                     # stone may cross the bottom edge before the pads close.
@@ -603,17 +606,22 @@ class TableSimulation:
         delta = xy - self.pick
         self.pick_eccentricity = math.hypot(*delta)
         self.pick_error = self.pick_eccentricity
-        if not self.cfg.get("adaptive_pick") or self.table.get("board_model") != "u_r1":
+        if self.table.get("board_model") != "u_r1":
             return self.pick_error <= 2.5
-        plan = self.planner.grasp_plan or {}
+        plan = (self.planner.grasp_plan or {}) if self.cfg.get("adaptive_pick") else {}
         offset = plan.get("offset_mm", [0.0, 0.0])
         self.pick_error = math.dist(delta, offset)
-        if not math.hypot(*offset) <= 3.0 or not self.pick_error <= 2.5:
+        if not math.hypot(*offset) <= 3.0:
             return False
+        # Independent of the controller's visual tolerance. The stone must
+        # fit inside the open gap, overlap both pads and straddle the pinch.
         axis, width = self._jaw_span()
         opening = self.cal["jaw_max_travel_m"] * 1000
-        return abs(float(delta @ axis)) + width / 2 < opening and self.pick_eccentricity < min(
-            self.table["stone_radius_mm"], self.width_mm / 2
+        along_pad = abs(float(delta @ [-axis[1], axis[0]]))
+        return (
+            abs(float(delta @ axis)) + width / 2 < opening
+            and along_pad < _FINGER_HALF_WIDTH_MM
+            and self.pick_eccentricity < min(self.table["stone_radius_mm"], self.width_mm / 2)
         )
 
     def fixed_feedback(self, step: str, goal: list[int]) -> list[int]:
@@ -647,11 +655,12 @@ class TableSimulation:
                 self.q[5] = min(goal[5], self.cfg["open_tick"] + 10)
             elif goal[5] >= self.contact_tick:
                 x, y, z = self.planner.tcp(self.q)
-                fits = self._within_jaws(np.array([x - 4, y + 2]))
+                fits = self._within_jaws(np.array([x, y]) + self.tool_offset_mm)
                 surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
                 tip = z + TIP_ABOVE_TCP_MM - surface
                 if (
                     self.scenario != "empty"
+                    and not (self.scenario == "miss_once" and self.grasp_attempts == 1)
                     and fits
                     and 0 < tip < self.table["stone_height_mm"]
                 ):
@@ -680,7 +689,7 @@ class TableSimulation:
         if step == "合爪":
             self.grasp_attempts += 1
             xy = np.array(self.planner.tcp(self.q)[:2])
-            self.pick_error = float(np.linalg.norm(xy + [-4, 2] - self.pick))
+            self.pick_error = float(np.linalg.norm(xy + self.tool_offset_mm - self.pick))
             if self.pick_error > 2.5:
                 raise ValueError("模拟未抓住原石。")
             self.grasped = True

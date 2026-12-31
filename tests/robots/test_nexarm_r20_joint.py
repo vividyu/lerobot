@@ -67,7 +67,7 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
     run = _Run()
     transmit, move = rig.mgr.sort_segment, scene.fixed_feedback
     front, wrist = scene.render_front, scene.render_wrist
-    remaining = windows = retakes = 0
+    remaining = span = corrections = retakes = 0
     project = color_vision._item
 
     def registered(*args: object, **kwargs: object) -> dict:
@@ -93,10 +93,10 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
             scene.pick = old_pick
 
     def stream(frames: list[list[int]], guard: Callable, feedback: Callable) -> None:
-        nonlocal remaining, windows
-        remaining = len(frames) - 1
+        nonlocal remaining, span, corrections
+        remaining = span = len(frames) - 1
         if rig.task.state["step"] == ALIGN and not retakes:
-            windows += 1
+            corrections += 1
         transmit(frames, guard, feedback)
 
     def actuate(step: str, goal: list[int]) -> list[int]:
@@ -106,7 +106,7 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
         if step == "移至预抓高度" and not remaining and not scene.release_count:
             measured = HOVER.copy()
         elif step == ALIGN and not retakes:
-            measured = [1390, *READINGS[min(windows, len(READINGS)) - 1], 1199]
+            measured = [1390, *READINGS[round((len(READINGS) - 1) * (span - remaining - 1) / (span - 1))], 1199]
         result = move(step, measured)
         run.writes.append((step, goal.copy(), result.copy()))
         return result
@@ -118,7 +118,7 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
             return wrist()
         if step == ALIGN:
             run.views.append((len(run.writes), scene.q.copy()))
-            if windows:
+            if corrections:
                 retakes += 1
                 if retakes == 1 and case in {"estop", "serial"}:
                     run.stop_at = len(rig.sim.history)
@@ -128,7 +128,7 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
                         rig.mgr.estop()
         # After the archived leg, inject either a small unmodelled optical
         # offset or a persistent same-colour distractor in BOTH exposures.
-        shift = {"offset": 6, "decoy": 37}.get(case, 0) if retakes else 0
+        shift = {"offset": 6, "bias": 37, "decoy": 105}.get(case, 0) if retakes else 0
         return _camera(scene, shift)
 
     def infer(raw: np.ndarray, model: str) -> list[dict]:
@@ -153,12 +153,12 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
     state = _wait(rig)
     rig.mgr._motion_thread.join(4)
     assert not rig.mgr._motion_thread.is_alive()
-    assert windows == len(READINGS), (windows, state["message"], run.views, state.get("corrections"))
+    assert corrections == 1, (corrections, state["message"], run.views, state.get("corrections"))
     assert len(run.writes) == rig.sim.history.count(CMD_WRITE_POS)
     first, post = run.views[0][0], run.views[2][0]
     assert run.views[:2] == [(first, HOVER)] * 2
     assert all(step == ALIGN for step, _, _ in run.writes[first:post])
-    assert run.writes[post - 1][1:] == ([1393, 1561, 2205, 2731, 2045, 1199], AFTER)
+    assert run.writes[post - 1][2] == AFTER
     return state, run
 
 
@@ -175,14 +175,31 @@ def test_reproject_after_r20_leg_before_descent(
     assert run.views[2:4] == [(after, AFTER)] * 2
     assert run.writes[after - 1][2] == AFTER
     if case == "offset":
-        assert descent > after and set(steps[after:descent]) == {ALIGN}
+        assert descent == after
         assert run.views[-2:] == [(descent, run.writes[descent - 1][2])] * 2
     before = fixed.planner.tcp(run.writes[descent - 1][2])
     assert math.dist(before[:2], GREEN) <= 2.5 and before[2] >= 42
     slots = [1, 2] if case == "two" else [1]
-    assert fixed.grasp_attempts == fixed.release_count == len(slots)
+    assert fixed.grasp_attempts == fixed.release_count == len(slots), (state["message"], fixed.pick_error)
     assert [event["slot_id"] for event in fixed.release_events] == slots
     assert all(event["detached"] and event["independent_contained"] for event in fixed.release_events)
+
+
+def test_r20_persistent_nearby_bias_cannot_be_reported_as_a_delivery(
+    rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    # An in-range 37 px bias in both images can mimic a genuine displacement.
+    # It must never pass a failed contact as delivery or run another XY loop.
+    state, run = _round(rig, fixed, monkeypatch, "bias")
+    assert state["phase"] == "completed" and "跳过 1 项" in state["message"]
+    assert fixed.release_count == 0 and not fixed.release_events and not state["possible_load"]
+    assert len(state["corrections"]) <= 2 and fixed.grasp_attempts == 1
+    steps = list(dict.fromkeys(step for step, _, _ in run.writes))
+    assert "空夹张开" in steps and "搬运至 B 点" not in steps and "松爪" not in steps, state["message"]
+    first = next(i for i, (step, _, _) in enumerate(run.writes) if step == "空夹张开")
+    clearance = [fixed.planner.tcp(q) for _, _, q in run.writes[first:]]
+    assert max(math.dist(p[:2], clearance[0][:2]) for p in clearance) < 1.
+    assert clearance[-1][2] > 23 and fixed.q[5] == fixed.cfg["open_tick"]
 
 
 @pytest.mark.parametrize("fault", ["estop", "serial", "decoy"])
@@ -190,11 +207,13 @@ def test_r20_retake_fault_never_descends(
     rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, fault: str,  # noqa: F811
 ) -> None:
     state, run = _round(rig, fixed, monkeypatch, fault)
-    assert state["phase"] in {"error", "stopped"}, state["message"]
-    assert run.views[2] == (len(run.writes), AFTER)
     assert fixed.grasp_attempts == fixed.release_count == 0
     if fault == "decoy":
-        assert len(run.views) >= 4
+        assert state["phase"] == "completed" and "跳过 1 项" in state["message"]
+        assert len(run.views) >= 4 and not state["possible_load"]
+        assert all(step not in {"下降至观察高度", "下降抓取", "合爪"} for step, _, _ in run.writes)
     else:
+        assert state["phase"] in {"error", "stopped"}, state["message"]
+        assert run.views[2] == (len(run.writes), AFTER)
         assert run.stop_at is not None and rig.mgr.get_snapshot()["estop"]
         assert CMD_WRITE_POS not in rig.sim.history[run.stop_at:]

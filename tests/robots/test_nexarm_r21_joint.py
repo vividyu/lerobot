@@ -47,7 +47,7 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
         # move() reads its start. No command was sent to cause this change.
         if not run.reads and rig.task.state["step"] == LOW:
             scene.q = scene.q.copy()
-            scene.q[0] += 6
+            scene.q[0] += 14
             rig.sim.step("POSE " + " ".join(map(str, scene.q)))
             run.reads.append((len(run.writes), scene.q.copy()))
         return read()
@@ -56,10 +56,10 @@ def _round(rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, case: 
         nonlocal remaining, slipped
         remaining -= 1
         measured = goal.copy()
-        if not slipped and not remaining and (case, step) in {("drift", MID), ("low_drift", LOW)}:
+        if not slipped and not remaining and (case, step) in {("drift", MID), ("low_drift", LOW), ("reverse_drift", LOW)}:
             # A small turn of the base changes both TCP coordinates by about
-            # 3 mm in total. The original packet is still the approved target.
-            measured[0] += 6
+            # 6 mm in total, beyond the 5 mm tolerance. The original packet is still the approved target.
+            measured[0] += -14 if case == "reverse_drift" else 14
             slipped = True
         if seen_low and case == "stuck":
             measured = scene.q.copy()
@@ -127,7 +127,7 @@ def _vertical(path: np.ndarray) -> None:
 
 def _placed(state: dict, scene: TableSimulation) -> None:
     assert state["phase"] == "completed", state["message"]
-    assert scene.grasp_attempts == scene.release_count == 1
+    assert scene.grasp_attempts == scene.release_count == 1, (state["message"], state["corrections"], scene.pick_error)
     (event,) = scene.release_events
     assert event["slot_id"] == 1 and event["detached"] and event["independent_contained"]
     assert event["independent_rim_clearance_mm"] > 0
@@ -156,7 +156,7 @@ def test_r21_drift_after_mid_pair_discards_descent_before_first_write(
     count, shifted = slip
     prior = run.writes[count - 1][2]
     assert run.views[:2] == [(count, prior)] * 2
-    assert shifted[0] == prior[0] + 6
+    assert shifted[0] == prior[0] + 14
     assert run.views[2:4] == [slip] * 2, (state["message"], run.views)
     _placed(state, fixed)
     new_pair = [(n, q) for n, q in run.views if n > count]
@@ -171,19 +171,21 @@ def test_r21_drift_after_mid_pair_discards_descent_before_first_write(
     assert down[-1, 2] == pytest.approx(5, abs=0.6)
 
 
-@pytest.mark.parametrize("case", ["cross", "low_drift"])
+@pytest.mark.parametrize("case", ["cross", "low_drift", "reverse_drift"])
 def test_r21_retract_before_reacquisition_and_new_low_pair(
     rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, case: str,  # noqa: F811
 ) -> None:
     state, run = _round(rig, fixed, monkeypatch, case)
     _placed(state, fixed)
     _, low, clear, *again = _pairs(run)
-    assert sum(index == low for index, _ in run.views) >= 4  # suspect pair plus independent confirmation
+    # A clipped frame fails before pairing. Two independent clipped exposures
+    # permit a retreat only. A valid cross-view disagreement needs two pairs.
+    assert sum(index == low for index, _ in run.views) >= (4 if case == "cross" else 2)
     lift = _path(fixed, run, low, clear)
     assert lift[0, 2] < 10 and lift[-1, 2] > 23
     _vertical(lift)
     assert all(q[5] == fixed.cfg["open_tick"] for _, _, q in run.writes[low : again[-1]])
-    if case == "low_drift":
+    if case in {"low_drift", "reverse_drift"}:
         side = _path(fixed, run, clear, again[0])
         assert side[:, 2].min() > 23 and np.ptp(side[:, 2]) < 1
         assert math.dist(side[0, :2], side[-1, :2]) > 1.5
@@ -198,7 +200,11 @@ def test_r21_inconsistent_or_interrupted_descent_never_closes(
     rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, case: str,  # noqa: F811
 ) -> None:
     state, run = _round(rig, fixed, monkeypatch, case)
-    assert state["phase"] in {"error", "stopped"}, state["message"]
+    if case in {"persistent", "decoy"}:
+        assert state["phase"] == "completed" and "跳过 1 项" in state["message"]
+        assert not state["possible_load"]
+    else:
+        assert state["phase"] in {"error", "stopped"}, state["message"]
     assert fixed.grasp_attempts == fixed.release_count == 0
     lows = [index for index, q in run.views if fixed.planner.tcp(q)[2] < 10]
     assert lows and all(q[5] == fixed.cfg["open_tick"] for _, _, q in run.writes[lows[0] :])
@@ -206,7 +212,7 @@ def test_r21_inconsistent_or_interrupted_descent_never_closes(
         assert len(set(lows)) == 3
         _vertical(_path(fixed, run, lows[0], lows[-1]))
     elif case == "decoy":
-        assert lows[0] == len(run.writes) and "尺寸" in state["message"]
+        assert "尺寸" in state["message"] and fixed.planner.tcp(fixed.q)[2] > 23
     elif case == "stuck":
         # Reaching the planned endpoint on paper cannot prove tip clearance.
         replay = _Replay(fixed)

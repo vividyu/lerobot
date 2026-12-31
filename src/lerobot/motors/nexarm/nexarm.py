@@ -303,10 +303,12 @@ class NexArmMotorsBus:
         self, timeout: float, expected_cmd: int | None = None, *, strict: bool = False
     ) -> tuple[int, bytes] | None:
         buf = bytearray()
+        received = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             avail = self._serial.in_waiting
             if avail:
+                received = True
                 buf.extend(self._serial.read(avail))
                 while True:
                     result = self._try_parse(buf, strict=strict)
@@ -323,6 +325,10 @@ class NexArmMotorsBus:
                         return result
             else:
                 time.sleep(0.001)
+        # Discovery can tolerate a silent peer, but never treat noise or a
+        # discarded frame as silence. _try_parse may have emptied the buffer.
+        if received and strict and expected_cmd == _V1_STATUS:
+            raise RuntimeError("Invalid NexArm v1 status reply")
         return None
 
     def _try_parse(self, buf: bytearray, *, strict: bool = False) -> tuple[int, bytes] | None:

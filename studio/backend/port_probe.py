@@ -6,7 +6,19 @@ from typing import Any
 from .follower_v1 import BoardStatus, device_error
 
 
-def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
+def _has_late_input(row: dict[str, Any], bus: Any) -> bool:
+    try:
+        if not bus.has_pending_input:
+            return False
+        row["detail"] = "收到新的串口数据，暂时无法确认设备，请重新探测"
+    except (RuntimeError, OSError) as exc:
+        row.update(role="error", detail=f"无法读取串口 · {device_error(exc)}")
+    return True
+
+
+def scan_ports(
+    *, query_status: bool = False, confirmed_nexarm_only: bool = False, preferred_follower: str | None = None,
+) -> list[dict[str, Any]]:
     from serial.tools import list_ports
 
     from lerobot.motors.nexarm.nexarm import NexArmMotorsBus, map_leader_to_follower
@@ -49,20 +61,36 @@ def scan_ports(*, query_status: bool = False) -> list[dict[str, Any]]:
             except Exception as exc:
                 row.update(role="error", detail=f"无法打开或读取串口 · {device_error(exc)}")
 
-        # Only an explicit smart scan may issue E0, and only for a single
-        # silent or CMD 11 follower alone or alongside a confirmed leader.
+        # Both candidates must have exact USB IDs and be silent or broadcasting
+        # complete CMD 11 frames. Never use a remembered name as proof of identity.
         paired = len(rows) == 2 and any(r["role"] == "leader" for r in rows)
-        if len(candidates) == 1 and (len(rows) == 1 or paired):
-            row, bus = candidates[0]
+        if len(rows) == len(candidates) == 2 and confirmed_nexarm_only:
+            if rows[0]["port"].upper() == rows[1]["port"].upper():
+                return rows
+            preferred = (preferred_follower or "").strip().upper()
+            candidates.sort(key=lambda item: item[0]["port"].upper() != preferred)
+        elif not (len(candidates) == 1 and (len(rows) == 1 or paired)):
+            return rows
+
+        # Check both even after the first success: two valid followers conflict.
+        silent = []
+        for row, bus in candidates:
             broadcasting = row["firmware"] == "factory"
+            if not broadcasting and _has_late_input(row, bus):
+                continue
             try:
-                if not broadcasting and bus.has_pending_input:
-                    row["detail"] = "收到新的串口数据，暂时无法确认设备，请重新探测"
-                else:
-                    board = BoardStatus.read(bus)
-                    if not broadcasting or board.autonomous_follow:
-                        row.update(role="follower", firmware="v1", detail="从臂身份已确认")
+                board = BoardStatus.read(bus, include_fault_detail=False)
+                if not broadcasting or board.autonomous_follow:
+                    row.update(role="follower", firmware="v1", detail="从臂身份已确认")
+            except TimeoutError:
+                if not broadcasting:
+                    silent.append((row, bus))
             except (RuntimeError, OSError) as exc:
                 if not broadcasting:
                     row["detail"] = f"无法确认从臂 · {device_error(exc)}"
+
+        # A late reply on the first port while probing the second is ambiguous.
+        for row, bus in silent:
+            if not _has_late_input(row, bus):
+                row.update(probe_state="silent", detail="未收到串口数据或状态回复，未确认设备身份")
     return rows

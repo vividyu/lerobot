@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
 from uuid import uuid4
 
 from . import fixed_vision, sort_policy
@@ -13,6 +14,18 @@ from .round_order import plan_order as plan_order
 
 class Unavailable(ValueError):
     """Only raised before a target has caused any motion writes."""
+
+
+class PickMiss(RuntimeError):
+    """Alignment failed before closing. The cycle still needs a checked retreat."""
+
+
+@dataclass(frozen=True)
+class ClearedMiss:
+    """Only a measured empty, clear arm may hand off to the next colour."""
+
+    reason: str
+    delivery_status: str = ""
 
 
 def for_color(config: dict, color: str) -> dict:
@@ -73,7 +86,7 @@ class SortRound:
         batch.resuming = True
         for item in batch.items:
             if item["state"] == "skipped":
-                item.update(state="pending", reason="", rechecks=0)
+                item.update(state="pending", reason="", rechecks=0, delivery_status="", landed_source="")
         return batch
 
     def verify_delivered(self, slots: list[dict], tolerance: float, *, warnings: list[str] | None = None) -> None:
@@ -171,7 +184,7 @@ class SortRound:
         choose: Callable | None = None,
         on_warning: Callable[[str, str], object] | None = None,
     ) -> str:
-        """Only pre-motion Unavailable errors defer/skip a target.
+        """Recheck only pre-motion Unavailable errors. A cleared miss is final for this run.
 
         Mid-execution collisions, stalls, camera-close interruptions, and safety
         faults MUST propagate immediately and never skip to the next colour while
@@ -186,7 +199,7 @@ class SortRound:
                 item.update(state="running", reason="", rechecks=recheck)
                 publish(batch=self.snapshot(), color=item["color"])
                 try:
-                    perform(item)
+                    result = perform(item)
                     guard()
                 except Unavailable as exc:
                     guard()
@@ -194,7 +207,12 @@ class SortRound:
                         on_warning("round_skip", f"{item['number']} 号（{item['color']}）抓前预检跳过：{exc}")
                     item.update(state="skipped" if recheck else "deferred", reason=str(exc))
                 else:
-                    item["state"] = "completed"
+                    if isinstance(result, ClearedMiss):
+                        item.update(state="skipped", reason=result.reason, delivery_status=result.delivery_status)
+                        if on_warning is not None:
+                            on_warning("pick_miss", f"{item['number']} 号已跳过，{result.reason}")
+                    else:
+                        item["state"] = "completed"
                 self.current = None
                 publish(batch=self.snapshot())
         guard()
@@ -202,9 +220,9 @@ class SortRound:
         completed = [item for item in self.items if item["state"] == "completed"]
         failures = " · ".join(f"{i['number']} 号 {i['reason']}" for i in skipped)
         message = f"完成 {len(completed)} 项，跳过 {len(skipped)} 项"
-        if self.relaxed and completed:
+        if self.relaxed:
             confirmed = sum(1 for i in completed if i.get("delivery_status") == "confirmed")
-            empty_grips = sum(1 for i in completed if i.get("delivery_status") == "empty_grip")
+            empty_grips = sum(1 for i in skipped if i.get("delivery_status") == "empty_grip")
             unverified = sum(1 for i in completed if i.get("delivery_status") not in ("", "confirmed", "empty_grip"))
             if empty_grips or unverified:
                 message += f"（确认落盘 {confirmed}、未核实 {unverified}、空夹 {empty_grips}）"

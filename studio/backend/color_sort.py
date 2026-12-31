@@ -32,7 +32,7 @@ from .color_task import (
     fresh_front, observe_at_rest, preflight,
 )
 from .photo_pose import StrictModel, fingerprint, read, store
-from .sort_round import SortRound, Unavailable, for_color, plan_order
+from .sort_round import ClearedMiss, PickMiss, SortRound, Unavailable, for_color, plan_order
 from .sort_stress import StressJob
 from .table_config import (
     OpenTable, SortColor, legacy_fixed_vision, legacy_r1, restore_fixed_vision, restore_r1, template, validate_open,
@@ -1483,10 +1483,44 @@ class ColorSort:
             return
         raise Unavailable(reason or "未找到可行的抓放路径。")
 
+    def _clear_miss(self, cycle: ColorCycle, *, after_release: bool = False) -> None:
+        """Withdraw vertically from an abandoned alignment. Never retry a close or a release."""
+        cfg = cycle.cfg
+
+        def observe() -> list[float]:
+            self._guard_auto()
+            cycle.guard()
+            if cycle.planner.contact or self.state.get("load_jammed") or self._load_marker_jammed():
+                raise RuntimeError("尚不能排除夹持或卡爪，已停止分拣。")
+            if after_release:
+                if not (self.state.get("verification") or {}).get("cleared") or (
+                    self.state.get("contact") or {}
+                ).get("contact_detected") is not False:
+                    raise RuntimeError("未核实空夹和释放状态，已停止分拣。")
+            elif self.state["possible_load"] or self.load_marker.exists() or self.state.get("contact"):
+                raise RuntimeError("无法确认空爪，未启动自动撤离。")
+            actual = self.bus.sort_read()
+            cycle.guard()
+            cycle.planner.check(actual)
+            if abs(actual[5] - cfg["open_tick"]) > table_unfold.OPEN_TOLERANCE:
+                raise RuntimeError("夹爪未保持张开，已停止分拣。")
+            return cycle.planner.tcp(actual)
+
+        tcp = observe()
+        # A completed empty-grip cycle has already withdrawn from the plate.
+        # Its evidence never authorises a second attempt to open or move.
+        if not after_release and tcp[2] < cfg["transit_z"]:
+            cycle.move("空夹撤离", [*tcp[:2], cfg["transit_z"]])
+            tcp = observe()
+        floor = cycle.planner._transfer_floor() - cfg["table"]["uncertainty_mm"]
+        if tcp[2] < floor or not wrist_servo.above_stone(cfg, tcp[2]):
+            raise RuntimeError(f"空爪撤离后实测高度 {tcp[2]:.1f} mm 仍不足，未启动横移。")
+        self._guard_auto()
+
     def _perform(
         self, front, wrist, capture, item=None, ranked: _RankedPick | None = None,
         *, allow_folded_open: bool = False,
-    ) -> None:
+    ) -> ClearedMiss | None:
         color = self.state["color"]
         cfg = for_color(self.state["config"], color)
         if item:
@@ -1534,17 +1568,31 @@ class ColorSort:
         cycle.segmenter = self.segmenter
         try:
             cycle.run(self.start_ticks)
+        except PickMiss as exc:
+            if not (self.state["auto_run"] and cycle.fast):
+                raise
+            self._clear_miss(cycle)
+            reason = f"{str(exc).rstrip('。，')}，空爪已撤离。"
+            if not item:
+                raise RuntimeError(reason) from exc
+            empty = (self.state.get("verification") or {}).get("delivery_status") == "empty_grip"
+            return ClearedMiss(reason, delivery_status="empty_grip" if empty else "")
         except Exception:
             # A failed transfer or lost release feedback is just as uncertain as a jammed jaw.
             if self.state["possible_load"] and self._load_marker_jammed():
                 self.publish(possible_load=True, load_jammed=True)
             raise
+        if item and cycle.fast and (self.state["verification"] or {}).get("delivery_status") == "empty_grip":
+            self._clear_miss(cycle, after_release=True)
+            self.publish(possible_load=False)
+            return ClearedMiss("合爪未检测到接触，已空爪撤离。", delivery_status="empty_grip")
         self.publish(possible_load=False)
         if item:
             table = cfg["table"]
             slot = next(s for s in table["destinations"] if s["id"] == item["number"])
             radius = max(table["stone_radius_mm"], cycle.reviewed["stone"]["radius_mm"])
             self.round.remember(slot, self.state["verification"], radius)
+        return None
 
     def _run(self, allow_folded_open: bool = False) -> None:
         try:
@@ -1561,8 +1609,9 @@ class ColorSort:
                     def perform(item):
                         nonlocal ranked, allow_folded_open
                         current, ranked = ranked, None
-                        self._perform(front, wrist, capture, item, current, allow_folded_open=allow_folded_open)
+                        result = self._perform(front, wrist, capture, item, current, allow_folded_open=allow_folded_open)
                         allow_folded_open = False
+                        return result
 
                     choose = None
                     cfg = self.state["config"]

@@ -452,6 +452,7 @@ export interface LogEntry {
 export interface PortProbeItem {
   port: string
   role: string
+  probe_state?: 'silent'
   firmware: 'v1' | 'factory' | null
   detail: string
   hwid?: string

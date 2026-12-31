@@ -72,11 +72,12 @@ def test_motion_hint_uses_two_distinct_causal_frames_and_ignores_zoom() -> None:
 
     assert not watch.shifted(0.10, warped(0, 1.05), 0.11)
     assert not watch.shifted(0.20, warped(0, 1.10), 0.21)
-    assert not watch.shifted(0.30, warped(15, 1), 0.31)
-    assert not watch.shifted(0.30, warped(15, 1), 0.32)  # same exposure
-    assert not watch.shifted(0.41, warped(15, 1), 0.40)  # future
-    assert watch.shifted(0.40, warped(15, 1.05), 0.41)
-    assert not watch.shifted(0.50, warped(15, 1.05), 0.92)  # stale
+    assert not watch.shifted(0.25, warped(15, 1), 0.26)  # 3 mm, inside the grasp tolerance
+    assert not watch.shifted(0.30, warped(30, 1), 0.31)
+    assert not watch.shifted(0.30, warped(30, 1), 0.32)  # same exposure
+    assert not watch.shifted(0.41, warped(30, 1), 0.40)  # future
+    assert watch.shifted(0.40, warped(30, 1.05), 0.41)
+    assert not watch.shifted(0.50, warped(30, 1.05), 0.92)  # stale
 
 
 @pytest.mark.parametrize("low", [False, True])
@@ -103,7 +104,7 @@ def test_fast_descent_pauses_on_drift_then_corrects_at_one_height(low: bool) -> 
         def drift(target, actual) -> None:
             z = sim.planner.tcp(actual)[2]
             if not slip and (z < 16 if low else z > 30):
-                sim.q[0] += 10
+                sim.q[0] += 15
                 slip.append(sim.writes)
                 feedback(target, sim.q)
                 pytest.fail("The interrupted descent must unwind before issuing another command")
@@ -169,7 +170,7 @@ def test_cached_motion_frames_pause_but_cannot_command_a_side_step() -> None:
 
     def latest(now: float) -> tuple:
         cached.append(sim.writes)
-        frame = np.roll(anchors[0], 20, axis=1) if len(cached) <= 2 else anchors[0]
+        frame = np.roll(anchors[0], 32, axis=1) if len(cached) <= 2 else anchors[0]
         return (now, frame), False, False, "", now
 
     sim.wrist.render = wrist

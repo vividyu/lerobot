@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "studio")]
+from nexarm import resolve_probed_ports  # noqa: E402
 from backend.bus_manager import NexArmBusManager  # noqa: E402
 from backend.follower_v1 import FRAME_MAX_AGE, UI_TIMEOUT, BoardStatus, parse_mac  # noqa: E402
 from backend.port_probe import scan_ports  # noqa: E402
@@ -226,18 +227,90 @@ def test_oem_port_discovery(oem, monkeypatch, devices, query, roles, commands):
     check_discovery(oem[0], monkeypatch, devices, query, roles, commands)
 
 
-def check_discovery(sim, monkeypatch, devices, query, roles, commands):
+@pytest.mark.parametrize(
+    "follower,preferred,expected_order",
+    [
+        ("v1", "COM45", ["COM45", "COM44"]),
+        ("v1", "COM44", ["COM44", "COM45"]),  # Saved port now belongs to the silent peer.
+        ("v1", None, ["COM44", "COM45"]),
+        ("v1", "COM99", ["COM44", "COM45"]),
+        ("legacy_locked", "COM45", ["COM45", "COM44"]),  # Discovery must not request E7.
+    ],
+)
+def test_confirmed_port_discovery_with_silent_peer(rig, monkeypatch, follower, preferred, expected_order):
+    rows, order = check_discovery(
+        rig[2], monkeypatch, ["silent", follower], True, ["ambiguous", "follower"], [0xE0, 0xE0],
+        confirmed_nexarm_only=True, preferred_follower=preferred,
+    )
+    assert order == expected_order
+    assert rows[0]["probe_state"] == "silent"
+    assert resolve_probed_ports(rows) == dict(
+        ambiguous=False, follower_port="COM45", leader_port=None, follower_firmware="v1",
+    )
+
+
+def test_confirmed_oem_port_discovery_with_silent_peer(oem, monkeypatch):
+    rows, order = check_discovery(
+        oem[0], monkeypatch, ["streaming", "silent"], True, ["follower", "ambiguous"], [0xE0, 0xE0],
+        confirmed_nexarm_only=True,
+    )
+    assert order == ["COM44", "COM45"]
+    assert rows[1]["probe_state"] == "silent"
+    assert resolve_probed_ports(rows) == dict(
+        ambiguous=False, follower_port="COM44", leader_port=None, follower_firmware="v1",
+    )
+
+
+@pytest.mark.parametrize(
+    "devices,query,confirmed,expected_order",
+    [
+        (["v1", "silent"], False, True, []),
+        (["v1", "silent"], True, False, []),
+        (["v1", "silent", "leader"], True, True, []),
+        (["v1", "busy"], True, True, []),
+        (["v1", "noise"], True, True, []),
+        (["v1", "spoof"], True, True, []),
+        (["v1", "duplicate"], True, True, []),
+        (["late", "v1"], True, True, ["COM45"]),
+        (["delayed", "v1"], True, True, ["COM44", "COM45"]),
+        (["v1", "bad_checksum"], True, True, ["COM44", "COM45"]),
+        (["v1", "bad_status"], True, True, ["COM44", "COM45"]),
+        (["v1", "write_error"], True, True, ["COM44", "COM45"]),
+        (["v1", "factory"], True, True, ["COM44", "COM45"]),
+        (["v1", "v1"], True, True, ["COM44", "COM45"]),
+        (["silent", "silent"], True, True, ["COM44", "COM45"]),
+    ],
+)
+def test_dual_port_discovery_refuses_conflicts(rig, monkeypatch, devices, query, confirmed, expected_order):
+    rows, order = check_discovery(
+        rig[2], monkeypatch, devices, query, None, [0xE0] * len(expected_order),
+        confirmed_nexarm_only=confirmed, preferred_follower="COM44",
+    )
+    assert order == expected_order
+    assert resolve_probed_ports(rows) == dict(
+        ambiguous=True, follower_port=None, leader_port=None, follower_firmware=None,
+    )
+    for device, row in zip(devices, rows, strict=True):
+        if device != "silent" or not order:
+            assert row.get("probe_state") != "silent"
+
+
+def check_discovery(sim, monkeypatch, devices, query, roles, commands, **options):
     ports = []
     closed = []
+    requests = []
+    delayed = []
     for i, name in enumerate(devices):
         ch340 = name not in ("other", "spoof")
-        ports.append(SimpleNamespace(device=f"COM{i + 44}", vid=0x1A86 if ch340 else 0, pid=0x7523,
+        port = "com44" if name == "duplicate" else f"COM{i + 44}"
+        ports.append(SimpleNamespace(device=port, vid=0x1A86 if ch340 else 0, pid=0x7523,
                                      description="other" if name == "other" else "USB-SERIAL CH340", hwid=""))
+    names = {port.device: name for port, name in zip(ports, devices, strict=True)}
     monkeypatch.setattr("serial.tools.list_ports.comports", lambda: ports)
 
     class FakeUSB(NexArmMotorsBus):
         def connect(self):
-            self.name = devices[int(self.port[3:]) - 44]
+            self.name = names[self.port]
             if self.name == "busy":
                 raise PermissionError("in use")
             if self.name in ("v1", "no_reply", "streaming"):
@@ -252,15 +325,43 @@ def check_discovery(sim, monkeypatch, devices, query, roles, commands):
                 "factory": FACTORY_TELEMETRY,
                 "noise": b"\xff\xff\xff\x1a\x0b",
             }.get(self.name, b""))
-            def no_reply(data):
-                assert self.name == "factory" and data == build_frame(SYSTEM_ID, 0xE0, b"")
+
+            def read(n):
+                data = bytes(raw[:n])
+                del raw[:n]
+                if self._serial.in_waiting:
+                    self._serial.in_waiting = len(raw)
+                return data
+
+            def receive(data):
+                raw.extend(data)
+                self._serial.in_waiting = len(raw)
+
+            def write(data):
                 sim.history.append(data[4])
+                if self.name == "write_error":
+                    raise OSError("USB disconnected")
+                if self.name == "delayed":
+                    delayed.append(receive)
+                if self.name == "legacy_locked":
+                    receive(build_frame(SYSTEM_ID, 0xE0, bytes([1, 0, 0, 4, 0x40, 2, 1, 2, 3, 4])))
+                if self.name == "bad_status":
+                    receive(build_frame(SYSTEM_ID, 0xE0, bytes([1]) + bytes(9)))  # Invalid channel.
+                if self.name == "bad_checksum":
+                    reply = build_frame(SYSTEM_ID, 0xE0, bytes([1, 1, 0, 0, 0x10, 2]) + bytes(4))
+                    receive(reply[:-1] + bytes([reply[-1] ^ 1]))
                 return len(data)
 
             self._serial = SimpleNamespace(
-                read=lambda n: bytes([raw.pop(0)]) if raw else b"", write=no_reply,
+                read=read, write=write,
                 in_waiting=0, close=lambda: None, reset_input_buffer=raw.clear,
             )
+
+        def _send(self, frame, *args, **kwargs):
+            requests.append((self.port, frame))
+            if delayed:
+                delayed.pop()(b"!")  # First port starts talking while the other port is queried.
+            return super()._send(frame, *args, **kwargs)
 
         def listen_identity(self, **kwargs):
             identity = super().listen_identity(timeout=0.01, **kwargs)
@@ -273,10 +374,12 @@ def check_discovery(sim, monkeypatch, devices, query, roles, commands):
             super().disconnect()
 
     monkeypatch.setattr("lerobot.motors.nexarm.nexarm.NexArmMotorsBus", FakeUSB)
-    rows = scan_ports(query_status=query)
-    assert [row["role"] for row in rows] == roles
+    rows = scan_ports(query_status=query, **options)
+    if roles is not None:
+        assert [row["role"] for row in rows] == roles
+    assert [frame for _, frame in requests] == [build_frame(SYSTEM_ID, cmd) for cmd in commands]
     assert sim.history == commands
-    assert sorted(closed) == sorted(set(devices) - {"other"})
+    assert sorted(closed) == sorted(name for name in devices if name != "other")
     assert "challenge" not in json.dumps(rows)
     for row, name in zip(rows, devices):
         assert all(word not in row["detail"].lower() for word in ("v1", "空闲", "监听"))
@@ -286,6 +389,7 @@ def check_discovery(sim, monkeypatch, devices, query, roles, commands):
         assert row["firmware"] == expected
         if name in ("v1", "streaming"):
             assert not sim.is_open
+    return rows, [port for port, _ in requests]
 
 
 def control(api, mgr, action, **kwargs):

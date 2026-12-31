@@ -170,6 +170,10 @@ def measure(
     return left + right, spare
 
 
+class InsufficientJawRoom(ValueError):
+    """The measured contour will not fit between the fingers at this offset."""
+
+
 def recheck(
     planner: ColorPlanner,
     stone: dict,
@@ -201,7 +205,7 @@ def recheck(
                 offset=planner.grasp_plan.get("offset_mm") if selected else None, center=center,
             )
             if spare <= 0:
-                raise ValueError("当前 J5 方向的夹持余量不足，请重新识别。")
+                raise InsufficientJawRoom("当前 J5 方向的夹持余量不足，请重新识别。")
             if selected and abs(width - planner.grasp_plan["width_mm"]) > 2 * planner.table["uncertainty_mm"]:
                 raise ValueError("当前轮廓的夹取宽度已变化，请重新识别。")
     except ValueError as exc:

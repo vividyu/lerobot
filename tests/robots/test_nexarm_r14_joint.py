@@ -37,6 +37,7 @@ class _Run:
     writes: list[tuple[str, list[int], list[int]]] = field(default_factory=list)
     reads: list[tuple[int, list[int]]] = field(default_factory=list)
     views: list[tuple[int, list[int]]] = field(default_factory=list)
+    streams: list[str] = field(default_factory=list)
     stop_at: int | None = None
 
 
@@ -106,6 +107,7 @@ def _round(
 
     def stream(frames: list[list[int]], guard: Callable, feedback: Callable) -> None:
         nonlocal remaining
+        run.streams.append(rig.task.state["step"])
         remaining = len(frames) - 1
 
         def check(target: list[int], actual: list[int]) -> None:
@@ -146,9 +148,13 @@ def test_loaded_shoulder_and_elbow_recover_then_reobserve(
     assert state["wrist_contact_uv"] == [319, 395]
     steps = [step for step, _, _ in run.writes]
     first = steps.index(RESTORE)
-    resumed = steps.index(ALIGN, first)
-    descent = steps.index("下降至观察高度", resumed)
-    assert first < resumed < descent < steps.index("下降抓取") < steps.index("合爪")
+    descent = steps.index("下降至观察高度", first)
+    resumed = next(i for i in range(first, descent + 1) if steps[i] != RESTORE)
+    assert first < resumed <= descent < steps.index("下降抓取") < steps.index("合爪")
+    # With an unloaded or lightly loaded shoulder, the stationary pair
+    # already falls inside the 5 mm gate. Do not send an extra correction.
+    assert run.streams.count(RESTORE) == 1
+    assert run.streams.count(ALIGN) == len(state["corrections"]) == (2 if shoulder == 19 else 1)
     assert any(q == HOVER for _, q in run.reads)
     assert run.writes[first - 1][2] == SLIP
     assert (first, SLIP) in run.reads
@@ -161,12 +167,16 @@ def test_loaded_shoulder_and_elbow_recover_then_reobserve(
     assert abs(lift_goal[1] - lifted[1] - shoulder) <= jitter
     assert round(replay.pose(lifted)[2], 1) == pytest.approx(45.0, abs=3)
     assert sum(i == resumed and q == lifted for i, q in run.views) >= 2
-    assert max(goal[2] - q[2] for step, goal, q in run.writes[resumed:descent] if step == ALIGN) == 19 + jitter
+    if shoulder == 19:
+        assert resumed < descent
+        assert max(goal[2] - q[2] for step, goal, q in run.writes[resumed:descent] if step == ALIGN) == 19 + jitter
+    else:
+        assert resumed == descent
     assert sum(i == descent and q == run.writes[descent - 1][2] for i, q in run.views) >= 2
     assert sum(np.linalg.norm(delta) for delta in state["corrections"]) <= 18
     before_descent = replay.pose(run.writes[descent - 1][2])
     assert round(before_descent[2], 1) >= 42
-    assert np.linalg.norm(np.asarray(before_descent[:2]) + PAD_BIAS - GREEN) <= 2.5
+    assert np.linalg.norm(np.asarray(before_descent[:2]) + PAD_BIAS - GREEN) <= 5.0
     assert fixed.grasp_attempts == fixed.release_count == 1
     (event,) = fixed.release_events
     assert event["slot_id"] == 1 and event["detached"] and event["independent_contained"]

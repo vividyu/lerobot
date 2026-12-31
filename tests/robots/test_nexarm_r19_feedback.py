@@ -25,15 +25,23 @@ TARGET = [200.69, -162.86, 43.8]
 
 
 def _replay(sim, readings):
-    """One bus sample for the entry and one at the end of each short window."""
+    """Inject archived polls in order over one new, counterfactual smooth leg.
+
+    Polls are not a servo trace. No missing exposure or physical response to
+    new targets is inferred. Preserve the measured endpoints for re-observation.
+    """
     sent = []
 
     def stream(frames, guard, feedback):
-        guard()
-        cmd = frames[1] if not sent else frames[-1]
-        sim.q = readings[len(sent)].copy()
-        sent.append(cmd.copy())
-        feedback(cmd, sim.q)
+        assert not sent, "A correction must not replay or append motion windows"
+        sent.append(frames)
+        assert len(frames) >= 3
+        for index, cmd in enumerate(frames[1:]):
+            guard()
+            sample = round(index * (len(readings) - 1) / (len(frames) - 2))
+            sim.q = readings[sample].copy()
+            if index % 3 == 0 or index == len(frames) - 2:
+                feedback(cmd, sim.q.copy())
 
     sim.sort_segment = stream
     return sent
@@ -54,8 +62,7 @@ def test_logged_pair_and_feedback_stop_at_first_unrecorded_exposure(tmp_path):
         assert p == pytest.approx(row["pad_xyz_mm"], abs=0.01)
         assert math.dist(p[:2], xy) == pytest.approx(row["xy_to_green_mm"], abs=0.001)
 
-    # These polls are not a serial trace. Pair each lead with the following
-    # measured pose. Verify that the new controller reproduces every lead.
+    # The old windows provide the measured poses, never the new commands.
     leads = [i for i, row in enumerate(trace) if row["compensation_ticks"] is not None]
     responses = [trace[leads[0] - 1]["ticks"], *(trace[i + 1]["ticks"] for i in leads)]
     sent = _replay(sim, responses)
@@ -91,10 +98,9 @@ def test_logged_pair_and_feedback_stop_at_first_unrecorded_exposure(tmp_path):
     assert task.corrections == [data["step_request"]["delta_mm"]]
     (report,) = task.motion_history
     assert report["tail_recheck"] and report["actual"] == TAIL
-    assert [r["compensation_ticks"] for r in report["load_feedback"]] == [
-        trace[i]["compensation_ticks"] for i in leads
-    ]
-    assert len(sent) == len(responses) and task._confirm_hover
+    assert len(sent) == 1 and task._confirm_hover
+    assert len(responses) > 10 and sim.q == TAIL
+    assert math.dist(task.planner.tcp(TAIL)[:2], xy) < wrist_servo.ALIGN_MM
     assert task._reference is None and not sim.grasp_attempts
 
 
@@ -106,12 +112,14 @@ def _leg():
 
 
 @pytest.mark.parametrize("elbow", [2165, 2172])
-def test_frozen_from_start_or_far_from_goal_remains_a_stall(elbow):
+def test_frozen_or_partial_motion_requires_new_measurement_not_more_ticks(elbow):
     task, sim, _, frames = _leg()
-    sent = _replay(sim, [HOVER] + [[1391, 1566, elbow, 2723, 2045, 1199]] * 10)
-    with pytest.raises(MotionStallError):
-        task.execute_segment(STEP, frames, TARGET)
-    assert len(sent) <= 9 and not sim.grasp_attempts and not task._load_recheck
+    measurement = HOVER if elbow == HOVER[2] else [1391, 1566, elbow, 2723, 2045, 1199]
+    sent = _replay(sim, [HOVER] + [measurement] * 10)
+    end = task.execute_segment(STEP, frames, TARGET)
+    assert end == sim.q and sim.q[2] == elbow
+    assert len(sent) == 1 and not sim.grasp_attempts and task._load_recheck
+    assert task._reference is None
 
 
 @pytest.mark.parametrize("fault", ["moving", "sag", "grip", "invalid", "collision", "camera"])
@@ -156,7 +164,12 @@ def test_no_replay_of_discarded_path_while_settling(fault, monkeypatch):
 
     monkeypatch.setattr(task.planner, "_sweep", check)
     sim.sort_read = sample
-    if fault == "camera":
+    if fault == "sag":
+        # A stable sag still above clearance transfers to the vertical recovery.
+        end = task.execute_segment(STEP, frames, TARGET)
+        assert end[1] == TAIL[1] - 9 and task.planner.tcp(end)[2] < 42
+        assert task._load_recheck and task._reference is None
+    elif fault == "camera":
         monkeypatch.setattr(sort_camera, "wait_for_pair", lambda *args: None)
         assert task.execute_segment(STEP, frames, TARGET) == TAIL
         assert task._camera_pauses == 1 and task._load_recheck
@@ -164,7 +177,7 @@ def test_no_replay_of_discarded_path_while_settling(fault, monkeypatch):
         error = {"invalid": ValueError, "collision": ClearanceError}.get(fault, MotionStallError)
         with pytest.raises(error):
             task.execute_segment(STEP, frames, TARGET)
-    assert count and len(sent) == len(readings) and not sim.grasp_attempts
+    assert count and len(sent) == 1 and not sim.grasp_attempts
 
 
 def test_tail_never_grants_descent_without_a_consistent_new_pair():
@@ -186,7 +199,7 @@ def test_tail_never_grants_descent_without_a_consistent_new_pair():
     assert task._reference is None and not sim.writes
 
 
-def test_confirmation_cannot_average_away_a_frame_outside_alignment():
+def test_confirmation_uses_consistent_pair_mean_near_alignment_boundary():
     task, sim, _ = setup()
     sim.q = TAIL.copy()
     x, y, z = task.planner.tcp(sim.q)
@@ -195,8 +208,9 @@ def test_confirmation_cannot_average_away_a_frame_outside_alignment():
     task.corrections = [[3.59, -3.56]]
     task._hover_uv, task._hover_z = [320, 240], z
     task._hover_tilt = task._wrist_tilt(sim.q)
-    task.segmenter = HoverModel([prediction(327, 240)], [prediction(332, 240)])
-    sim.wrist.render = lambda: stone(330, 240)
-    with pytest.raises(wrist_servo.ReobserveError, match="对准判断不一致"):
-        task._align(sim.q, [x, y])
-    assert len(task.segmenter.frames) == 2 and not sim.writes and task._reference is None
+    task.segmenter = HoverModel([prediction(343, 240)], [prediction(346, 240)])
+    images = iter([stone(343, 240), stone(346, 240)])
+    sim.wrist.render = lambda: next(images)
+    # 4.6 and 5.2 mm are consistent views, averaging to 4.9 mm.
+    assert task._align(sim.q, [x, y]) is None
+    assert len(task.segmenter.frames) == 2 and not sim.writes and task._reference is not None

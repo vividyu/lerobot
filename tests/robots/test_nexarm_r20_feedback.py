@@ -128,7 +128,7 @@ def test_r20_static_object_reprojects_on_original_and_five_lossy_previews() -> N
         residual = matrix @ (shot["uv"] - aim) / scale
         estimate = finish[:2] + residual
         assert math.dist(estimate, data["global_xy"]) < .36
-        assert wrist_servo.ALIGN_MM < np.linalg.norm(residual) < 2.30
+        assert 2.0 < np.linalg.norm(residual) < 2.30 < wrist_servo.ALIGN_MM
         assert math.dist(estimate, data["global_xy"]) < math.dist(finish[:2], data["global_xy"])
 
 
@@ -187,10 +187,9 @@ def test_r20_real_onnx_and_feedback_end_before_missing_confirm(tmp_path: Path, m
     assert residual == pytest.approx([-.447, -2.195], abs=.08)
     assert math.dist(np.add(p.tcp(after)[:2], residual), data["global_xy"]) < .4
     assert task.corrections == [[3.33, -4.0]]
-    assert sent[1:] == [row["target"] for row in windows]
+    assert len(sent) == 1
     (report,) = task.motion_history
-    assert not report.get("tail_recheck") and report["actual"] == after
-    assert [r["compensation_ticks"] for r in report["load_feedback"]] == [r["compensation_ticks"] for r in windows]
+    assert report["actual"] == after and sim.q == after
     assert task._hover_uv == pytest.approx([304.54, 219.16], abs=.1)
     # The request for the missing next frame clears the live overlay.
     aims = [state["aim_uv"] for _, state, image in events if image and state and state.get("aim_uv")]
@@ -198,7 +197,7 @@ def test_r20_real_onnx_and_feedback_end_before_missing_confirm(tmp_path: Path, m
     assert task._confirm_hover and task._reference is None and not sim.grasp_attempts
 
 
-def test_synthetic_pair_near_last_centroid_only_proposes_a_small_level_correction() -> None:
+def test_synthetic_pair_near_last_centroid_accepts_residual_without_more_motion() -> None:
     # This is a separate simulation of two fresh frames, not a
     # continuation of the truncated real recording above.
     task, sim, _ = setup()
@@ -214,23 +213,23 @@ def test_synthetic_pair_near_last_centroid_only_proposes_a_small_level_correctio
     task.segmenter = HoverModel([prediction(315, 218, axes=(65, 59))], [prediction(314, 218, axes=(65, 59))])
     images = iter([stone(315, 218), stone(314, 218)])
     sim.wrist.render = lambda: next(images)
-    planned, delta, error, z = task._align(sim.q, xy)
-    assert wrist_servo.ALIGN_MM < error < 2.4 and z == 43.6
-    assert delta == pytest.approx([-.36, -1.83], abs=.12)
-    assert math.dist(planned["stone"]["xy"], xy) < .3
+    assert task._align(sim.q, xy) is None
+    assert math.dist(task._reference.center_xy, xy) < .5
+    assert 2 < math.dist(task.planner.tcp(sim.q)[:2], task._reference.center_xy) < 2.4
     assert len(task.segmenter.frames) == 2 and not sim.writes and not sim.grasp_attempts
 
 
-@pytest.mark.parametrize("u,previous_shift", [(343, 0), (352, 4)])
+@pytest.mark.parametrize("u,previous_shift", [(338, 0), (340, 4)])
 def test_inconsistent_pair_archives_both_exposures_and_pose_without_motion(
     tmp_path: Path, u: int, previous_shift: int,
 ) -> None:
     task, sim, _ = setup()
     xyz = task.planner.tcp(sim.q)
     task._confirm_hover, task._last_hover_error = True, 9.
-    # First case exceeds 4 mm from the previous pick but not the 6 mm
-    # global gate. Second is near the prior estimate yet fails the global gate.
+    # Both new pairs are over 18 mm from the registered stone.
+    # Ordinary differences of 4 or 6 mm no longer imply a different stone.
     yaw = math.radians(32)
+    origin = np.add(xyz[:2], np.array([math.sin(yaw), math.cos(yaw)]) * 16.).tolist()
     task._hover_estimate = np.subtract(xyz[:2], np.array([math.sin(yaw), math.cos(yaw)]) * previous_shift).tolist()
     task._hover_uv, task._hover_z = [320, 240], xyz[2]
     task._hover_tilt = task._wrist_tilt(sim.q)
@@ -241,7 +240,7 @@ def test_inconsistent_pair_archives_both_exposures_and_pose_without_motion(
     task.samples = vision_samples.VisionSampleStore(tmp_path, enabled=True, simulated=True, min_free_bytes=0)
     try:
         with pytest.raises(wrist_servo.ReobserveError, match="前一观察位置不一致"):
-            task._align(sim.q, xyz[:2])
+            task._align(sim.q, origin)
         assert task.samples.flush() and task.samples.status()["saved_count"] == 2
     finally:
         task.samples.close()

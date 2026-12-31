@@ -182,7 +182,9 @@ class BoardStatus:
         return self.direct_follow and not self.gradual_supported
 
     @classmethod
-    def read(cls, device: Any, cmd: int = STATUS, data: bytes = b"") -> BoardStatus:
+    def read(
+        cls, device: Any, cmd: int = STATUS, data: bytes = b"", *, include_fault_detail: bool = True,
+    ) -> BoardStatus:
         raw = device.v1_command(cmd, data)
         if len(raw) != 10 or raw[0] != 1:
             raise RuntimeError("无法识别从臂回复，请检查端口和设备是否兼容")
@@ -205,7 +207,9 @@ class BoardStatus:
         autonomous = bool(flags & AUTONOMOUS_FOLLOW)
         if cmd == STOP and autonomous and mode == 0 and not fault:
             raise RuntimeError("从臂仍由原厂控制，急停未确认")
-        detail = read_gap_detail(device) if mode == 0 and supported and not direct and fault in (4, 6) else ""
+        detail = ""
+        if include_fault_detail and mode == 0 and supported and not direct and fault in (4, 6):
+            detail = read_gap_detail(device)
         # An expired lease can reject E5 with a valid locked state. Preserve
         # its original fault instead of masking it with another STOP.
         if (

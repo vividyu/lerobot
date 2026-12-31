@@ -194,6 +194,9 @@ def close_until_contact(
             "actual": last_actual,
             "hold": last_target,
             "contact_detected": False,
+            # Only a completed, stable, unobstructed probe reaches here.
+            # A weak, unsettled or interrupted probe is never an empty proof.
+            "free_travel": last_actual - start >= _MIN_TRAVEL,
             "warning": "达到合爪试探上限仍未检测到接触（疑似空夹），继续执行。",
         }
     raise EmptyGrip("达到合爪试探上限仍未检测到接触，可能空夹。")

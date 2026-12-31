@@ -1499,16 +1499,36 @@ def render_dashboard(env_probe: EnvProbeResult) -> None:
 # ============================================================================
 
 
-def auto_probe_nexarm_ports(env_probe: EnvProbeResult, *, query_status: bool = False) -> list[dict[str, Any]]:
-    """Default to passive discovery. An explicit scan may request one V1 status frame."""
+def configured_follower_port() -> str | None:
+    """The saved port only changes query order. A missing setting must not block discovery."""
+    try:
+        port = read_nexarm_yaml(TELEOP_YAML).follower_port.strip()
+    except OSError:
+        return None
+    return port if port and port != "-" else None
+
+
+def auto_probe_nexarm_ports(
+    env_probe: EnvProbeResult,
+    *,
+    query_status: bool = False,
+    confirmed_nexarm_only: bool = False,
+    preferred_follower: str | None = None,
+) -> list[dict[str, Any]]:
+    """Use passive discovery unless the caller explicitly requests a status query."""
+    options = {
+        "query_status": query_status,
+        "confirmed_nexarm_only": confirmed_nexarm_only,
+        "preferred_follower": preferred_follower,
+    }
     probe_code = (
-        "import json\n"
+        "import json, sys\n"
         "from studio.backend.port_probe import scan_ports\n"
-        f"print(json.dumps(scan_ports(query_status={bool(query_status)})))"
+        "print(json.dumps(scan_ports(**json.loads(sys.argv[1]))))"
     )
     try:
         completed = subprocess.run(
-            [str(env_probe.python_exe), "-c", probe_code],
+            [str(env_probe.python_exe), "-c", probe_code, json.dumps(options)],
             cwd=FINSH_ROOT,
             env=build_conda_subproc_env(env_probe),
             stdin=subprocess.DEVNULL,
@@ -1530,21 +1550,25 @@ def auto_probe_nexarm_ports(env_probe: EnvProbeResult, *, query_status: bool = F
 
 
 def resolve_probed_ports(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """只接受唯一的主臂和已验证的 V1 从臂。出现不兼容或身份冲突时整组作废。"""
+    """允许单独使用已验证的 V1 从臂，忽略至多一个在监听和查询期间均静默的端口。"""
+    ambiguous = dict(ambiguous=True, follower_port=None, leader_port=None, follower_firmware=None)
     ports = {}
-    firmware = None
+    seen: set[str] = set()
     for row in rows:
         role = row.get("role")
         port = str(row.get("port") or "").strip()
-        if (role not in ("leader", "follower") or role in ports or not port
-                or any(p.upper() == port.upper() for p in ports.values())
+        if not port or port.upper() in seen:
+            return ambiguous
+        seen.add(port.upper())
+        if (len(rows) == 2 and role == "ambiguous" and row.get("probe_state") == "silent"
+                and row.get("firmware") is None and any(r.get("role") == "follower" for r in rows)):
+            continue
+        if (role not in ("leader", "follower") or role in ports
                 or (role == "follower" and row.get("firmware") != "v1")):
-            return dict(ambiguous=True, follower_port=None, leader_port=None, follower_firmware=None)
+            return ambiguous
         ports[role] = port
-        if role == "follower":
-            firmware = row["firmware"]
     return dict(ambiguous=False, follower_port=ports.get("follower"),
-                leader_port=ports.get("leader"), follower_firmware=firmware)
+                leader_port=ports.get("leader"), follower_firmware="v1" if "follower" in ports else None)
 
 
 def action_find_ports(env_probe: EnvProbeResult) -> None:
@@ -1554,7 +1578,7 @@ def action_find_ports(env_probe: EnvProbeResult) -> None:
     print(bold("  [1] 检测主/从臂串口号（免拔线智能探测）"))
     print(cyan("═" * 78))
     print(dim("说明：默认通过 NexArm 通信协议自动区分主臂 (Leader) 与从臂 (Follower)，无需拔插 USB 线，"))
-    print(dim("      先监听主臂和原厂从臂，必要时向唯一静默候选查询一次 V1 状态（E0）。\n"))
+    print(dim("      先监听串口，再向最多两个候选设备各查询一次从臂状态（E0）。\n"))
 
     print(bold("选择检测方式："))
     print(f"  [1] {green('免拔线智能自动识别主/从臂')}（仅 V1 从臂可同步）")
@@ -1570,11 +1594,14 @@ def action_find_ports(env_probe: EnvProbeResult) -> None:
     new_leader: str | None = None
 
     if sub == "1":
-        print(yellow("打开串口可能复位控制板。请稳放两臂、断开舵机电源、退出原厂桥接，并确认 CH340 仅连接 NexArm。"))
+        print(yellow("打开串口可能复位控制板。请稳放两臂、断开舵机电源、退出原厂桥接，并确认 CH340 仅连接 NexArm（最多两台）。"))
         if not prompt_yes_no("已确认，开始智能探测？", default=False):
             return
         try:
-            results = auto_probe_nexarm_ports(env_probe, query_status=True)
+            results = auto_probe_nexarm_ports(
+                env_probe, query_status=True, confirmed_nexarm_only=True,
+                preferred_follower=configured_follower_port(),
+            )
         except RuntimeError as exc:
             print(red(str(exc)))
             pause_return()
@@ -1602,6 +1629,8 @@ def action_find_ports(env_probe: EnvProbeResult) -> None:
             pair = resolve_probed_ports(results)
             if pair["follower_port"] and pair["leader_port"]:
                 new_follower, new_leader = pair["follower_port"], pair["leader_port"]
+            elif pair["follower_port"]:
+                print(green(f"已确认从臂 {pair['follower_port']}，可在工控台单独连接。未确认主臂，保留原配置。"))
             else:
                 print(yellow("未确认唯一的主从臂组合，保留原串口配置。"))
     elif sub == "2":

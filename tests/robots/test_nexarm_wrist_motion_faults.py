@@ -184,6 +184,6 @@ def test_fast_gap_reobserves_without_spending_the_single_correction(
         assert rig.sim.history.count(CMD_WRITE_POS) == attempts[0]
         assert fixed.grasp_attempts == fixed.release_count == 0
     else:
-        assert result["phase"] == "completed" and len(attempts) == 3, result["message"]
-        assert attempts[2] > attempts[1]
+        assert result["phase"] == "completed" and len(attempts) == 4, result["message"]
+        assert attempts[2] == attempts[3] > attempts[1]  # two still frames after the only move
         assert len(result["corrections"]) == fixed.grasp_attempts == fixed.release_count == 1

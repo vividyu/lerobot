@@ -50,7 +50,7 @@ def test_scope_ends_before_descent_and_next_colour(rig, fixed, monkeypatch):  # 
 
 
 @pytest.mark.skipif(not os.getenv("NEXARM_WRIST_R17_PACKAGE"), reason="Requires local R17 model and camera pair")
-def test_real_r17_pair_can_reach_correction_then_estop(rig, fixed, monkeypatch):  # noqa: F811
+def test_real_r17_pair_reaches_vertical_descent_then_estop(rig, fixed, monkeypatch):  # noqa: F811
     """Replay only the two recorded views. Do not invent later exposures."""
     root = Path(__file__).resolve().parents[2]
     paths = sorted((root / "studio/data/auto_capture/2026-12-31/wrist").glob("145502_*.png"))
@@ -72,7 +72,7 @@ def test_real_r17_pair_can_reach_correction_then_estop(rig, fixed, monkeypatch):
 
     def stream(frames, guard, feedback):
         def check(target, actual):
-            if fixed.result["step"] == joint.ALIGN and not stop:
+            if rig.task.state["step"] == "下降至观察高度" and not stop:
                 stop.append(len(rig.sim.history))
                 rig.mgr.estop()
             feedback(target, actual)
@@ -81,8 +81,10 @@ def test_real_r17_pair_can_reach_correction_then_estop(rig, fixed, monkeypatch):
 
     monkeypatch.setattr(joint, "_exposure", exposure)
     monkeypatch.setattr(rig.mgr, "sort_segment", stream)
-    result, _ = joint._round(rig, fixed, monkeypatch, field, replay_slip=False)
+    result, run = joint._round(rig, fixed, monkeypatch, field, replay_slip=False)
     assert seen == [field.hover, field.hover], (seen, result["message"])
+    # The stored pair is within 3.38 mm, so no lateral instruction is needed.
+    assert not result["corrections"] and not any(s == joint.ALIGN for s, _, _ in run.writes)
     assert stop and rig.mgr.get_snapshot()["estop"], result["message"]
     assert CMD_WRITE_POS not in rig.sim.history[stop[0]:]
     assert not fixed.grasp_attempts and not fixed.release_count

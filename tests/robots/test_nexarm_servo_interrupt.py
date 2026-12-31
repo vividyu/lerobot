@@ -24,6 +24,7 @@ def test_r1_interrupt_after_first_wrist_motion_packet(
     fault: str,
 ) -> None:
     """Do not retry, descend or advance to another colour after a wrist-stage fault."""
+    fixed.tool_offset_mm = [-6.0, 2.0]  # trigger a real wrist move outside the 5 mm tolerance
     sim = rig.sim
     write = sim.write
     writes = []
@@ -97,6 +98,7 @@ def test_r1_measured_collision_blocks_further_wrist_corrections(
     monkeypatch,
 ) -> None:
     """The first correction is safe as planned, but the encoder reports a finger at the board."""
+    fixed.tool_offset_mm = [-6.0, 2.0]
     sim = rig.sim
     write = sim.write
     step = "夹爪视觉纠偏"
@@ -136,7 +138,8 @@ def test_r1_wrist_corrects_first_descent_bias_and_delivers_once(
 ) -> None:
     """Two biased exposures at the first descent must cause a correction before closure."""
     stage = "下降至观察高度"
-    fixed.wrist_bias_mm = [3.0, 0.0]
+    # Introduce a physical offset at descent, not a transient pixel glitch.
+    fixed.tool_offset_mm = [-6.0, 2.0]
     publish = rig.task.publish
     render = fixed.render_wrist
     write = rig.sim.write
@@ -146,7 +149,9 @@ def test_r1_wrist_corrects_first_descent_bias_and_delivers_once(
 
     def wrist():
         if fixed.result["step"] == stage:
-            observations.append(tuple(fixed.wrist_bias_mm))
+            if not observations:
+                fixed.tool_offset_mm[0] -= 6.0
+            observations.append(tuple(fixed.tool_offset_mm))
         return render()
 
     def observe(**updates) -> None:
@@ -161,7 +166,6 @@ def test_r1_wrist_corrects_first_descent_bias_and_delivers_once(
             # Do not clear the offset merely because the controller planned a
             # correction. Wait until a command actually crosses simulated USB.
             restored.append(fixed.grasp_attempts)
-            fixed.wrist_bias_mm = [0.0, 0.0]
         return sent
 
     monkeypatch.setattr(fixed, "render_wrist", wrist)
@@ -170,7 +174,7 @@ def test_r1_wrist_corrects_first_descent_bias_and_delivers_once(
     _approve(rig, fixed, STONES[:1], colors=["green"])
     result = _wait(rig)
     assert result["phase"] == "completed", result["message"]
-    assert observations[:2] == [(3.0, 0.0)] * 2
+    assert observations[:2] == [(-12.0, 2.0)] * 2
     assert any(name == stage and frames >= 2 and not attempts for name, frames, attempts in corrections)
     assert restored == [0]
     assert result["batch"]["items"][0]["state"] == "completed"

@@ -152,9 +152,15 @@ def test_field_replay_waits_for_a_new_confirmation_before_another_move():
 
     sim.wrist.render = render
     sim.q = [1380, 1563, 2178, 2728, 2044, 1198]
-    _, delta, task._last_hover_error, _ = task._align(sim.q, xy)
-    assert delta == pytest.approx([2.78, -2.46], abs=.02)
-    task.corrections.append(delta)
+    # The first observation was already 4.38 mm from the registered pick.
+    assert 4.3 < np.linalg.norm(np.subtract(xy, task.planner.tcp(sim.q)[:2])) < 4.5
+    assert task._align(sim.q, xy) is None
+    assert task._reference and not task.corrections and not sim.writes
+    # A separate check on the historical post-shift pose, not a command from
+    # the new policy. One remaining image cannot substitute for a fresh pair.
+    task._last_hover_error = 4.38
+    task._hover_estimate = xy.copy()
+    task.corrections.append([2.78, -2.46])
     task._confirm_hover = True
     sim.q = [1380, 1570, 2166, 2724, 2045, 1199]
     with pytest.raises(NextExposureNeeded):

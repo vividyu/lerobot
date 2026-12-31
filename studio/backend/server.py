@@ -93,6 +93,7 @@ def _gateway_notice(message: str) -> None:
 
 class PortProbeRequest(BaseModel):
     query_status: bool = Field(False, strict=True)
+    confirmed_nexarm_only: bool = Field(False, strict=True)
 
 
 class ConnectRequest(BaseModel):
@@ -897,14 +898,20 @@ def create_app(
 
     # ---- 串口连接与智能识别 ----
 
+    # Failed attempts also change the bus snapshot. Remember only a verified
+    # connection, and use it to order probes, never to select a device.
+    last_connected_follower: str | None = None
+
     @app.post("/api/connect")
     def api_connect(req: ConnectRequest) -> dict[str, Any]:
+        nonlocal last_connected_follower
         try:
             if not req.firmware_v1:
                 raise RuntimeError("从臂与工控台不兼容，请检查设备")
             result = bus.connect(req.follower_port, req.leader_port, connect_leader=req.connect_leader)
             if not result["follower_connected"]:
                 raise RuntimeError(result["error"] or "从臂连接失败")
+            last_connected_follower = result["follower_port"]
             _record_audit("/api/connect", "accepted", req.model_dump(),
                           "已连接从臂，尚未改变力矩")
             return result
@@ -922,7 +929,14 @@ def create_app(
         try:
             bus.begin_port_probe()
             probe = launcher_core.EnvProbeResult(python_exe=Path(sys.executable), env_name="nexarm", ok=True)
-            rows = launcher_core.auto_probe_nexarm_ports(probe, query_status=bool(req and req.query_status))
+            query = bool(req and req.query_status)
+            confirmed = bool(req and req.query_status and req.confirmed_nexarm_only)
+            preferred = None
+            if confirmed:
+                preferred = last_connected_follower or launcher_core.configured_follower_port()
+            rows = launcher_core.auto_probe_nexarm_ports(
+                probe, query_status=query, confirmed_nexarm_only=confirmed, preferred_follower=preferred,
+            )
             for row in rows:
                 if row.get("role") == "follower" and row.get("firmware") != "v1":
                     row.update(role="unsupported", detail="从臂与工控台不兼容，未连接")
@@ -948,6 +962,8 @@ def create_app(
                 log_hub.emit(
                     f"已识别从臂 {follower} / 主臂 {leader} · YAML {', '.join(updated) or '已一致'}", "ok"
                 )
+            elif follower:
+                log_hub.emit(f"已识别从臂 {follower}，可单独连接。未确认主臂，保留原配置。", "ok")
             return {"ports": rows, **selection, "synced": synced}
         except (RuntimeError, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc

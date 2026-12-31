@@ -28,7 +28,7 @@ HOVER = [1391, 1568, 2165, 2723, 2045, 1199]
 TAIL = [1391, 1562, 2182, 2725, 2045, 1199]
 GREEN = np.array([201.3284, -163.4899])
 # R19 is a telemetry poll, not a trace of individual bus packets. Reproduce
-# its dip, recovery and final 2 ticks of play over simulated feedback windows.
+# its dip, recovery and final 2 ticks of play over simulated feedback over a single new smooth trajectory.
 JOINTS = [
     (1566, 2164, 2723), (1566, 2164, 2723), (1566, 2164, 2723),
     (1566, 2165, 2723), (1566, 2168, 2723), (1566, 2172, 2723),
@@ -48,14 +48,14 @@ def _round(
     scene.contact_uv = np.array([318.55, 395.44])  # Same synthetic optics as _exposure on the second pick.
     run = _Run()
     transmit, move, capture = rig.mgr.sort_segment, scene.fixed_feedback, scene.render_wrist
-    remaining = window = retakes = 0
+    remaining = span = corrections = retakes = 0
     reports = []
 
     def stream(frames: list[list[int]], guard: Callable, feedback: Callable) -> None:
-        nonlocal remaining, window
-        remaining = len(frames) - 1
+        nonlocal remaining, span, corrections
+        remaining = span = len(frames) - 1
         if rig.task.state["step"] == ALIGN and not retakes:
-            window += 1
+            corrections += 1
         transmit(frames, guard, feedback)
 
     def actuate(step: str, goal: list[int]) -> list[int]:
@@ -66,7 +66,7 @@ def _round(
             measured = HOVER.copy()
         elif step == ALIGN and not retakes:
             measured = HOVER.copy()
-            measured[1:4] = JOINTS[min(window, len(JOINTS)) - 1]
+            measured[1:4] = JOINTS[round((len(JOINTS) - 1) * (span - remaining - 1) / (span - 1))]
         actual = move(step, measured)
         run.writes.append((step, goal.copy(), actual.copy()))
         return actual
@@ -77,9 +77,9 @@ def _round(
             return capture()
         if scene.result["step"] == ALIGN:
             run.views.append((len(run.writes), scene.q.copy()))
-            if recorded is not None and not window:
+            if recorded is not None and not corrections:
                 return recorded[len(run.views) - 1].copy()
-            if window:
+            if corrections:
                 retakes += 1
                 if retakes == 1:
                     reports.append(rig.task.state["motion_feedback"][-1])
@@ -127,7 +127,7 @@ def _round(
     rig.mgr._motion_thread.join(4)
     assert not rig.mgr._motion_thread.is_alive()
     assert len(run.writes) == rig.sim.history.count(CMD_WRITE_POS)
-    assert window == len(JOINTS), (window, result["message"], run.views, run.writes[-1:])
+    assert corrections == 1, (corrections, result["message"], run.views, run.writes[-1:])
     assert reports and reports[0]["step"] == ALIGN and reports[0]["tail_recheck"] is True, result["message"]
     assert reports[0]["actual"] == TAIL
     return result, run
@@ -144,11 +144,8 @@ def test_r19_recheck_at_tail_before_descent(rig, fixed, monkeypatch, scenario): 
     assert run.views[2:4] == [(tail_at, TAIL)] * 2
     assert run.views[-2:] == [(descent, run.writes[descent - 1][2])] * 2
     assert math.dist(fixed.planner.tcp(TAIL)[:2], GREEN) < 2
-    if scenario == "offset":
-        assert tail_at < descent and set(steps[tail_at:descent]) == {ALIGN}
-        assert run.writes[descent - 1][2] != TAIL
-    else:
-        assert tail_at == descent
+    # The offset here is about one millimetre. It no longer costs another move.
+    assert tail_at == descent
     assert fixed.grasp_attempts == fixed.release_count == 1
     (event,) = fixed.release_events
     assert event["slot_id"] == 1 and event["detached"] and event["independent_contained"]
@@ -157,21 +154,24 @@ def test_r19_recheck_at_tail_before_descent(rig, fixed, monkeypatch, scenario): 
 def test_r19_tail_recheck_does_not_transfer_to_rose(rig, fixed, monkeypatch):  # noqa: F811
     result, run = _round(rig, fixed, monkeypatch, "two")
     assert result["phase"] == "completed", (result["step"], result["message"], run.views)
-    assert [event["slot_id"] for event in fixed.release_events] == [1, 2]
+    assert [event["slot_id"] for event in fixed.release_events] == [1, 2], (result["message"], fixed.pick_error)
     assert all(event["detached"] and event["independent_contained"] for event in fixed.release_events)
     assert not any(row.get("tail_recheck") for row in result["motion_feedback"])
     assert fixed.grasp_attempts == fixed.release_count == 2 and not result["possible_load"]
 
 
 @pytest.mark.parametrize("fault", ["estop", "serial", "unstable"])
-def test_r19_interrupted_recheck_has_no_followup_write(rig, fixed, monkeypatch, fault):  # noqa: F811
+def test_r19_unstable_pair_skips_but_hard_fault_stops_all_writes(rig, fixed, monkeypatch, fault):  # noqa: F811
     result, run = _round(rig, fixed, monkeypatch, fault)
-    assert result["phase"] in {"error", "stopped"}, result["message"]
-    assert run.views[-1] == (len(run.writes), TAIL)
     assert fixed.grasp_attempts == fixed.release_count == 0
     if fault == "unstable":
-        assert run.views[-2:] == [(len(run.writes), TAIL)] * 2
+        assert result["phase"] == "completed" and "跳过 1 项" in result["message"]
+        assert run.views[-2:] == [(run.views[-1][0], TAIL)] * 2
+        assert all(step not in {"下降抓取", "合爪"} for step, _, _ in run.writes)
+        assert not result["possible_load"]
     else:
+        assert result["phase"] in {"error", "stopped"}, result["message"]
+        assert run.views[-1] == (len(run.writes), TAIL)
         assert run.stop_at is not None and rig.mgr.get_snapshot()["estop"]
         assert CMD_WRITE_POS not in rig.sim.history[run.stop_at:]
 

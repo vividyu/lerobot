@@ -21,6 +21,7 @@ from .color_vision import COLORS, DROP_RADIUS_MM, MAX_OUTLINE_POINTS, in_pick_gu
 from .photo_pose import MOTION_LIMITS
 
 _MARGIN = MOTION_LIMITS["margin_mm"]
+R1_ALIGN_MM = 5.0  # Shared by visual servoing, measured pickup and payload geometry.
 # ArUco and OpenCV use float32 coordinates. This epsilon is only used for
 # coplanar registration edges, never for collision clearance or path bounds.
 _EDGE_EPS = 1e-4
@@ -584,7 +585,7 @@ def scene_geometry(
                 sort_policy.add_note(warnings, "抓点偏移或夹爪纠偏幅度偏大，继续执行")
             else:
                 raise ValueError("抓点偏移或夹爪视觉纠偏超限，请重新定位。")
-        if math.dist(_vector(source, 2, "实际抓取点"), command) > 2:
+        if math.dist(_vector(source, 2, "实际抓取点"), command) > R1_ALIGN_MM:
             if relaxed:
                 sort_policy.add_note(warnings, "实测抓取点存在横向偏差，继续执行")
             else:

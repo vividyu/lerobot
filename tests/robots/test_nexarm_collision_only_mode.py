@@ -339,8 +339,7 @@ def test_cj01_occupied_tray_and_close_neighbors_complete_with_warnings(
 def test_cj02_empty_grip_missed_pickup_continues_to_next_stone_without_stopping(
     rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """Even if stone 1 completely misses the grip (EmptyGrip + empty wrist + stone stays at A),
-    the arm MUST NOT halt — it logs warnings, finishes stone 1 cycle, and picks stone 2 cleanly!"""
+    """A confirmed empty probe reopens at A. Only the second stone travels to its plate."""
     _standby(rig, fixed)
     _configure_relaxed_sim(fixed)
     stones = [("green", [164.0, -180.0]), ("brown", [219.0, -95.0])]
@@ -350,9 +349,12 @@ def test_cj02_empty_grip_missed_pickup_continues_to_next_stone_without_stopping(
 
     # Force stone 1 (green) to never engage the jaws while stone 2 (brown) grasps normally!
     orig_feedback = fixed.fixed_feedback
+    first_steps: set[str] = set()
 
     def miss_first_stone(step: str, goal: list[int]) -> list[int]:
         fixed.scenario = "empty" if rig.task.state.get("color") == "green" else "normal"
+        if fixed.scenario == "empty":
+            first_steps.add(step)
         return orig_feedback(step, goal)
 
     monkeypatch.setattr(fixed, "fixed_feedback", miss_first_stone)
@@ -368,9 +370,15 @@ def test_cj02_empty_grip_missed_pickup_continues_to_next_stone_without_stopping(
     result = _wait(rig)
     assert result["phase"] == "completed", (result["step"], result["message"], result["batch"])
     assert [(i["number"], i["state"]) for i in result["batch"]["items"]] == [
-        (1, "completed"),
+        (1, "skipped"),
         (3, "completed"),
     ], result["batch"]
+    assert result["batch"]["items"][0]["delivery_status"] == "empty_grip"
+    assert "空夹 1" in result["message"]
+    assert set(rig.task.round.delivered) == {3}
+    assert {"合爪", "空夹张开", "空夹撤离"} <= first_steps
+    assert first_steps.isdisjoint({"搬运至 B 点", "下降至释放高度", "松爪"})
+    assert fixed.grasp_attempts == 2 and fixed.release_cmd_count == 1
     # Brown (stone 2) was genuinely picked and delivered even after green missed completely!
     assert any(ev["slot_id"] == 3 for ev in fixed.release_events), fixed.release_events
     assert not result["possible_load"]
@@ -418,8 +426,9 @@ def test_cj03_wrist_blur_and_sticky_post_release_warn_and_complete(
     assert not result["possible_load"]
     assert fixed.grasp_attempts == 2
     assert any(w["code"] in ("wrist_align", "wrist_servo", "verify_hold") for w in result["warnings"])
+    assert [e["slot_id"] for e in fixed.release_events] == [1, 3]
     for item in result["batch"]["items"]:
-        assert item["delivery_status"] in ("empty_grip", "unverified")
+        assert item["delivery_status"] == "unverified"
         assert item["landed_source"] == "planned"
 
 
@@ -1134,8 +1143,7 @@ def test_p2_cj07_three_color_fast_direct_round_minimizes_camera_reads_and_segmen
 def test_p2_cj08_combined_missing_marker7_black_wrist_and_occupied_tray_completes(
     rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """CJ08: Combined missing witness marker #7 + black wrist camera + pre-occupied slot 3
-    completes cleanly in OEM C++ sim with warnings and zero stops."""
+    """Missing marker, black wrist image and occupied slot must not turn a miss into a delivery."""
     _standby(rig, fixed)
     _configure_relaxed_sim(fixed)
     fixed.tray_stones[3] = [{"color": "red", "paint": CONTEST_PAINT["red"], "radius_mm": 16.0}]
@@ -1159,8 +1167,11 @@ def test_p2_cj08_combined_missing_marker7_black_wrist_and_occupied_tray_complete
     assert result["phase"] == "completed", (result["step"], result["message"], result["batch"])
     assert [(i["number"], i["state"]) for i in result["batch"]["items"]] == [
         (1, "completed"),
-        (3, "completed"),
+        (3, "skipped"),
     ], result["batch"]
+    assert result["batch"]["items"][1]["delivery_status"] == "empty_grip"
+    assert fixed.grasp_attempts == 2 and [e["slot_id"] for e in fixed.release_events] == [1]
+    assert result["step"] == "空夹撤离"
     assert not result["possible_load"]
     assert any("缺少独立复核码" in w["message"] for w in result["warnings"]), result["warnings"]
     assert any(w["code"] == "wrist_align" for w in result["warnings"]), result["warnings"]

@@ -595,6 +595,7 @@ def test_bus_manager_rejects_leader_port_as_follower_and_switches_ports(tmp_path
 
 PROBE = "/api/ports/probe"
 QUERY_STATUS = {"query_status": True}
+CONFIRMED_PROBE = {**QUERY_STATUS, "confirmed_nexarm_only": True}
 OLD_PORTS = {"follower_port": "COM70", "leader_port": "COM71"}
 
 
@@ -742,10 +743,11 @@ def probe_rig(tmp_path, monkeypatch):
     sync = Mock(return_value=["teleoperate.yaml", "record.yaml", "inference.yaml"])
     factory = Mock(side_effect=lambda port, **kwargs: _FakeBus(port))
 
-    def probe_ports(probe, *, query_status=False):
+    def probe_ports(probe, *, query_status=False, confirmed_nexarm_only=False, preferred_follower=None):
         assert probe.ok
-        return scan(query_status)
+        return scan(query_status, confirmed_nexarm_only, preferred_follower)
 
+    monkeypatch.setattr(launcher, "read_nexarm_yaml", lambda path: launcher.NexArmYamlSummary(**OLD_PORTS))
     monkeypatch.setattr("backend.server.launcher_core.auto_probe_nexarm_ports", probe_ports)
     monkeypatch.setattr("backend.server.launcher_core.sync_hardware_to_all_yamls", sync)
     monkeypatch.setattr(
@@ -779,15 +781,26 @@ def test_probe_syncs_unique_firmware_and_pair(probe_rig, follower, leader):
     assert data["synced"] is True and data["ambiguous"] is False
     for key, value in (("follower_port", follower), ("leader_port", leader)):
         assert data[key] == mgr.get_snapshot()[key] == value
-    scan.assert_called_once_with(True)
+    scan.assert_called_once_with(True, False, None)
     sync.assert_called_once_with(follower_port=follower, leader_port=leader)
     factory.assert_not_called()
 
 
-def test_probe_without_body_remains_passive(probe_rig):
+@pytest.mark.parametrize("body", [None, {"query_status": False}, {"confirmed_nexarm_only": True}])
+def test_probe_remains_passive_without_explicit_request(probe_rig, body):
     api, _, factory, scan, sync = probe_rig
-    assert api.post(PROBE).status_code == 200
-    scan.assert_called_once_with(False)
+    assert api.post(PROBE, json=body).status_code == 200
+    scan.assert_called_once_with(False, False, None)
+    sync.assert_not_called()
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [1, "true"])
+def test_probe_rejects_non_boolean_confirmation(probe_rig, invalid):
+    api, _, factory, scan, sync = probe_rig
+    body = {**QUERY_STATUS, "confirmed_nexarm_only": invalid}
+    assert api.post(PROBE, json=body).status_code == 422
+    scan.assert_not_called()
     sync.assert_not_called()
     factory.assert_not_called()
 
@@ -832,13 +845,91 @@ def test_probe_follower_only_can_reuse_former_leader_port(probe_rig):
     assert snap["follower_port"] == port and snap["leader_port"] == ""
     factory.assert_called_once_with(port=port, baudrate=1_000_000)
     assert api.post(PROBE, json=QUERY_STATUS).status_code == 409
-    scan.assert_called_once_with(True)
+    scan.assert_called_once_with(True, False, None)
     sync.assert_not_called()
+
+
+def test_probe_needs_no_saved_port(probe_rig, monkeypatch):
+    api, _, _, scan, sync = probe_rig
+    monkeypatch.setattr(launcher, "read_nexarm_yaml", Mock(side_effect=OSError("unreadable settings")))
+    scan.return_value = [_probe_row("COM82", "follower", "v1")]
+    response = api.post(PROBE, json=CONFIRMED_PROBE)
+    assert response.status_code == 200 and response.json()["follower_port"] == "COM82"
+    scan.assert_called_once_with(True, True, None)
+    sync.assert_not_called()
+
+
+def test_probe_prefers_last_successful_connection_over_yaml_and_failed_attempt(probe_rig):
+    api, _, factory, scan, sync = probe_rig
+    assert api.post("/api/connect", json={"follower_port": "COM82"}).status_code == 200
+    assert api.post("/api/disconnect").status_code == 200
+    assert api.post("/api/motion/reset-estop").status_code == 200
+    factory.side_effect = OSError("simulated unavailable port")
+    assert api.post("/api/connect", json={"follower_port": "COM83"}).status_code == 409
+    assert api.post(PROBE, json=CONFIRMED_PROBE).status_code == 200
+    scan.assert_called_once_with(True, True, "COM82")
+    sync.assert_not_called()
+
+
+@pytest.mark.parametrize("silent_first", [False, True])
+@pytest.mark.parametrize("swapped", [False, True])
+def test_probe_verified_follower_with_silent_peer_is_session_only(probe_rig, silent_first, swapped):
+    api, mgr, factory, scan, sync = probe_rig
+    # Only the reply identifies the follower, even when the saved port is silent.
+    mgr.update_ports(follower_port="COM90", leader_port="COM91")
+    preferred = OLD_PORTS["follower_port"]
+    follower, peer = ("COM81", preferred) if swapped else (preferred, "COM81")
+    rows = [
+        _probe_row(follower, "follower", "v1"),
+        {**_probe_row(peer, "ambiguous"), "probe_state": "silent"},
+    ]
+    if silent_first:
+        rows.reverse()
+    scan.return_value = rows
+    result = api.post(PROBE, json=CONFIRMED_PROBE)
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert data["ports"] == rows and not data["ambiguous"] and not data["synced"]
+    assert data["follower_port"] == follower and data["follower_firmware"] == "v1"
+    assert data["leader_port"] is None
+    assert mgr.get_snapshot()["follower_port"] == "COM90"
+    assert mgr.get_snapshot()["leader_port"] == "COM91"
+    scan.assert_called_once_with(True, True, preferred)
+    sync.assert_not_called()
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        {**_probe_row("COM81", "ambiguous"), "detail": "静默设备，候选不唯一或其他端口未确认，未查询状态"},
+        {**_probe_row("COM81", "ambiguous"), "probe_state": "noise"},
+        {**_probe_row("COM81", "error"), "probe_state": "silent"},
+        {**_probe_row("COM81", "unknown"), "probe_state": "silent"},
+        {**_probe_row("com70", "ambiguous"), "probe_state": "silent"},
+        _probe_row("COM81", "follower", "v1"),
+    ],
+    ids=["detail-only", "noise", "error", "unknown", "same-port", "two-followers"],
+)
+def test_probe_saved_follower_does_not_override_conflicting_peer(probe_rig, peer):
+    api, mgr, factory, scan, sync = probe_rig
+    scan.return_value = [_probe_row(OLD_PORTS["follower_port"], "follower", "v1"), peer]
+    result = api.post(PROBE, json=CONFIRMED_PROBE)
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert data["ambiguous"] and not data["synced"]
+    assert data["follower_port"] is data["leader_port"] is data["follower_firmware"] is None
+    assert all(mgr.get_snapshot()[k] == v for k, v in OLD_PORTS.items())
+    sync.assert_not_called()
+    factory.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "conflict",
-    ["unknown", "error", "ambiguous", "same_port", "extra_follower", "extra_leader", "missing_firmware"],
+    [
+        "unknown", "error", "ambiguous", "same_port", "extra_follower", "extra_leader", "extra_silent",
+        "missing_firmware",
+    ],
 )
 def test_probe_ambiguous_never_publishes_a_partial_selection(probe_rig, conflict):
     api, mgr, factory, scan, sync = probe_rig
@@ -851,6 +942,8 @@ def test_probe_ambiguous_never_publishes_a_partial_selection(probe_rig, conflict
         rows.append(_probe_row("COM84", "follower", "v1"))
     elif conflict == "extra_leader":
         rows.append(_probe_row("COM84", "leader"))
+    elif conflict == "extra_silent":
+        rows.append({**_probe_row("COM84", "ambiguous"), "probe_state": "silent"})
     else:
         rows.append(_probe_row("COM84", conflict))
     scan.return_value = rows
@@ -860,7 +953,7 @@ def test_probe_ambiguous_never_publishes_a_partial_selection(probe_rig, conflict
     assert data["ports"] == rows and data["ambiguous"] is True and data["synced"] is False
     assert data["follower_port"] is data["leader_port"] is data["follower_firmware"] is None
     assert all(mgr.get_snapshot()[k] == v for k, v in OLD_PORTS.items())
-    scan.assert_called_once_with(True)
+    scan.assert_called_once_with(True, False, None)
     sync.assert_not_called()
     factory.assert_not_called()
 
@@ -869,7 +962,7 @@ def test_probe_estop_discards_inflight_result(probe_rig):
     api, mgr, factory, scan, sync = probe_rig
     scanning, release = Event(), Event()
 
-    def delayed(query_status):
+    def delayed(query_status, confirmed_nexarm_only, preferred_follower):
         assert query_status
         scanning.set()
         assert release.wait(3)
@@ -886,7 +979,7 @@ def test_probe_estop_discards_inflight_result(probe_rig):
         assert pending.result(timeout=3).status_code == 409
     assert api.post(PROBE, json=QUERY_STATUS).status_code == 409
     assert all(mgr.get_snapshot()[k] == v for k, v in OLD_PORTS.items())
-    scan.assert_called_once_with(True)
+    scan.assert_called_once_with(True, False, None)
     sync.assert_not_called()
     factory.assert_not_called()
 

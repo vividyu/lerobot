@@ -9,15 +9,17 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision
-from .table_geometry import TIP_ABOVE_TCP_MM
+from .table_geometry import R1_ALIGN_MM, TIP_ABOVE_TCP_MM
 
 STAGES = ("下降至观察高度", "近距复核", "下降抓取")
-ALIGN_MM = 2.0
+ALIGN_MM = R1_ALIGN_MM
+PAIR_SPREAD_MM = 2.0  # Same-pose repeatability is independent of the grasp tolerance.
 HOVER_STEP_MM = 8.0
 PAIR_POSITION_MM = 4.0
 GLOBAL_POSITION_MM = 6.0
 MAX_TRAVEL_MM = 18.0
-MAX_CORRECTIONS = 4
+MAX_CORRECTIONS = 2
+MAX_DESCENT_PAUSES = 4
 MAX_RETREATS = 2
 MAX_RETAKES = 2
 # Trigger a *vertical* recovery, not a stop. Compare with the original
@@ -103,6 +105,10 @@ class ReobserveError(RuntimeError):
     """Only transient optical/pose uncertainty may request a fresh stationary pair."""
 
 
+class ClippedLowView(ReobserveError):
+    """The low view cannot locate the stone. Only withdrawal is admissible."""
+
+
 class ReferenceMismatch(ReobserveError):
     """A consistent pair conflicts with the hover plane. Do not follow its vector."""
 
@@ -127,16 +133,17 @@ def above_stone(cfg: dict, z: float) -> bool:
     return z > clearance_z(cfg)
 
 
+class AlignmentLimit(RuntimeError):
+    """No further horizontal corrections may be issued for this stone."""
+
+
 def check_budget(origin: list, corrections: list, candidate: list, delta: list) -> None:
     """Share the original travel and correction count limits across every height."""
     distance = sum(math.hypot(*step) for step in corrections) + math.hypot(*delta)
-    if (
-        (any(delta) and len(corrections) >= MAX_CORRECTIONS)
-        or not math.isfinite(distance)
-        or distance > MAX_TRAVEL_MM
-        or math.dist(candidate, origin) > MAX_TRAVEL_MM
-    ):
-        raise RuntimeError("夹爪视觉纠偏超限或未收敛，请检查手眼标定和目标位置。")
+    if any(delta) and len(corrections) >= MAX_CORRECTIONS:
+        raise AlignmentLimit(f"本块玉石已纠偏 {MAX_CORRECTIONS} 次，仍未对准。")
+    if not (distance <= MAX_TRAVEL_MM and math.dist(candidate, origin) <= MAX_TRAVEL_MM):
+        raise AlignmentLimit("夹爪视觉纠偏超限，请检查手眼标定和目标位置。")
 
 
 @dataclass(frozen=True)
@@ -226,16 +233,14 @@ class Reference:
                 raise ReobserveError("夹爪定位结果无效")
             centers.append(center.tolist())
             residuals.append(delta + offset)
-        if len(residuals) == 2 and math.dist(*residuals) > ALIGN_MM:
+        if len(residuals) != 2 or math.dist(*residuals) > PAIR_SPREAD_MM:
             raise ReobserveError("下降时双帧纠偏量不一致")
-        errors = [math.dist(center, self.center_xy) for center in centers]
-        if len(errors) == 2 and min(errors) > PAIR_POSITION_MM:
+        # FK bias varies under load. Compare the stable current pair against
+        # the bounded search area, not a precise point inferred at another Z.
+        if max(math.dist(center, self.center_xy) for center in centers) > MAX_TRAVEL_MM:
             raise ReferenceMismatch(np.mean(centers, axis=0))
-        if len(errors) != 2 or max(errors) > PAIR_POSITION_MM:
-            raise ReobserveError("下降时未取得与预抓参考一致的双帧")
-        return Observation(
-            centers, np.mean(residuals, axis=0).tolist(), max(math.hypot(*delta) for delta in residuals)
-        )
+        mean = np.mean(residuals, axis=0)
+        return Observation(centers, mean.tolist(), math.hypot(*mean))
 
 
 @dataclass

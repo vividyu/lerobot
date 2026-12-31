@@ -103,9 +103,9 @@ export const studioApi = {
       signal,
     }),
   disconnect: () => requestJson<TelemetrySnapshot>('/api/disconnect', { method: 'POST' }),
-  probePorts: () => requestJson<PortProbeResult>('/api/ports/probe', {
+  probePorts: (options: { confirmed_nexarm_only: boolean }) => requestJson<PortProbeResult>('/api/ports/probe', {
     method: 'POST',
-    body: JSON.stringify({ query_status: true }),
+    body: JSON.stringify({ query_status: true, ...options }),
   }),
   saveHardwareConfig: (payload: {
     follower_port: string

@@ -95,7 +95,7 @@ def test_nearby_is_not_touching_and_a_change_invalidates_the_angle() -> None:
     assert not sim.writes
 
 
-@pytest.mark.parametrize("axis,reason", [(4, "偏离选定档位"), (5, "余量不足")])
+@pytest.mark.parametrize("axis,reason", [(4, "偏离选定档位"), (5, "夹爪开度发生变化")])
 def test_recheck_measured_jaws_before_first_descent(axis, reason):
     sim = TableSimulation(template("r1"), "green", "angle")
     read, actuate = sim.sort_read, sim.sort_segment

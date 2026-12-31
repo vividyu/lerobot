@@ -1056,6 +1056,7 @@ class TestFollowerClosedLoopVerification:
 
             buf = io.StringIO()
             with (
+                patch.object(sys, "argv", ["-c", *cmd[3:]]),
                 patch.dict(
                     sys.modules,
                     {

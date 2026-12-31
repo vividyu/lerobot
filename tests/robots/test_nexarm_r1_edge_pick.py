@@ -99,6 +99,7 @@ def test_guide_crossing_cannot_disguise_a_bad_observation_or_excess_motion():
     with pytest.raises(ValueError, match="纠偏超限"):
         table_geometry.scene_geometry(table, outside)
     stone["grasp_command_xy"] = [258, -125]
+    stone["xy"] = [263.1, -125]
     with pytest.raises(ValueError, match="横向偏差"):
         table_geometry.scene_geometry(table, outside)
 

@@ -156,6 +156,7 @@ function portHint(port: PortProbeItem) {
   if (port.role === 'unsupported' || port.firmware === 'factory') return '此从臂与工控台不兼容，请检查连接的设备。'
   if (port.role === 'leader' || port.role === 'follower') return ''
   if (port.role === 'error') return '无法打开串口，请关闭占用串口的程序，检查 USB 连接。'
+  if (port.probe_state === 'silent') return port.detail
   return '未能识别。请检查 USB 连接，并确认只接入了主臂和从臂。'
 }
 

@@ -580,14 +580,16 @@ async function handleLiveJog(ticks: number[]) {
 async function handleProbePorts() {
   if (!canProbe.value) return
   if (!await confirmControl(
-    '打开串口可能复位控制板。请稳放两臂、断开舵机电源，退出占用串口的软件，确认没有其他同类串口设备。\n\n识别出唯一的主臂和从臂后会更新端口，不自动连接。', '开始探测', '智能探测串口',
+    '打开串口可能复位控制板。请稳放两臂、断开舵机电源，保留 USB 连接并退出占用串口的软件。\n\n' +
+    '请确认接入的 CH340 都是 NexArm（最多两台）。工控台会监听串口，必要时逐台查询状态。\n\n' +
+    '只识别到从臂时可单独连接。主从臂都确认后才保存端口，不会自动连接。', '确认并探测', '智能探测串口',
   ) || !canProbe.value) return
   selectedPorts.value = null
   probeResult.value = undefined
   probeNotice.value = ''
   probing.value = true
   try {
-    const res = await studioApi.probePorts()
+    const res = await studioApi.probePorts({ confirmed_nexarm_only: true })
     if (telemetry.value.estop || telemetry.value.state !== 'DISCONNECTED' || telemetry.value.sync_mode !== 'unknown') {
       throw new Error('探测期间连接或急停状态已变化，请重新核对串口。')
     }
@@ -598,6 +600,9 @@ async function handleProbePorts() {
     if (unsupported) {
       throw new Error(`${unsupported.port} · 设备不兼容，请核对从臂和端口。`)
     }
+    if (res.ports.filter(row => row.role === 'follower' && row.firmware === 'v1').length > 1) {
+      throw new Error('识别到多台从臂。请核对串口，在「高级 · 手动连接」中选择要连接的从臂。')
+    }
     if (res.ambiguous || (f && f.toUpperCase() === l.toUpperCase())) {
       throw new Error('未能唯一识别串口。请检查下方各端口的识别结果。')
     }
@@ -606,8 +611,9 @@ async function handleProbePorts() {
     }
     selectedPorts.value = { follower_port: f, leader_port: l }
     if (res.synced && l) yamlConfig.value = { ...yamlConfig.value, follower_port: f, leader_port: l }
-    const outcome = res.synced && l ? '配置已同步' : '仅本次连接，未更新配置'
-    probeNotice.value = `从臂 ${f} · ${l ? '主臂 ' + l : '未确认主臂'} · ${outcome}`
+    probeNotice.value = res.synced && l
+      ? `从臂 ${f} · 主臂 ${l} · 配置已同步`
+      : `已识别从臂 ${f}，可单独连接。未确认主臂，保留原配置。`
     notify(probeNotice.value, res.synced ? 'ok' : 'warn')
   } catch (err) {
     probeNotice.value = err instanceof Error ? err.message : String(err)

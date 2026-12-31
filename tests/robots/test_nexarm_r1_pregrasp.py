@@ -16,6 +16,7 @@ pytestmark = pytest.mark.base
 def test_two_wrist_frames_compensate_simulated_offset_despite_opposing_jitter(monkeypatch):
     """Use the physical offset in the simulator, with opposite jitter only in the first pair."""
     sim = TableSimulation(fixed_template("r1"))
+    sim.tool_offset_mm = [-6, 2]  # above the 5 mm window even with the injected jitter
     report = color_vision.correction_report
     observations = []
 
@@ -49,10 +50,10 @@ def test_two_wrist_frames_compensate_simulated_offset_despite_opposing_jitter(mo
     [
         ([(17.0, 18.1)], 0, "超限"),  # Only the confirming frame exceeds 18 mm.
         ([(12.0, 12.0), (0.0, 3.0)], 1, "不一致"),  # Cap a diagonal step even after rounding.
-        ([(1.0, 2.8), (2.0, 4.5)], 1, "不一致"),  # The first mean is within 2 mm, the second reading is not.
-        ([(4.0, 4.0), (4.1, 5.2)], 1, "未收敛"),  # Only the worst frame regresses by > 1 mm.
-        ([(2.6, 2.6)] * 5, 4, "未收敛"),  # Small persistent error must not fall back to jaw clearance.
-        ([(8.0, 8.0), (-8.0, -8.0), (8.0, 8.0)], 2, "超限"),  # Cumulative travel, even after reversal.
+        ([(5.3, 6.8), (2.0, 4.5)], 1, "不一致"),  # Second pair spread is above 2 mm.
+        ([(6.0, 6.0), (6.1, 7.2)], 1, "未收敛"),  # Only the worst frame regresses by > 1 mm.
+        ([(5.6, 5.6)] * 3, 2, "2 次"),  # Persistent error outside the tolerance exhausts both moves.
+        ([(8.0, 8.0), (-8.0, -8.0), (8.0, 8.0)], 2, "2 次"),  # Reversing never resets the budget.
     ],
 )
 def test_unreliable_r1_correction_never_descends(monkeypatch, pairs, moves, reason):

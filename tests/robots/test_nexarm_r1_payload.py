@@ -68,7 +68,7 @@ def test_selected_offset_and_encoder_residual_survive_close_and_change_drop_clea
         table_geometry.release_target(target, arm.table, closed, reserve)
     # A second small drift must be compared with the initial command as well.
     with pytest.raises(ValueError, match="横向偏差"):
-        arm.measured_pick(_pose(arm, [x + 2.8, y]), opened, require_open=False)
+        arm.measured_pick(_pose(arm, [x + 5.8, y]), opened, require_open=False)
 
 
 @pytest.mark.parametrize("adaptive", [False, True])

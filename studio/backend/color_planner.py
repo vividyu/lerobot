@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from . import photo_planner as physics, r1_tray, sort_policy
+from . import photo_planner as physics, r1_tray, sort_policy, wrist_servo
 from .bus_manager import (
     _URDF_CHAIN,
     BASE_RIGHT_MID_X_MM,
@@ -205,9 +205,8 @@ class ColorPlanner:
         # static error alone is not a reason to discard a still usable pose.
         allowed = stone["radius_mm"] - self.table["uncertainty_mm"]
         if r1:
-            # Stay within the final 2 mm wrist alignment tolerance even for
-            # large stones. A large radius is not permission for a missed descent.
-            allowed = min(allowed, 2.0)
+            # The final reading uses the same tolerance as the wrist alignment.
+            allowed = min(allowed, wrist_servo.ALIGN_MM)
         if not math.isfinite(error) or error > allowed:
             if self.relaxed and math.isfinite(error):
                 sort_policy.add_note(

@@ -159,7 +159,15 @@ def test_virtual_contact_uses_intended_offset_without_ignoring_real_misses(monke
     assert sim.pick_error < 2.5
     if offset[0] < 0:
         assert sim.pick_eccentricity > 2.5
-    assert not sim._within_jaws(np.add(sim.pick, [8, 0]))
+    # World X is nearly parallel to the pad here. An 8 mm offset in X
+    # still fits, but crossing the actual closing-axis gap must miss.
+    assert sim._within_jaws(np.add(sim.pick, [8, 0]))
+    axis, width = sim._jaw_span()
+    slack = sim.cal["jaw_max_travel_m"] * 1000 - width / 2
+    assert sim._within_jaws(sim.pick + axis * (slack - 0.1))
+    assert not sim._within_jaws(sim.pick + axis * (slack + 0.1))
+    along_pad = np.array([-axis[1], axis[0]])
+    assert not sim._within_jaws(sim.pick + along_pad * 14)
 
 
 def test_resume_compares_the_same_view_without_accepting_a_different_stone(station):
