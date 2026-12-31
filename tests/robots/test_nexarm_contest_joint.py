@@ -47,7 +47,13 @@ def _wait(rig, *, until_pause=False):
         status = rig.task.status()
         if status["phase"] not in ("running", "planning"):
             return status
-        rig.api.post(v1.PULSE, json=rig.identity())
+        # The simulated emergency stop may revoke the lease after the
+        # status read but before the worker publishes its terminal state.
+        # Read estop and token atomically. Missing live tokens still fail.
+        snap = rig.mgr.get_snapshot(rig.page)
+        if not snap["estop"]:
+            identity = dict(session=snap["firmware"]["session"], page_id=v1.PAGE, pulse_token=snap["pulse_token"])
+            rig.api.post(v1.PULSE, json=identity)
         rig.mgr._service_v1()
         time.sleep(0.08)
     pytest.fail("round did not finish")

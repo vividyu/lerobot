@@ -1121,11 +1121,12 @@ def test_p2_cj07_three_color_fast_direct_round_minimizes_camera_reads_and_segmen
         assert ev["independent_contained"] is True, ev
         assert ev["independent_rim_clearance_mm"] > 0.0, ev
 
-    # Verify zero redundant pause/verification stages executed!
-    forbidden = {"下降至观察高度", "近距复核", "试提核验", "释放前缓降", "夹爪复核落点", "移出落点"}
+    # One clear observation plane replaces an uninterrupted blind descent.
+    assert seen_steps.count("下降至观察高度") == 3
+    forbidden = {"近距复核", "试提核验", "释放前缓降", "夹爪复核落点", "移出落点"}
     assert forbidden.isdisjoint(seen_steps), f"Executed non-fast stages: {forbidden & set(seen_steps)}"
-    # Sharp reduction in camera reads: ~2 wrist reads/stone (1 startup + 1 align) instead of 20+/stone.
-    assert wrist_reads[0] <= 12, f"Too many wrist reads in fast 3-stone round: {wrist_reads[0]}"
+    # Two at mid-height and one additional endpoint exposure per stone.
+    assert 12 <= wrist_reads[0] <= 21, f"Unexpected wrist reads in fast 3-stone round: {wrist_reads[0]}"
     assert not result["possible_load"]
 
 

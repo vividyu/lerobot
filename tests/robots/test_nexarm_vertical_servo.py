@@ -93,10 +93,12 @@ def test_fast_descent_pauses_on_drift_then_corrects_at_one_height(low: bool) -> 
         return render()
 
     def inject(frames, guard, feedback) -> None:
-        if sim.result["step"] != "下降抓取":
+        if sim.result["step"] not in {"下降至观察高度", "下降抓取"}:
             return send(frames, guard, feedback)
         path = np.array([sim.planner.tcp(q) for q in frames])
-        legs.append(path)
+        # Keep the actual recovery legs, independent of the observation waypoint.
+        if slip:
+            legs.append(path)
 
         def drift(target, actual) -> None:
             z = sim.planner.tcp(actual)[2]
@@ -116,10 +118,10 @@ def test_fast_descent_pauses_on_drift_then_corrects_at_one_height(low: bool) -> 
     assert len(slip) == 1 and reads.count(slip[0]) >= 2
     assert sim.grasp_attempts == sim.release_count == 1 and sim.pick_error < 2.5
     if low:
-        lift = legs[1]
+        lift = legs[0]
         assert lift[-1, 2] > lift[0, 2] + 8
         assert np.linalg.norm(lift[:, :2] - lift[0, :2], axis=1).max() <= 1
-    shift = legs[2 if low else 1]
+    shift = legs[1 if low else 0]
     assert math.dist(shift[0, :2], shift[-1, :2]) > 2
     assert np.ptp(shift[:, 2]) <= 1
     assert wrist_servo.above_stone(sim.cfg, shift[:, 2].min())

@@ -49,7 +49,7 @@ const emit = defineEmits<{
         <button
           class="btn-industrial"
           :disabled="!canOperate"
-          title="预演返回已保存的待命位，保持夹爪开度"
+          title="规划返回已保存的待命位，保持夹爪开度"
           @click="emit('home')"
         >
           <Home class="w-3.5 h-3.5 text-sky-400" /> 全部回中
@@ -73,14 +73,15 @@ const emit = defineEmits<{
             </span>
           </div>
           <div v-if="returnPlan.pick_exit" class="text-amber-300">
-            空爪先垂直抬升，实测离开取料区后再规划返程。请确认玉石已松开，夹指无牵挂。
+            先垂直抬升，再返回{{ returnPlan.destination_label }}。
           </div>
           <div v-else-if="returnPlan.return_scene" class="text-slate-300">
-            {{ returnPlan.return_scene }} · 空爪返程，取料区和落点按有料避让
+            {{ returnPlan.return_scene }} · 保持夹爪开度
           </div>
           <div v-if="returnPlan.elbow_departure" class="text-amber-300">
-            请确认空爪且无阻挡。先单独抬肘，实测脱离折叠区后再去高位待命。
+            先单独抬肘，再返回{{ returnPlan.destination_label }}。
           </div>
+          <div v-if="returnPlan.warnings?.length" class="text-amber-300">{{ returnPlan.warnings.join(' · ') }}</div>
           <div v-if="returnPlan.trajectory" class="text-[11px] text-slate-400 font-mono">
             {{ returnPlan.kind === 'direct' ? '直达' : '绕行' }} · {{ returnPlan.length_mm }} mm ·
             {{ returnPlan.duration_s?.toFixed(2) }} s · {{ returnPlan.elbow_departure || returnPlan.pick_exit ? '脱离后净距' : '净距' }}
@@ -96,7 +97,7 @@ const emit = defineEmits<{
             仅预演 · {{ returnPlan.reasons.join(' · ') }}
           </div>
           <div v-else-if="returnPlan.state === 'ready'" class="text-emerald-300">
-            {{ returnExecutable ? '预演完成，请确认路径安全后执行返程' : '正在预演，请查看返回路径…' }}
+            {{ returnExecutable ? '路径已规划，可执行返程' : '请确认从臂已就绪' }}
           </div>
           <button
             v-if="returnWorking"
@@ -109,7 +110,7 @@ const emit = defineEmits<{
           <button
             v-else-if="returnPlan.state === 'ready'"
             class="btn-industrial w-full caution"
-            :disabled="!returnExecutable || !canOperate || !telemetry.torque_enabled"
+            :disabled="!returnExecutable"
             @click="emit('execute-return')"
           >
             <Play class="w-3.5 h-3.5" /> 执行返程 · {{ returnPlan.destination_label }}

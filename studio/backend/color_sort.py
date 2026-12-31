@@ -28,7 +28,7 @@ from .bus_manager import (
 from .color_planner import ColorPlanner
 from .grasp_angles import choose, enabled
 from .color_task import (
-    FAST_FIXED_STEPS, FIXED_STEPS, OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fresh,
+    OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fixed_steps, fresh,
     fresh_front, observe_at_rest, preflight,
 )
 from .photo_pose import StrictModel, fingerprint, read, store
@@ -271,7 +271,7 @@ def _steps(config: dict) -> list[str]:
     if not config.get("table"):
         return STEPS
     if config["table"].get("fixed_drop"):
-        return FAST_FIXED_STEPS if sort_policy.collision_only(config) else FIXED_STEPS
+        return fixed_steps(config)
     return OPEN_STEPS
 
 
@@ -677,6 +677,25 @@ class ColorSort:
                 "sort_table": table,
                 "scene_preview": template("r1")["table"] if scene == "open_table" and table is None else None,
             }
+
+    def manual_return_scene(self, warnings: list[str]) -> tuple[dict | None, bool]:
+        """Snapshot known physical geometry without consuming a sorting interruption."""
+        with self.lock:
+            if self.busy():
+                raise ValueError("分拣任务进行中，无法返程。")
+            pending = bool(self.state.get("load_jammed") or self.state["possible_load"] or self.load_marker.exists())
+            if pending:
+                warnings.append("上次夹持结果未确认，返程保持夹爪开度，不清除持物记录。")
+            cfg = self.state["config"]
+            table = (cfg or {}).get("table")
+            is_table = self.state["scene_type"] == "open_table"
+            if table and not is_table:
+                warnings.append("工位与当前场景不一致，返程只使用已有的实体模型。")
+            elif is_table and not table:
+                warnings.append("开放桌面未保存，无法复核底板、盘壁和固定障碍，请确认返程空间。")
+            elif is_table and (not table.get("surveyed") or self.state["needs_review"]):
+                warnings.append("开放桌面尚未完成复核，返程只使用已有的实体模型。")
+            return (deepcopy(cfg) if table else None), pending
 
     def return_scene(self, *, verify: bool) -> tuple[dict | None, tuple]:
         """Snapshot the active survey for empty-arm returns, never the preview or a draft."""

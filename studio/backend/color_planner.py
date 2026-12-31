@@ -116,17 +116,20 @@ class ColorPlanner:
         reserve_mm: float = 0,
         guard: Callable[[], None] | None = None,
         home: list[int] | None = None,
+        manual_return: bool = False,
     ):
         """Choose the explicitly surveyed workspace; never fall back from a broken calibration."""
         self.table = cfg.get("table")
         self.fixed = bool(self.table and self.table.get("fixed_drop"))
         self.tool = tool_offset(self.table)
         if self.table is not None:
-            validate_table_geometry(self.table, cfg, require_confirmed=True)
+            if not manual_return:
+                validate_table_geometry(self.table, cfg, require_confirmed=True)
         elif not lamp or lamp.get("calibrated") is not True:
             raise ValueError("请先实测并保存灯箱边界。")
         self.cal = cal
         self.home = home
+        self.margin_mm = _MARGIN
         self.cfg = cfg
         self.relaxed = sort_policy.collision_only(cfg)
         self.warnings: list[str] = []
@@ -158,7 +161,7 @@ class ColorPlanner:
         if gap < 2 or not 0 < cal["jaw_max_travel_m"] <= 0.06:
             raise ValueError("请先校准夹爪开度范围。")
         self.jaw_step = cal["jaw_max_travel_m"] / gap
-        if self.fixed and (cfg["open_tick"], cfg["close_tick"]) != (
+        if self.fixed and not manual_return and (cfg["open_tick"], cfg["close_tick"]) != (
             cal["gripper_open_ticks"], cal["gripper_closed_ticks"]
         ):
             raise ValueError("定点抓放的开合目标与当前夹爪行程标定不符，请核对全开和全合位置。")
@@ -399,7 +402,7 @@ class ColorPlanner:
             raise RuntimeError("模型净距无法计算。")
         if self._nearest_sample is None or distance < self._nearest_sample[0]:
             self._nearest_sample = (float(distance), first, second)
-        if distance * 1000 <= _MARGIN:
+        if distance * 1000 <= self.margin_mm:
             kind = "净距不足（模型重叠）" if distance < 0 else "净距不足"
             message = f"模型预检 · {first} 与 {second} {kind}，估计净距 {distance * 1000:.2f} mm。"
             self._report_risk(ticks, first, second, distance, message)
@@ -414,7 +417,7 @@ class ColorPlanner:
         travel = 0.75 * TICKS_TO_RAD * change[:5].sum() / 2 + self.jaw_step * change[5]
         opening = jaw_radius * self.jaw_step
         lower = self._distance(mid) - travel - opening - 0.00005
-        if lower > _MARGIN / 1000:
+        if lower > self.margin_mm / 1000:
             self.min_mm = min(self.min_mm, lower * 1000)
             return
         if max(travel, opening) < 0.00005:
@@ -788,6 +791,7 @@ class ColorPlanner:
         *,
         vertical: bool = False,
         empty_exit: bool = False,
+        return_payload: bool | None = None,
         orient: bool = False,
         preserve: bool = False,
     ) -> list[list[int]]:
@@ -797,7 +801,10 @@ class ColorPlanner:
         self._check_limits([*start[:5], grip])
         # A held stone prevents the fingers reaching their closed setpoint. Keep the
         # last close command throughout transfer instead of releasing at each leg.
-        carrying = xyz is not None and grip == self.closed
+        # Holding a measured J6 at its closed limit is not a new close command.
+        if return_payload is not None and not empty_exit:
+            raise ValueError("保持开度返程仅用于垂直退出。")
+        carrying = xyz is not None and grip == self.closed and return_payload is None
         if carrying and self.contact:
             # A collision-checked close request is not an instruction to keep
             # squeezing after contact. Keep the payload active at this aperture.
@@ -830,7 +837,11 @@ class ColorPlanner:
             # checks during opening and post-release retreat so a sticky stone still
             # respects rigid tray walls, board panels and fixed obstacles.
             sticky_guard = self.relaxed and self.step in ("松爪", "夹爪复核落点", "垂直撤离", "移出落点", "移出盘面")
-            self.world.carry(carrying or sticky_guard, lift)
+            if return_payload is not None:
+                self._pick = source[:2].tolist()
+                self.world.carry(return_payload, lifting=return_payload)
+            else:
+                self.world.carry(carrying or sticky_guard, lift)
         self.check(start)
         angles = self._angles(start)
         pitch = sum(angles[1:4])
@@ -865,7 +876,7 @@ class ColorPlanner:
                     raise ValueError("夹爪姿态偏离竖直抓取方向，请重新预定位。")
         # The world omits adjacent camera/tool mesh pairs. J5 interpolation
         # is monotone here, including the Cartesian IK branch below.
-        self.min_mm = min(self.min_mm, check_roll_sweep(self.cal, start[4], goal[4]))
+        self.min_mm = min(self.min_mm, check_roll_sweep(self.cal, start[4], goal[4], margin_mm=self.margin_mm))
         self.check(goal)
         delta = np.asarray(goal) - initial
         span = float(np.max(np.abs(delta)))

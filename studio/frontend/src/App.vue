@@ -932,7 +932,8 @@ const canRead = computed(() =>
 )
 const canOperate = computed(() => canRead.value && canMove.value && telemetry.value.state === 'IDLE_MONITOR')
 const canReturn = computed(() =>
-  canOperate.value && !pulseError.value && !switching.value && !pairingBusy.value && !probing.value && !jadeBusy.value,
+  canOperate.value && telemetry.value.torque_enabled && !pulseError.value && !switching.value &&
+  !pairingBusy.value && !probing.value,
 )
 const canPower = computed(() =>
   !!firmware.value && canRead.value && fresh.value && !telemetry.value.estop && !firmware.value.authorized &&
@@ -1118,7 +1119,7 @@ onBeforeUnmount(() => {
           data-testid="header-home"
           aria-label="回待命位"
           :disabled="!canReturn"
-          :title="canReturn ? '保持夹爪开度，先预演返程，确认后移动' : poseDisabledReason"
+          :title="canReturn ? '规划返回待命位，确认后移动' : poseDisabledReason"
           @click="planReturn('home')"
         ><Home /><span>回待命位</span></button>
         <button :class="{ active: presenting }" @click="presenting = !presenting">
@@ -1221,6 +1222,7 @@ onBeforeUnmount(() => {
         <VisionWorkspace
           ref="visionRef"
           :yaml="yamlConfig"
+          :can-return="canReturn"
           :confirm-control="confirmControl"
           :stop-pending="stopPending"
           v-slot="{ photo, plan, reviewed, reference: sample, armVisible }"
@@ -1359,6 +1361,7 @@ onBeforeUnmount(() => {
             @cancel-return="visionRef?.cancel()"
           />
           <ControlSidebar ref="sidebar" v-show="!(sorting && sortingTools)"
+            :can-return="canReturn"
             @usb-diagnostics="showUsb = true"
             :paired-mac="pairedMac"
             :pairing-busy="pairingBusy"

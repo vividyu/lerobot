@@ -29,7 +29,7 @@ HOVER = [1299, 1712, 1818, 2516, 2045, 1199]
 def test_contact_plane_is_pick_only_and_does_not_mutate_the_survey() -> None:
     cfg = _r1_relaxed_cfg()
     original = deepcopy(cfg)
-    for z, expected in [(80, [320, 240]), (45, [320, 240]), (25, [319.5, 282]), (5, [319, 324])]:
+    for z, expected in [(80, [320, 240]), (45, [320, 240]), (25, [319.5, 317.5]), (5, [319, 395])]:
         view = wrist_servo.pick_view(cfg, z)
         assert view["wrist"]["center"] == expected
         assert view["wrist"]["hold_box"] == cfg["wrist"]["hold_box"]
@@ -43,6 +43,21 @@ def test_contact_plane_is_pick_only_and_does_not_mutate_the_survey() -> None:
     cfg["wrist"]["contact_center"] = [640, 480]
     with pytest.raises(ValueError, match="合爪瞄准点"):
         color_sort.validate_config(color_sort.SortConfig.model_validate(cfg))
+
+
+def test_virtual_mount_does_not_follow_changes_to_operator_contact_landmark() -> None:
+    """A wrong survey must not move the image to make its own test pass."""
+    cfg = for_color(_r1_relaxed_cfg(), "green")
+    sim = TableSimulation(cfg, "green")
+    sim.planner = ColorPlanner(sim.cal, sim.limits, None, cfg)
+    sim.q = [1389, 1489, 2158, 2641, 2046, 1199]  # R21 low pose
+    sim.set_stones([("green", [202.25, -163.59])])
+    sim.result["step"] = "下降抓取"
+    first = sim.render_wrist()
+    assert wrist_servo.contact_aim(sim.cfg) == [319, 395]
+    sim.cfg["wrist"]["contact_center"] = [319, 324]
+    assert wrist_servo.contact_aim(sim.cfg) == [319, 324]
+    assert np.array_equal(first, sim.render_wrist())
 
 
 @pytest.mark.parametrize(("color", "xy", "pose", "uv", "paint"), [
@@ -80,7 +95,7 @@ def test_legacy_oblique_camera_does_not_chase_the_cross_at_hover(color, xy, pose
     assert 0 < math.hypot(*delta) <= 8
     assert math.dist(planned["stone"]["xy"], xy) < 1
     assert z == planner.tcp(pose)[2]
-    assert cycle._pick_view(5)["wrist"]["center"] == [319, 324]
+    assert cycle._pick_view(5)["wrist"]["center"] == [319, 395]
     assert cfg == original
 
 
@@ -135,8 +150,10 @@ def test_missed_rose_levels_before_descent_and_never_overrides_a_fault(fault: st
     # This simulated tool has a hidden (-4,+2) mm bias. Global-only
     # correction cannot see it. Completed commands do not prove delivery.
     assert sim.release_count == 0 and "未检测到玉石落盘" in result["message"]
-    assert names[i+1] == "下降抓取"
-    shift, down = segments[i][1], segments[i+1][1]
+    assert names[i+1:i+3] == ["下降至观察高度", "下降抓取"]
+    shift = segments[i][1]
+    down = np.vstack([segments[i+1][1], segments[i+2][1]])
+    assert segments[i+1][1][-1, 2] == pytest.approx(26, abs=.4)
     assert math.dist(shift[0, :2], ROSE) == pytest.approx(4.81, abs=.1)
     assert np.ptp(shift[:, 2]) < 1 and math.dist(shift[-1, :2], ROSE) < 1
     assert np.linalg.norm(down[:, :2] - down[0, :2], axis=1).max() <= 1
@@ -179,19 +196,19 @@ def test_oem_two_stones_with_low_plane_parallax(rig, fixed, monkeypatch, legacy)
         fixed.contact_uv = np.array([306., 398.])
         fixed.cfg["wrist"]["contact_center"] = [306, 398]
     else:
-        fixed.contact_uv = np.array([318.55, 324.44])
+        fixed.contact_uv = np.array([315.8, 396.4])
         fixed.cfg["wrist"].pop("contact_center")
     trace = _trace(rig, fixed, monkeypatch)
     _approve(rig, fixed, [("green", GREEN), ("red", ROSE)], ["green", "red"], allow_folded_open=True)
     state = _wait(rig)
     assert state["phase"] == "completed", (state["step"], state["message"])
-    assert state["wrist_contact_uv"] == ([306, 398] if legacy else [319, 324])
+    assert state["wrist_contact_uv"] == ([306, 398] if legacy else [319, 395])
     assert [e["slot_id"] for e in fixed.release_events] == [1, 2]
     assert all(e["detached"] and e["independent_contained"] for e in fixed.release_events)
     assert fixed.grasp_attempts == fixed.release_count == 2
-    # Cropped bottom edges require double matching on the legacy mount.
-    # Both fully visible targets must be checked even on the fast path.
-    assert sum(w["step"] == "下降抓取" for w in trace["wrist"]) >= (4 if legacy else 2)
+    # Two stationary exposures per stone at both observation heights.
+    for step in ("下降至观察高度", "下降抓取"):
+        assert sum(w["step"] == step for w in trace["wrist"]) >= 4
     assert trace["feedback"] and not state["possible_load"]
 
 

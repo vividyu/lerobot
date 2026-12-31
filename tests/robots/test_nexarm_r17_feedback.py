@@ -134,7 +134,7 @@ def test_field_fk_and_recorded_load_windows(number):
     assert math.dist(track[-1][:2], anchor) < min(.8, old_drift / 2)
 
 
-def test_report_15_does_not_reuse_stale_sightline_to_follow_diverging_wrist():
+def test_report_15_reobserves_after_drift_and_only_proposes_a_converging_step():
     trace = _archive(15)
     data = ROOT / "studio/data"
     a, b, c = trace["wrist_samples"]
@@ -152,11 +152,20 @@ def test_report_15_does_not_reuse_stale_sightline_to_follow_diverging_wrist():
     sim.q = trace["motion_feedback"][-3]["actual"]
     _, delta, task._last_hover_error, _ = task._align(sim.q, xy)
     assert delta == pytest.approx(trace["proposed_delta"], abs=.02)
+    previous = task._hover_estimate.copy()
     task.corrections.append(delta)
     task._confirm_hover = True
     sim.q = trace["motion_feedback"][-1]["actual"]
-    with pytest.raises(wrist_servo.ReobserveError, match="前一观察位置不一致"):
-        task._align(sim.q, xy)
+    # R20 maps this pair to within 2.06 mm of the previous estimate.
+    # A larger residual is credible here: real encoder drift was outward.
+    start = task.planner.tcp(sim.q)[:2]
+    assert math.dist(start, xy) > task._last_hover_error
+    _, move, error, _ = task._align(sim.q, xy)
+    assert error > task._last_hover_error
+    assert math.dist(previous, task._hover_estimate) == pytest.approx(2.055, abs=.05)
+    assert math.dist(xy, task._hover_estimate) < wrist_servo.GLOBAL_POSITION_MM
+    assert math.hypot(*move) <= wrist_servo.HOVER_STEP_MM
+    assert math.dist(np.add(start, move), xy) < 2.3 < math.dist(start, xy)
     assert next(shots, None) is None and not sim.writes
 
 

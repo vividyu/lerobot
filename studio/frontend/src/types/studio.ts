@@ -411,6 +411,7 @@ export type ReturnDestination = 'home' | 'high_home'
 
 export interface PhotoPlan {
   return_scene?: string
+  warnings?: string[]
   elbow_departure?: boolean
   pick_exit?: boolean
   destination: 'photo' | ReturnDestination

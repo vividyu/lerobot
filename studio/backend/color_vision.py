@@ -1229,11 +1229,34 @@ def wrist_center(
     return wrist_object(frame, color, cfg=cfg, pick_align=pick_align)[0]
 
 
-def wrist_plane(cfg: dict, yaw_deg: float) -> tuple[np.ndarray, np.ndarray]:
+def r1_stock_mount(cfg: dict) -> bool:
+    """Identify the R1 camera axes independently of the pickup-only contact landmark.
+
+    An operator can correct the near-field parallax without rotating the camera.
+    A separately surveyed hover plane or mounting still owns its original axes.
+    """
+    table, wrist = cfg.get("table") or {}, cfg.get("wrist") or {}
+    return bool(
+        table.get("board_model") == "u_r1" and table.get("fixed_drop") and table.get("contest_stones")
+        and wrist.get("center") == [320, 240]
+        and wrist.get("matrix") == [[0.2, 0], [0, -0.2]] and wrist.get("yaw_deg") == 0
+        and wrist.get("hold_box") == [164, 242, 307, 215]
+    )
+
+
+def wrist_plane(cfg: dict, yaw_deg: float, *, tilt: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """Return the aim pixel and pixel-to-base transform at the surveyed hover height."""
     center, matrix, reference, _ = _wrist(cfg)
     if not math.isfinite(yaw_deg):
         raise ValueError("当前夹爪参考角无效")
+    if r1_stock_mount(cfg):
+        # Camera fixed to link4: at J1=0 image right is -Y, down points
+        # back towards the base (-X). Unproject radial foreshortening
+        # before yaw. Contour magnification is handled once by the servo.
+        if not math.isfinite(tilt) or abs(tilt) >= math.pi / 2:
+            raise ValueError("腕摄未朝向抓取平面。")
+        scale = matrix[0, 0]
+        matrix = np.array([[0.0, -scale / math.cos(tilt)], [-scale, 0.0]])
     # The URDF axis for J1 is (0, 0, -1). Increasing ticks rotate the
     # wrist's local XY correction clockwise in the base frame.
     theta = math.radians(reference - yaw_deg)

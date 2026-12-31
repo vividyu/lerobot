@@ -66,14 +66,15 @@ def test_projection_uses_height_and_link4_pitch_but_not_finger_roll():
     task._hover_tilt = task._wrist_tilt(POSES[0])
     original = deepcopy(task.cfg)
     assert task._pick_view(43, POSES[0])["wrist"]["center"] == pytest.approx(task._hover_uv)
-    assert task._pick_view(5, POSES[3])["wrist"]["center"] == [319., 324.]
+    assert task._pick_view(5, POSES[3])["wrist"]["center"] == [319., 395.]
     pose = POSES[1]
     tilt_delta = math.radians(17 * 360 / 4096)
     x = (36.3 - 5) / 38
     aim = task._pick_view(36.3, pose)["wrist"]["center"]
-    assert aim[1] == pytest.approx(324 + x * (192.185 - 324))
+    assert aim[0] == pytest.approx(319 + x * (273.239 - 319))
     dx = 31.3 * (math.tan(task._hover_tilt + tilt_delta) - math.tan(task._hover_tilt)) / .2
-    assert aim[0] == pytest.approx(319 + x * (273.239 - 319) + dx, abs=.01)
+    # Pitch shifts the pad sightline along -v on the real R1 mounting.
+    assert aim[1] == pytest.approx(395 + x * (192.185 - 395) - dx * math.cos(task._hover_tilt + tilt_delta), abs=.01)
     assert task._pick_view(36.3, [*pose[:4], 2390, pose[-1]])["wrist"]["center"] == aim
     assert task.cfg == original
     with pytest.raises(ValueError):
@@ -217,11 +218,16 @@ def test_real_report_13_frames_replay_until_the_paths_diverge():
     assert [s for s, _ in steps] == [STEP, LIFT]
     assert task.corrections == [[2.87, -3.3]]
     assert task.planner.tcp(sim.q)[2] == pytest.approx(45, abs=.5)
-    assert task._hover_uv == pytest.approx(data["hover_reference_uv"], abs=.1)
+    # The archived aim was computed with the superseded diagonal matrix.
+    # Reproject the recorded centroid pair using the physical camera axes.
+    assert task._hover_uv == pytest.approx([290.07, 224.52], abs=.1)
     assert task.scene["stone"]["xy"] == PICK
     assert sim.grasp_attempts == 0 and exposures == [POSES[0], POSES[0]]
     assert any(v and v.get("aim_uv") == task._hover_uv for _, v, _ in events)
     # Forensic replay of the remaining old photos, never fed to the new position.
+    # Compare against the previous R20 projection, plus only the R21
+    # near-plane shift proportional to the measured distance descended.
+    projected = [[295.17, 237.98], [297.76, 250.53], [301.79, 262.58]]
     for row, pair in zip(data["readbacks"], data["frame_groups"], strict=True):
         q = row["q"]
         z = task.planner.tcp(q)[2]
@@ -235,4 +241,5 @@ def test_real_report_13_frames_replay_until_the_paths_diverge():
             obs, _ = color_task.vision.correction_report(image, view, "green", yaw, pick_align=True, raw_frame=raw)
             assert obs["uv"] == pytest.approx(data["samples"][idx]["center_uv"], abs=.4)
         if q != POSES[0]:
-            assert math.dist(view["wrist"]["center"], task._hover_uv) > 20
+            u, v = projected[POSES.index(q) - 1]
+            assert view["wrist"]["center"] == pytest.approx([u, v + 71 * (43 - z) / 38], abs=.1)

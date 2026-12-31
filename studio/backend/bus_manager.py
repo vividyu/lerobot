@@ -62,6 +62,13 @@ qt = _load_quick_test_module()
 TICKS_TO_RAD = (2.0 * math.pi) / 4096.0
 
 
+@dataclass(frozen=True)
+class ReplannedLift:
+    """Vertical replacement only. The bus must still request a measured handover."""
+
+    frames: list[list[int]]
+
+
 def _jog_failure_log(report: dict[str, Any], *, target_sent: bool) -> str:
     """Explain the post-jog readback without changing the shared motion report."""
     start, target, actual = report["start"], report["target"], report["actual"]
@@ -1911,35 +1918,73 @@ class NexArmBusManager:
     def launch_photo_motion(
         self, source: tuple[int, Any], frames: list[list[int]], fps: int,
         cancelled: threading.Event, validate: Callable[[], None], finish: Callable[[str], None],
-        *, destination: str = "拍照位", feedback: Callable[..., list[list[int]] | None] | None = None,
+        *, destination: str = "拍照位", feedback: Callable[..., list[list[int]] | ReplannedLift | None] | None = None,
         checkpoint: int | None = None,
         relaxed_jaw: bool = False,
+        manual_return: bool = False,
     ) -> None:
         generation, device = source
         gen = generation + 1
         label = f"移动至{destination}"
 
+        def check_return_target(target: list[int]) -> None:
+            limits = self._snapshot.joint_limits
+            if len(target) != JOINT_COUNT or len(limits) != JOINT_COUNT:
+                raise RuntimeError("返程指令或关节限位缺少六轴数据")
+            for axis, (tick, (lo, hi)) in enumerate(zip(target, limits, strict=True), 1):
+                if (not isinstance(tick, (int, np.integer)) or isinstance(tick, bool)
+                        or not max(1, lo) <= tick <= min(4094, hi)):
+                    raise RuntimeError(f"返程 J{axis} 目标 {tick} 超出关节软限位 [{lo}, {hi}]")
+
         def work() -> None:
+            def bus_cancelled() -> bool:
+                # Keep the bus-owned token distinct from the page's cancel event.
+                # For example, a transport failure must still be reported as such.
+                active = self._active_cancel_event
+                return manual_return and (active is None or active.is_set())
+
             def motion_guard() -> None:
-                if (not self._can_write_motion(gen, cancelled) or self._stop_motion_event.is_set()
+                if (not self._can_write_motion(gen, cancelled) or self._stop_motion_event.is_set() or bus_cancelled()
                     or self._follower_bus is not device or not self._snapshot.follower_connected
                     or self._snapshot.state != "JOG_CONTROL" or self._snapshot.sync_mode != "pc"
-                    or not self._snapshot.torque_enabled or self._snapshot.telemetry_stale):
+                    or not self._snapshot.torque_enabled or self._snapshot.telemetry_stale
+                    or (manual_return and (self._v1 is not link or self._snapshot.torque_requested is not True))):
                     raise RuntimeError(f"{destination}运动已中断")
 
             def guard() -> None:
-                validate()
+                if not manual_return:
+                    validate()
                 motion_guard()
+
+            def write_target(target: list[int]) -> bool:
+                if not manual_return:
+                    return self._safe_write_positions(device, target, gen, cancelled)
+                # Recheck ownership, torque and any reloaded limits after waiting
+                # for the heartbeat to release the serial lock.
+                with self._serial_lock, self._lock:
+                    motion_guard()
+                    check_return_target(target)
+                    try:
+                        _check_open_handle(device)
+                    except Exception as exc:
+                        self._v1_fail(exc, "从臂串口连接已断开")
+                        raise
+                    return not bus_cancelled() and self._safe_write_positions(device, target, gen, cancelled)
 
             def read_feedback(*, final: bool = False, tick: float | None = None) -> list[int]:
                 started = time.perf_counter()
                 try:
                     with self._serial_lock:
+                        if manual_return:
+                            motion_guard()
                         sample = (
                             qt.read_verified_pose(device, warmup_discard=False)
-                            if final else device.read_positions(retries=1)
+                            if final and not manual_return else device.read_positions(retries=1)
                         )
                 except Exception as exc:
+                    if manual_return:
+                        # A cancelled/stale session must not stop a new owner.
+                        motion_guard()
                     self._require_v1_feedback(None, read_started=started, cause=exc)
                     raise
                 if tick is not None and time.perf_counter() - tick > 0.3:
@@ -1953,11 +1998,27 @@ class NexArmBusManager:
                 guard()
 
                 def wait_until(deadline: float) -> None:
-                    while not cancelled.is_set() and not self._stop_motion_event.is_set():
+                    while not cancelled.is_set() and not self._stop_motion_event.is_set() and not bus_cancelled():
                         remaining = deadline - time.perf_counter()
                         if remaining <= 0:
                             return
                         time.sleep(min(remaining, 0.004))
+
+                def sample_pose(tick: float) -> list[int]:
+                    sample = read_feedback(tick=tick)
+                    with self._lock:
+                        self._snapshot.ts = time.time()
+                        self._refresh_kinematics_unlocked(sample)
+                    return sample
+
+                settled_lift: list[int] | None = None
+
+                def settle_lift() -> list[int]:
+                    nonlocal settled_lift
+                    wait_until(time.perf_counter() + 0.18)
+                    guard()
+                    settled_lift = sample_pose(time.perf_counter())
+                    return settled_lift
 
                 # 合并为 20Hz 宏步长下发（每步 50ms / 约 10~12 ticks），避免 60Hz 逐帧微步抖动与逐帧串口回读阻塞
                 stride = max(1, int(round(fps / 20))) if fps > 20 else 1
@@ -1971,50 +2032,71 @@ class NexArmBusManager:
                 read_every = 3 if feedback else 6
 
                 total_steps = max(1, len(exec_frames) - 1)
+                handover = checkpoint
                 i = 0
                 while i < len(exec_frames) - 1:
                     i += 1
                     target = exec_frames[i]
                     guard()
                     tick = time.perf_counter()
-                    if not self._safe_write_positions(device, target, gen, cancelled):
+                    if not write_target(target):
                         raise RuntimeError(f"{destination}运动已停止")
                     with self._lock:
-                        self._snapshot.ts = time.time()
+                        if not manual_return:
+                            self._snapshot.ts = time.time()
                         self._refresh_commanded_unlocked(target)
                         self._snapshot.motion_progress = i / total_steps
-                    if i == checkpoint:
+                    if i == handover:
                         # Wait for the elbow lift or vertical withdrawal to settle.
                         # Only measured clearance can authorize the second leg.
                         wait_until(tick + 0.18)
                         guard()
                         tick = time.perf_counter()
-                    if i == 1 or i % read_every == 0 or i == checkpoint:
-                        actual = read_feedback(tick=tick)
-                        with self._lock:
-                            self._snapshot.ts = time.time()
-                            self._refresh_kinematics_unlocked(actual)
+                    if not manual_return and (i == 1 or i % read_every == 0 or i == handover):
+                        actual = sample_pose(tick)
                         if feedback:
-                            if i == checkpoint:
-                                remaining = feedback(target, actual, checkpoint=True, motion_guard=motion_guard)
+                            settled_lift = actual if i == handover else None
+                            if handover is not None and i < handover:
+                                result = feedback(target, actual, motion_guard=motion_guard, settled_read=settle_lift)
+                            elif i == handover:
+                                result = feedback(target, actual, checkpoint=True, motion_guard=motion_guard)
+                            else:
+                                result = feedback(target, actual)
+                            if isinstance(result, ReplannedLift):
+                                guard()
+                                # Even at the previous checkpoint a replacement lift
+                                # cannot authorize the use of the old lateral path.
+                                prefix = result.frames
+                                if (handover is None or i > handover or not prefix or settled_lift is None
+                                        or prefix[0] != settled_lift or (i == handover and len(prefix) == 1)
+                                        or any(len(q) != JOINT_COUNT or q[0] != settled_lift[0]
+                                               or q[4:] != settled_lift[4:] for q in prefix)):
+                                    raise RuntimeError("退出取料区时未能从实测位置垂直抬升。")
+                                actual = settled_lift
+                                exec_frames[i + 1:handover + 1] = prefix[1:]
+                                handover = i + len(prefix) - 1
+                                total_steps = len(exec_frames) - 1
+                                self._emit_log("已复读夹爪位置，按实测姿态重新规划垂直退出。", "info")
+                                if i == handover:
+                                    result = feedback(target, actual, checkpoint=True, motion_guard=motion_guard)
+                            if i == handover:
+                                remaining = result
                                 guard()
                                 # J1–J5 must target the approved pose. Hold the measured
                                 # aperture throughout instead of driving J6 back to preview.
-                                if (not remaining or remaining[0] != actual
+                                if (not isinstance(remaining, list) or not remaining or remaining[0] != actual
                                         or remaining[-1][:5] != frames[-1][:5]
                                         or (not relaxed_jaw and abs(actual[5] - frames[-1][5]) > 20)
                                         or any(len(q) != JOINT_COUNT or q[5] != actual[5] for q in remaining)):
                                     raise RuntimeError("抬升后未能从实测姿态保持开度规划至原目标，已停止。")
                                 exec_frames[i + 1:] = remaining[1:]
                                 total_steps = len(exec_frames) - 1
-                            else:
-                                feedback(target, actual)
                     wait_until(tick + step_dt)
 
                 guard()
                 wait_until(time.perf_counter() + 0.12)
                 guard()
-                settled = read_feedback(final=True)
+                settled = read_feedback(final=True, tick=time.perf_counter() if manual_return else None)
                 guard()
                 diffs = [settled[j] - exec_frames[-1][j] for j in range(JOINT_COUNT)]
                 error = ""
@@ -2023,9 +2105,9 @@ class NexArmBusManager:
                         feedback(exec_frames[-1], settled, final=True)
                     except Exception as exc:
                         error = str(exc) or "返程到位复核失败"
-                # Keep the original accuracy indicator for diagnostics only. Motion
-                # completion depends on measured progress and swept clearance.
-                precise = not error and (feedback is None or max(map(abs, diffs[:5])) <= 20)
+                # A manual return records tracking error without making it a
+                # condition for completing the command stream.
+                precise = not error and ((feedback is None and not manual_return) or max(map(abs, diffs[:5])) <= 20)
                 report = {
                     "ok": not error,
                     "outcome": "failed" if error else "passed",
@@ -2038,20 +2120,29 @@ class NexArmBusManager:
                     "target": list(exec_frames[-1]),
                     "actual": list(settled),
                     "diffs": diffs,
-                    "moved_axes": list(range(JOINT_COUNT)),
+                    "moved_axes": [j for j in range(JOINT_COUNT) if not manual_return or settled[j] != frames[0][j]],
                     "failed_axes": [i for i, diff in enumerate(diffs) if error and abs(diff) > 20],
                     "feedback_samples": [],
                     "reason": error or ("OK" if precise else "已记录实测姿态，后续动作从实测位置规划"),
                 }
                 with self._lock:
+                    if manual_return:
+                        motion_guard()
+                        self._snapshot.ts = time.time()
                     self._refresh_kinematics_unlocked(settled)
                     self._snapshot.last_motion_report = report
                 if error:
                     raise RuntimeError(error)
-                self._emit_log(
-                    f"✓ {label}完成 ({self._snapshot.follower_port}): 实测 {settled}（偏差 {diffs} ticks）",
-                    "ok",
-                )
+                if manual_return:
+                    state = "指令已发完" if len(exec_frames) > 1 else "无需移动"
+                    if not precise:
+                        state += "，未确认到位"
+                    self._emit_log(f"{label} · {state} · 实测 {settled}（偏差 {diffs} ticks）", "ok" if precise else "warn")
+                else:
+                    self._emit_log(
+                        f"✓ {label}完成 ({self._snapshot.follower_port}): 实测 {settled}（偏差 {diffs} ticks）",
+                        "ok",
+                    )
             except Exception as exc:
                 finish(str(exc) or "运动中断")
                 raise
@@ -2060,6 +2151,16 @@ class NexArmBusManager:
         with self._lock:
             if source != self.photo_source() or not self._snapshot.torque_enabled:
                 raise RuntimeError("从臂状态或力矩已改变，请重新规划")
+            link = self._v1
+            if manual_return:
+                if not frames or len(frames[0]) != JOINT_COUNT or not math.isfinite(fps) or fps <= 0:
+                    raise RuntimeError("返程轨迹或帧率无效")
+                # Frame zero is measured, never transmitted. Prevent later edits
+                # to the preview from changing the validated command stream.
+                frames = [list(q) for q in frames]
+                for q in frames[1:]:
+                    check_return_target(q)
+                feedback = checkpoint = None
             self._launch_motion("JOG_CONTROL", label, work)
 
     def _stream_waypoints(

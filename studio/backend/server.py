@@ -732,7 +732,10 @@ def create_app(
             return await call_next(request)
         if shutdown_flag.is_set():
             return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
-        if path in ("/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop", SORT_PREFIX + "/stop"):
+        if path in (
+            "/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop",
+            "/api/photo-pose/cancel", SORT_PREFIX + "/stop",
+        ):
             return await call_next(request)
         if path in (SORT_PREFIX + "/auto-capture", SORT_PREFIX + "/auto-capture/open"):
             # Local preferences and the fixed archive folder never acquire a device lease.
@@ -770,7 +773,7 @@ def create_app(
         # position reads and stop actions available to other windows.
         if path not in {
             "/api/follower/control", "/api/follower/preflight", "/api/motion/torque", "/api/motion/read-position",
-            "/api/trajectories/record/stop", "/api/photo-pose/cancel",
+            "/api/trajectories/record/stop",
         }:
             if snapshot.get("handover_pending"):
                 return JSONResponse({"detail": "正在切换控制方式，请等待完成或取消切换"}, status_code=409)

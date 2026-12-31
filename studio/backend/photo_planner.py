@@ -365,6 +365,7 @@ def plan_motion(
     env_only: bool = False,
     ignore_arm_self: bool = False,
     allow_initial_lift: bool = True,
+    direct_only: bool = False,
     guard: Callable[[], None] | None = None,
 ) -> dict:
     """Search, time-parameterize and revalidate rounded servo commands."""
@@ -467,7 +468,8 @@ def plan_motion(
         path = [q_plan_start]
         segments = [(q0, q_plan_start, True)]
     else:
-        path = rrt_connect(q_plan_start, q1, bounds[:5], clear, check)
+        # The same timing and continuous clearance checks apply to a direct retry.
+        path = [q_plan_start, q1] if direct_only else rrt_connect(q_plan_start, q1, bounds[:5], clear, check)
         segments = [
             *([(q0, q_plan_start, True)] if unfolded else []),
             *((a, b, False) for a, b in zip(path, path[1:], strict=False)),

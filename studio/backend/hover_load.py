@@ -29,6 +29,7 @@ class HoverLoad:
     plane: float
     interrupted: bool = False
     history: list[dict] = field(default_factory=list)
+    tail_recheck: bool = field(default=False, init=False)
 
     def _gain(self, q: Pose, axis: int) -> np.ndarray:
         # FK is rounded to 0.1 mm. Use a short baseline for the derivative.
@@ -144,7 +145,7 @@ class HoverLoad:
 
     def run(
         self, frames: list[Pose], send: Callable, guard: Callable, measure: Callable, observe: Callable,
-        wait: Callable, notify: Callable,
+        wait: Callable, notify: Callable, *, pregrasp: bool = False,
     ) -> Pose:
         """Use the nominal segment until feedback requires re-planning."""
         start = frames[0]
@@ -277,5 +278,25 @@ class HoverLoad:
             else:
                 still += 1
                 if still >= 7:
+                    # At the end of a horizontal correction the remaining
+                    # displacement can be smaller than the loaded joint play.
+                    # Only return to observation after real, directed travel.
+                    # The last read is newer than the final stream sample.
+                    guard()
+                    end = checked_position(actual)
+                    residual = math.dist(end[:2], goal)
+                    moved = any(
+                        abs(actual[j] - start[j]) > 2
+                        and (actual[j] - start[j]) * (path[-1][j] - start[j]) > 0
+                        for j in (1, 2)
+                    )
+                    if (
+                        pregrasp and not self.lift and moved
+                        and residual <= wrist_servo.ALIGN_MM
+                        and residual < math.hypot(*delta) - 0.5
+                        and not reobserve(end)
+                    ):
+                        self.tail_recheck = True
+                        return last
                     raise MotionStallError("肩肘补偿后无有效进展，未继续横移或合爪。")
         raise MotionStallError("肩肘补偿未收敛，已停止。")

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, reactive, watch, onBeforeUnmount, onMounted } from 'vue'
+import { computed, nextTick, ref, reactive, watch, onBeforeUnmount, onMounted } from 'vue'
 import {
   Camera,
   CameraOff,
@@ -52,7 +52,8 @@ type PhotoInfo = {
   pose: null | { ticks: number[]; tcp: TcpPose; saved_at: string; calibration: string }
 }
 const props = defineProps<{
-  confirmControl: (message: string) => Promise<boolean>
+  confirmControl: (message: string, action?: string, title?: string) => Promise<boolean>
+  canReturn: boolean
   stopPending: boolean
   workspace: Workspace
   presenting: boolean
@@ -92,12 +93,16 @@ const health = ref<{ available: boolean; loaded: boolean; device: string }>()
 const info = ref<PhotoInfo>()
 const plan = ref<PhotoPlan>()
 const destination = computed(() => plan.value?.destination_label || '拍照位')
-const returning = computed(() => !!plan.value?.destination && plan.value.destination !== 'photo')
-const canPlanReturn = computed(() => idle.value && info.value?.available && !working.value && !pending.value)
+const returning = computed(() => plan.value?.destination === 'home' || plan.value?.destination === 'high_home')
 const reviewedId = ref('')
 const armVisible = computed(() => !props.presenting && (!active.value || zoom.value <= 1))
 const working = computed(() => ['planning', 'executing'].includes(plan.value?.state ?? ''))
-const pending = ref('')
+// Camera requests may still be waiting on the classifier. Never let them
+// occupy the motion slot or disable the stop button.
+const motionPending = ref('')
+const visionPending = ref('')
+const pending = computed(() => motionPending.value || visionPending.value)
+const visionError = ref('')
 const message = ref('')
 const danger = ref('')
 const percent = (v: number) => (v * 100).toFixed(2) + '%'
@@ -122,28 +127,30 @@ function toggle(id: CameraName) {
   streams[id] = !streams[id]
 }
 function reviewed() {
-  if (armVisible.value && plan.value?.state === 'ready') reviewedId.value = plan.value.plan_id
+  if (!returning.value && armVisible.value && plan.value?.state === 'ready') reviewedId.value = plan.value.plan_id
 }
-const executable = computed(
-  () =>
-    idle.value &&
-    plan.value?.executable &&
-    reviewedId.value === plan.value.plan_id &&
-    !pending.value,
-)
+const executable = computed(() => {
+  const current = plan.value
+  if (motionPending.value || current?.state !== 'ready' || !current.executable) return false
+  return returning.value ? props.canReturn : !visionPending.value && idle.value && reviewedId.value === current.plan_id
+})
 function post<T>(url: string, body?: unknown) {
   return requestJson<T>(url, { method: 'POST', body: JSON.stringify(body) })
 }
 async function action(name: string, fn: () => Promise<void>) {
-  if (pending.value) return
-  pending.value = name
-  message.value = danger.value = ''
+  const vision = name === 'health' || name === 'capture'
+  const slot = vision ? visionPending : motionPending
+  const error = vision ? visionError : danger
+  if (slot.value) return
+  slot.value = name
+  error.value = ''
+  if (!vision) message.value = ''
   try {
     await fn()
   } catch (e) {
-    danger.value = e instanceof Error ? e.message : '网关请求失败'
+    error.value = e instanceof Error ? e.message : '网关请求失败'
   } finally {
-    pending.value = ''
+    slot.value = ''
   }
 }
 watch(backendUrl, () => {
@@ -163,7 +170,7 @@ function classify() {
     const response = await post<Result>('/api/vision/classify', { camera, backend_url: backendUrl.value })
     if (id !== deviceId(camera)) return
     result.value = response
-    if (zoom.value) zoom.value = 4
+    if (zoom.value && !motionPending.value && !working.value && !returning.value) zoom.value = 4
   })
 }
 async function refresh() {
@@ -196,7 +203,7 @@ watch(
   },
 )
 watch([() => props.calibration, () => props.lamp], () => {
-  if (!working.value) plan.value = undefined
+  if (!working.value && !returning.value) plan.value = undefined
 })
 watch(() => props.telemetry.firmware?.session, () => {
   reviewedId.value = ''
@@ -257,25 +264,27 @@ function cancel() {
   action('cancel', async () => track(await post('/api/photo-pose/cancel', { plan_id: plan.value?.plan_id })))
 }
 async function execute() {
+  const current = plan.value
+  if (!current || !executable.value) return
   if (active.value) zoom.value = 1
-  const planId = plan.value?.plan_id
-  const pickExit = plan.value?.pick_exit === true
-  const modelNote = pickExit
-    ? '先保持开度垂直抬升，实测离开取料区后重新规划返程。请从工作区外确认玉石已松开、夹指无牵挂且上方无遮挡。'
-    : plan.value?.return_scene
-    ? `${plan.value.return_scene}已按取料区和落点有料规划。未实时扫描，请排查散落、堆叠的原石和临时物品。`
-    : '规划未包含原石或临时物品。'
-  if (
-    !executable.value ||
-    !await props.confirmControl(`${modelNote}确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至${destination.value}。`) ||
-    !executable.value || planId !== plan.value?.plan_id
-  )
-    return
+  const accepted = returning.value
+    ? await props.confirmControl(
+        [
+          ...(current.warnings ?? []),
+          current.pick_exit ? '先垂直抬升，请确认夹爪空载、上方及返程路径净空。' : '请确认夹爪无牵挂，人员和障碍物已离开返程路径。',
+        ].join(' '),
+        '确认返程',
+        `返回${destination.value}？`,
+      )
+    : await props.confirmControl('规划未包含原石或临时物品。确认夹爪空载、工作区无人且预演路径无障碍？确认后从臂将保持当前开度移动至拍照位。')
+  if (!accepted) return
+  // The shared control prompt temporarily blocks all other arm commands.
+  await nextTick()
+  if (!executable.value || current.plan_id !== plan.value?.plan_id) return
   action('execute', async () => {
-    const id = plan.value!.plan_id
     reviewedId.value = ''
     try {
-      track(await post('/api/photo-pose/execute', { plan_id: id, ...(pickExit && { confirmed_pick_exit: true }) }))
+      track(await post('/api/photo-pose/execute', { plan_id: current.plan_id }))
     } catch (e) {
       plan.value = undefined
       await refresh()
@@ -283,7 +292,7 @@ async function execute() {
     }
   })
 }
-defineExpose({ calculate, execute, cancel, plan, executable, working, pending, danger, message })
+defineExpose({ calculate, execute, cancel, plan, executable, working, pending: motionPending, danger, message })
 </script>
 <template>
   <div v-show="workspace !== 'pick' || presenting" class="vision-stage" :class="{ split: active, focused: zoom }">
@@ -354,7 +363,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
         <div class="tile-head">
           <em>04</em>AI 推理结果 <small v-if="result" class="tag">Top-5</small>
           <small class="push" :class="{ ok: result }">{{
-            pending === 'capture' ? '正在送检' : result ? '识别完成' : '等待拍照'
+            visionPending === 'capture' ? '正在送检' : result ? '识别完成' : '等待拍照'
           }}</small>
           <button @click="enlarge(4)" @dblclick.stop title="缩放结果">
             <component :is="zoom ? Minimize2 : Maximize2" />
@@ -391,7 +400,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
         </div>
         <div v-else class="empty">
           <ScanSearch /><span>{{
-            pending === 'capture' ? '正在分析送检快照…' : '拍照后显示候选类别与推荐料筐'
+            visionPending === 'capture' ? '正在分析送检快照…' : '拍照后显示候选类别与推荐料筐'
           }}</span>
         </div>
       </div>
@@ -413,7 +422,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
               :disabled="!!pending"
               v-model.trim="backendUrl"
               placeholder="http://127.0.0.1:8000"
-            /><button :disabled="!!pending" @click="check">{{ pending === 'health' ? '检测中' : '检测后端' }}</button>
+            /><button :disabled="!!pending" @click="check">{{ visionPending === 'health' ? '检测中' : '检测后端' }}</button>
           </div>
         </section>
         <section :class="{ 'pose-section-disabled': !fresh }">
@@ -452,16 +461,17 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
           </button>
           <h3>从臂返程<small>MuJoCo · 保持夹爪开度</small></h3>
           <div class="return-actions">
-            <button class="path" :disabled="!canPlanReturn" @click="calculate('home')"><Home />回待命位</button>
-            <button class="path" :disabled="!canPlanReturn" @click="calculate('high_home')"><Route />高位待命</button>
+            <button class="path" :disabled="!canReturn" @click="calculate('home')"><Home />回待命位</button>
+            <button class="path" :disabled="!canReturn" @click="calculate('high_home')"><Route />高位待命</button>
           </div>
-          <small>高位在原待命位基础上抬高 J3 160 ticks。先预演，确认后执行。</small>
-          <small v-if="info && !info.available" class="warn">请补装引擎 · python nexarm.py --setup-planner</small>
+          <small>高位待命最多抬高 J3 160 ticks。路径规划好即可确认返程。</small>
+          <small v-if="info && !info.available && !returning" class="warn">请补装引擎 · python nexarm.py --setup-planner</small>
           <template v-else-if="plan">
             <strong>{{ plan.state === 'planning' ? '正在规划' : '目标' }} · {{ destination }}</strong>
-            <small v-if="plan.pick_exit" class="warn">空爪先垂直抬升，实测离开取料区后再规划返程。</small>
-            <small v-else-if="plan.return_scene">{{ plan.return_scene }} · 空爪返程，取料区和落点按有料避让</small>
-            <small v-if="plan.elbow_departure" class="warn">请确认空爪且无阻挡。先单独抬肘，实测脱离折叠区后再去高位待命。</small>
+            <small v-if="plan.pick_exit" class="warn">先垂直抬升，再返回{{ destination }}。</small>
+            <small v-else-if="plan.return_scene">{{ plan.return_scene }} · 保持夹爪开度</small>
+            <small v-if="plan.elbow_departure" class="warn">先单独抬肘，再返回{{ destination }}。</small>
+            <small v-if="plan.warnings?.length" class="warn">{{ plan.warnings.join(' · ') }}</small>
             <small v-if="returning">J1–J6 · {{ plan.target_ticks.join(' / ') }}</small>
             <div class="stats" v-if="plan.trajectory">
               {{ plan.kind === 'direct' ? '直达' : '绕行' }} · {{ plan.length_mm }} mm ·
@@ -478,6 +488,9 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
             <small v-else-if="plan.reasons.length" class="warn"
               >仅预演{{ plan.example_start ? ' · 示例起姿' : '' }} · {{ plan.reasons.join(' · ') }}</small
             >
+            <small v-else-if="returning && plan.state === 'ready'" class="ok">{{
+              executable ? '路径已规划，可执行返程' : '请确认从臂已就绪'
+            }}</small>
             <small v-else-if="plan.state === 'ready'" class="ok">{{
               executable ? '预演完成，等待确认' : '请完整查看预演并确认从臂就绪'
             }}</small>
@@ -485,7 +498,7 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
           <small v-else-if="!idle || !info?.pose" class="warn"
             >{{ !idle ? '从臂未就绪 · ' : '' }}{{ !info?.pose ? '未示教 · ' : '' }}拍照轨迹仅可预演</small
           >
-          <button v-if="working" class="stop" @click="cancel" :disabled="!!pending">
+          <button v-if="working" class="stop" @click="cancel" :disabled="!!motionPending">
             <Square />{{ plan?.state === 'executing' ? '停止运动' : '取消规划' }}
           </button>
           <button v-else-if="plan?.state === 'ready'" :disabled="!executable" @click="execute" class="move">
@@ -499,12 +512,13 @@ defineExpose({ calculate, execute, cancel, plan, executable, working, pending, d
             </select>
           </h3>
           <button class="capture" :disabled="!!pending || !!locked || working" @click="classify">
-            <Camera />{{ pending === 'capture' ? '判类中…' : '单次拍照判类' }}
+            <Camera />{{ visionPending === 'capture' ? '判类中…' : '单次拍照判类' }}
           </button>
           <small>独立抓拍，不触发抓放或计入分拣统计</small>
         </section>
       </template>
       <p role="alert" v-if="danger" class="err">{{ danger }}</p>
+      <p role="alert" v-if="visionError" class="err">{{ visionError }}</p>
       <p v-if="message" class="ok">{{ message }}</p>
     </div>
   </Teleport>

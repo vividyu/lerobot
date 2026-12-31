@@ -37,17 +37,17 @@ def _execute(station: tuple, plan: dict) -> dict:
     return wait(api, plan["plan_id"])
 
 
-def test_high_home_feedback_loss_latches_before_second_write(desktop: tuple) -> None:  # noqa: F811
+def test_high_home_final_read_loss_latches_instead_of_reporting_arrival(desktop: tuple) -> None:  # noqa: F811
     _, bus, dev, _ = desktop
     plan = _high_plan(desktop, FOLDED)
     assert plan["elbow_departure"]
-    dev.fault = "comm"  # The fake device loses feedback only after its first write.
+    dev.fault = "comm"  # Writes and heartbeat still succeed. Only CMD 96 fails.
     result = _execute(desktop, plan)
-    assert result["state"] != "completed" and len(dev.writes) == 1
+    assert result["state"] != "completed" and dev.writes[-1] == HIGH
     assert bus.get_snapshot()["estop"]
 
 
-def test_high_home_passive_shoulder_drift_cannot_complete_second_leg(desktop: tuple) -> None:  # noqa: F811
+def test_high_home_passive_shoulder_drift_is_logged_not_reported_as_arrival(desktop: tuple) -> None:  # noqa: F811
     _, bus, dev, _ = desktop
     plan = _high_plan(desktop, FOLDED)
     assert plan["elbow_departure"]
@@ -67,9 +67,10 @@ def test_high_home_passive_shoulder_drift_cannot_complete_second_leg(desktop: tu
     dev.write_positions = jam_after_lift
     result = _execute(desktop, plan)
     assert lifted in dev.writes and stalled
-    assert result["state"] == "failed", result["message"]
+    assert result["state"] == "completed" and "实测偏差" in result["message"]
     report = bus.get_snapshot()["last_motion_report"]
-    assert not report or not report["ok"]
+    assert report["ok"] and not report["precision_ok"] and report["actual"] == dev.actual
+    assert report["target"] == HIGH and report["diffs"][2] == -68
 
 
 def test_high_home_noop_preview_keeps_zero_writes_after_four_ticks(desktop: tuple) -> None:  # noqa: F811

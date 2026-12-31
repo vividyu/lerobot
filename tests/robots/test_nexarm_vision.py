@@ -578,6 +578,7 @@ def desktop(arm):
                         default_scene="open_table")
     service = PhotoService(bus, LOG, sorting)
     app = FastAPI()
+    app.state.photo = service
     app.include_router(sorting.router)
     app.include_router(service.router)
     set_home(bus, [*DEMO_GOAL[:5], 2600])
@@ -604,17 +605,93 @@ def plan_return(api, bus, destination="home"):
 
 
 @engine
-def test_desktop_return_requires_reviewed_empty_workspace(desktop):
-    api, _, dev, sorting = desktop
+def test_desktop_return_warns_without_consuming_pending_load(desktop):
+    api, bus, dev, sorting = desktop
     request = {"destination": "home"}
-    assert api.post(RETURN, json=request).status_code == 409
+    missing = plan_return(api, bus)
+    assert missing["executable"] and "复核" in "".join(missing["warnings"])
     survey_r1(api)
     sorting.state["needs_review"] = True
-    assert api.post(RETURN, json=request).status_code == 409
+    review = plan_return(api, bus)
+    assert review["executable"] and "复核" in "".join(review["warnings"])
     sorting.state["needs_review"] = False
     sorting.state["possible_load"] = True
+    sorting.state["load_jammed"] = True
+    sorting.load_marker.write_text("jammed", encoding="utf-8")
+    sorting.state["scene_type"] = "lightbox"
+    pending = plan_return(api, bus)
+    assert pending["executable"] and len(pending["warnings"]) == 2
+    assert sorting.load_marker.read_text(encoding="utf-8") == "jammed"
+    assert sorting.state["load_jammed"] and sorting.state["possible_load"]
+    sorting.state["phase"] = "running"
     assert api.post(RETURN, json=request).status_code == 409
     assert not dev.writes
+
+
+@engine
+@pytest.mark.parametrize("grip,expected", [(1194, 1195), (2836, 2833)])
+def test_manual_return_rebases_without_photo_metadata_or_timer(desktop, grip, expected):
+    api, bus, dev, _ = desktop
+    survey_r1(api)
+    service = api.app.state.photo
+    plan = plan_return(api, bus)
+    pid = plan["plan_id"]
+    service.deadline = time.monotonic() - 3600
+    service.pose_path.write_text("unrelated photo record", encoding="utf-8")
+    dev.actual[0] += 15
+    dev.actual[5] = grip
+    new_start = [*dev.actual[:5], expected]
+    assert wait(api, pid)["executable"]
+    bus._snapshot.ts = time.time()
+    assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 200
+    result = wait(api, pid)
+    assert result["state"] == "completed" and result["rebased"], result.get("message")
+    assert result["trajectory"]["sampled_ticks"][0] == new_start
+    assert result["warnings"] and all(q[5] == expected for q in dev.writes)
+    assert dev.writes[-1] == [*DEMO_GOAL[:5], expected]
+
+
+@engine
+def test_manual_return_retry_after_search_timeout_still_checks_solids(desktop, monkeypatch):
+    api, bus, dev, _ = desktop
+    survey_r1(api)
+
+    def timeout(*args):
+        raise physics.PlanningError("规划超时")
+
+    monkeypatch.setattr(physics, "rrt_connect", timeout)
+    plan = plan_return(api, bus)
+    assert plan["executable"] and plan["direct_retry"] and "直达" in "".join(plan["warnings"])
+    frames = plan["trajectory"]["sampled_ticks"]
+    assert frames[0] == dev.actual and frames[-1] == DEMO_GOAL
+    assert all(q[5] == dev.actual[5] for q in frames)
+    survey_r1(api, [[122, -38, 0, 165, -12, 110]])
+    blocked = plan_return(api, bus)
+    assert blocked["state"] == "failed" and "固定障碍物" in blocked["message"]
+    assert not dev.writes
+
+
+@engine
+def test_manual_return_cancel_during_rebase_has_no_writes(desktop, monkeypatch):
+    api, bus, dev, _ = desktop
+    survey_r1(api)
+    plan = plan_return(api, bus)
+    dev.actual[0] += 3
+    started = threading.Event()
+    route = physics.plan_motion
+
+    def wait_for_cancel(world, start, target, limits, settings, cancel, **kwargs):
+        started.set()
+        assert cancel.wait(2)
+        return route(world, start, target, limits, settings, cancel, **kwargs)
+
+    monkeypatch.setattr(physics, "plan_motion", wait_for_cancel)
+    body = {"plan_id": plan["plan_id"]}
+    bus._snapshot.ts = time.time()
+    assert api.post("/api/photo-pose/execute", json=body).status_code == 200
+    assert started.wait(2)
+    assert api.post("/api/photo-pose/cancel", json=body).status_code == 200
+    assert wait(api, plan["plan_id"])["state"] == "cancelled" and not dev.writes
 
 
 @engine
@@ -670,14 +747,23 @@ def test_r1_return_guard_and_confirmed_execution(desktop, case):
     bus._snapshot.ts = time.time()
     pid = plan["plan_id"]
     response = api.post("/api/photo-pose/execute", json={"plan_id": pid})
-    if case in ("survey", "load", "joint", "jaw"):
-        assert response.status_code == 409 and not dev.writes
-        assert wait(api, pid)["state"] == "failed"
+    if case == "survey":
+        assert response.status_code == 200
+        failed = wait(api, pid)
+        assert failed["state"] == "failed" and "固定障碍物" in failed["message"] and not dev.writes
         return
     assert response.status_code == 200, response.text
     result = wait(api, pid)
-    if case == "during":
-        assert result["state"] == "failed" and len(dev.writes) == 1
+    if case in ("load", "joint", "jaw", "during"):
+        assert result["state"] == "completed" and dev.writes, result
+        if case != "during":
+            assert result["rebased"]
+            assert max(abs(a - b) for a, b in zip(dev.writes[0], result["execution_start"], strict=True)) <= 2
+        grip = DEMO_GOAL[5] + (25 if case == "jaw" else 0)
+        assert all(q[5] == grip for q in dev.writes)
+        assert dev.writes[-1] == [*DEMO_GOAL[:5], grip]
+        if case in ("load", "during"):
+            assert sorting.load_marker.exists()
     elif case == "end_bias":
         assert result["state"] == "completed" and "从实测位置规划" in result["message"]
         report = bus.get_snapshot()["last_motion_report"]
@@ -691,12 +777,12 @@ def test_r1_return_guard_and_confirmed_execution(desktop, case):
 
 @engine
 @pytest.mark.parametrize("target, obstacle", [
-    ([1100, 1620, 1241, 1511, 2048, 1790], "取料区"),
-    ([2100, 1620, 1241, 1511, 2048, 1790], "落点 2"),
+    ([1100, 1620, 1241, 1511, 2048, 1790], None),
+    ([2100, 1620, 1241, 1511, 2048, 1790], None),
     (DEMO_GOAL, "固定障碍物 1"),
     (HOME_TICKS, "净距不足"),
 ])
-def test_r1_rejects_blocked_home_without_substituting_a_nearby_pose(desktop, target, obstacle):
+def test_r1_return_uses_physical_geometry_without_virtual_zones(desktop, target, obstacle):
     api, bus, dev, _ = desktop
     survey_r1(api, [[122, -38, 0, 165, -12, 110]] if target == DEMO_GOAL else [])
     if target != HOME_TICKS:
@@ -704,6 +790,9 @@ def test_r1_rejects_blocked_home_without_substituting_a_nearby_pose(desktop, tar
     set_home(bus, target)
     plan = plan_return(api, bus)
     assert plan["target_ticks"][:5] == target[:5]
+    if obstacle is None:
+        assert plan["state"] == "ready" and plan["executable"] and not dev.writes
+        return
     assert plan["state"] == "failed" and obstacle in plan["message"], plan
     assert not plan["executable"] and not dev.writes
 
@@ -730,13 +819,13 @@ def test_r1_return_from_each_simulated_drop(desktop, released):
 
 @engine
 @pytest.mark.parametrize("jammed", [False, True])
-def test_r1_high_home_from_deep_fold_has_a_measured_elbow_checkpoint(desktop, jammed):
+def test_r1_high_home_keeps_planned_elbow_lift_without_tracking_abort(desktop, jammed):
     api, bus, dev, _ = desktop
     survey_r1(api)
     set_home(bus, [968, 3045, 1071, 2073, 2050, 2599])
     start = [1037, 3146, 1014, 2037, 2083, 2628]
     dev.actual = start.copy()
-    assert plan_return(api, bus, "home")["state"] == "failed"
+    assert plan_return(api, bus, "home")["state"] == "ready"
     plan = plan_return(api, bus, "high_home")
     assert plan["state"] == "ready" and plan["elbow_departure"], plan
     assert plan["target_ticks"] == [968, 3045, 1231, 2073, 2050, 2628]
@@ -748,18 +837,18 @@ def test_r1_high_home_from_deep_fold_has_a_measured_elbow_checkpoint(desktop, ja
     assert api.post("/api/photo-pose/execute", json={"plan_id": pid}).status_code == 200
     result = wait(api, pid)
     assert dev.writes and all(q[5] == start[5] for q in dev.writes)
+    assert result["state"] == "completed", result
+    assert dev.writes[-1] == plan["target_ticks"]
+    assert [1037, 3146, 1114, 2037, 2083, 2628] in dev.writes
+    report = bus.get_snapshot()["last_motion_report"]
+    assert report["precision_ok"] is not jammed
     if jammed:
-        assert result["state"] == "failed"
-        assert all(q[:2] == start[:2] and q[3:] == start[3:] for q in dev.writes)
-    else:
-        assert result["state"] == "completed", result
-        assert dev.writes[-1] == plan["target_ticks"]
-        assert [1037, 3146, 1114, 2037, 2083, 2628] in dev.writes
+        assert report["actual"] == start and report["diffs"][2] == -217
 
 
 @engine
 @pytest.mark.parametrize("jaw_drift", [0, -2])
-def test_r1_high_home_replans_after_real_elbow_sag(desktop, jaw_drift):
+def test_r1_high_home_records_real_elbow_sag_at_finish(desktop, jaw_drift):
     """Replay the measured arm coupling and gravity bias without retrying any step."""
     api, bus, dev, _ = desktop
     survey_r1(api)
@@ -771,7 +860,7 @@ def test_r1_high_home_replans_after_real_elbow_sag(desktop, jaw_drift):
     assert plan["executable"] and plan["elbow_departure"]
     lifted = [1037, 3144, 1080, 2044, 2083, 2627 + jaw_drift]
     end = [972, 3051, 1192, 2072, 2055, 2627 + jaw_drift]
-    high = [*plan["target_ticks"][:5], lifted[5]]
+    high = plan["target_ticks"]
     write = dev.write_positions
     # The end of the lift and the start of the next leg can round to the same
     # tick. Use the leg's duration rather than searching for the last duplicate.
@@ -802,11 +891,11 @@ def test_r1_high_home_replans_after_real_elbow_sag(desktop, jaw_drift):
     assert result["state"] == "completed", result.get("message")
     assert dev.writes[:first] == prefix[1:]
     assert all(q[:2] == start[:2] and q[3:] == start[3:] for q in dev.writes[:first])
-    assert max(abs(a - b) for a, b in zip(dev.writes[first], lifted, strict=True)) <= 10
-    assert all(q[5] == lifted[5] for q in dev.writes[first:])
+    assert dev.writes == plan["trajectory"]["sampled_ticks"][1:]
+    assert all(q[5] == start[5] for q in dev.writes[first:])
     assert dev.writes[-1] == high and dev.actual == end
     report = bus.get_snapshot()["last_motion_report"]
-    assert report["target"] == high and report["diffs"][5] == 0
+    assert report["target"] == high and report["diffs"][5] == jaw_drift
     assert report["ok"] and not report["precision_ok"] and report["actual"] == end
     assert report["diffs"][2] == -39 and not report["failed_axes"]
     assert qt.load_sorting_config(bus.config_path)["poses"]["home"] == home
@@ -819,7 +908,7 @@ def test_r1_high_home_checks_start_against_the_same_workcell(desktop):
     assert plan_return(api, bus, "high_home")["executable"]
     dev.actual = [1100, 1620, 1241, 1511, 2048, 1790]
     plan = plan_return(api, bus, "high_home")
-    assert plan["state"] == "failed" and "取料区" in plan["message"]
+    assert plan["state"] == "ready" and plan["executable"]
     assert not dev.writes
 
 
@@ -862,10 +951,13 @@ def test_return_rejects_invalid_inputs(arm):
     api, bus, dev = arm
     for payload in ({"destination": "other"}, {"destination": "home", "ticks": DEMO_GOAL}):
         assert api.post(RETURN, json=payload).status_code == 422
-    for target in (None, [1], [*HOME_TICKS[:2], 4000, *HOME_TICKS[3:]]):
+    for target in (None, [1], [*HOME_TICKS[:2], 4095, *HOME_TICKS[3:]]):
         set_home(bus, target)
         bus._snapshot.ts = time.time()
         assert api.post(RETURN, json={"destination": "high_home"}).status_code == 409
+    set_home(bus, [*HOME_TICKS[:2], 4000, *HOME_TICKS[3:]])
+    clamped = plan_return(api, bus, "high_home")
+    assert clamped["target_ticks"][2] == 4089 and "J3" in "".join(clamped["warnings"])
     set_home(bus, HOME_TICKS)
     bus._snapshot.telemetry_stale = True
     assert api.post(RETURN, json={"destination": "home"}).status_code == 409
@@ -929,7 +1021,9 @@ def test_return_execution_uses_shared_gateway(arm, case):
     bus._snapshot.ts = time.time()
     res = api.post("/api/photo-pose/execute", json={"plan_id": pid})
     if case == "changed":
-        assert res.status_code == 409 and not dev.writes
+        assert res.status_code == 200
+        failed = wait(api, pid)
+        assert failed["state"] == "failed" and "待命位坐标" in failed["message"] and not dev.writes
         return
     assert res.status_code == 200, res.text
     if case == "cancel":

@@ -41,14 +41,16 @@ def _exposure(scene: TableSimulation, *, decoy: bool) -> np.ndarray:
     tilt = joints["joint2"] + joints["joint3"] + joints["joint4"] - math.pi / 2
     c, s = math.cos(yaw), math.sin(yaw)
     scale = 0.2 * (1.0 + (z - 45.0) / 260.0)
-    sightline = np.array([320.0, 240.0]) + np.array([-1.45, 84.44]) * np.clip((45.0 - z) / 40.0, 0, 1)
+    sightline = np.array([320.0, 240.0]) + np.array([-1.45, 155.44]) * np.clip((45.0 - z) / 40.0, 0, 1)
     dx, dy = scene.pick - [x, y] - PAD_BIAS
     if decoy:
         # A same-colour false match which looks *closer* and points the
         # opposite way. Only its projection changes, never the physical stone.
         dx -= 7.5
         dy += 8.3
-    local = np.array([c * dx - s * dy + (z - 5.0) * math.tan(tilt), -s * dx - c * dy])
+    radial = c * dx - s * dy
+    # The R1 wrist views the base towards the bottom of the raw image.
+    local = np.array([-s * dx - c * dy, -radial * math.cos(tilt) - (z - 5.0) * math.sin(tilt)])
     uv = tuple(np.rint(sightline + local / scale).astype(int))
     frame = np.full((480, 640, 3), 175, np.uint8)
     return cv2.circle(frame, uv, round(scene.table["stone_radius_mm"] / scale), scene.paint, -1)
@@ -80,7 +82,7 @@ def _run_slip(rig, scene: TableSimulation, patch: pytest.MonkeyPatch, fault: str
         return actuate(step, goal)
 
     def eye():
-        if scene.result["step"] in {ALIGN, RESTORE, "近距复核", "下降抓取"}:
+        if scene.result["step"] in {ALIGN, RESTORE, "下降至观察高度", "近距复核", "下降抓取"}:
             captures.append((rig.sim.history.count(CMD_WRITE_POS), scene.q.copy()))
             decoy = fault == "swap" and trace["segments"][-1]["step"] == RESTORE and trace.get("decoys", 0) < 2
             if decoy:
@@ -137,13 +139,14 @@ def test_r13_reverse_and_sink_reobserves_before_level_or_close(rig, fixed, monke
     if fault == "swap":
         assert trace["decoys"] == 2 and len(views) >= 4
     assert state["phase"] == "completed", (steps, state["message"])
-    assert steps[i + 1] == ALIGN and steps.index("合爪") > steps.index("下降抓取") > i
+    descent = steps.index("下降至观察高度")
+    assert steps[i + 1] == ALIGN and steps.index("合爪") > steps.index("下降抓取") > descent > i
     # At the measured 43 mm (pitch 90.62 degrees) the first correction
     # should still point towards the field target, despite the oblique view.
     assert state["corrections"][0] == pytest.approx([2.87, -3.30], abs=0.3)
     dx, dy = state["corrections"][1]
     assert dx > 0 and dy < 0
-    for seg in segments[i + 1 : steps.index("下降抓取")]:
+    for seg in segments[i + 1 : descent]:
         assert seg["step"] == ALIGN
         assert all(abs(replay.pose(g["q"])[2] - 45) < 1 for g in seg["goals"])
     assert sum(math.hypot(*d) for d in state["corrections"]) <= 18

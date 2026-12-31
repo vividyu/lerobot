@@ -55,24 +55,28 @@ def test_report_14_replay_two_images_and_both_failing_lifts():
     _, delta, error, z = task._align(sim.q, trace["stone_xy_mm"])
     assert delta == pytest.approx(trace["proposed_delta"], abs=.02)
     assert z == 42.5 and error == pytest.approx(6.05, abs=.02)
-    assert task._hover_uv == pytest.approx(samples[1]["aim_uv"], abs=.1)
+    # R20 changed the camera axes. The recorded stationary pair and FK
+    # now put the sightline here, leaving the approved XY request intact.
+    assert task._hover_uv == pytest.approx([290.23, 229.32], abs=.1)
     assert not sim.writes and next(shots, None) is None
     # Three samples into the original lift the controller would already
     # have discarded its tail. No recorded image is reused after divergence.
     assert HoverLoad(planner, True, 45.).needs_feedback(SLIP, SLIP, DIP)
 
 
-def test_report_14_low_aim_centres_verified_stone_and_preserves_custom_calibration():
+def test_report_21_low_aim_replaces_report_14_estimate_but_preserves_explicit_calibration():
     task, _, _ = setup()
     cfg = task.cfg
     v = wrist_servo.pick_view(cfg, cfg["pick_z"])
-    # Independent centre extracted from the unscaled screenshot inside the viewport.
-    observed = np.array([318.55, 324.44])
-    assert math.dist(observed, v["wrist"]["center"]) < 0.7
-    assert math.dist(observed, [306, 398]) > 74
+    # R21: the stone was moved between the actual pads, at almost the same
+    # lateral position but much lower in the frame than the R14 estimate.
+    observed = np.array([315.8, 396.4])
+    assert math.dist(observed, v["wrist"]["center"]) < 4
+    assert math.dist(observed, [318.55, 324.44]) > 70
     assert cfg["wrist"]["center"] == [320, 240]
-    cfg["wrist"]["contact_center"] = [306, 398]
-    assert wrist_servo.pick_view(cfg, cfg["pick_z"])["wrist"]["center"] == [306, 398]
+    for personal in ([306, 398], [319, 324]):
+        cfg["wrist"]["contact_center"] = personal
+        assert wrist_servo.pick_view(cfg, cfg["pick_z"])["wrist"]["center"] == personal
 
 
 def _response(task, *, lift, loss, released_at=999, noise=0, fail=None):

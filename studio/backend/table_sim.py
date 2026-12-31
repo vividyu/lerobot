@@ -186,7 +186,7 @@ class TableSimulation:
         # pixel supplied by the operator (a bad survey must still be testable).
         r1 = cfg["table"].get("board_model") == "u_r1"
         angled = r1 and cfg["table"].get("contest_stones")
-        self.contact_uv = np.array([318.55, 324.44] if angled else [320., 240.])
+        self.contact_uv = np.array([315.8, 396.4] if angled else [320., 240.])
         if r1 and not angled and "contact_center" not in cfg["wrist"]:
             cfg = {**cfg, "wrist": {**cfg["wrist"], "contact_center": self.contact_uv.tolist()}}
         self.cfg = cfg
@@ -443,6 +443,10 @@ class TableSimulation:
             yaw = ticks_to_urdf_joints(self.q, self.cal)["joint1"]
             c, s = math.cos(yaw), math.sin(yaw)
             rot = np.array([[c, -s], [s, c]])
+            # Independent forward projection for both pickup and placement.
+            # Image right is -tangent, down is -radial on the competition mount.
+            mounted = self.table.get("board_model") == "u_r1" and self.table.get("contest_stones")
+            axes = np.array([[-s, -c], [-c, s]]) if mounted else np.array([[c, -s], [-s, -c]])
             if self.fixed and self.drop is not None and step in {"夹爪复核落点", "确认脱爪"}:
                 # Project the simulated resting position, including sag or a missed drop.
                 # For R1 physical trays resting on floor F, standoff matches pick_z + hover_mm + F.
@@ -455,9 +459,9 @@ class TableSimulation:
                     if spec is not None:
                         drop_survey = survey + spec.vision_floor_mm
                 scale *= 1 + (position[2] - drop_survey) / 100
-                uv = pos + rot @ (self.drop - tcp) / [scale, -scale]
-                axes = _point(np.array([self.table["stone_radius_mm"], self.width_mm / 2]) / scale)
-                cv2.ellipse(frame, _point(uv), axes, 0, 0, 360, self.paint, -1)
+                uv = pos + axes @ (self.drop - tcp) / scale
+                radii = _point(np.array([self.table["stone_radius_mm"], self.width_mm / 2]) / scale)
+                cv2.ellipse(frame, _point(uv), radii, 0, 0, 360, self.paint, -1)
             descending = (
                 self.table.get("board_model") == "u_r1"
                 and step in {"下降至观察高度", "近距复核", "下降抓取"}
@@ -465,8 +469,8 @@ class TableSimulation:
             if step == "夹爪视觉纠偏" or descending:
                 physical = tcp + [-4, 2]
                 if descending:
-                    # A synthetic pinhole model independent of the estimated
-                    # wrist matrix. The nominal stone fits the FOV at pickup.
+                    # Independent of the estimated wrist matrix. A close
+                    # stone may cross the bottom edge before the pads close.
                     scale *= 1 + (position[2] - survey) / 260
                     physical += self.wrist_bias_mm
                     fraction = np.clip((survey - position[2]) / self.cfg["hover_mm"], 0.0, 1.0)
@@ -478,9 +482,9 @@ class TableSimulation:
                         self._focus(min(self.stones, key=lambda obj: math.dist(obj["xy"], tcp)))
                     for stone in self.stones:
                         if stone is not self.active:
-                            uv = pos + rot @ (stone["xy"] - physical) / [scale, -scale]
+                            uv = pos + axes @ (stone["xy"] - physical) / scale
                             cv2.circle(frame, _point(uv), round(self.table["stone_radius_mm"] / scale), stone["paint"], -1)
-                pos = pos + rot @ (self.pick - physical) / [scale, -scale]
+                pos = pos + axes @ (self.pick - physical) / scale
             if self.tray is not None and step in ("带载视觉纠偏", "松爪前复核"):
                 scale = 0.25 if step == "带载视觉纠偏" else 0.2
                 uv = pos + rot @ (self.tray - (tcp + self.sag())) / [scale, -scale]

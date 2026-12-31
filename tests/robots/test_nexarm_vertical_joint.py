@@ -32,7 +32,7 @@ from tests.robots.test_nexarm_recovery_joint import _Capture
 pytestmark = [pytest.mark.base, pytest.mark.parametrize("fixed", ["r1"], indirect=True)]
 
 STONES = [("green", [164.0, -180.0]), ("red", [188.0, -140.0]), ("brown", [219.0, -95.0])]
-LIFTS = {"移至预抓高度", "下降抓取", "提起核验", "下降至释放高度", "垂直撤离"}
+LIFTS = {"移至预抓高度", "下降至观察高度", "下降抓取", "提起核验", "下降至释放高度", "垂直撤离"}
 HELD = {"提起核验", "搬运至 B 点", "下降至释放高度"}
 
 
@@ -140,7 +140,9 @@ def test_vertical_commands_reach_each_bowl(
         e["detached"] and e["independent_contained"] and e["independent_rim_clearance_mm"] > 0
         for e in fixed.release_events
     )
-    assert len(trace["wrist"]) <= 4 * count
+    for stage in ("下降至观察高度", "下降抓取"):
+        assert sum(view["step"] == stage for view in trace["wrist"]) == 2 * count
+    assert len(trace["wrist"]) <= 7 * count
     assert len(trace["feedback"]) > 0
     assert sum(len(s["goals"]) for s in trace["segments"]) == rig.sim.history.count(CMD_WRITE_POS)
 
@@ -223,7 +225,10 @@ def test_pause_and_reanchor_from_measured_pose(
 
     def interrupt(packet: bytes) -> int:
         count = write(packet)
-        if packet[4] == CMD_WRITE_POS and rig.task.state["step"] == step:
+        current = rig.task.state["step"]
+        # Include every withdrawal and correction packet after the low interruption.
+        retreat = step == "下降抓取" and len(sent) >= stop_at and current == "下降至观察高度"
+        if packet[4] == CMD_WRITE_POS and (current == step or retreat):
             sent.append((list(struct.unpack("<6h", packet[5:-1])), len(sim.history) - 1))
             if len(sent) == stop_at:
                 wrist.frozen = time.perf_counter() - 1

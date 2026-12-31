@@ -712,7 +712,7 @@ class TableWorld(physics.CollisionWorld):
     def __init__(
         self, cal: dict, cfg: dict, shape: tuple, reserve: float, *,
         grasp_z: float | None = None, unfolding: bool = False, returning: bool = False,
-        pick_exit: bool = False,
+        pick_exit: bool = False, manual_return: bool = False,
     ):
         """Keep the standard robot geometry and add board, payload, stand and item pairs."""
         super().__init__(cal)
@@ -722,8 +722,9 @@ class TableWorld(physics.CollisionWorld):
         table = cfg["table"]
         if pick_exit and not (returning and table.get("board_model") == "u_r1" and sort_policy.collision_only(cfg)):
             raise ValueError("仅 R1 空爪返程可规划取料区垂直退出。")
-        physical_trays = r1_tray.resolve_trays(table, require_confirmed=True) if r1_tray.enabled(table) else ()
-        self.tray_key = r1_tray.version_key(table, require_confirmed=True) if physical_trays else ()
+        physical_only = returning and manual_return
+        physical_trays = r1_tray.resolve_trays(table, require_confirmed=not physical_only) if r1_tray.enabled(table) else ()
+        self.tray_key = r1_tray.version_key(table, require_confirmed=not physical_only) if physical_trays else ()
         uncertainty = table["uncertainty_mm"]
         cut = table.get("corner")
         root = physics.mounted_robot(cutout=cut is not None)
@@ -791,7 +792,7 @@ class TableWorld(physics.CollisionWorld):
                         mesh=mesh_name,
                         pos=physics.vec([tx, ty, surface / 1000.0]),
                     )
-        if returning:
+        if returning and not physical_only:
             # Reserve both areas even for a withdrawal. Only the two finger pairs
             # below can be excluded from the stock volume during the vertical leg.
             def reserve_area(name: str, rect: list, radius: float, height: float) -> None:

@@ -63,7 +63,7 @@ def _round(
     rig.sim.step("POSE " + " ".join(map(str, scene.q)))
     _configure_relaxed_sim(scene)
     scene.cfg["wrist"].pop("contact_center", None)
-    scene.contact_uv = np.array([318.55, 324.44])
+    scene.contact_uv = np.array([318.55, 395.44])
     run = _Run()
     move, capture = scene.fixed_feedback, scene.render_wrist
     transmit, write = rig.mgr.sort_segment, rig.sim.write
@@ -106,7 +106,7 @@ def _round(
     def wrist() -> np.ndarray:
         # The field exposure models green only. Use the normal multistone
         # camera on the next pick so its hover projection binds the new stone.
-        if not scene.release_count and scene.result["step"] in {ALIGN, RESTORE, "近距复核", "下降抓取"}:
+        if not scene.release_count and scene.result["step"] in {ALIGN, RESTORE, "下降至观察高度", "近距复核", "下降抓取"}:
             run.views.append((len(run.writes), scene.q.copy()))
             return _exposure(scene, decoy=False)
         return capture()
@@ -163,8 +163,8 @@ def test_loaded_elbow_and_drifting_wrist_converge_before_descent(
     assert state["phase"] == "completed", (state["step"], state["message"])
     steps = [step for step, _, _ in run.writes]
     begin = steps.index(ALIGN)
-    descent = steps.index("下降抓取", begin)
-    assert descent < steps.index("合爪")
+    descent = steps.index("下降至观察高度", begin)
+    assert descent < steps.index("下降抓取") < steps.index("合爪")
     replay = _Replay(fixed)
     if replay_slip:
         assert (begin + 1, field.slip) in run.reads

@@ -54,6 +54,7 @@ const props = defineProps<{
   lightboxConfig: LightboxConfig
   busy: boolean
   canOperate: boolean
+  canReturn: boolean
 }>()
 
 const emit = defineEmits<{
@@ -257,20 +258,20 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
       <summary>快捷姿态与夹爪</summary>
       <section>
         <div v-if="!fresh || !canDriveFollower(telemetry)" class="pose-disabled-banner">{{ poseDisabledReason }}</div>
-        <p v-else class="meta">返程先预演，确认后移动。夹爪按钮直接控制实机。</p>
+        <p v-else class="meta">返程规划好即可确认移动。夹爪按钮直接控制实机。</p>
         <div class="grid grid-cols-2 gap-1.5">
           <button
             class="btn-industrial"
-            :disabled="!canCommandMotion"
-            title="预演返回已保存的待命位，保持夹爪开度"
+            :disabled="!canReturn"
+            title="规划返回已保存的待命位，保持夹爪开度"
             @click="emit('plan-return', 'home')"
           >
             <Home class="w-3.5 h-3.5 text-sky-400" /> 回待命位
           </button>
           <button
             class="btn-industrial"
-            :disabled="!canCommandMotion"
-            title="预演返回高位待命，保持夹爪开度"
+            :disabled="!canReturn"
+            title="规划返回高位待命，保持夹爪开度"
             @click="emit('plan-return', 'high_home')"
           >
             <Route class="w-3.5 h-3.5 text-teal-400" /> 高位待命

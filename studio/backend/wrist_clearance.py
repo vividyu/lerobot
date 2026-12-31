@@ -86,7 +86,7 @@ class _BlockedRollError(ValueError):
     """A modeled clearance violation, distinct from an unavailable collision check."""
 
 
-def check_roll_sweep(cal: dict, start_tick: int, end_tick: int) -> float:
+def check_roll_sweep(cal: dict, start_tick: int, end_tick: int, *, margin_mm: float | None = None) -> float:
     """Require a strict camera clearance margin over the actual, unwrapped J5 stroke."""
     if physics.mj is None:
         raise ValueError("J5 相机壳检查需要 MuJoCo，请先配置规划环境")
@@ -114,7 +114,7 @@ def check_roll_sweep(cal: dict, start_tick: int, end_tick: int) -> float:
         raise ValueError("J5 相机壳与夹爪净距检查失败，请复核模型和标定") from exc
     if not math.isfinite(gap):
         raise ValueError("J5 相机壳净距计算异常")
-    if gap <= MOTION_LIMITS["margin_mm"]:
+    if gap <= (MOTION_LIMITS["margin_mm"] if margin_mm is None else margin_mm):
         raise _BlockedRollError(f"J5 转动时相机壳与夹爪净距不足（保守下界 {gap:.2f} mm）")
     return gap
 

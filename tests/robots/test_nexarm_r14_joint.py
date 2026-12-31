@@ -99,7 +99,7 @@ def _round(
         return result
 
     def observe() -> np.ndarray:
-        if scene.result["step"] in {ALIGN, RESTORE, "近距复核", "下降抓取"}:
+        if scene.result["step"] in {ALIGN, RESTORE, "下降至观察高度", "近距复核", "下降抓取"}:
             run.views.append((len(run.writes), scene.q.copy()))
             return _exposure(scene, decoy=False)
         return capture()
@@ -143,12 +143,12 @@ def test_loaded_shoulder_and_elbow_recover_then_reobserve(
 ) -> None:
     state, run = _round(rig, fixed, monkeypatch, shoulder=shoulder, jitter=jitter)
     assert state["phase"] == "completed", (state["step"], state["message"])
-    assert state["wrist_contact_uv"] == [319, 324]
+    assert state["wrist_contact_uv"] == [319, 395]
     steps = [step for step, _, _ in run.writes]
     first = steps.index(RESTORE)
     resumed = steps.index(ALIGN, first)
-    descent = steps.index("下降抓取", resumed)
-    assert first < resumed < descent < steps.index("合爪")
+    descent = steps.index("下降至观察高度", resumed)
+    assert first < resumed < descent < steps.index("下降抓取") < steps.index("合爪")
     assert any(q == HOVER for _, q in run.reads)
     assert run.writes[first - 1][2] == SLIP
     assert (first, SLIP) in run.reads

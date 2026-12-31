@@ -18,7 +18,7 @@ const pages=['底板与区域','标记与相机','照明校色','抓取参数','
 const step=ref(0)
 const table=computed(()=>config.value.table)
 const r1=computed(()=>isR1(table.value))
-const r1LowAim = [319, 324] as const
+const r1LowAim = [319, 395] as const
 const contestStones=computed({
   get:()=>usesContestStones(table.value),
   set:(enabled:boolean)=>setContestStones(table.value,enabled),

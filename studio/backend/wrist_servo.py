@@ -13,6 +13,9 @@ from .table_geometry import TIP_ABOVE_TCP_MM
 
 STAGES = ("下降至观察高度", "近距复核", "下降抓取")
 ALIGN_MM = 2.0
+HOVER_STEP_MM = 8.0
+PAIR_POSITION_MM = 4.0
+GLOBAL_POSITION_MM = 6.0
 MAX_TRAVEL_MM = 18.0
 MAX_CORRECTIONS = 4
 MAX_RETREATS = 2
@@ -22,10 +25,10 @@ MAX_RETAKES = 2
 HOVER_SAG_MM = 3.0
 RESTORE_HOVER = "恢复预抓高度"
 
-# Centroid of the operator-verified, straight-down grasp in the R1 image.
-# The screenshot has no synchronous Z. Use this near-field landmark only
-# as an endpoint of the per-pick sightline, never as a hover displacement.
-R1_CONTACT_UV = (319.0, 324.0)
+# R21: the stone between the pads was about 71 px below the old cross.
+# Retain the lateral axis. The operator's screenshot has no synchronous Z,
+# so this is only the near endpoint of the per-pick sightline.
+R1_CONTACT_UV = (319.0, 395.0)
 
 
 def contact_aim(cfg: dict) -> list[float] | None:
@@ -37,9 +40,7 @@ def contact_aim(cfg: dict) -> list[float] | None:
         return list(wrist["contact_center"])
     # Older R1 competition surveys used the generic optical centre at every
     # distance. Preserve personally measured planes and other wrist mounts.
-    if (table.get("contest_stones") and wrist.get("center") == [320, 240]
-            and wrist.get("matrix") == [[0.2, 0], [0, -0.2]]
-            and wrist.get("hold_box") == [164, 242, 307, 215]):
+    if vision.r1_stock_mount(cfg):
         return list(R1_CONTACT_UV)
     return None
 
@@ -59,6 +60,13 @@ def pick_view(
         return cfg
     if not all(math.isfinite(x) for x in (z, tilt, anchor_tilt)):
         raise ValueError("夹爪实测姿态无效。")
+    if vision.r1_stock_mount(cfg):
+        if abs(anchor_tilt) >= math.pi / 2:
+            raise ValueError("腕摄未朝向抓取平面。")
+        # Resolve the local basis before replacing the generic optical
+        # centre. wrist_plane will apply measured J1 at observation time.
+        _, local = vision.wrist_plane(cfg, 0.0, tilt=tilt)
+        cfg = {**cfg, "wrist": {**cfg["wrist"], "matrix": local.tolist()}}
     span = cfg["hover_mm"] if hover_z is None else hover_z - cfg["pick_z"]
     if not math.isfinite(span) or span <= 0:
         raise ValueError("预抓参考高度无效。")
@@ -95,15 +103,28 @@ class ReobserveError(RuntimeError):
     """Only transient optical/pose uncertainty may request a fresh stationary pair."""
 
 
+class ReferenceMismatch(ReobserveError):
+    """A consistent pair conflicts with the hover plane. Do not follow its vector."""
+
+    def __init__(self, center: np.ndarray):
+        super().__init__("夹爪定位与预抓参考不一致，请核对目标或镜头视差")
+        self.center = center
+
+
 class PauseDescent(RuntimeError):
     """Unwind an open-jaw descent before measuring any corrective motion."""
 
 
-def above_stone(cfg: dict, z: float) -> bool:
-    """The selected stone is excluded from the normal obstacle mesh."""
+def clearance_z(cfg: dict) -> float:
+    """Minimum TCP height for horizontal motion above the selected stone."""
     table = cfg["table"]
     surface = (table.get("corner") or {}).get("surface_z_mm", 0.0)
-    return z + TIP_ABOVE_TCP_MM > surface + table["stone_height_mm"] + table["uncertainty_mm"]
+    return surface + table["stone_height_mm"] + table["uncertainty_mm"] - TIP_ABOVE_TCP_MM
+
+
+def above_stone(cfg: dict, z: float) -> bool:
+    """The selected stone is excluded from the normal obstacle mesh."""
+    return z > clearance_z(cfg)
 
 
 def check_budget(origin: list, corrections: list, candidate: list, delta: list) -> None:
@@ -201,16 +222,17 @@ class Reference:
                 raise ReobserveError("下降时目标轮廓与预抓参考不一致")
             delta = matrix @ ((uv - aim) / scale)
             center = xy + delta
-            if not np.isfinite(center).all() or math.dist(center, self.center_xy) > 4.0:
-                raise ReobserveError("夹爪定位与预抓参考不一致，请核对目标或镜头视差")
+            if not np.isfinite(center).all():
+                raise ReobserveError("夹爪定位结果无效")
             centers.append(center.tolist())
             residuals.append(delta + offset)
         if len(residuals) == 2 and math.dist(*residuals) > ALIGN_MM:
             raise ReobserveError("下降时双帧纠偏量不一致")
-        if len(residuals) == 1:
-            # Fast path compares two *independent* base-frame observations,
-            # one at hover and one after vertical descent. Never duplicate a frame.
-            centers.insert(0, self.center_xy.tolist())
+        errors = [math.dist(center, self.center_xy) for center in centers]
+        if len(errors) == 2 and min(errors) > PAIR_POSITION_MM:
+            raise ReferenceMismatch(np.mean(centers, axis=0))
+        if len(errors) != 2 or max(errors) > PAIR_POSITION_MM:
+            raise ReobserveError("下降时未取得与预抓参考一致的双帧")
         return Observation(
             centers, np.mean(residuals, axis=0).tolist(), max(math.hypot(*delta) for delta in residuals)
         )

@@ -7,7 +7,10 @@ const dist = path.resolve(process.argv[2] || 'dist')
 const out = process.argv[3]
 const root = '/api/calibration/mechanical'
 const errors = [], writes = [], runs = []
-const returns = []
+const returns = [], executions = [], cancellations = []
+let plan, allowReturn = false
+let releaseVision
+const visionCheck = new Promise(resolve => { releaseVision = resolve })
 const ticks = [900, 1800, 1601, 2066, 2100, 2400]
 const telemetry = {
   ts: 1, state: 'IDLE_MONITOR', sync_mode: 'pc', estop: false,
@@ -54,15 +57,36 @@ async function mock(route) {
   if (url === '/' || url.startsWith('/assets/')) return route.fulfill({ path: path.join(dist, url === '/' ? 'index.html' : url) })
   if (url === '/urdf/nexarm.urdf') return route.fulfill({ contentType: 'text/xml', body: '<robot name="sim"><link name="base_link"/></robot>' })
   if (url === '/api/health') return json(health)
-  if (url === '/api/photo-pose') return json({ available: false })
+  if (url === '/api/photo-pose') return json({ available: true })
+  if (url === '/api/vision/health') {
+    await visionCheck
+    return json({ available: true, loaded: true, device: 'mock' })
+  }
   if (url === '/api/photo-pose/plan-return') {
     returns.push(request.postDataJSON())
-    return json({
-      plan_id: 'test-home', destination: 'home', destination_label: '待命位',
-      return_scene: 'R1 实体板',
-      state: 'ready', reasons: ['模拟预演'], executable: false,
-    })
+    const { destination } = returns.at(-1)
+    // No trajectory means a preview-complete event can never unlock these plans.
+    plan = {
+      plan_id: 'return-' + returns.length, destination,
+      destination_label: destination === 'home' ? '待命位' : '高位待命',
+      return_scene: 'R1 实体板', target_ticks: ticks, pick_exit: allowReturn,
+      state: 'ready', reasons: allowReturn ? [] : ['模拟预演'], executable: allowReturn,
+      warnings: allowReturn ? ['模拟工位复核提醒'] : [],
+    }
+    return json(plan)
   }
+  if (url === '/api/photo-pose/plan') {
+    return json({ plan_id: 'photo-test', destination: 'photo', destination_label: '拍照位',
+      state: 'ready', target_ticks: ticks, reasons: [], executable: true })
+  }
+  if (url === '/api/photo-pose/execute' || url === '/api/photo-pose/cancel') {
+    const execute = url.endsWith('/execute')
+    if (execute) executions.push(request.postDataJSON())
+    else cancellations.push(request.postDataJSON())
+    plan = { ...plan, state: execute ? 'executing' : 'cancelled', executable: false }
+    return json(plan)
+  }
+  if (url.startsWith('/api/photo-pose/plan/')) return json(plan)
   if (url === '/api/follower/pairing') return json({ mac: '' })
   if (url === '/api/follower/pulse') return json({ ok: true })
   if (url === '/api/pick/status') return json({ phase: 'idle' })
@@ -139,7 +163,7 @@ async function run() {
     await page.getByTitle('收起面板').click()
     await home.click()
     await page.getByText('返程目标 · 待命位').waitFor()
-    await page.getByText(/R1 实体板 · 空爪返程/).first().waitFor()
+    await page.getByText(/R1 实体板 · 保持夹爪开度/).first().waitFor()
     await page.getByText(/开放桌面 · R1 U 型卡口 · 已标定/).waitFor()
     assert.deepEqual(returns, [{ destination: 'home' }])
     assert.equal(await btn('执行返程 · 待命位').isDisabled(), true)
@@ -149,6 +173,46 @@ async function run() {
     await page.locator('[data-testid="header-home"]:disabled').waitFor()
     telemetry.telemetry_stale = false
     await page.locator('[data-testid="header-home"]:enabled').waitFor()
+    allowReturn = true
+    await click('高位待命')
+    await click('执行返程 · 高位待命')
+    await page.locator('#operation-prompt').filter({ hasText: '模拟工位复核提醒' }).waitFor()
+    await id('cancel-action').click()
+    assert.deepEqual(executions, [])
+    await click('执行返程 · 高位待命')
+    await id('confirm-action').waitFor()
+    telemetry.estop = true
+    await id('confirm-action').waitFor({ state: 'hidden' })
+    assert.equal(await home.isDisabled(), true)
+    assert.deepEqual(executions, [])
+    telemetry.estop = false
+    await page.locator('[data-testid="header-home"]:enabled').waitFor()
+    telemetry.torque_enabled = false
+    await page.locator('[data-testid="header-home"]:disabled').waitFor()
+    assert.equal(await btn('高位待命').isDisabled(), true)
+    assert.equal(await btn('执行返程 · 高位待命').isDisabled(), true)
+    telemetry.torque_enabled = true
+    await click('执行返程 · 高位待命')
+    await click('确认返程')
+    await click('停止返程运动')
+    await page.locator('[data-testid="header-home"]:enabled').waitFor()
+    assert.deepEqual(executions, [{ plan_id: 'return-2' }])
+    assert.deepEqual(cancellations, executions)
+    await id('nav-vision').click()
+    await click('计算拍照轨迹')
+    assert.equal(await btn('移动到拍照位').isDisabled(), true)
+    await click('检测后端')
+    await btn('检测中').waitFor()
+    await page.locator('.return-actions').getByRole('button', { name: '回待命位' }).click()
+    await click('执行返程 · 待命位')
+    await click('确认返程')
+    await click('停止运动')
+    await page.locator('[data-testid="header-home"]:enabled').waitFor()
+    releaseVision()
+    await btn('检测后端').waitFor()
+    assert.deepEqual(executions, [{ plan_id: 'return-2' }, { plan_id: 'return-3' }])
+    assert.deepEqual(cancellations, executions)
+    assert.deepEqual(returns.map(p => p.destination), ['home', 'high_home', 'home'])
     await id('nav-calibration').click()
     const old = page.getByText('URDF 零位校准', { exact: true })
     await old.waitFor()
@@ -264,12 +328,13 @@ async function run() {
     await click('零位与灯箱')
     await old.waitFor()
     assert.deepEqual(errors, [])
-    console.log('PASS mechanical UI: offline HTTP + WS, four groups, gated read-only sampling, edit, undo, export links, preview only')
+    console.log('PASS mechanical UI: offline HTTP + WS, home/high_home confirmation + stop, photo preview gate, four groups, gated read-only sampling, edit, undo, export links')
   } catch (e) {
     if (out && page) await page.screenshot({ path: path.join(out, 'failed.png') })
     console.error(errors)
     throw e
   } finally {
+    releaseVision()
     clearInterval(timer)
     await browser.close()
   }

@@ -380,13 +380,13 @@ async function run() {
         return canvas.toDataURL('image/png')
       })
       const aim = id('contact-aim')
-      async function expectContactAim(u = 319, v = 324, label = '低位抓取参考点') {
+      async function expectContactAim(u = 319, v = 395, label = '低位抓取参考点') {
         await aim.locator(`g[transform="translate(${u} ${v})"]`).waitFor()
         assert.equal(await aim.getAttribute('viewBox'), '0 0 640 480')
         assert.equal(await aim.getAttribute('aria-label'), label)
         assert.equal(await aim.locator('path').evaluate(el => getComputedStyle(el).stroke), 'rgb(255, 69, 69)')
       }
-      Object.assign(state, {step:'夹爪视觉纠偏', wrist_image:wrist, wrist_contact_uv:[319,324]})
+      Object.assign(state, {step:'夹爪视觉纠偏', wrist_image:wrist, wrist_contact_uv:[319,395]})
       await expectContactAim()
       // The first recorded reference in the 13th review is well above contact.
       state.wrist_servo = {stage:state.step, state:'correcting', message:'复核预抓', aim_uv:[273.24,192.19], z_mm:43}
@@ -1564,14 +1564,14 @@ async function run() {
     const aimU = page.getByLabel('横向 U',{exact:true})
     const aimV = page.getByLabel('纵向 V',{exact:true})
     assert.equal(await aimU.inputValue(),'319')
-    assert.equal(await aimV.inputValue(),'324')
+    assert.equal(await aimV.inputValue(),'395')
     await aimU.fill('306')
     await aimV.fill('398')
     await click('恢复默认')
     assert.equal(await aimU.count(),0)
     await click('调整红十字')
     assert.equal(await aimU.inputValue(),'319')
-    assert.equal(await aimV.inputValue(),'324')
+    assert.equal(await aimV.inputValue(),'395')
     await click('恢复默认')
     assert.ok(!await id('adaptive-pick').isChecked())
     await id('adaptive-pick').check()
