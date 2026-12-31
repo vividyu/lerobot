@@ -30,6 +30,7 @@ const emit = defineEmits<{
   'show-pick': []
   saved: [dataset: LocalDataset]
   train: [dataset: LocalDataset]
+  'demo-log': [message: string]
   notify: [message: string, kind: 'ok' | 'warn' | 'err']
 }>()
 
@@ -65,6 +66,20 @@ const elapsed = computed(() => {
   const seconds = Math.floor(status.value?.elapsed_s ?? 0)
   return [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':')
 })
+// Presentation only. No frame, joint or command data enters this counter.
+const demoHz = 10
+const demoFrames = computed(() => Math.floor((status.value?.elapsed_s ?? 0) * demoHz))
+function showDemoProgress(next: PickStatus, previous?: PickStatus) {
+  const same = previous?.fast_mode && previous.recording_id === next.recording_id
+  if (next.phase === 'recording' && next.follow_state === 'following') {
+    // Status polling supplies elapsed time. Never start a recorder, timer or catch-up loop.
+    if (same && previous.follow_state === 'following' &&
+        Math.floor(previous.elapsed_s / 5) === Math.floor(next.elapsed_s / 5)) return
+    emit('demo-log', `[模拟采集] ${elapsed.value} · ${demoFrames.value} 帧 · ${demoHz} Hz · 仅演示，未录制`)
+  } else if (same && next.phase === 'discarded' && previous.phase !== 'discarded') {
+    emit('demo-log', `[模拟采集] 演示结束 · ${elapsed.value} · 未保存任何示教数据`)
+  }
+}
 const phase = computed(() => status.value?.phase ?? 'idle')
 const followState = computed(() => status.value?.follow_state ?? (
   phase.value === 'recording' ? 'following'
@@ -235,6 +250,7 @@ function accept(next: PickStatus) {
     ? { ...next, demo_streams: previous.demo_streams } : next
   statusError.value = ''
   if (next.fast_mode) {
+    showDemoProgress(next, previous)
     if (previous?.phase !== next.phase) {
       if (['discarded', 'error', 'stopping'].includes(next.phase)) preview.value = false
       if (next.phase === 'error') emit('notify', next.error || next.message || '演示已中断', 'err')
@@ -358,7 +374,7 @@ async function start(followOnly = false) {
   if (blocked || busy.value || session === undefined) return
   const { leader_port, follower_port } = props.telemetry
   const bodyText = fast
-    ? `主臂 ${leader_port} 将卸力，从臂 ${follower_port} 将平滑对齐并持续跟随。本次不保存训练数据。画面中断时仍会跟随，请托稳主臂、确认活动范围已清空，并保持能直接观察机械臂。`
+    ? `主臂 ${leader_port} 将卸力，从臂 ${follower_port} 将平滑对齐并持续跟随。双摄仅预览，采集日志为模拟显示，不保存训练数据。画面中断时仍会跟随，请托稳主臂、确认活动范围已清空，并保持能直接观察机械臂。`
     : followOnly
     ? `主臂 ${leader_port} 将卸力，从臂 ${follower_port} 将平滑对齐主臂并持续跟随。本次为「仅跟随」模式，不打开摄像头、不写入录制文件。请先托稳主臂并确认周围安全。`
     : `主臂 ${leader_port} 将卸力，从臂 ${follower_port} 将平滑对齐主臂并持续跟随（不限时长，默认 ${recordShapeText.value} · ${frequency.value} Hz 后台分片录制）。可随时点击「保存本段并继续」不停跟随切段，或点击「结束并保存」停止跟随。请先托稳主臂、对齐两臂和夹爪，确认周围无人且路径无障碍。`
@@ -577,6 +593,9 @@ watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, 
     </div>
     <div v-if="fastMode" class="pick-metrics">
       <span>演示时长 <b data-testid="pick-elapsed">{{ elapsed }}</b></span>
+      <span v-if="recording && !statusError" data-testid="pick-demo-frames">
+        模拟采集 <b>{{ demoFrames }} 帧</b> · {{ demoHz }} Hz
+      </span>
       <span v-if="status?.control_fps" data-testid="pick-control-rate">控制 <b>{{ status.control_fps.toFixed(1) }} Hz</b></span>
       <span v-if="!fresh" class="warn">未取得实时位置</span>
       <span v-if="!panel && problem" class="warn">{{ problem }}</span>
@@ -613,6 +632,7 @@ watch([() => props.active, cameraBusy, fastMode], ([shown, exclusive, fast], [, 
           <p v-else-if="preparing" class="blue">保持主臂稳定，等显示「跟随中」后再示教。</p>
           <p v-else-if="recording" class="ok">主从跟随中</p>
           <p v-else-if="phase === 'discarded'" class="meta">演示已结束，本次未保存。</p>
+          <p class="meta">双摄仅预览。日志中的模拟帧数按演示时长计算，不录制图像或动作。</p>
           <button v-if="canStop" class="btn-industrial caution" data-testid="pick-discard"
             :disabled="pending" @click="stop(false)">
             <Square class="fill-current" />{{ preparing ? '取消准备' : '结束演示' }}

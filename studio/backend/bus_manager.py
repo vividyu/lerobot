@@ -3025,7 +3025,8 @@ class NexArmBusManager:
                     raise
             start = qt.clamp_follower_pose(map_leader_to_follower(initial), joint_limits=limits)
             duration = qt.compute_safe_duration(current, start, min_s=0.7, max_s=3.0)
-            self._emit_log(f"抓取示教 · 平滑对齐主臂（{duration:.1f} 秒），这段动作不计入示范")
+            note = "仅跟随，不录制" if sample is None else "这段动作不计入示范"
+            self._emit_log(f"抓取示教 · 平滑对齐主臂（{duration:.1f} 秒），{note}")
             command = self._stream_waypoints(
                 follower, current, start, duration, joint_limits=limits, alignment_leader=leader
             )
@@ -3073,19 +3074,17 @@ class NexArmBusManager:
                             return
                         sent_at = time.perf_counter()
                     ticks = [int(v) for v in actual]
-                    seq += 1
-                    try:
-                        stats = (
-                            sample(ticks, list(command), measured_at, sent_at, seq, session_id, gen)
-                            if sample is not None else None
-                        )
-                        if isinstance(stats, tuple) and len(stats) == 2:
-                            last_frames, last_fps = int(stats[0]), float(stats[1])
-                    except Exception as exc:
-                        now_warn = time.perf_counter()
-                        if now_warn - last_sample_warn >= 5.0:
-                            last_sample_warn = now_warn
-                            self._emit_log(f"抓取示教 · 录制投递异常（跟随继续）：{exc}", "warn")
+                    if sample is not None:
+                        seq += 1
+                        try:
+                            stats = sample(ticks, list(command), measured_at, sent_at, seq, session_id, gen)
+                            if isinstance(stats, tuple) and len(stats) == 2:
+                                last_frames, last_fps = int(stats[0]), float(stats[1])
+                        except Exception as exc:
+                            now_warn = time.perf_counter()
+                            if now_warn - last_sample_warn >= 5.0:
+                                last_sample_warn = now_warn
+                                self._emit_log(f"抓取示教 · 录制投递异常（跟随继续）：{exc}", "warn")
                     with self._lock:
                         if not self._can_write_motion(gen, cancel):
                             return

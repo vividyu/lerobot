@@ -823,7 +823,7 @@ class PickRecorder:
             "follow_only": True,
             "record_state": "follow_only",
             "recording_id": session_id,
-            "message": "正在核对主臂并对齐，本次不保存",
+            "message": "正在核对主臂并对齐，双摄仅预览",
         }
         return self.snapshot()
 
@@ -833,7 +833,7 @@ class PickRecorder:
                 if cancel.is_set() or self.cancel is not cancel:
                     return
                 self._demo_started = time.perf_counter()
-                self.status.update(phase="recording", follow_state="following", message="比赛演示中，本次不保存")
+                self.status.update(phase="recording", follow_state="following", message="主从跟随中，双摄仅预览")
 
         # Synchronize with launch and allow an immediate stop to cancel before alignment.
         with self.lock:
@@ -862,7 +862,7 @@ class PickRecorder:
             if self._stop_reason == "shutdown":
                 message = "工控台正在关闭，演示已结束"
             elif failure is None and cancel.is_set() and self._stop_reason == "user_discard" and self.bus.pick_valid(cancel):
-                message = "演示已结束，本次未保存"
+                message = "演示已结束，未录制示教数据"
             else:
                 self._failure(failure or RuntimeError("急停、失联或控制中断，演示已停止"))
                 return

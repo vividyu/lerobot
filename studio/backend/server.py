@@ -32,7 +32,7 @@ from typing import Any, Callable, Literal
 
 import uvicorn
 from dotenv import dotenv_values
-from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -631,7 +631,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
         if teach_fast:
-            log_hub.emit("抓取示教已启用比赛快速模式，演示不保存训练数据。", "info")
+            log_hub.emit("抓取示教已启用比赛快速模式，双摄仅预览，不录制、不保存。", "info")
         if auto_connect_on_startup:
             log_hub.emit("请先识别或连接从臂。", "info")
         try:
@@ -815,7 +815,10 @@ def create_app(
                 transitioning = False
 
     def telemetry(page: PulseWindow | None = None) -> dict[str, Any]:
-        return bus.get_snapshot(page)
+        snapshot = bus.get_snapshot(page)
+        if teach_fast and snapshot["state"] == "TELEOP_RECORD" and pick.is_following_busy():
+            snapshot["demo_following"] = True
+        return snapshot
 
     app.state.shutdown_flag = shutdown_flag
     app.state.color_sort = sorting
@@ -1280,17 +1283,14 @@ def create_app(
         return {"recordings": pick.list_recordings()}
 
     @app.post("/api/pick/start")
-    def api_pick_start(req: PickStart | FastPickStart, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    def api_pick_start(req: PickStart | FastPickStart) -> dict[str, Any]:
         try:
             if photos.plan.get("state") in ("planning", "executing"):
                 raise RuntimeError("请先结束当前规划或运动")
             result = pick.start(req)
             if isinstance(req, FastPickStart):
-                # Return the ID needed to stop following before audit disk I/O.
-                background_tasks.add_task(
-                    _record_audit, "/api/pick/start", "accepted",
-                    {"fast_mode": True, "follow_only": True}, "已受理比赛演示，本次不保存",
-                )
+                # Demo events are display-only. Never queue an audit file write.
+                log_hub.emit("已受理比赛演示 · 双摄仅预览，主从实际跟随，本次不保存", "cmd")
                 return result
             _record_audit(
                 "/api/pick/start",

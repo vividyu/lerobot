@@ -347,6 +347,8 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   Object.assign(status, { phase: 'idle', fast_mode: true, demo_streams: streams, elapsed_s: 0 })
   await click('nav-pick')
   await id('pick-demo-mode').filter({ hasText: '比赛快速模式 · 本次不保存' }).waitFor()
+  const simulated = page.locator('.log-body p').filter({ hasText: '[模拟采集]' })
+  assert.equal(await simulated.count(), 0)
   // Fast teaching keeps preview off by default until explicitly opened.
   assert.equal(await page.locator('.demo-feed canvas').count(), 0)
   await page.getByText('双摄预览默认关闭').waitFor()
@@ -390,8 +392,15 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await id('pick-discard').waitFor()
   const body = starts.at(-1).body
   assert.deepEqual(body, { fast_mode: true, session: 42, pulse_token: 'sim', page_id: starts.at(-1).headers['x-nexarm-page'], confirmed: true })
+  assert.equal(await simulated.count(), 0, 'alignment must not start demo progress')
   Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 125.7 })
   await id('pick-elapsed').filter({ hasText: '02:05' }).waitFor()
+  await id('pick-demo-frames').filter({ hasText: '1257 帧' }).waitFor()
+  assert.match(await simulated.first().textContent(), /02:05 · 1257 帧 · 10 Hz · 仅演示，未录制/)
+  assert.equal(status.frames, 0)
+  status.elapsed_s = 129.5
+  await id('pick-demo-frames').filter({ hasText: '1295 帧' }).waitFor()
+  assert.equal(await simulated.count(), 1, 'no duplicate progress events within five seconds')
   await id('pick-discard').filter({ hasText: '结束演示' }).waitFor()
   await noTraining()
   await shot('demo-follow')
@@ -421,6 +430,10 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await waiting('front')
   await page.waitForTimeout(1850)
   assert.deepEqual(await requests(), first, 'capture recovery must not be interrupted by frontend')
+  status.elapsed_s = 140
+  await id('pick-demo-frames').filter({ hasText: '1400 帧' }).waitFor()
+  assert.equal(await simulated.count(), 2, 'no catch-up bursts when both previews are down')
+  assert.equal(status.frames, 0)
   streams.front.state = 'live'
   await page.evaluate(() => demo.resume('front'))
   await page.getByRole('img', { name: '全局摄像头' }).waitFor()
@@ -498,6 +511,8 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await page.waitForTimeout(850)
   assert.deepEqual(await requests(), stopped)
   assert.deepEqual(stops.at(-1), { recording_id: status.recording_id, save: false })
+  assert.match(await simulated.last().textContent(), /演示结束.*未保存任何示教数据/)
+  assert.equal(await id('pick-demo-frames').count(), 0)
   assert.deepEqual([starts.length, stops.length, segmentsReq.length, exportsReq.length],
     [previous[0] + 1, previous[1] + 1, previous[2], previous[3]])
   await click('pick-start')
@@ -507,6 +522,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await streamsOk()
   Object.assign(status, { phase: 'error', follow_state: 'error', error: '控制心跳失联' })
   await page.getByRole('alert').filter({ hasText: '控制心跳失联' }).waitFor()
+  assert.equal(await simulated.count(), 3, 'a control fault is never a simulated success')
   await page.waitForFunction(() => !Object.keys(demo.channels).length)
   await page.waitForTimeout(800)
   assert.equal(starts.length, previous[0] + 2)

@@ -255,6 +255,9 @@ function pushLog(entry: LogEntry) {
   logs.value.push(entry)
   if (logs.value.length > 400) logs.value.shift()
 }
+function showDemoLog(message: string) {
+  pushLog({ id: -Date.now(), ts: new Date().toLocaleTimeString(), level: 'info', message })
+}
 useLogSocket(pushLog)
 
 async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
@@ -816,6 +819,7 @@ const controlState = computed(() => {
   if (!fresh.value) return describe('从臂位置未更新', '请检查舵机供电和连接，再点「读取位置」。', 'attention')
   if (jobStatus.value.running) return describe('有任务正在运行', '请等任务结束或先停止任务，再切换控制方式。')
   if (returnWorking.value || returnPending.value) return describe('正在规划或执行动作', '请等待完成或先取消当前操作。')
+  if (snap.demo_following) return describe('比赛演示中', '回到「抓取示教」结束跟随。')
   if (snap.state === 'TELEOP_RECORD') return describe('抓取示教中', '回到「抓取示教」停止采集。')
   if (pickBusy.value) return describe('正在抓取示教', '请回到「抓取示教」结束当前跟随。')
   if (sortBusy.value) return describe('正在按颜色分拣', '请回到「分拣」查看进度或停止任务。')
@@ -1203,6 +1207,7 @@ onBeforeUnmount(() => {
           @busy="pickBusy = $event"
           @show-panel="panel = true"
           @show-pick="presenting = false; navigate('pick')"
+          @demo-log="showDemoLog"
           @saved="rememberDataset"
           @train="configureTraining"
           @notify="notify"

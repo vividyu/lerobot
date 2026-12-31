@@ -222,7 +222,7 @@ class FastPreview:
     def resolve(self, reader: _Reader, paths: dict[int, str] | None = None) -> int:
         """Pin a known device across reconnects, even when DirectShow's order changes."""
         try:
-            index = self.identity.resolve(reader.role, reader.indices, paths=paths)
+            index = self.identity.resolve(reader.role, reader.indices, paths=paths, persist=False)
         except RuntimeError as exc:
             raise _Ambiguous(str(exc)) from exc
         with self.lock:
@@ -290,6 +290,10 @@ class _Reader:
             if reason:
                 self.close_reason = reason
             self.stop.set()
+            # The owner lock also guards publication. Release the last JPEG and
+            # transient duplicate-detection window even if the USB driver stalls.
+            self.packet = b""
+            self.signatures.clear()
 
     def ensure_started(self) -> None:
         with self.owner.lock:

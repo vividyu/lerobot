@@ -56,6 +56,7 @@ class CameraIdentity:
         self._manual = False
         self._indices: dict[str, int] = {}
         self._bindings: dict[str, str] = {}
+        self._preview_only = False
         self._invalid = False
         self._load()
 
@@ -99,6 +100,7 @@ class CameraIdentity:
             except OSError:
                 raise RuntimeError("摄像头绑定未保存，请检查本地数据目录权限") from None
         self._indices, self._bindings, self._manual = indices.copy(), bindings, manual
+        self._preview_only = False
         self._invalid = False
 
     def reset(self, indices: dict[str, int] | None = None, *, manual: bool = True) -> None:
@@ -145,7 +147,7 @@ class CameraIdentity:
             raise RuntimeError("暂时无法核对摄像头来源，正在重新识别") from None
         return generation, keys
 
-    def _bind(self, indices: dict[str, int], paths: dict[int, str]) -> None:
+    def _bind(self, indices: dict[str, int], paths: dict[int, str], *, persist: bool) -> None:
         pending = self._bindings.copy()
         for role, index in indices.items():
             if role in pending:
@@ -170,9 +172,17 @@ class CameraIdentity:
                 raise RuntimeError("两路摄像头来源冲突，请核对设备")
             pending[role] = key
         if pending != self._bindings:
-            self._save(indices, pending, self._manual)
+            if persist:
+                self._save(indices, pending, self._manual)
+            else:
+                # Preserve the shared physical roles across reopen and USB reordering,
+                # but never create a binding file from a competition preview.
+                self._indices, self._bindings = indices.copy(), pending
+                self._preview_only = True
 
-    def resolve(self, role: str, indices: dict[str, int], *, paths: dict[int, str] | None = None) -> int:
+    def resolve(
+        self, role: str, indices: dict[str, int], *, paths: dict[int, str] | None = None, persist: bool = True,
+    ) -> int:
         _check_indices(indices)
         if role not in indices:
             raise RuntimeError("未配置该摄像头")
@@ -180,7 +190,7 @@ class CameraIdentity:
         with self._lock:
             # An exclusive vision rehearsal can be the first reader in a child
             # process. Import its bindings before assigning an unbound slot.
-            if len(self._bindings) < len(indices) and not self._invalid:
+            if len(self._bindings) < len(indices) and not self._invalid and not self._preview_only:
                 self._load()
             if self._invalid:
                 raise RuntimeError("摄像头绑定记录损坏，请在设置中重新绑定双摄")
@@ -189,7 +199,7 @@ class CameraIdentity:
             if not paths and not self._bindings and not _directshow():
                 return indices[role]  # No DirectShow on this platform or simulated device.
             if len(self._bindings) < len(indices):
-                self._bind(indices, paths)
+                self._bind(indices, paths, persist=persist)
             expected = self._bindings.get(role)
             matches = [i for i, key in paths.items() if key == expected]
             if len(matches) != 1:
@@ -205,6 +215,8 @@ class CameraIdentity:
                 raise RuntimeError(
                     f"{_ROLES[role]}摄像头未找到或来源不唯一，若更换了 USB 接口请在「USB 诊断」中点击重新绑定"
                 )
+            if persist and self._preview_only:
+                self._save(indices, self._bindings, self._manual)
             return matches[0]
 
     def verify(

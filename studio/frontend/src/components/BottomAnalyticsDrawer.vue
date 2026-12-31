@@ -121,7 +121,7 @@ function initChart() {
 watch(
   () => props.telemetry.ts,
   () => {
-    if (!props.fresh) return
+    if (!props.fresh || props.telemetry.demo_following) return
     const now = performance.now()
     if (now - lastChartPush < 80) return // ~12.5 Hz smooth update
     lastChartPush = now
@@ -265,10 +265,13 @@ onBeforeUnmount(() => {
       v-show="expanded && activeTab === 'chart'"
       ref="chartContainerRef"
       class="chart-body"
-      :class="{ 'opacity-45 pointer-events-none': !fresh }"
+      :class="{ 'opacity-45 pointer-events-none': !fresh || telemetry.demo_following }"
     ></div>
     <small v-if="!fresh && expanded && activeTab === 'chart'" class="absolute top-12 left-3 text-slate-400"
       >{{ poseDisabledReason }} · 六轴示波器已冻结暂停</small
     >
+    <small v-else-if="telemetry.demo_following && expanded && activeTab === 'chart'" class="absolute top-12 left-3 text-slate-400">
+      比赛演示中，六轴示波器暂停记录
+    </small>
   </footer>
 </template>
