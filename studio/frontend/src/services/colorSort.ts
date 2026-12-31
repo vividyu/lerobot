@@ -314,6 +314,7 @@ export interface SortState extends TableCheck {
     stage: string
     state: 'observing' | 'retry' | 'correcting' | 'aligned' | 'blocked'
     message: string
+    aim_uv?: [number, number] | null
     z_mm?: number
     error_mm?: number
     delta_mm?: number[]

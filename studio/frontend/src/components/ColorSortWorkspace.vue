@@ -56,7 +56,7 @@ const useSegmentation = computed(() => !!state.value?.seg_model_id && state.valu
 const engineLabel = computed(() => {
   const id = state.value?.seg_model_id
   if (!id) return '识别引擎待确认'
-  return (contestStones.value ? '比赛用石 · ' : '') + (id === 'opencv' ? 'OpenCV' : 'YOLO ' + id.slice(0, 6))
+  return (contestStones.value ? '标准玉石 · ' : '') + (id === 'opencv' ? 'OpenCV' : 'YOLO ' + id.slice(0, 6))
 })
 const rankBatch = computed(() => isR1(state.value?.config?.table) && (state.value?.config?.adaptive_pick||useSegmentation.value))
 const collisionOnly = computed(() => state.value?.collision_only_mode ?? state.value?.config?.collision_only_mode ?? true)
@@ -301,8 +301,8 @@ const live=computed(()=>mode.value==='live'&&!calibrating.value)
 const captureAvailable=computed(()=>props.active&&live.value&&(firstRun.value||isR1(state.value?.config?.table)))
 const captureOpen=ref(false)
 watch(captureAvailable,available=>{if(!available)captureOpen.value=false})
-const titles={guide:'比赛工位设置',live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定',stress:'压力测试'}
-const title=computed(()=>calibrating.value?'灯箱双摄标定':live.value&&simple.value?'比赛分拣':live.value&&fixed.value?'定点抓放 A → B':titles[mode.value])
+const titles={guide:'工位设置',live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定',stress:'压力测试'}
+const title=computed(()=>calibrating.value?'灯箱双摄标定':live.value&&simple.value?'智能分拣':live.value&&fixed.value?'定点抓放 A → B':titles[mode.value])
 const stage=ref<HTMLElement>()
 
 // A missing survey must not replace the startup preview with a lightbox.
@@ -548,7 +548,7 @@ async function send(action: string, submit: () => Promise<SortState>) {
       mode.value='live'
       draft.value=undefined
       drafts.clear()
-      emit('notify', contest.value?'已保存比赛工位，已加载颜色和落点。':'已保存双摄标定。请重新识别。', 'ok')
+      emit('notify', contest.value?'已保存工位设置，已加载颜色和落点。':'已保存双摄标定。请重新识别。', 'ok')
     }
   } catch (e) {
     if (id !== revision) return
@@ -730,7 +730,7 @@ async function toggleCollisionOnly() {
   const next = !collisionOnly.value
   await send('mode', () => colorSort.setMode(next))
   if (!problem.value) {
-    emit('notify', next ? '已切换为比赛模式：仅机械碰撞停机，其余情况仅警报。' : '已切换为严格复核模式。', 'ok')
+    emit('notify', next ? '已切换为连续运行模式。' : '已切换为严格复核模式。', 'ok')
   }
 }
 </script>
@@ -745,9 +745,9 @@ async function toggleCollisionOnly() {
       <button v-if="live && state?.config" data-testid="sort-mode-toggle"
               :class="collisionOnly ? 'mode-pill relaxed' : 'mode-pill strict'"
               :disabled="locked"
-              :title="collisionOnly ? '当前仅机械碰撞/急停会停机，其他异常仅发警报；点击切回严格复核' : '当前为严格复核模式；点击切回比赛防停机模式'"
+              :title="collisionOnly ? '当前为连续运行模式；点击切回严格复核' : '当前为严格复核模式；点击切换连续运行模式'"
               @click="toggleCollisionOnly">
-        {{ collisionOnly ? '仅碰撞停机 · 警报放行' : '严格复核模式' }}
+        {{ collisionOnly ? '连续运行模式' : '严格复核模式' }}
       </button>
       <span v-else-if="mode==='map'||mode==='simulate'||mode==='stress'" class="ok">仅模拟 · 不连接设备</span>
       <button v-if="captureAvailable" data-testid="sort-auto-capture" :aria-expanded="captureOpen"
@@ -762,7 +762,7 @@ async function toggleCollisionOnly() {
         <Square />{{ pending === 'stop' ? '停止中…' : '停止分拣' }}
       </button>
       <template v-else-if="!calibrating">
-        <button v-if="mode!=='guide'&&(!firstRun||!live)&&(useTable||draftFixed)" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide"><MapPin/>{{contest?'设置向导':'设置比赛工位'}}</button>
+        <button v-if="mode!=='guide'&&(!firstRun||!live)&&(useTable||draftFixed)" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide"><MapPin/>{{contest?'设置向导':'设置工位'}}</button>
         <button v-if="live&&simple" :aria-expanded="editing" :class="{active:editing}" class="ml-auto" data-testid="sort-advanced" @click="editing=!editing"><Settings2/>高级设置</button>
         <template v-if="mode!=='guide'&&(!live||!simple||editing)">
         <button data-testid="table-setup" class="ml-auto" :class="{active:mode==='table'}" :disabled="toolsLocked" @click="openMode('table')"><Focus/>开放标定</button>
@@ -919,7 +919,7 @@ async function toggleCollisionOnly() {
               已保存 B 点{{ describeDrop(saved.table) }}。<template v-if="!activeTask">开始前请确认落点空置。</template>
             </p>
             <button v-if="unsavedFixed&&!needsReview&&!activeTask&&!contest" :disabled="toolsLocked" data-testid="restore-saved" @click="restoreSaved">放弃草稿，恢复已保存设置</button>
-            <h3>{{contest?'分步调试':'目标颜色'}} <small>{{ fixed?'识别 A 点，放到指定 B 点':'只抓一块，放入同色盘' }}</small></h3>
+            <h3>{{contest?'单步控制':'目标颜色'}} <small>{{ fixed?'识别 A 点，放到指定 B 点':'只抓一块，放入同色盘' }}</small></h3>
             <div class="palette">
               <button v-for="(option, key) in colors" v-show="!contest||slots.some(s=>s.color===key)" :key="key" :aria-pressed="selected === key" :disabled="locked"
                 :class="{ chosen: selected === key }" @click="selected = key">

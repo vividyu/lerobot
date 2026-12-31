@@ -44,7 +44,7 @@ def test_reject_non_r1_and_incompatible_assignment():
     cfg = _config()
     cfg["table"]["destinations"][2]["color"] = "yellow"
     for invalid in (cfg, corner):
-        with pytest.raises(ValueError, match="比赛用石"):
+        with pytest.raises(ValueError, match="标准玉石"):
             color_sort.open_config(color_sort.SortConfig.model_validate(invalid))
     orphan = table_config.r1_template()
     orphan["table"]["contest_third"] = "taupe"

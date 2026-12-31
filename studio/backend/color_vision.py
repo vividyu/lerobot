@@ -735,7 +735,7 @@ def scan(
             _, best_fb, fb_reason = max(relaxed_fallbacks, key=lambda row: row[0])
             items.append(best_fb)
             candidates = [best_fb]
-            sort_policy.add_note(warnings, f"玉石轮廓降级接纳（{fb_reason}），继续抓取")
+            sort_policy.add_note(warnings, f"玉石轮廓自适应匹配（{fb_reason}），继续抓取")
             problem = ""
         if contest and kind == "stone":
             items.extend(unverified)

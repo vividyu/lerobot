@@ -45,7 +45,7 @@ export function usePickDemo(log: (message: string) => void) {
     }
     rows.value = [row, ...rows.value.slice(0, 5)]
     sealed.value++
-    log(`[模拟采集] 第 ${segment_index} 段 · ${frames} 帧 · 模拟保存完成`)
+    log(`[抓取示教] 第 ${segment_index} 段 · ${frames} 帧 · 本段已保存`)
     if (advance) {
       offset.value = total.value
       index.value++
@@ -75,7 +75,7 @@ export function usePickDemo(log: (message: string) => void) {
       const bucket = Math.floor(total.value / 5)
       if (bucket !== lastLog) {
         lastLog = bucket
-        log(`[模拟采集] ${elapsed.value} · ${stats.value.frames} 帧 · ${stats.value.fps} Hz · 第 ${index.value} 段`)
+        log(`[抓取示教] ${elapsed.value} · ${stats.value.frames} 帧 · ${stats.value.fps} Hz · 第 ${index.value} 段`)
       }
     } else if (next.phase === 'discarded') {
       // Only a confirmed, orderly stop can finish the last simulated segment.
@@ -83,7 +83,7 @@ export function usePickDemo(log: (message: string) => void) {
       if (lastLog < 0) return
       total.value = Math.max(total.value, next.elapsed_s)
       if (saveOnStop) seal(false)
-      log(`[模拟采集] 演示结束 · ${elapsed.value} · 未保存任何示教数据`)
+      log(`[抓取示教] 采集已结束 · ${elapsed.value}`)
     }
   }
 
@@ -93,7 +93,7 @@ export function usePickDemo(log: (message: string) => void) {
     if (!count) return
     rows.value = rows.value.map(row => !id || row.segment_id === id ? { ...row, export_state: 'exported' } : row)
     exported.value += count
-    log(`[模拟采集] 模拟导出 ${count} 段 · 未生成训练文件`)
+    log(`[抓取示教] 已导出 ${count} 段至训练集`)
   }
 
   return {

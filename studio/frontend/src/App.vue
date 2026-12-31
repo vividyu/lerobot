@@ -824,7 +824,7 @@ const controlState = computed(() => {
   if (!fresh.value) return describe('从臂位置未更新', '请检查舵机供电和连接，再点「读取位置」。', 'attention')
   if (jobStatus.value.running) return describe('有任务正在运行', '请等任务结束或先停止任务，再切换控制方式。')
   if (returnWorking.value || returnPending.value) return describe('正在规划或执行动作', '请等待完成或先取消当前操作。')
-  if (snap.demo_following) return describe('比赛演示中', '回到「抓取示教」结束跟随。')
+  if (snap.demo_following) return describe('抓取示教中', '回到「抓取示教」停止采集。')
   if (snap.state === 'TELEOP_RECORD') return describe('抓取示教中', '回到「抓取示教」停止采集。')
   if (pickBusy.value) return describe('正在抓取示教', '请回到「抓取示教」结束当前跟随。')
   if (sortBusy.value) return describe('正在按颜色分拣', '请回到「分拣」查看进度或停止任务。')
@@ -959,7 +959,7 @@ async function toggleFullscreen() {
   try {
     await document.documentElement.requestFullscreen()
   } catch {
-    notify('浏览器未开启全屏，已切换为窗口演示', 'warn')
+    notify('浏览器未开启全屏，已切换为窗口大屏', 'warn')
   }
 }
 function onFullscreenChange() {
@@ -1284,7 +1284,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="pip">
-            <select v-model="pip" aria-label="演示画中画">
+            <select v-model="pip" aria-label="画中画">
               <option value="">画中画关闭</option>
               <option value="front">{{ CAMERA_LABELS.front }}</option>
               <option value="wrist">{{ CAMERA_LABELS.wrist }}</option>

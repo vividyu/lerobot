@@ -721,7 +721,7 @@ class TableWorld(physics.CollisionWorld):
         self.grasp_z = cfg["pick_z"] if grasp_z is None else grasp_z
         table = cfg["table"]
         if pick_exit and not (returning and table.get("board_model") == "u_r1" and sort_policy.collision_only(cfg)):
-            raise ValueError("仅 R1 比赛空爪返程可规划取料区垂直退出。")
+            raise ValueError("仅 R1 空爪返程可规划取料区垂直退出。")
         physical_trays = r1_tray.resolve_trays(table, require_confirmed=True) if r1_tray.enabled(table) else ()
         self.tray_key = r1_tray.version_key(table, require_confirmed=True) if physical_trays else ()
         uncertainty = table["uncertainty_mm"]

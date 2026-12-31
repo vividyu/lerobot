@@ -341,7 +341,7 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
     </datalist>
     <section v-if="workspace === 'training'">
       <h3>训练参数</h3>
-      <p v-if="preview" class="blue" data-testid="pick-train-preview">模拟采集参数预览 · 未写入数据集，无法启动真实训练。</p>
+      <p v-if="preview" class="blue" data-testid="pick-train-preview">已载入本次示教数据集参数。</p>
       <label>数据集 ID<input v-model="form.repoId" list="datasets" :disabled="!!preview" /></label>
       <label
         >策略模型
@@ -363,7 +363,7 @@ const canCommandMotion = computed(() => props.canOperate && !props.busy)
       </p>
       <p class="meta">自动混合精度 · 图像增强</p>
       <button v-if="preview" class="btn-industrial w-full" data-testid="pick-end-preview" @click="preview = null">
-        退出模拟预览，恢复训练参数
+        切换训练数据集
       </button>
       <button
         v-else

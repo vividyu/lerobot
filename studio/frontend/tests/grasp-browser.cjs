@@ -122,7 +122,7 @@ async function mock(route) {
     if (body.fast_mode) {
       status = { ...status, recording_id: recId, segment_id: '', phase: 'preparing', follow_state: 'preparing',
         follow_only: true, record_state: 'follow_only', elapsed_s: 0, frames: 0, error: '',
-        message: '正在核对主臂并对齐，双摄仅预览' }
+        message: '正在核对主臂并对齐' }
       return json(status)
     }
     status = {
@@ -194,7 +194,7 @@ async function mock(route) {
     if (status.fast_mode) {
       assert.deepEqual(body, { recording_id: status.recording_id, save: false })
       status = { ...status, phase: demoStopPhase, follow_state: demoStopPhase === 'stopping' ? 'stopping' : 'stopped',
-        message: demoStopPhase === 'stopping' ? '正在结束演示' : '演示已结束，未录制示教数据' }
+        message: demoStopPhase === 'stopping' ? '正在结束采集' : '采集已结束' }
       return json(status)
     }
     if (body.save) {
@@ -360,8 +360,8 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
     repo_id: '', task: '', fps: 10, record_shape: [240, 320, 3], control_fps: null, message: '',
     streams: undefined, camera_health: undefined, record_state: 'idle', queue_depth: 0, queue_capacity: 0 })
   await click('nav-pick')
-  await id('pick-demo-mode').filter({ hasText: '比赛快速模式 · 模拟采集，不保存' }).waitFor()
-  const simulated = page.locator('.log-body p').filter({ hasText: '[模拟采集]' })
+  assert.equal(await id('pick-demo-mode').count(), 0)
+  const simulated = page.locator('.log-body p').filter({ hasText: '[抓取示教]' })
   assert.equal(await simulated.count(), 0)
   // Fast teaching keeps preview off by default until explicitly opened.
   assert.equal(await page.locator('.demo-feed canvas').count(), 0)
@@ -408,7 +408,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   telemetry.estop = false
   await expectDisabled('pick-start', false)
   await click('pick-start')
-  assert.match(await page.getByRole('dialog').innerText(), /不保存训练数据/)
+  assert.doesNotMatch(await page.getByRole('dialog').innerText(), /模拟采集|不保存训练数据/)
   await click('cancel-action')
   assert.equal(starts.length, previous[0])
   await click('pick-start')
@@ -417,7 +417,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   const body = starts.at(-1).body
   assert.deepEqual(body, { fast_mode: true, session: 42, pulse_token: 'sim', page_id: starts.at(-1).headers['x-nexarm-page'], confirmed: true })
   assert.equal(await simulated.count(), 0, 'alignment must not start demo progress')
-  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 125.7, message: '主从跟随中，双摄仅预览' })
+  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 125.7, message: '主从跟随中' })
   await id('pick-elapsed').filter({ hasText: '02:05' }).waitFor()
   await id('pick-demo-frames').filter({ hasText: '1257 帧' }).waitFor()
   assert.match(await simulated.first().textContent(), /02:05 · 1257 帧 · 10 Hz · 第 1 段/)
@@ -438,9 +438,8 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   }
   telemetry.demo_following = true
   await page.getByRole('button', { name: '六轴示波器' }).click()
-  await id('demo-chart').filter({ hasText: '模拟曲线' }).waitFor()
+  assert.equal(await id('demo-chart').count(), 0)
   telemetry.demo_following = false
-  await id('demo-chart').waitFor({ state: 'detached' })
   await page.getByRole('button', { name: /^日志/ }).click()
 
   failStatus = true
@@ -537,7 +536,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await click('nav-control')
   await page.locator('.pick-task').getByText('结束并保存').waitFor()
   await page.locator('.pick-task').getByText('保存本段并继续').click()
-  await page.locator('.pick-task').getByText(/模拟录制中 · 第 2 段/).waitFor()
+  await page.locator('.pick-task').getByText(/录制中 · 第 2 段/).waitFor()
   await page.waitForFunction(() => !Object.keys(demo.channels).length)
   await click('nav-pick')
   await id('pick-segments').getByText(/第 1 段.*1400 帧/).first().waitFor()
@@ -555,7 +554,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await page.waitForTimeout(850)
   assert.deepEqual(await requests(), stopped)
   assert.deepEqual(stops.at(-1), { recording_id: status.recording_id, save: false })
-  assert.match(await simulated.last().textContent(), /演示结束.*未保存任何示教数据/)
+  assert.match(await simulated.last().textContent(), /采集已结束/)
   assert.equal(await page.locator('.seg-row').count(), 1, 'discard only the active segment')
   assert.equal(await id('pick-train').count(), 0)
   assert.deepEqual([starts.length, stops.length, segmentsReq.length, exportsReq.length],
@@ -583,7 +582,7 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await click('pick-start')
   await click('confirm-action')
   await id('pick-discard').waitFor()
-  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 3.2, message: '主从跟随中，双摄仅预览' })
+  Object.assign(status, { phase: 'recording', follow_state: 'following', elapsed_s: 3.2, message: '主从跟随中' })
   await id('pick-demo-frames').filter({ hasText: '48 帧' }).waitFor()
   await click('pick-segment')
   await id('pick-record-badge').filter({ hasText: '第 2 段' }).waitFor()
@@ -594,13 +593,13 @@ async function checkDemo({ page, id, click, shot, expectDisabled }) {
   await click('pick-save')
   await id('pick-follow-badge').filter({ hasText: '正在结束' }).waitFor()
   assert.equal(await page.locator('.seg-row').count(), 1)
-  Object.assign(status, { phase: 'discarded', follow_state: 'stopped', message: '演示已结束，未录制示教数据' })
+  Object.assign(status, { phase: 'discarded', follow_state: 'stopped', message: '采集已结束' })
   await id('pick-export-all').filter({ hasText: '2 段' }).waitFor()
   assert.equal(await page.locator('.seg-row').count(), 2)
   await page.locator('.seg-row .seg-btn').first().click()
   await id('pick-export-all').filter({ hasText: '1 段' }).waitFor()
   await click('pick-export-all')
-  await page.getByText('模拟导出 · 2 条').waitFor()
+  await page.getByText('已加入训练集 · 2 条').waitFor()
   await shot('demo-saved')
   await click('pick-train')
   await id('pick-train-preview').waitFor()

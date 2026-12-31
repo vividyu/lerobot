@@ -179,7 +179,7 @@ function next(){
         <section v-if="step===1">
           <h3>{{r1?'R1 实体板 · 核对颜色':'选择编号，再点图定位'}}</h3>
           <label v-if="r1" class="confirm"><input type="checkbox" v-model="contestStones" :disabled="disabled" data-testid="guide-contest-stones">
-            使用比赛用石配色</label>
+            使用标准玉石配色</label>
           <label v-if="contestStones" class="entry"><span>第三块玉石</span>
             <select v-model="table.contest_third" :disabled="disabled" data-testid="guide-contest-third">
               <option :value="undefined">乳白</option><option value="taupe">灰棕</option>

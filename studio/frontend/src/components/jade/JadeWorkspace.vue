@@ -170,7 +170,7 @@ async function stop() {
                  :samples="samples" :status="status" :pending="pending" :blocked="blocked" :task="task"
                  :confirm-control="confirmControl" :refresh-status="refreshStatus" @step="step=$event"/>
     <footer class="jade-row between">
-      <span class="jade-row"><i class="led" :class="{on:!!status && !statusError}"/>分拣使用中　<b>{{ statusError ? '状态待确认' : (contestTable ? '比赛用石 · ' : '') + modelLabel(status?.active) }}</b></span>
+      <span class="jade-row"><i class="led" :class="{on:!!status && !statusError}"/>分拣使用中　<b>{{ statusError ? '状态待确认' : (contestTable ? '标准玉石 · ' : '') + modelLabel(status?.active) }}</b></span>
       <span role="status" :class="{warn:dirty&&!pending}">{{ taskLabel || (dirty?'有未保存的标注 · 切页保留，刷新浏览器前请保存':'训练结果保存为候选，需手动启用') }}</span>
       <span>{{ versions.length }} 个数据版本　·　{{ status?.models.length ?? '—' }} 个模型</span>
     </footer>

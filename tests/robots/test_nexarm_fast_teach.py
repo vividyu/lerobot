@@ -109,7 +109,7 @@ def test_requests_cannot_silently_switch_modes(demo):
     assert bus.worker is None
     assert recorder.snapshot()["fast_mode"]
     assert recorder.list_recordings() == []
-    with pytest.raises(RuntimeError, match="不导出"):
+    with pytest.raises(RuntimeError, match="待导出"):
         recorder.export_segments()
 
 
@@ -145,7 +145,7 @@ def test_repeat_demo_without_recorder_threads_or_stale_stops(demo, monkeypatch):
                     recorder.stop(pick.PickStop(recording_id=previous, save=False))
             with pytest.raises(RuntimeError, match="正在运行"):
                 recorder.start(fast_request())
-            with pytest.raises(RuntimeError, match="未录制"):
+            with pytest.raises(RuntimeError, match="结束跟随"):
                 recorder.stop(pick.PickStop(recording_id=current, save=True))
             with pytest.raises(RuntimeError, match="分段"):
                 recorder.segment(pick.PickSegment(

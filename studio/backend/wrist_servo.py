@@ -17,6 +17,10 @@ MAX_TRAVEL_MM = 18.0
 MAX_CORRECTIONS = 4
 MAX_RETREATS = 2
 MAX_RETAKES = 2
+# Trigger a *vertical* recovery, not a stop. Compare with the original
+# observation plane, never with the previous, possibly sagging endpoint.
+HOVER_SAG_MM = 3.0
+RESTORE_HOVER = "恢复预抓高度"
 
 # Pixel in the 640 x 480 wrist image between the open finger pads on the
 # competition rig. It is a CLOSE-plane landmark, never a hover displacement.
@@ -41,20 +45,49 @@ def contact_aim(cfg: dict) -> list[float] | None:
 
 def pick_view(
     cfg: dict, z: float, hover_uv: list[float] | None = None, hover_z: float | None = None,
+    *, tilt: float = 0.0, anchor_tilt: float = 0.0,
 ) -> dict:
-    """Interpolate the sightline at measured TCP height for pickup images only."""
+    """Project the vertical through the pads at the measured pickup pose.
+
+    All angles are in radians. J1 rotates the whole wrist (handled by
+    wrist_plane). The camera is on link4, so J5 only rotates the fingers.
+    The hover observation already includes the tilt at that instant.
+    """
     contact = contact_aim(cfg)
     if contact is None:
         return cfg
-    if not math.isfinite(z):
-        raise ValueError("夹爪实测高度无效。")
+    if not all(math.isfinite(x) for x in (z, tilt, anchor_tilt)):
+        raise ValueError("夹爪实测姿态无效。")
     span = cfg["hover_mm"] if hover_z is None else hover_z - cfg["pick_z"]
     if not math.isfinite(span) or span <= 0:
         raise ValueError("预抓参考高度无效。")
     t = max(0.0, min(1.0, (z - cfg["pick_z"]) / span))
     hover = cfg["wrist"]["center"] if hover_uv is None else hover_uv
-    center = [a + t * (b - a) for a, b in zip(contact, hover, strict=True)]
-    return {**cfg, "wrist": {**cfg["wrist"], "center": center}}
+    center = np.array(contact) + t * np.subtract(hover, contact)
+    # At pitch pi/2 + tilt the forward tool axis points radially inwards.
+    # The point directly below the TCP is therefore displaced outwards by
+    # h*tan(tilt) from that axis. Project via the measured mm/px matrix.
+    if t and tilt != anchor_tilt:
+        _, matrix = vision.wrist_plane(cfg, 0.0)
+        radial_mm = t * span * (math.tan(tilt) - math.tan(anchor_tilt))
+        center += np.linalg.solve(matrix, [radial_mm, 0.0])
+    if not (0 <= center[0] < 640 and 0 <= center[1] < 480):
+        raise ValueError("当前姿态的夹爪瞄准点超出画面。")
+    return {**cfg, "wrist": {**cfg["wrist"], "center": center.tolist()}}
+
+
+def reversed_xy(start: list, end: list, command: list) -> bool:
+    """Detect actual movement against a command, ignoring encoder jitter."""
+    length = math.hypot(*command)
+    if length < 1.0:
+        return False
+    along = np.dot(np.subtract(end[:2], start[:2]), command) / length
+    return along < -1.0
+
+
+def contradicts(delta: list, expected: list) -> bool:
+    """Only compare directions when both vectors exceed the alignment noise."""
+    return min(math.hypot(*delta), math.hypot(*expected)) > ALIGN_MM and np.dot(delta, expected) <= 0
 
 
 class ReobserveError(RuntimeError):

@@ -31,11 +31,27 @@ const servo = computed(() => props.state?.wrist_servo)
 const movements = computed(() => props.state?.motion_feedback?.filter(row => row.legs?.length) ?? [])
 const path = computed(() => movements.value.length ? movements.value : props.state?.path_summary ?? [])
 const legNames = { orient: '高位接近与摆正', level: '等高横移', vertical: '垂直升降', jaw: '原地开合', direct: '过渡' }
+const pickStages = ['夹爪视觉纠偏', '下降至观察高度', '近距复核', '下降抓取', '合爪前预检']
+function validAim(uv?: number[] | null): uv is [number, number] {
+  return Array.isArray(uv) && uv.length === 2 && uv.every(Number.isFinite) &&
+    uv[0] >= 0 && uv[0] < 640 && uv[1] >= 0 && uv[1] < 480
+}
 const contactAim = computed(() => {
   const state = props.state
-  if (!state || state.simulated || (!livePreview.value && (!state.wrist_image ||
-    !['夹爪视觉纠偏', '下降至观察高度', '近距复核', '下降抓取', '合爪前预检'].includes(state.step)))) return
-  return state.wrist_contact_uv ?? state.config?.wrist.contact_center
+  if (!state || state.simulated) return
+  if (!livePreview.value) {
+    if (props.stale || !state.wrist_image || !pickStages.includes(state.step)) return
+    const sample = state.wrist_servo
+    if (sample) {
+      // Never position a snapshot using later telemetry or a previous stage's pose.
+      if (sample.stage !== state.step || !validAim(sample.aim_uv)) return
+      const z = sample.z_mm
+      return { uv: sample.aim_uv, dynamic: true, z: z != null && Number.isFinite(z) ? z : undefined }
+    }
+  }
+  // Live preview and legacy snapshots have only the contact-plane landmark.
+  const uv = state.wrist_contact_uv ?? state.config?.wrist.contact_center
+  if (validAim(uv)) return { uv, dynamic: false }
 })
 const xyz = (point: number[]) => point.map(v => v.toFixed(1)).join(' / ')
 const servoLabels = {
@@ -147,18 +163,27 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <strong>{{ state?.simulated ? '演练无可用快照' : activeTask ? state?.message : state?.config ? '请选择颜色并识别目标' : openTable ? '开放桌面分拣' : '灯箱分拣' }}</strong>
               <p>{{ firstRun?'首次使用只需三步，保存后自动加载。':fixed?'全局摄像头识别玉石和定位码，夹爪摄像头复核落点。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
               <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">
-                {{ openTable ? '设置比赛工位' : '标定灯箱' }}
+                {{ openTable ? '设置工位' : '标定灯箱' }}
               </button>
             </div>
           </div>
         </section>
         <div class="side">
           <section class="feed">
-            <h3>{{ state?.simulated ? '腕部模拟' : '夹爪摄像头' }} <small><span v-if="contactAim" class="aim-key">＋ 合爪中心</span> {{ livePreview?'实时预览':state?.wrist_image ? '最近一次复核' : '等待复核' }}</small></h3>
+            <h3>{{ state?.simulated ? '腕部模拟' : '夹爪摄像头' }}
+              <small v-if="contactAim?.dynamic">
+                <span class="aim-key">＋ 本帧瞄准点</span>
+                <template v-if="contactAim.z != null">Z {{ contactAim.z.toFixed(1) }} mm</template>
+              </small>
+              <small v-else>
+                <span v-if="contactAim" class="aim-key">＋ 合爪中心</span>
+                {{ livePreview?'实时预览':state?.wrist_image ? '最近一次复核' : '等待复核' }}
+              </small>
+            </h3>
             <div class="canvas">
               <CameraStream v-if="livePreview&&yaml&&!activeTask" camera="wrist" :yaml="yaml" alt="无法读取夹爪摄像头"/>
               <svg v-else-if="state?.wrist_image" viewBox="0 0 640 480" role="img" aria-label="夹爪复核快照">
-                <image :href="state.wrist_image" width="640" height="480" />
+                <image :key="state.wrist_image" :href="state.wrist_image" width="640" height="480" />
                 <g v-if="!verification && alignment?.stone_uv && alignment?.tray_uv && !external" class="reticle">
                   <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="13" stroke="#ffb857" />
                   <circle :cx="alignment.tray_uv[0]" :cy="alignment.tray_uv[1]" r="25" stroke="#72f2ff"/>
@@ -166,8 +191,9 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 </g>
               </svg>
               <div v-else class="empty"><Camera />接近玉石后更新画面</div>
-              <svg v-if="contactAim" class="jaw-aim" viewBox="0 0 640 480" aria-label="合爪高度瞄准点" data-testid="contact-aim">
-                <g :transform="`translate(${contactAim[0]} ${contactAim[1]})`">
+              <svg v-if="contactAim" class="jaw-aim" viewBox="0 0 640 480"
+                   :aria-label="contactAim.dynamic ? '本帧动态瞄准点' : '合爪高度瞄准点'" data-testid="contact-aim">
+                <g :transform="`translate(${contactAim.uv[0]} ${contactAim.uv[1]})`">
                   <path d="M-34 0H-6 M6 0H34 M0 -26V-6 M0 6V26" />
                   <circle r="3" fill="#ff5252" />
                 </g>
@@ -206,7 +232,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
                 </p>
               </details>
             </template>
-            <h3 v-if="compact">{{activeTask?'当前任务':state?.review_reason?'请复核工位':state?.batch?'本轮结果':'比赛工位'}}</h3>
+            <h3 v-if="compact">{{activeTask?'当前任务':state?.review_reason?'请复核工位':state?.batch?'本轮结果':'标准工位'}}</h3>
             <div v-if="compact && segmentation" :title="segmentation.model_id" data-testid="sort-seg-summary">
               <span>{{ state?.seg_model_id && state.seg_model_id !== segmentation.model_id ? '上次快照 · ' : '' }}YOLO · {{ segmentation.stable_frames }} 帧稳定</span>
               <span v-if="segmentation.obstacles">{{ segmentation.obstacles }} 个障碍物轮廓</span>
@@ -317,7 +343,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
       <section class="progress">
         <strong role="status" :class="{ warn: interrupted, ok: phase === 'completed' }">
           <template v-if="interrupted && state?.step && !(state.message || '').startsWith(state.step)">{{ state.step }} · </template>
-          {{ compact&&phase==='idle'?'已加载比赛工位 · 落点随玉石颜色自动匹配。':stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
+          {{ compact&&phase==='idle'?'已加载工位配置 · 落点随玉石颜色自动匹配。':stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
         <p v-if="state?.recovery_message || state?.recovery_count" role="status" data-testid="sort-recovery">
           <template v-if="interrupted && !state.recovery_count">空抓恢复已中断，未重抓。</template>

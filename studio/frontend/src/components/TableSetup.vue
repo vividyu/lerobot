@@ -197,9 +197,9 @@ function checkShape(next:OpenConfig) {
     throw new Error('请核对编号、对应颜色及落点坐标。')
   if(t.contest_stones!==undefined && (typeof t.contest_stones!=='boolean' ||
     (t.contest_stones&&(!isR1(t)||!t.destinations?.every(d=>Object.hasOwn(contestColors,d.color))))))
-    throw new Error('比赛用石仅支持 R1 实体板。请选择浅绿、玫紫，第三块可选乳白或灰棕。')
+    throw new Error('标准玉石配色仅支持 R1 实体板。请选择浅绿、玫紫，第三块可选乳白或灰棕。')
   if(t.contest_third!==undefined && (!usesContestStones(t)||t.contest_third!=='taupe'))
-    throw new Error('请先启用 R1 比赛用石，并选择乳白或灰棕作为第三块玉石。')
+    throw new Error('请先启用 R1 标准玉石配色，并选择乳白或灰棕作为第三块玉石。')
   const invalidProfile=graspProblem(next,false)
   if(invalidProfile)throw new Error(invalidProfile)
   if(!isR1(t)&&t.corner?.width_mm===slot.right&&t.corner.depth_mm===slot.depth&&
@@ -317,7 +317,7 @@ function save(){
           </div>
           <div v-if="r1" class="destination">
             <label class="check"><input type="checkbox" v-model="contestStones" data-testid="table-contest-stones">
-              使用比赛用石配色</label>
+              使用标准玉石配色</label>
             <label v-if="contestStones" class="spread">第三块玉石
               <select v-model="table.contest_third" :disabled="locked" data-testid="table-contest-third">
                 <option :value="undefined">乳白</option><option value="taupe">灰棕</option>
@@ -330,7 +330,7 @@ function save(){
             <p>可在设置向导交换颜色。圆心、取料区和九码坐标按 R1 图纸固定。</p>
           </div>
           <div v-else-if="table.destinations?.length" class="destination">
-            <h3>比赛落点</h3>
+            <h3>预设落点</h3>
             <p>已配置 {{ table.destinations.length }} 个编号。请用「设置向导」调整编号与颜色。</p>
           </div>
           <div v-else-if="drop" class="destination">
@@ -533,7 +533,7 @@ function save(){
                 <input type="number" min="0" :max="i===0?639:479" v-model.number="config.wrist.contact_center[i]">
               </label>
             </div>
-            <p>红十字标出两指之间的合爪位置。原装比赛工位默认 U 306、V 398。预抓时目标会在十字上方，下降时按实测高度换算。</p>
+            <p>实时预览中的红十字标出两指之间的合爪位置，标准工位默认 U 306、V 398。取料快照的瞄准点随拍摄时的实测高度和夹爪姿态调整。</p>
           </template>
           <h3>预抓平面像素换算</h3>
           <label>参考 J1 ° <input type="number" step="any" v-model.number="config.wrist.yaw_deg"></label>

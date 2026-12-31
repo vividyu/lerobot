@@ -16,9 +16,13 @@ from studio.backend.sort_paths import ClearanceError
 pytestmark = [pytest.mark.base, pytest.mark.skipif(photo_planner.mj is None, reason="MuJoCo not installed")]
 
 HIGH = [972, 3047, 1228, 2084, 2046, 1199]
+# Review 13, 2026-12-31. The starting ticks here are the actual post-open
+# readback, not the nominal high target. Reproduce without the local logs.
+R13_OPEN = [970, 3047, 1196, 2076, 2046, 1198]
+R13_PICK = [229.87830113836435, -176.9939577039275]
 
 
-def _planner(pick: list[float], *, obstacle: bool = False) -> ColorPlanner:
+def _planner(pick: list[float], *, obstacle: bool = False, bracket: list[float] | None = None) -> ColorPlanner:
     cfg = table_config.r1_template()
     cfg["collision_only_mode"] = True
     table = cfg["table"]
@@ -26,6 +30,8 @@ def _planner(pick: list[float], *, obstacle: bool = False) -> ColorPlanner:
     if obstacle:
         # A suspended bracket blocks the air above an otherwise valid footprint.
         table["obstacles"] = [[pick[0] - 5, pick[1] - 5, 50, pick[0] + 5, pick[1] + 5, 220]]
+    if bracket:
+        table["obstacles"] = [bracket]
     planner = ColorPlanner(default_urdf_calibration(), v1_joint_limits({}), None, cfg)
     planner.set_scene({
         "stone": {"xy": pick, "radius_mm": table["stone_radius_mm"]},
@@ -52,7 +58,11 @@ def test_high_return_to_stone_turns_in_transit(pick: list[float], monkeypatch: p
     assert (turn["kind"], level["kind"]) == ("orient", "level")
     assert turn["end"] == level["start"]
     (call,) = calls
-    assert call[:3] == (p.world, HIGH, turn["to_ticks"])
+    assert call[:2] == (p.world, HIGH)
+    # The handover now includes the start of the level stroke. It remains on
+    # that stroke and must report the actual rounded join, not the old stop.
+    assert math.dist(p.tcp(call[2])[:2], pick) >= math.dist(turn["to_xyz"][:2], pick)
+    assert turn["to_ticks"] == level["from_ticks"] == frames[turn["end"]]
     assert not call[3]["allow_initial_lift"]
     path = np.array([p.tcp(frame) for frame in frames])
     # A pure base-side turn would not make any progress towards the pick area.
@@ -70,6 +80,65 @@ def test_high_return_to_stone_turns_in_transit(pick: list[float], monkeypatch: p
     assert math.dist(path[-1], [*pick, high]) < 1
     assert np.abs(np.diff(frames, axis=0)).max() <= math.ceil(MOTION_LIMITS["speed"] / FPS) + 1
     assert p.min_mm > MOTION_LIMITS["margin_mm"]
+
+
+@pytest.mark.parametrize("pick", [R13_PICK, [161.66, -99.51]])
+def test_measured_handover_has_no_elbow_arch_or_dwell(pick: list[float]) -> None:
+    p = _planner(pick)
+    frames = p.segment(R13_OPEN.copy(), [*pick, 80], p.cfg["open_tick"], step="接近玉石")
+    path = np.array([p.tcp(q) for q in frames])
+    turn, level = p.last_legs
+    join = turn["end"]
+    assert frames[0] == R13_OPEN
+    assert path[:, 2].max() <= path[0, 2] + 1.0
+    assert path[:, 2].min() >= 79.0
+    assert math.dist(path[-1], [*pick, 80]) < 1
+    assert level["start"] == join and level["end"] == len(frames) - 1
+    v = np.diff(frames, axis=0)
+    assert np.max(np.abs(v)) <= MOTION_LIMITS["speed"] / FPS + 1
+    assert np.max(np.abs(np.diff(v, axis=0))) <= MOTION_LIMITS["acceleration"] / FPS**2 + 2
+    # A pair of independent stop ramps used to command unchanged joints for
+    # about half a second. Even the slowest step now advances in that window.
+    assert np.all(np.any(v[join - 10:join + 5, :4], axis=1))
+    assert np.all(v[:join, 5] == 0)
+    assert abs(v[join, 5]) <= 1
+    assert p.min_mm > MOTION_LIMITS["margin_mm"]
+
+
+def test_new_curve_blocked_uses_original_checked_route() -> None:
+    free = _planner(R13_PICK)
+    target = [*R13_PICK, 80]
+    path = free.segment(R13_OPEN.copy(), target, free.cfg["open_tick"], step="接近玉石")
+    # A small bracket in front of the mount blocks just the lower left
+    # fingertip arc. No endpoint or old high path touches this bracket.
+    p = _planner(R13_PICK, bracket=[16.1, 37.3, 0, 22.1, 43.3, 196.1])
+    gap, first, second = min(p.world.clearance(q, ignore_arm_self=True) for q in path)
+    assert gap * 1000 < MOTION_LIMITS["margin_mm"]
+    assert "固定障碍物" in (first + second)
+    clear = p.segment(R13_OPEN.copy(), target, p.cfg["open_tick"], step="接近玉石")
+    assert len(clear) > len(path)
+    assert clear[-1] == path[-1]
+    assert p.last_legs[-1]["end"] == len(clear) - 1
+    for a, b in zip(clear, clear[1:], strict=False):
+        p.check(a)
+        p._sweep(np.asarray(a), np.asarray(b))
+
+
+def test_guard_loss_during_blend_sweep_never_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    p = _planner(R13_PICK)
+    blend = p._blend_approach
+
+    def interrupt() -> None:
+        raise RuntimeError("急停")
+
+    def cancel_at_blend(path):
+        p.guard = interrupt
+        return blend(path)
+
+    monkeypatch.setattr(p, "_blend_approach", cancel_at_blend)
+    with pytest.raises(RuntimeError, match="急停"):
+        p.segment(R13_OPEN.copy(), [*R13_PICK, 80], p.cfg["open_tick"], step="接近玉石")
+    assert not p._searching
 
 
 def test_low_replan_with_tilt_lifts_before_translating() -> None:

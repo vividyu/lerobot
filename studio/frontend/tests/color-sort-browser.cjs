@@ -30,6 +30,7 @@ const health = {
 }
 
 const config = {
+  collision_only_mode: false,
   pick: [[15,30,100,-70], [280,30,250,-70], [280,442,250,70], [15,442,100,70], [147.5,236,175,0]],
   place: [[350,30,100,80], [600,30,250,80], [600,442,250,220], [350,442,100,220], [475,236,175,150]],
   wrist: { center:[320,240], hold_box:[280,205,80,70], matrix:[[0.1,0],[0,0.15]], yaw_deg:12 },
@@ -89,6 +90,8 @@ let mapDone=true
 const surveys=new Map()
 const surveyKey=table=>(table.board_model==='u_r1'?'r1':table.corner?'corner':'rect')+'-'+!!table.fixed_drop
 const state = {
+  // The load-acknowledgement cases below exercise the strict runtime policy.
+  collision_only_mode: false,
   scene_type: health.scene_type, calibration_id:'',
   phase:'idle', config:null, message:'请先完成双摄标定。', scene:null, scan_id:'', plan_id:'', image:'', wrist_image:'',
   steps:['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降抓取','合爪','提起核验','搬运至同色盘','下降至释放高度','松爪','垂直撤离','复核落点'],
@@ -366,14 +369,33 @@ async function run() {
         return canvas.toDataURL('image/png')
       })
       const aim = id('contact-aim')
-      async function expectContactAim() {
-        await aim.waitFor()
+      async function expectContactAim(u = 306, v = 398, label = '合爪高度瞄准点') {
+        await aim.locator(`g[transform="translate(${u} ${v})"]`).waitFor()
         assert.equal(await aim.getAttribute('viewBox'), '0 0 640 480')
-        assert.equal(await aim.locator('g').getAttribute('transform'), 'translate(306 398)')
+        assert.equal(await aim.getAttribute('aria-label'), label)
         assert.equal(await aim.locator('path').evaluate(el => getComputedStyle(el).stroke), 'rgb(255, 69, 69)')
       }
       Object.assign(state, {step:'夹爪视觉纠偏', wrist_image:wrist, wrist_contact_uv:[306,398]})
       await expectContactAim()
+      // The first recorded reference in the 13th review is well above contact.
+      state.wrist_servo = {stage:state.step, state:'correcting', message:'复核预抓', aim_uv:[273.24,192.19], z_mm:43}
+      await expectContactAim(273.24,192.19,'本帧动态瞄准点')
+      const heading = aim.locator('xpath=ancestor::section[1]/h3')
+      assert.match(await heading.innerText(), /本帧瞄准点\s*Z 43\.0 mm/)
+      assert.doesNotMatch(await heading.innerText(), /合爪中心/)
+      // Keep the old picture while a new observation is pending, without an old aim.
+      state.step = '近距复核'
+      await aim.waitFor({state:'detached'})
+      state.wrist_servo = {stage:state.step, state:'retry', message:'等待重拍', z_mm:36.3}
+      await page.getByText('等待重拍',{exact:true}).waitFor()
+      assert.equal(await aim.count(), 0)
+      state.wrist_servo = {...state.wrist_servo, aim_uv:[280.2,232.6], state:'aligned', message:'重拍完成'}
+      await expectContactAim(280.2,232.6,'本帧动态瞄准点')
+      assert.match(await heading.innerText(), /Z 36\.3 mm/)
+      state.wrist_servo.aim_uv = [640,480]
+      await aim.waitFor({state:'detached'})
+      state.wrist_servo.aim_uv = [280.2,232.6]
+      await expectContactAim(280.2,232.6,'本帧动态瞄准点')
       state.step = '下降至释放高度'
       await aim.waitFor({state:'detached'})
       assert.equal(await page.getByLabel('夹爪复核快照').isVisible(), true)
@@ -1425,7 +1447,7 @@ async function run() {
     await id('guide-next').click()
     state.seg_model_id='opencv'
     await id('confirm-action').click()
-    await id('contest').filter({hasText:'比赛用石 · OpenCV'}).waitFor()
+    await id('contest').filter({hasText:'标准玉石 · OpenCV'}).waitFor()
     assert.equal(writes.at(-1).action,'calibrate')
     assert.equal(state.config.table.contest_stones,true)
     assert.equal(state.config.table.contest_third,'taupe')
@@ -1442,7 +1464,7 @@ async function run() {
     await page.reload()
     await id('nav-sorting').click()
     await id('contest').filter({hasText:'玫紫'}).waitFor()
-    await id('contest').filter({hasText:'比赛用石 · YOLO dddddd'}).waitFor()
+    await id('contest').filter({hasText:'标准玉石 · YOLO dddddd'}).waitFor()
     assert.equal(await id('contest').locator('.engine').getAttribute('title'),state.seg_model_id)
     await id('sort-seg-summary').filter({hasText:'1 个障碍物轮廓'}).waitFor()
     assert.equal(await id('sort-outline-obstacle').getAttribute('points'),obstacle.outline_uv.join(' '))

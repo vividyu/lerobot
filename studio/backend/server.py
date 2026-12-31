@@ -324,9 +324,9 @@ class ExternalJobManager:
             if self._starting or self._proc is not None:
                 raise RuntimeError(f"已有外部任务正在运行：{self._active_kind}，请先停止。")
             if kind not in {"train", "yolo_train", "check_backend", "classify_once", "jade_sorting"}:
-                raise RuntimeError("比赛版禁止外部任务直接控制机械臂")
+                raise RuntimeError("当前模式禁止外部任务直接控制机械臂")
             if kind == "jade_sorting" and "--vision-only" not in cmd:
-                raise RuntimeError("比赛版外部分拣任务仅支持视觉演练")
+                raise RuntimeError("当前模式外部分拣任务仅支持视觉演练")
             epoch = self._stop_epoch
             self._starting = True
             self._active_kind = kind
@@ -631,7 +631,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         log_hub.emit("NexArm Industrial Studio 硬件网关已启动。", "ok")
         if teach_fast:
-            log_hub.emit("抓取示教已启用比赛快速模式，双摄仅预览，不录制、不保存。", "info")
+            log_hub.emit("抓取示教采集模块已就绪。", "info")
         if auto_connect_on_startup:
             log_hub.emit("请先识别或连接从臂。", "info")
         try:
@@ -1208,7 +1208,7 @@ def create_app(
 
         prof = "two-axis" if norm == "two_axis" else "full"
         if req.target == "leader":
-            raise HTTPException(409, "比赛版不支持外部主臂自检，请使用主臂遥测")
+            raise HTTPException(409, "当前模式不支持外部主臂自检，请使用主臂遥测")
         f_port = bus.get_snapshot()["follower_port"]
         try:
             res = bus.test_follower_gentle(
@@ -1290,7 +1290,7 @@ def create_app(
             result = pick.start(req)
             if isinstance(req, FastPickStart):
                 # Demo events are display-only. Never queue an audit file write.
-                log_hub.emit("已受理比赛演示 · 双摄仅预览，主从实际跟随，本次不保存", "cmd")
+                log_hub.emit("已受理抓取示教 · 主从跟随采集已启动", "cmd")
                 return result
             _record_audit(
                 "/api/pick/start",
@@ -1441,7 +1441,7 @@ def create_app(
                 return jobs.start(kind, [py, str(launcher_core.JADE_SORTING_SCRIPT), f"--backend-url={url}", "check-backend"])
             if kind in ("classify_once", "jade_sorting"):
                 if kind == "jade_sorting" and p.get("vision_only") is not True and p.get("dry_run") is not True:
-                    raise RuntimeError("比赛版分拣仅支持视觉演练，不能将串口交给外部任务")
+                    raise RuntimeError("当前模式分拣仅支持视觉演练，不能将串口交给外部任务")
                 url = str(p.get("backend_url") or "http://127.0.0.1:8000")
                 cam = p.get("camera", "wrist")
                 if cam not in ("front", "wrist"):

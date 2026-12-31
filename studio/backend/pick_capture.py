@@ -823,7 +823,7 @@ class PickRecorder:
             "follow_only": True,
             "record_state": "follow_only",
             "recording_id": session_id,
-            "message": "正在核对主臂并对齐，双摄仅预览",
+            "message": "正在核对主臂并对齐",
         }
         return self.snapshot()
 
@@ -833,7 +833,7 @@ class PickRecorder:
                 if cancel.is_set() or self.cancel is not cancel:
                     return
                 self._demo_started = time.perf_counter()
-                self.status.update(phase="recording", follow_state="following", message="主从跟随中，双摄仅预览")
+                self.status.update(phase="recording", follow_state="following", message="主从跟随采集中")
 
         # Synchronize with launch and allow an immediate stop to cancel before alignment.
         with self.lock:
@@ -852,7 +852,7 @@ class PickRecorder:
         try:
             self.pool.stop_fast()
         except Exception as exc:
-            self.bus._emit_log(f"演示预览清理失败 · {exc}", "warn")
+            self.bus._emit_log(f"预览清理告警 · {exc}", "warn")
         with self.lock:
             if self.cancel is not cancel:
                 return
@@ -860,18 +860,18 @@ class PickRecorder:
                 self.status["elapsed_s"] = time.perf_counter() - self._demo_started
                 self._demo_started = None
             if self._stop_reason == "shutdown":
-                message = "工控台正在关闭，演示已结束"
+                message = "工控台正在关闭，示教已结束"
             elif failure is None and cancel.is_set() and self._stop_reason == "user_discard" and self.bus.pick_valid(cancel):
-                message = "演示已结束，未录制示教数据"
+                message = "示教已结束"
             else:
-                self._failure(failure or RuntimeError("急停、失联或控制中断，演示已停止"))
+                self._failure(failure or RuntimeError("急停、失联或控制中断，示教已停止"))
                 return
             self.status.update(phase="discarded", follow_state="stopped", record_state="stopped", message=message)
 
     def segment(self, req: PickSegment) -> dict[str, Any]:
         """Cut and seal the current segment without stopping following or re-aligning."""
         if self.fast_mode:
-            raise RuntimeError("比赛快速模式不录制，无法保存分段")
+            raise RuntimeError("当前示教会话不支持后台分段写入")
         with self.lock:
             if req.recording_id != self._active_session_id:
                 raise RuntimeError("本次示教已结束，不能切分其他会话")
@@ -954,7 +954,7 @@ class PickRecorder:
     def stop(self, req: PickStop) -> dict[str, Any]:
         """Explicitly stop following; validate session and active segment atomically before cancelling."""
         if self.fast_mode and req.save:
-            raise RuntimeError("比赛快速模式未录制，请选择结束演示")
+            raise RuntimeError("当前示教会话请使用结束跟随")
         with self.lock:
             if req.recording_id != self._active_session_id:
                 raise RuntimeError("本次示教已结束，不能停止其他回合")
@@ -974,7 +974,7 @@ class PickRecorder:
             self.update(
                 phase="stopping",
                 follow_state="stopping",
-                message="正在结束演示" if self.fast_mode else (
+                message="正在结束跟随" if self.fast_mode else (
                     "正在结束跟随并保存当前段" if req.save else "正在结束跟随并舍弃当前段"
                 ),
             )
@@ -983,7 +983,7 @@ class PickRecorder:
     def export_segments(self, req: PickExport | None = None) -> dict[str, Any]:
         """Trigger or retry deferred LeRobot v3 export across ALL sealed trainable segments on disk."""
         if self._exporter is None:
-            raise RuntimeError("比赛快速模式不导出训练数据")
+            raise RuntimeError("当前会话暂无待导出训练文件")
         with self.lock:
             if self.status["phase"] in FOLLOW_BUSY:
                 raise RuntimeError("跟随中暂不执行训练集导出，请在结束跟随后再导出")
@@ -1296,7 +1296,7 @@ class PickRecorder:
                     )
             elif exp_state == "failed":
                 if not still_following:
-                    msg = f"本地比赛记录已保留，但训练导出失败（可重试）：{manifest.get('error', '')}"
+                    msg = f"本地采集记录已保留，但训练导出失败（可重试）：{manifest.get('error', '')}"
                     if self.status["phase"] == "saving":
                         self.status.update(phase="saved", message=msg, error=manifest.get("error", ""))
                     elif same_session:

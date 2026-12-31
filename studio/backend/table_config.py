@@ -363,11 +363,11 @@ def validate_open(cfg: dict) -> None:
         raise ValueError("折叠起姿展开仅适用于左上角开口底板的定点抓放。")
     slots = table.get("destinations") or []
     if table.get("contest_third") and not table.get("contest_stones"):
-        raise ValueError("请启用 R1 比赛用石后再选择灰棕石。")
+        raise ValueError("请启用 R1 标准玉石配色后再选择灰棕石。")
     if table.get("contest_stones") and (
         table.get("board_model") != "u_r1" or {slot["color"] for slot in slots} != {"green", "red", "brown"}
     ):
-        raise ValueError("比赛用石仅适用于 R1 三色落点，请分别指定浅绿、玫紫和乳白。")
+        raise ValueError("标准玉石配色仅适用于 R1 三色落点，请分别指定浅绿、玫紫和乳白。")
     if table.get("colored_trays") and (table.get("board_model") != "u_r1" or not slots):
         raise ValueError("彩色实体盘模式仅适用于带编号落点的 R1 底板。")
     if slots:

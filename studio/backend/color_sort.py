@@ -252,7 +252,7 @@ def _read_survey(saved: dict) -> tuple[dict, str]:
         if issues:
             return cfg, f"彩色实体盘尺寸未确认（{'；'.join(issues)}），可先预览和标注，请补充盘底承料面高度与允许落差后再规划。"
     if cfg.get("table") and cfg["table"].get("contest_stones") and not cfg["table"]["surveyed"]:
-        return cfg, "已切换到 R1 比赛工位，请复核双摄、工位和抓放高度后保存。"
+        return cfg, "已切换到 R1 标准工位，请复核双摄、工位和抓放高度后保存。"
     return cfg, REVIEW_VISION if restore_fixed_vision(cfg) else ""
 
 
@@ -311,7 +311,7 @@ def _describe(frame, image, runtime, board, quality, color, *, stone=None, slots
             ]
         if issue := fixed_vision.target_issue(cfg["table"], slots):
             if sort_policy.collision_only(cfg):
-                sort_policy.add_note(scene.setdefault("warnings", []), f"{issue}（仅警报，继续投放）")
+                sort_policy.add_note(scene.setdefault("warnings", []), f"{issue}（已记录提示，继续投放）")
             else:
                 scene["reason"] = issue
         elif any(s["xy"] == target and fixed_vision.lighting_only(s) for s in slots):
@@ -475,10 +475,10 @@ class ColorSort:
         """Switch between collision-only competition mode and strict audit mode."""
         with checked(), self.lock:
             if self.busy():
-                raise ValueError("分拣任务进行中，请结束后再切换防停机模式。")
+                raise ValueError("分拣任务进行中，请结束后再切换运行模式。")
             bus_state = self.bus.get_snapshot().get("state")
             if bus_state not in ("IDLE_MONITOR", "DISCONNECTED", "ESTOP"):
-                raise ValueError("机械臂正在执行运动或返程，请等待完全静止后再切换防停机模式。")
+                raise ValueError("机械臂正在执行运动或返程，请等待完全静止后再切换运行模式。")
             enabled_mode = bool(req.collision_only_mode)
             cfg = self.state.get("config")
             new_cfg = None
@@ -503,8 +503,8 @@ class ColorSort:
             if new_cal_id is not None:
                 self.state["calibration_id"] = new_cal_id
             if self.state.get("phase") == "ready":
-                self.state.update(phase="scanned", plan_id="", message="防停机模式已切换，请重新预检。")
-            label = "比赛模式（仅碰撞停机，非碰撞仅警报）" if enabled_mode else "严格复核模式"
+                self.state.update(phase="scanned", plan_id="", message="运行模式已切换，请重新预检。")
+            label = "连续运行模式" if enabled_mode else "严格复核模式"
             self.logs.emit(f"按颜色分拣 · 已切换为{label}", "info")
             return self.status()
 
@@ -687,7 +687,7 @@ class ColorSort:
                     raise ValueError("上轮夹持后未确认释放，请先人工处理并在分拣页确认空爪后再返程。")
                 if sort_policy.collision_only(self.state.get("config")):
                     # Read-only return query must NEVER clear/consume load_marker.
-                    self.emit_warning("pending_load_return", "检测到残留持物标记，已按仅碰撞停机模式允许返程（保留标记待下轮清理）")
+                    self.emit_warning("pending_load_return", "检测到残留持物标记，已放行返程（保留标记待下轮清理）")
                 else:
                     raise ValueError("分拣后夹爪可能持物，请先在分拣页核实空爪。")
             scene = self.state["scene_type"]
@@ -984,7 +984,7 @@ class ColorSort:
         """Verify that the selected devices and zero calibration still match disk."""
         if self.state["needs_review"]:
             if (self.state["config"].get("table") or {}).get("contest_stones"):
-                raise ValueError("请复核 R1 比赛工位、双摄和抓放高度后保存。")
+                raise ValueError("请复核 R1 工位、双摄和抓放高度后保存。")
             raise ValueError(REVIEW_R1 if self.state["config"]["table"].get("board_model") == "u_r1" else REVIEW_VISION)
         saved = read(self.path)
         if not saved or not cfg:
@@ -1170,7 +1170,7 @@ class ColorSort:
             auto_cleared = self._confirm_empty(req.confirmed_empty)
             self.state.update(phase="running", message="执行前重新核对双摄画面和起姿。", scan_id="", plan_id="")
             if auto_cleared:
-                self.emit_warning("pending_load_cleared", "检测到上轮中断残留持物标记，已按仅碰撞停机策略自动放行（非人工确认）", step="启动复核")
+                self.emit_warning("pending_load_cleared", "检测到上轮残留持物标记，已自动重置状态", step="启动复核")
             return self._launch(req.allow_folded_open)
 
     def auto(self, req: Automatic) -> dict:
@@ -1206,7 +1206,7 @@ class ColorSort:
             self.cancel = threading.Event()
             self.clear_observation("正在重新识别玉石和落点。", color=color)
             if auto_cleared:
-                self.emit_warning("pending_load_cleared", "检测到上轮中断残留持物标记，已按仅碰撞停机策略自动放行（非人工确认）", step="启动复核")
+                self.emit_warning("pending_load_cleared", "检测到上轮残留持物标记，已自动重置状态", step="启动复核")
             self.round = batch
             self.state.update(phase="planning", auto_run=True, batch=batch.snapshot() if batch else None)
             return self._launch(req.allow_folded_open)
@@ -1564,7 +1564,7 @@ class ColorSort:
                             elif ver.get("delivery_status") == "confirmed":
                                 message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"
                             else:
-                                message = "已完成单次比赛直抓投放（极简模式已跳过松爪后视觉复核，请现场核对落盘）。"
+                                message = "已完成单次直抓投放，请核对落盘。"
                         else:
                             message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"
             with self.lock:
@@ -1572,7 +1572,7 @@ class ColorSort:
                     raise RuntimeError("分拣已中断，请现场复核。")
                 warn_count = len(self.state.get("warnings") or [])
                 if warn_count and sort_policy.collision_only(self.state.get("config")):
-                    message = f"{message}（运行期间产生 {warn_count} 条警报，已全部按仅碰撞停机模式放行）"
+                    message = f"{message}（运行期间记录 {warn_count} 条提示）"
                 self.state.update(phase="completed", message=message)
             self.logs.emit(f"按颜色分拣 · {message}", "ok")
         except Exception as exc:

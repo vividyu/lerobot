@@ -550,7 +550,7 @@ class ColorPlanner:
             leg.update(sample_gap_mm=round(distance * 1000, 2), nearest=[first, second])
         self.last_legs.append(leg)
 
-    def _approach_turn(self, start: list[int], target: list[float]) -> list[list[int]] | None:
+    def _approach_turn(self, start: list[int], target: list[float]) -> tuple[list[list[int]], bool] | None:
         """Bring an empty tilted hand over the pick area while turning it down."""
         from . import table_unfold
 
@@ -579,12 +579,13 @@ class ColorPlanner:
             # or any jaw motion. A rejected candidate never reaches the bus.
             self._nearest_sample = None
             goal = self._ik(np.r_[handover, z], math.pi / 2, self.roll, start[5], self._angles(start)[0])
-            turn = table_unfold.plan_table_leg(self, start, goal, high=False)["frames"]
+            plan = table_unfold.plan_table_leg(self, start, goal, high=False)
+            turn = plan["frames"]
             for frame in turn:
                 self.check(frame)
                 if self.tcp(frame)[2] < z - 1:
                     raise ValueError("接近抓取区时低于横移高度。")
-            return turn
+            return turn, plan["kind"] == "direct"
         except ValueError:
             # The staging point is optional. Retain the original checked
             # alternatives for an unreachable or obstructed pick-area entry.
@@ -593,13 +594,13 @@ class ColorPlanner:
         finally:
             self._searching = searching
 
-    def _stage(self, start: list[int], grip: int, target: list[float]) -> list[list[int]]:
+    def _stage(self, start: list[int], grip: int, target: list[float]) -> tuple[list[list[int]], bool]:
         """Coordinate shoulder, elbow and wrist on the high empty-hand approach."""
         source = self.tcp(start)
         high = self.cfg["transit_z"]
         angles = self._angles(start)
         if abs(sum(angles[1:4]) - math.pi / 2) < math.radians(0.2) and start[4] == self.roll:
-            return [start]
+            return [start], False
         if self.contact or grip != self.cfg["open_tick"]:
             raise ValueError("只有空爪可以在准备区摆直。")
         # Raise along the measured tool axis attitude before repositioning a
@@ -609,10 +610,11 @@ class ColorPlanner:
             prefix = self._direct(start, [*source[:2], high], start[5], vertical=True, preserve=True)
             self._record_leg("vertical", prefix, 0)
             source = self.tcp(prefix[-1])
-        turn = self._approach_turn(prefix[-1], target)
-        if turn is not None:
+        approach = self._approach_turn(prefix[-1], target)
+        if approach is not None:
+            turn, direct = approach
             self._record_leg("orient", turn, len(prefix) - 1)
-            return prefix + turn[1:]
+            return prefix + turn[1:], direct and len(prefix) == 1
         # A low, tucked shoulder cannot always rotate around the current TCP.
         # Try the measured XY first, then clear staging points along the base ray.
         yaw = angles[0]
@@ -641,13 +643,78 @@ class ColorPlanner:
                     first_error = exc
                 continue
             self._record_leg("orient", turn, len(prefix) - 1)
-            return prefix + turn[1:]
+            return prefix + turn[1:], False
         raise first_error
+
+    def _blend_approach(self, frames: list[list[int]]) -> list[list[int]]:
+        """Round the handover of a direct, empty-arm R1 approach, or keep its checked path."""
+        if [leg["kind"] for leg in self.last_legs] != ["orient", "level"]:
+            return frames
+        join = self.last_legs[0]["end"]
+        # Only overlap deceleration and acceleration. Never remove the
+        # horizontal alignment leg, the turn feedback gate or a lift.
+        overlap = min(FPS, join // 4, (len(frames) - 1 - join) // 2)
+        if overlap < FPS // 2:
+            return frames
+        turn = np.array(frames[:join + 1], dtype=float)
+        level = np.array(frames[join:], dtype=float)
+        z = self.cfg["transit_z"]
+        span = np.max(np.abs(turn[-1] - turn[0]))
+        speed, acceleration = MOTION_LIMITS["speed"], MOTION_LIMITS["acceleration"]
+        elbow = turn[-1, 2] - turn[0, 2]
+        if elbow > 0 and self.tcp(frames[0])[2] > z + 30:
+            # Give the shoulder a head start to avoid the upward J3 arc.
+            # f - k*f*(1-f)^2 is monotone, with maximum slope 1 + k/3.
+            # Restrict the phase change to the spare elbow speed.
+            lag = min(0.6, 3 * (span / elbow - 1))
+            _, ramp = physics.return_timing(span, speed, acceleration)
+            f = np.array([physics.return_progress(i / join, ramp) for i in range(join + 1)])
+            turn[:, 2] = turn[0, 2] + elbow * (f - lag * f * (1 - f)**2)
+
+        # Superpose the first second of the level approach on the end of
+        # the turn. Keep J5 on its validated roll path and the jaw at rest.
+        for count in range(overlap, FPS // 2 - 1, -1):
+            path = np.vstack((turn, level[count + 1:]))
+            path[join - count:join + 1, :4] += level[:count + 1, :4] - level[0, :4]
+            path = np.rint(path).astype(int)
+            velocity = np.diff(path, axis=0)
+            # Rounding to ticks adds at most one tick to a first difference,
+            # two ticks to a second difference. Shorten the overlap if needed.
+            if (np.abs(velocity).max() <= speed / FPS + 1
+                    and np.abs(np.diff(velocity, axis=0)).max() <= acceleration / FPS**2 + 2
+                    and abs(velocity[join, 5]) <= 1):
+                break
+        else:
+            return frames
+
+        # A different curve needs its own swept-volume certificate. The
+        # original RRT fallback and any alternate traverses are never edited.
+        candidate = path.tolist()
+        old = self.last_legs, self._nearest_sample, self.min_mm
+        searching, self._searching = self._searching, True
+        self.last_legs = []
+        try:
+            for kind, index, leg in (("orient", 0, candidate[:join + 1]), ("level", join, candidate[join:])):
+                self._nearest_sample = None
+                for q in leg:
+                    self.check(q)
+                    if self.tcp(q)[2] < z - 1:
+                        raise ValueError("接近抓取区时低于横移高度。")
+                swept = np.asarray(leg, dtype=float)
+                for a, b in zip(swept, swept[1:], strict=False):
+                    self._sweep(a, b)
+                self._record_leg(kind, leg, index)
+            return candidate
+        except ValueError:
+            self.last_legs, self._nearest_sample, self.min_mm = old
+            return frames
+        finally:
+            self._searching = searching
 
     def _transfer(self, start: list[int], target: list[float], grip: int, replan: bool) -> list[list[int]]:
         """Try the nominal level path, then independently checked height/XY alternatives."""
         step = self.step
-        prefix = self._stage(start, grip, target) if step == "接近玉石" else [start]
+        prefix, direct = self._stage(start, grip, target) if step == "接近玉石" else ([start], False)
         source = self.tcp(prefix[-1])
         prepared = list(self.last_legs)
         baseline = self.min_mm
@@ -676,7 +743,8 @@ class ColorPlanner:
             except ValueError:
                 pass
         try:
-            return through([target])
+            frames = through([target])
+            return self._blend_approach(frames) if direct else frames
         except ValueError as exc:
             if not self.table:
                 raise

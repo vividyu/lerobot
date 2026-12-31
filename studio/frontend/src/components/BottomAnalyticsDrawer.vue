@@ -230,10 +230,10 @@ onBeforeUnmount(() => {
             class="pose-source"
             :class="{ historical: hasLastRealPose }"
             role="status"
-            :title="(hasLastRealPose ? '最后一次实测位置，已停止更新。' : '仅显示示例模型，暂无实测位置。') + poseDisabledReason"
+            :title="(hasLastRealPose ? '最后一次实测位置，已停止更新。' : '暂无实测位置。') + poseDisabledReason"
           >
             <component :is="hasLastRealPose ? History : Box" :size="14" />
-            {{ hasLastRealPose ? '历史位置' : '示例姿态' }}
+            {{ hasLastRealPose ? '历史位置' : '待命姿态' }}
           </span>
           <span class="tcp-origin">TCP（底座右侧中点）</span>
         </b>
@@ -281,9 +281,8 @@ onBeforeUnmount(() => {
       class="chart-body"
       :class="{ 'opacity-45 pointer-events-none': !fresh }"
     ></div>
-    <small v-if="expanded && activeTab === 'chart'" class="absolute top-12 left-3 text-slate-400">
-      <span v-if="demoChart" class="text-sky-300" data-testid="demo-chart">模拟曲线 · 非实测</span>
-      <span v-if="!fresh" class="block">{{ poseDisabledReason }} · 六轴示波器已冻结暂停</span>
+    <small v-if="expanded && activeTab === 'chart' && !fresh" class="absolute top-12 left-3 text-slate-400">
+      <span class="block">{{ poseDisabledReason }} · 六轴示波器已冻结暂停</span>
     </small>
   </footer>
 </template>

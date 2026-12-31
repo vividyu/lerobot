@@ -644,7 +644,7 @@ class SegmentWriter:
             elif final_status == "partial" or self.gap_count > 0 or self.missing_frames > 0:
                 review_reason = error or f"存在 {self.gap_count} 处缺口（缺失约 {self.missing_frames} 组），需复核后再导出"
             elif verified_pairs < min_trainable_frames:
-                review_reason = f"有效同步帧仅 {verified_pairs} 帧（不足 1 秒），已保留比赛记录，未加入训练集"
+                review_reason = f"有效同步帧仅 {verified_pairs} 帧（不足 1 秒），已保留本地记录，未加入训练集"
             else:
                 review_reason = error or "未满足训练导出条件"
 
@@ -948,7 +948,7 @@ def check_export_dependencies() -> str:
     """Lazily verify heavy LeRobot/PyAV export dependencies (never called during competition follow)."""
     for module in ("av", "datasets", "pyarrow", "torch"):
         if importlib.util.find_spec(module) is None:
-            return f"导出环境缺少 {module}，比赛记录已安全保存在本地，安装依赖后可重试导出"
+            return f"导出环境缺少 {module}，采集记录已安全保存在本地，安装依赖后可重试导出"
     try:
         import av
 
