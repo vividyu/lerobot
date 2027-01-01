@@ -9,6 +9,7 @@ from collections.abc import Callable
 import numpy as np
 
 from . import photo_planner as physics, table_unfold
+from .board_model import is_printed
 from .bus_manager import ReplannedLift
 from .color_planner import FPS, ColorPlanner
 from .motion_feedback import MotionFeedback
@@ -76,7 +77,7 @@ class TableReturn:
     def _inside_pick_volume(self, start: list[int]) -> bool:
         """Only a downward R1 tool already in the pick area can withdraw in place."""
         p = self.planner
-        if not self.manual and (not p.relaxed or p.table.get("board_model") != "u_r1" or p.contact):
+        if not self.manual and (not p.relaxed or not is_printed(p.table) or p.contact):
             return False
         x, y, z = p.tcp(start)
         x0, y0, x1, y1 = p.table["pick_bounds"]

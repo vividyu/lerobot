@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from . import color_vision, table_vision
+from .board_model import is_printed
 
 _IDENTITY = [1.0, 1.0, 1.0]
 
@@ -96,8 +97,8 @@ def calibrate(view: np.ndarray, runtime: dict, *, pick_occlusion: np.ndarray | N
     """
     color_vision._check_frame(view)
     table = runtime["table"]
-    if table.get("board_model") != "u_r1":
-        return {"ok": False, "reason": "分区校色仅适用于 R1 底板。", "zones": {}}
+    if not is_printed(table):
+        return {"ok": False, "reason": "分区校色仅适用于 R1/R2 底板。", "zones": {}}
     zones = {}
     unverified = runtime.get("unverified_slots", {})
     drops = runtime.get("drop_zones", {})

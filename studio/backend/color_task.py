@@ -31,6 +31,7 @@ from . import (
     table_vision,
     wrist_servo,
 )
+from .board_model import is_printed
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
 from .grip_contact import EmptyGrip, GripCloseInterruptedError, close_until_contact
@@ -88,7 +89,7 @@ FAST_FIXED_STEPS = [
 def fixed_steps(cfg: dict) -> list[str]:
     if sort_policy.collision_only(cfg):
         return FAST_FIXED_STEPS
-    if cfg["table"].get("board_model") == "u_r1":
+    if is_printed(cfg["table"]):
         return [s for s in FIXED_STEPS if s not in ("下降至观察高度", "近距复核")]
     return FIXED_STEPS
 
@@ -141,7 +142,7 @@ def check_neighbors(
             return False
         table = (cfg or {}).get("table") or {}
         if not cfg or not before.get("outline_mm") or not (
-            cfg.get("adaptive_pick") or table.get("board_model") == "u_r1"
+            cfg.get("adaptive_pick") or is_printed(table)
         ):
             return True
         if not after.get("outline_mm"):
@@ -349,7 +350,7 @@ def route(cfg: dict, pick: list, place: list, *, grasp_z: float | None = None) -
         "接近玉石": ([*pick, high], opened, False),
         "移至预抓高度": ([*pick, z + cfg["hover_mm"]], opened, True),
     }
-    if fixed and not fast and table.get("board_model") != "u_r1":
+    if fixed and not fast and not is_printed(table):
         hover = cfg["hover_mm"]
         stages["下降至观察高度"] = ([*pick, z + min(21, hover * 0.525)], opened, True)
         stages["近距复核"] = ([*pick, z + min(9, hover * 0.225)], opened, True)
@@ -518,7 +519,7 @@ class ColorCycle:
         self.table = cfg.get("table")
         self.fixed = (self.table or {}).get("fixed_drop")
         self.fast = bool(self.relaxed and self.fixed)
-        self.servo_enabled = bool(self.fixed and self.table.get("board_model") == "u_r1")
+        self.servo_enabled = bool(self.fixed and is_printed(self.table))
         self._hover_uv: list[float] | None = None
         self._hover_z: float | None = None
         self._hover_tilt = 0.0
@@ -701,7 +702,7 @@ class ColorCycle:
         for slot in observations:
             if slot["xy"] == self.fixed["xy"] or fixed_vision.lighting_only(slot):
                 continue
-            if self.table.get("board_model") == "u_r1" and slot["state"] == "unknown":
+            if is_printed(self.table) and slot["state"] == "unknown":
                 known[slot["id"]] = slot
                 continue
             if slot["state"] != "occupied":
@@ -749,7 +750,7 @@ class ColorCycle:
         raw, image, cfg, board, quality = observe_at_rest(observe, self.cancel, self.guard) if self.fixed else observe()
         self.runtime_cfg = cfg
         self.latest_raw, self.latest_board = raw, board
-        if self.table.get("board_model") == "u_r1":
+        if is_printed(self.table):
             # This is the last registered overhead view, not a synchronised camera pair.
             self.front_context = {
                 "observed_at": time.time(), "board": board, "quality": quality,
@@ -1896,7 +1897,7 @@ class ColorCycle:
         # R1 can still inspect B over A, including the last exposure before
         # transfer. Once above B the gripper itself covers the footprint.
         # No vacancy inference there: rely on the existing wrist and TCP checks.
-        if self.fixed and over_pick is not None and self.table.get("board_model") == "u_r1":
+        if self.fixed and over_pick is not None and is_printed(self.table):
             scene["slots"] = fixed_vision.observed_slots(frame, self.runtime_cfg)
             self.check_occupancy(scene)
         self.publish(image=encode(frame), scene=scene)
@@ -2859,7 +2860,7 @@ class ColorCycle:
 
     def _run(self, start: list) -> None:
         def _initial_observe() -> None:
-            if self.fixed and self.table.get("board_model") == "u_r1":
+            if self.fixed and is_printed(self.table):
                 # The parked wrist faces the room. Only an exposure taken over
                 # the stone in align() can validate the pickup lighting profile.
                 self.guard()

@@ -83,7 +83,7 @@ onBeforeUnmount(()=>{++revision;window.clearTimeout(timer)})
         <h4>处理方式</h4>
         <button v-for="(label,key) in flags" :key="key" role="switch" :aria-checked="settings[key]"
                 :data-testid="'capture-'+key" :disabled="blocked" @click="toggle(key)">{{label}}<i/></button>
-        <p class="muted">仅采集 R1 实机抓放画面，开关自动保存，下轮任务生效。夹爪图单独归档，离线演练与压力测试不入库。</p>
+        <p class="muted">仅采集 R1、R2 实机抓放画面，开关自动保存，下轮任务生效。夹爪图单独归档，离线演练与压力测试不入库。</p>
       </div>
       <div class="summary">
         <h4>今日采集 <span>{{state.day}}</span><span>待归档 {{state.queued}}</span></h4>

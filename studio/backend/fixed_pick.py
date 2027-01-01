@@ -22,6 +22,7 @@ from . import (
     table_unfold,
     table_vision,
 )
+from .board_model import is_printed
 from .color_task import encode, fresh, fresh_front
 from .photo_pose import MOTION_LIMITS, StrictModel, fingerprint, read, store
 from .sort_round import SortRound, for_color
@@ -69,10 +70,24 @@ class FixedPick:
         """Keep machine-local coordinates separate from automatic sorting and photo poses."""
         self.owner = owner
         self.enabled = enabled
-        self.pose_path = owner.path.with_name("fixed_pick_pose.json")
-        self.plan_path = owner.path.with_name("fixed_pick_plan.json")
         self.planning = False
         self._cache: tuple | None = None
+
+    def _record(self, kind: str) -> Path:
+        # Keep the existing R1 files intact when a new R2 station is taught.
+        table = (self.owner.state["config"] or {}).get("table") or {}
+        prefix = "fixed_pick_r2" if table.get("board_model") == "u_r2" else "fixed_pick"
+        return self.owner.path.with_name(f"{prefix}_{kind}.json")
+
+    @property
+    def pose_path(self) -> Path:
+        """Return the teaching record for the active board."""
+        return self._record("pose")
+
+    @property
+    def plan_path(self) -> Path:
+        """Return the trajectory for the active board."""
+        return self._record("plan")
 
     def _station(self, calibration_id: str) -> tuple[dict, dict]:
         sort = self.owner
@@ -91,8 +106,8 @@ class FixedPick:
     def _inputs(self) -> tuple[dict, dict]:
         cfg = self.owner.state["config"]
         table = (cfg or {}).get("table") or {}
-        if table.get("board_model") != "u_r1" or not table.get("surveyed"):
-            raise ValueError("请先保存已实测的 R1 比赛工位。")
+        if not is_printed(table) or not table.get("surveyed"):
+            raise ValueError("请先保存已实测的 R1/R2 比赛工位。")
         if photo_planner.mj is None:
             raise ValueError("当前环境缺少 MuJoCo，请先在 nexarm 环境安装规划依赖。")
         if sum(s["color"] == "green" for s in table.get("destinations") or []) != 1:

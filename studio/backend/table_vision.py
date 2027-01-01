@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision, pick_lighting, r1_tray, sort_policy
+from .board_model import board_label, is_printed
 from .table_geometry import on_board
 
 _CENTRES = [
@@ -90,8 +91,8 @@ def _camera(table: dict) -> tuple[np.ndarray, np.ndarray]:
     if not isinstance(cam.get("wide_left", False), bool):
         raise ValueError("全局摄像头宽幅取景参数无效")
     cx = _number(cam.get("cx"), 0, 639, "全景主点 cx")
-    if cam.get("wide_left") and (table.get("board_model") != "u_r1" or cx != 416):
-        raise ValueError("R1 宽幅取景需要匹配主点 cx=416 的标定")
+    if cam.get("wide_left") and (not is_printed(table) or cx != 416):
+        raise ValueError("R1、R2 宽幅取景需要匹配主点 cx=416 的标定")
     cy = _number(cam.get("cy"), 0, 479, "全景主点 cy")
     dist = _array(cam.get("dist"), (5,), "镜头畸变参数")
     if max(abs(dist)) > 5 or not 0.5 <= fx / fy <= 2:
@@ -171,6 +172,8 @@ def configure_camera(cap: Any, table: dict, camera: str) -> dict:
 
 
 def _marks(table: dict) -> np.ndarray:
+    # PnP sees a plane-local Z=0 in both drawings. R2's +1 mm mount offset
+    # belongs to robot TCP/collision coordinates only, never add it to marker Z.
     centres = _array(table.get("marker_xy"), (9, 2), "九个定位码中心")
     size = _number(table.get("marker_size_mm"), 10, 120, "标记黑框边长")
     corners = table.get("marker_corners")
@@ -237,9 +240,9 @@ def _zones(table: dict) -> list[tuple[str, np.ndarray, float]]:
 
 
 def _paper(marks: np.ndarray, table: dict | None = None) -> np.ndarray:
-    """R1 has an 8 mm quiet zone even though its black frame is only 46 mm."""
+    """Both printed boards have an 8 mm quiet zone around a 46 mm black frame."""
     xy = marks[:, :, :2]
-    extra = 16 / 46 if table and table.get("board_model") == "u_r1" else 1 / 3
+    extra = 16 / 46 if is_printed(table) else 1 / 3
     return xy + (xy - xy.mean(axis=1, keepdims=True)) * extra
 
 
@@ -356,7 +359,7 @@ def _read_marks(frame: np.ndarray, *, printed: bool = False, relaxed: bool = Fal
 
 
 def _table_marks(frame: np.ndarray, table: dict, *, relaxed: bool = False) -> dict[int, np.ndarray]:
-    if table.get("board_model") == "u_r1":
+    if is_printed(table):
         return _read_marks(frame, printed=True, relaxed=relaxed)
     return _read_marks(frame, relaxed=relaxed)
 
@@ -410,7 +413,7 @@ def sample_front(
 ) -> FrontSample | np.ndarray:
     """Collect a short stationary burst, extending it only while the camera settles."""
     minimum = max(_profile(table, ctx)["min_sharpness"] for ctx in ("front_pick", "front_place"))
-    require_sequence = table.get("board_model") == "u_r1"
+    require_sequence = is_printed(table)
     recent: deque[tuple[int, float, dict[int, np.ndarray]]] = deque(maxlen=_BURST_SIZE)
     images: deque[tuple[int, dict, np.ndarray]] = deque(maxlen=_BURST_SIZE)
     recent_valid: deque[tuple[int, float, dict[int, np.ndarray], np.ndarray]] = deque(maxlen=_BURST_SIZE)
@@ -473,7 +476,7 @@ def sample_front(
                 break
             consecutive.append(img)
         if require_sequence and len(consecutive) < 3 and not relaxed:
-            reason = "未取得连续三帧有效的 R1 画面"
+            reason = f"未取得连续三帧有效的 {board_label(table)}画面"
             continue
         corners = {i: np.median([marks[i] for marks in group], axis=0) for i in latest}
         return FrontSample(frame, corners, latest, len(group), total, tuple(reversed(consecutive)))
@@ -586,7 +589,7 @@ def _pose(
         src = np.vstack([marks[i - 1, :, :2] for i in fit])
         dst = np.vstack([undist[i] for i in fit])
         tolerance_px = 1.8
-        if table.get("board_model") != "u_r1" or not _printed_consensus(src, dst, tolerance_px):
+        if not is_printed(table) or not _printed_consensus(src, dst, tolerance_px):
             _, mask = cv2.findHomography(src, dst, cv2.RANSAC, tolerance_px)
             if mask is None:
                 raise ValueError("底板标记无法拟合")
@@ -1301,7 +1304,7 @@ def _review_reflection(
 ) -> dict:
     """Resolve local lighting only. Retain pixels and the full independent vacancy check."""
     if (
-        not report["local_clip_only"] or table.get("board_model") != "u_r1"
+        not report["local_clip_only"] or not is_printed(table)
     ):
         return report
     # boundingRect includes both end pixels. A fraction of the rounded
@@ -1419,7 +1422,7 @@ def _review_pick_glare(
     Retains the glare mask so no stone or vacancy is ever inferred inside clipped pixels.
     """
     if (
-        table.get("board_model") != "u_r1"
+        not is_printed(table)
         or not isinstance(sample, FrontSample)
         or len(sample.exposures) < 3
         or np.count_nonzero(region.min(axis=2) >= 246) < 60
@@ -1574,7 +1577,7 @@ def prepare_front(
             distortion=dist if direct else None, paper=paper if direct else None,
         )
         corrected, report = _lighting(frame, table, context, region=region, board=board)
-        if direct and table.get("board_model") == "u_r1" and isinstance(sample, FrontSample):
+        if direct and is_printed(table) and isinstance(sample, FrontSample):
             # Verify any stationary overhead glare crossing out of the pick zone
             # before building the 3-frame history and running exposure gates.
             report, glare = _review_pick_glare(

@@ -1,4 +1,4 @@
-"""Reproducible R1 scenes. Ground truth evaluates the result, never supplies a pick pose."""
+"""Reproducible printed-board scenes. Ground truth evaluates results, never supplies a pick pose."""
 
 from __future__ import annotations
 
@@ -81,9 +81,18 @@ class StressScene(TableSimulation):
         if scenario in ("shift", "combined"):
             self.translation = [int(rng.choice([-1, 1]) * rng.integers(3, 15)), int(rng.integers(-7, 8))]
         if scenario in ("shadow", "combined"):
-            # A penumbra crosses the picking zone, including parts of the white background.
+            # Anchor R2 shadows to the revised pickup box in the camera image.
+            # Keep the original R1 pixel distribution for deterministic seed replay.
             y, x = np.indices((480, 640), dtype=np.float32)
-            d = (x - rng.uniform(326, 404)) + (y - 242) * rng.uniform(-1.3, 1.3)
+            if self.table.get("board_model") == "u_r2":
+                project, _, _ = self._front_projection()
+                corners = np.asarray(self.table["pick_bounds"]).reshape(2, 2)
+                left, right = project(corners, self.table["stone_height_mm"])
+                u = rng.uniform(left[0], right[0])
+                v = (left[1] + right[1]) / 2
+            else:
+                u, v = rng.uniform(326, 404), 242
+            d = (x - u) + (y - v) * rng.uniform(-1.3, 1.3)
             self.darkening = round(float(rng.uniform(0.14, 0.52)), 3)
             self.shadow = (1 - self.darkening * np.clip((rng.uniform(28, 75) - abs(d)) / 19, 0, 1))[..., None]
 
@@ -190,13 +199,22 @@ class StressScene(TableSimulation):
                 row["attempts"] += int(tries > 0)
                 row["retries"] += max(0, tries - 1)
                 row["first_ok"] += int(tries == 1 and lifted)
-            if (
-                self.release_count != releases + 1
-                or self.releases[-1][0] != color
-                or self.drop is None
-                or math.dist(self.drop, self.destination) + self.table["stone_radius_mm"] > 45
-            ):
+            if self.release_count != releases + 1 or self.releases[-1][0] != color or self.drop is None:
                 raise RuntimeError("模拟实物位置或颜色与目标不一致。")
+            event = self.release_events[-1]
+            if event["slot_id"] is not None:
+                # A printed circle only locates a bowl. It is not the bowl's usable interior.
+                if (
+                    event["slot_id"] != item["number"]
+                    or not event["independent_contained"]
+                    or event["independent_rim_clearance_mm"] <= 0
+                ):
+                    raise RuntimeError("模拟玉石未落入指定实体盘，或释放时未越过盘沿。")
+            elif (
+                math.dist(self.drop, self.destination) + self.table["stone_radius_mm"]
+                > color_vision.DROP_RADIUS_MM
+            ):
+                raise RuntimeError("模拟玉石未落入指定编号区。")
             batch.remember(
                 next(s for s in self.table["destinations"] if s["id"] == item["number"]),
                 self.result["verification"],

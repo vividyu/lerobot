@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from . import sort_policy, table_geometry, table_unfold
+from .board_model import is_printed
 from .bus_manager import _URDF_CHAIN, TICKS_TO_RAD, _rot_axis_matrix
 from .color_planner import ColorPlanner
 from .color_vision import MAX_OUTLINE_POINTS
@@ -23,7 +24,7 @@ def enabled(cfg: dict | None) -> bool:
         return False
     table = cfg.get("table") or {}
     return bool(
-        table.get("board_model") == "u_r1"
+        is_printed(table)
         and table.get("fixed_drop")
         and table.get("destinations")
         and all(p.get("verified") is True for p in cfg.get("grasp_profiles", []))
@@ -184,7 +185,7 @@ def recheck(
     """Never change the approved J5 setting during a descent or on an empty retry."""
     relaxed = sort_policy.collision_only(planner.cfg)
     selected = enabled(planner.cfg)
-    measured = before_close and (planner.cfg.get("table") or {}).get("board_model") == "u_r1"
+    measured = before_close and is_printed(planner.cfg.get("table"))
     if not selected and not measured:
         return
     try:

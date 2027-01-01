@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import photo_planner as physics
+from .board_model import is_printed
 from .bus_manager import TICKS_TO_RAD
 from .color_planner import FPS, ColorPlanner
 from .photo_pose import HIGH_HOME_J3_OFFSET, MOTION_LIMITS, high_home_target
@@ -366,7 +367,7 @@ def plan_departure(planner: ColorPlanner, start: list[int], scene: dict, guard: 
         if normal is not None:
             normal.carry(False)
         world = _departure_world(planner, scene)
-        if planner.table.get("board_model") == "u_r1":
+        if is_printed(planner.table):
             high = high_target(planner, start[5])
             departure = Departure(list(start), [high], world)
             with departure.checking(planner, guard):

@@ -6,7 +6,7 @@ import {
   type StressReport, type StressRequest, type StressRow, type StressScene,
 } from '../services/colorSort'
 import { StudioRequestError } from '../services/studioApi'
-import { graspProblem, isR1, layoutProblem } from '../utils/tableLayout'
+import { graspProblem, isPrinted, printSpec, layoutProblem } from '../utils/tableLayout'
 
 const props=defineProps<{draft: OpenConfig; active: boolean; locked: boolean}>()
 const emit=defineEmits<{busy:[busy:boolean]}>()
@@ -34,7 +34,7 @@ const groups=computed(()=>{
     .map(key=>({key,stats:report.value?.groups[key]}))
 })
 const problem=computed(()=>{
-  if(!isR1(props.draft.table))return '压力测试仅支持 R1 实体板。'
+  if(!isPrinted(props.draft.table))return '压力测试仅支持 R1 和 R2 实体板。'
   if(!Number.isInteger(rounds.value)||rounds.value<1||rounds.value>1000)return '测试轮数须为 1 至 1000 的整数。'
   if(!Number.isInteger(seed.value)||seed.value<0||seed.value>2147483647)return '种子须为 0 至 2147483647 的整数。'
   return layoutProblem(props.draft.table,props.draft.pick_z)||graspProblem(props.draft)
@@ -61,6 +61,7 @@ function elapsed(ms:number){
   return minutes<60?minutes+' 分 '+Math.floor(ms/1000)%60+' 秒':
     Math.floor(minutes/60)+' 时 '+minutes%60+' 分'
 }
+const sheet=computed(()=>printSpec(snapshot.value?.table??props.draft.table))
 const colors=computed(()=>colorsFor(snapshot.value?.table??props.draft.table))
 const colorName=(color:string)=>colors.value[color as Color]?.name??color
 const swatch=(color:string)=>colors.value[color as Color]?.swatch??'#b4becb'
@@ -109,7 +110,7 @@ async function reconnect(){
     scene.value=job.scenario
     rounds.value=job.total
     seed.value=job.seed
-    snapshot.value=isR1(config?.table)?config:undefined
+    snapshot.value=isPrinted(config?.table)?config:undefined
     original.value=undefined
     selectedIndex.value=0
     tab.value='compare'
@@ -195,7 +196,7 @@ function download(){
   const data={generated:new Date().toISOString(),config:snapshot.value,...job}
   const link=document.createElement('a')
   link.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}))
-  link.download=['nexarm-r1',job.mode,job.scenario,job.seed,job.done].join('-')+'.json'
+  link.download=['nexarm',sheet.value?.layout,job.mode,job.scenario,job.seed,job.done].join('-')+'.json'
   link.click()
   setTimeout(()=>URL.revokeObjectURL(link.href),1000)
 }
@@ -211,7 +212,7 @@ onBeforeUnmount(()=>{
   <div class="stress" data-testid="stress-workspace">
     <section class="overview">
       <div class="line">
-        <h3>{{original?'单例复现':'R1 三石分拣'}} · {{modes[report?.mode??mode]}} · {{stressScenes[report?.scenario??scene]}}</h3>
+        <h3>{{original?'单例复现':sheet?.label+' 三石分拣'}} · {{modes[report?.mode??mode]}} · {{stressScenes[report?.scenario??scene]}}</h3>
         <span v-if="report">种子 {{report.seed}} · {{elapsed(report.elapsed_ms)}}</span>
         <strong role="status" data-testid="stress-progress" :class="{warn:report?.phase==='error'}">
           {{pending==='start'?'正在启动':pending==='stop'?'正在停止':report?phases[report.phase]:'待开始'}}
@@ -336,7 +337,7 @@ onBeforeUnmount(()=>{
           </button>
         </section>
         <section class="meta">
-          <p>使用 R1 草稿、合成图像、OpenCV 和模拟标定。不打开相机或串口，不移动实机。</p>
+          <p>使用 {{printSpec(draft.table)?.label}} 草稿、合成图像、OpenCV 和模拟标定。不打开相机或串口，不移动实机。</p>
           <p v-if="running">网关运行期间，刷新后重新进入压力测试页可继续查看或停止。</p>
           <p>测试启用多抓点与顺序优化。未设置备用 J5 时使用虚拟档位，不改写工位。结果仅供软件验证。</p>
           <p>三块全部通过才计为通过一轮。未通过的轮次计入需人工处理。复现沿用原场景、种子和参数。</p>

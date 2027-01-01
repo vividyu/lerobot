@@ -1,3 +1,4 @@
+import { trayProblem } from './printedTray'
 import type { OpenConfig, TableConfig } from '../services/colorSort'
 import { BASE_RIGHT_MID_X_MM as base } from './lightboxGeometry'
 import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
@@ -6,13 +7,28 @@ import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/s
 // points in the existing robot frame (+X right, +Y away from the operator).
 const mm=(v:number)=>Number(v.toFixed(6))
 
-export const isR1 = (table?: TableConfig|null) => table?.board_model === 'u_r1'
+// The U-cut and mounting plate are common to both prints. Physical destinations
+// and markers always come from the gateway's matching, versioned template.
+export const boards = {
+  u_r1: { label:'R1', layout:'r1', width:800, depth:600, thickness:4, circleRadius:45,
+    samples:[[360,140],[450,140],[405,235]] },
+  u_r2: { label:'R2', layout:'r2', width:630, depth:550, thickness:5, circleRadius:45.5,
+    samples:[[350,140],[430,140],[390,215]] },
+} as const
+export type PrintedLayout = typeof boards[keyof typeof boards]['layout']
+export type BoardLayout = 'rect' | 'corner' | PrintedLayout
+export function printSpec(table?: TableConfig|null) {
+  return table?.board_model && Object.hasOwn(boards,table.board_model) ? boards[table.board_model] : undefined
+}
+export const isPrinted = (table?: TableConfig|null) => !!printSpec(table)
+export const layoutOf = (table: TableConfig): BoardLayout => printSpec(table)?.layout ?? (table.corner?'corner':'rect')
+export const uSlot = { left:79, right:248, depth:120, radius:2.5 } as const
 
 export function graspProblem(config: OpenConfig, requireVerified=true): string {
   const profiles=config.grasp_profiles
   if(profiles===undefined)return ''
-  if(!isR1(config.table)||!Array.isArray(profiles)||profiles.length>4)
-    return '仅 R1 实体板支持备用 J5 档位，最多添加 4 档。'
+  if(!isPrinted(config.table)||!Array.isArray(profiles)||profiles.length>4)
+    return '仅 R1 和 R2 实体板支持备用 J5 档位，最多添加 4 档。'
   const used=new Set([config.roll_tick])
   for(const [i,profile] of profiles.entries()){
     const label='备用 J5 第 '+(i+1)+' 档'
@@ -33,20 +49,12 @@ export function graspProblem(config: OpenConfig, requireVerified=true): string {
   return ''
 }
 
-// R1 cutting sheet, page 2. The slot's right and bottom edges are datums.
-// Its 1 mm of clearance is entirely on the left of the fixed mounting plate.
-export const r1 = {
-  left:79, right:248, depth:120, radius:2.5,
-  // Sheet 3 setup references, never a source of target detections.
-  samples:[[360,140],[450,140],[405,235]],
-} as const
-
 function relief(x:number) {
   // Both semicircles cut into the board (down in board coordinates). Use
   // even subdivision to include the exact 122.5 mm lower tangent in both views.
   return Array.from({length:17},(_,i)=>{
     const a=i*Math.PI/16
-    return [mm(x-r1.radius*Math.cos(a)),mm(r1.depth+r1.radius*Math.sin(a))]
+    return [mm(x-uSlot.radius*Math.cos(a)),mm(uSlot.depth+uSlot.radius*Math.sin(a))]
   })
 }
 
@@ -95,7 +103,7 @@ export function fixedDraft(source:OpenConfig) {
 }
 
 export function restoreSurvey(table:TableConfig, defaults:TableConfig) {
-  if (isR1(table)!==isR1(defaults)) throw new Error('R1 印刷码与旧板手贴码不能混用。')
+  if (table.board_model !== defaults.board_model) throw new Error('不同板型的标记位置和相机标定不能混用。')
   if (!table.fixed_drop || !table.corner || table.marker_corners || !defaults.fixed_drop ||
       !defaults.corner || defaults.marker_xy.length !== 9) {
     throw new Error('无法载入实测九码，请核对板型和四角标定。')
@@ -145,21 +153,21 @@ export function resizeBoard(table:TableConfig,key:keyof ReturnType<typeof dimens
 
 export function outline(table:TableConfig) {
   const {width:w,depth:d}=dimensions(table)
-  if(isR1(table)) return [
-    [0,0],[r1.left,0],
-    ...relief(r1.left+r1.radius), ...relief(r1.right-r1.radius),
-    [r1.right,0],[w,0],[w,d],[0,d],
+  if(isPrinted(table)) return [
+    [0,0],[uSlot.left,0],
+    ...relief(uSlot.left+uSlot.radius), ...relief(uSlot.right-uSlot.radius),
+    [uSlot.right,0],[w,0],[w,d],[0,d],
   ]
   const c=table.corner
   if(!c)return [[0,0],[w,0],[w,d],[0,d]]
   return [[c.width_mm,0],[w,0],[w,d],[0,d],[0,c.depth_mm],[c.width_mm,c.depth_mm]]
 }
 
-// R1 has an 8 mm printed margin on each side of a 46 mm black square.
+// Both prints have an 8 mm printed margin on each side of a 46 mm black square.
 export function paperCorners(table:TableConfig,i:number){
   const measured=table.marker_corners?.[i]
   const side=table.marker_size_mm
-  const factor=isR1(table)?1+16/side:4/3
+  const factor=isPrinted(table)?1+16/side:4/3
   if(!measured){
     const [x,y]=table.marker_xy[i],r=side*factor/2
     return [[x-r,y+r],[x+r,y+r],[x+r,y-r],[x-r,y-r]]
@@ -171,18 +179,22 @@ export function paperCorners(table:TableConfig,i:number){
 export function layoutProblem(table:TableConfig,pickZ:number) {
   const c=table.corner
   const {width,depth,left,top}=dimensions(table)
-  if(isR1(table) && (width!==800 || depth!==600 || left!==164 || top!==60 ||
-    c?.width_mm!==r1.right || c.depth_mm!==r1.depth || c.surface_z_mm!==0))
-    return 'R1 板型或固定座位置与图纸不符，请恢复原始 R1 参数。'
+  const spec=printSpec(table)
+  if(table.board_model && !spec)return '无法识别底板版本。'
+  if(spec && (width!==spec.width || depth!==spec.depth || left!==164 || top!==60 ||
+    c?.width_mm!==uSlot.right || c.depth_mm!==uSlot.depth || c.surface_z_mm!==spec.thickness-MOUNT_THICKNESS_MM))
+    return spec.label+' 板型、板厚或固定座位置与图纸不符，请恢复相应的图纸参数。'
   const fits=(x:number,y:number,X:number,Y:number)=>{
     if(!(x>=0&&y>=0&&X<=width&&Y<=depth))return false
     if(!c)return true
-    if(!isR1(table))return x>=c.width_mm||y>=c.depth_mm
-    if(X<=r1.left||x>=r1.right)return true
-    if(y<r1.depth)return false
-    return [r1.left+r1.radius,r1.right-r1.radius].every(cx=>
-      Math.hypot(Math.max(x-cx,cx-X,0),y-r1.depth)>=r1.radius)
+    if(!isPrinted(table))return x>=c.width_mm||y>=c.depth_mm
+    if(X<=uSlot.left||x>=uSlot.right)return true
+    if(y<uSlot.depth)return false
+    return [uSlot.left+uSlot.radius,uSlot.right-uSlot.radius].every(cx=>
+      Math.hypot(Math.max(x-cx,cx-X,0),y-uSlot.depth)>=uSlot.radius)
   }
+  const trays=trayProblem(table)
+  if(trays)return trays
   const drop=table.fixed_drop
   if(drop){
     for (const {id, xy} of table.destinations ?? []) {

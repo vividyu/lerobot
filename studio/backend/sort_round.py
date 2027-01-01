@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from . import fixed_vision, sort_policy
+from .board_model import is_printed
 from .round_order import plan_order as plan_order
 
 
@@ -66,7 +67,7 @@ class SortRound:
         # overhead position for a like-for-like check after a manual pause.
         self._overhead: dict[int, list] = {}
         self._uncertainty = config["table"].get("uncertainty_mm", 0.0)
-        self.r1 = config["table"].get("board_model") == "u_r1"
+        self.r1 = is_printed(config["table"])
         self.relaxed = sort_policy.collision_only(config)
         self.resuming = False
 

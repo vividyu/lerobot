@@ -1,4 +1,4 @@
-"""Best-effort recording of unannotated R1 observations. No camera or arm ownership."""
+"""Best-effort recording of unannotated printed-board observations. No camera or arm ownership."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import numpy as np
 from pydantic import Field
 
 from . import sample_similarity, seg_runtime
+from .board_model import is_printed
 from .photo_pose import StrictModel, read, store
 from .vision_samples import _dir_size
 
@@ -63,6 +64,7 @@ class CaptureRun:
         self.sink, self.settings, self.table = sink, settings, table
         self.context = {
             "source": "auto_sort", "run_id": uuid4().hex, "calibration_id": calibration_id,
+            "board_model": table.get("board_model"),
             "session": settings.group(datetime.now().date().isoformat()),
         }
         self.started = False
@@ -174,10 +176,10 @@ class AutoCapture:
         return self.status()
 
     def begin(self, cfg: dict, calibration_id: str) -> CaptureRun | None:
-        """Attach only to a live R1 sorting operation."""
+        """Attach only to live sorting on a printed board."""
         settings = self.settings
         table = cfg.get("table") or {}
-        if settings.enabled and not self._paused and table.get("board_model") == "u_r1":
+        if settings.enabled and not self._paused and is_printed(table):
             self._start()
             return CaptureRun(self, settings, table, calibration_id)
         return None

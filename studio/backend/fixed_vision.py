@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision, r1_tray
+from .board_model import is_printed
 
 
 def _area(cfg: dict, *, geometry_only: bool = False) -> tuple[dict, np.ndarray, np.ndarray]:
@@ -367,7 +368,7 @@ def target_issue(table: dict, slots: list[dict]) -> str:
     rows = [row for row in slots if row.get("xy") == target]
     if any(row.get("state") == "occupied" for row in rows):
         return "落点已被占用" if table.get("destinations") else "B 点已被占用，请先清空落点。"
-    if table.get("board_model") == "u_r1":
+    if is_printed(table):
         expected = next((s["id"] for s in table.get("destinations") or [] if s["xy"] == target), None)
         row = rows[0] if len(rows) == 1 else {}
         if expected is None or row.get("id") != expected or sum(s.get("id") == expected for s in slots) != 1:
@@ -457,7 +458,7 @@ def _inspect_slots(image: np.ndarray, runtime_cfg: dict, *, pre_pick: bool) -> l
         row = {"id": slot["id"], "xy": list(slot["xy"]), "state": "unknown"}
         result.append(row)
         plane = zones.get(slot["id"])
-        check_obstacles = pre_pick and table.get("board_model") == "u_r1"
+        check_obstacles = pre_pick and is_printed(table)
         reason = runtime_cfg.get("unverified_slots", {}).get(slot["id"])
         if reason:
             row["reason"] = reason

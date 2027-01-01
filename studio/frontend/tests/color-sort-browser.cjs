@@ -71,14 +71,23 @@ Object.assign(measured.table,{
 for(const p of Object.values(measured.table.profiles))delete p.gray_board_mm
 const r1=structuredClone(measured)
 r1.wrist.hold_box=[164,242,307,215]
-const r1Codes=[[321,42],[446,42],[571,42],[571,435],[307,435],[147,435],[400,323],[227,435],[571,276]]
+const printedCodes=[[321,42],[446,42],[571,42],[571,435],[307,435],[147,435],[400,323],[227,435],[571,276]]
 Object.assign(r1.table,{
   board_model:'u_r1',board_bounds:[-219.7,-540,580.3,60],corner:{width_mm:248,depth_mm:120,surface_z_mm:0},
   pick_bounds:[130.3,-185,240.3,-70],place_bounds:[-72.7,-287,49.3,-169],
-  marker_xy:r1Codes.map(([u,v])=>[Number((u-219.7).toFixed(1)),60-v]),trial_markers:false,
+  marker_xy:printedCodes.map(([u,v])=>[Number((u-219.7).toFixed(1)),60-v]),trial_markers:false,
   fixed_drop:{xy:[46.3,-234]},unfold:{left_mm:200,height_mm:450},
   destinations:[{id:1,color:'green',xy:[46.3,-234]},{id:2,color:'red',xy:[-63.7,-172]},{id:3,color:'brown',xy:[-69.7,-284]}],
 })
+const r2=structuredClone(r1)
+Object.assign(r2,{pick_z:6,place_z:16,transit_z:81})
+Object.assign(r2.table,{
+  board_model:'u_r2',board_bounds:[-219.7,-490,410.3,60],corner:{width_mm:248,depth_mm:120,surface_z_mm:1},
+  pick_bounds:[100.3,-185,240.3,-50],place_bounds:[-87.7,-288,18.3,-157],
+  fixed_drop:{xy:[15.3,-230]},
+  destinations:[{id:1,color:'green',xy:[15.3,-230]},{id:2,color:'red',xy:[-84.7,-160]},{id:3,color:'brown',xy:[-84.7,-285]}],
+})
+for (const key of ['front_pick','front_place'])r2.table.profiles[key].gray_roi=[440,272,16,16]
 const board={ids:[1,2,3,4,5,6,7,8,9],fit_ids:[1,2,3,4,5,6],errors_mm:{7:0.5,8:0.9,9:1.3},max_error_mm:1.3}
 const quality={context:'front_pick',ok:true,gray_bgr:[91,92,94],corrected_gray_bgr:[98,99,100],cast_pct:2,clip_pct:0,sharpness:40}
 const quad=[[493,278],[520,277],[522,303],[492,305]]
@@ -88,7 +97,7 @@ function qualityAt(table,context) {
 const job={id:'c'.repeat(32),phase:'running',message:'试算中',results:[],total:2}
 let mapDone=true
 const surveys=new Map()
-const surveyKey=table=>(table.board_model==='u_r1'?'r1':table.corner?'corner':'rect')+'-'+!!table.fixed_drop
+const surveyKey=table=>(table.board_model==='u_r2'?'r2':table.board_model==='u_r1'?'r1':table.corner?'corner':'rect')+'-'+!!table.fixed_drop
 const state = {
   // The load-acknowledgement cases below exercise the strict runtime policy.
   collision_only_mode: false,
@@ -187,6 +196,7 @@ async function mock(route) {
     const query=new URL(request.url()).searchParams
     const shaped=query.get('layout')==='corner'
     if(query.get('fixed')!=='true')return json(shaped?corner:open)
+    if(query.get('layout')==='r2')return json(r2)
     if(query.get('layout')==='r1')return json(r1)
     if(shaped)return json(measured)
     const rect=structuredClone(open)
@@ -235,7 +245,7 @@ async function mock(route) {
   }
   if (action==='fixed/plan') {
     await new Promise(resolve=>setTimeout(resolve,850))
-    Object.assign(state.fixed_pick,{ready:true,plan_id:'d'.repeat(32),place_xy:[-63.7,-172],number:2,
+    Object.assign(state.fixed_pick,{ready:true,plan_id:'d'.repeat(32),place_xy:state.config.table.destinations[1].xy,number:2,
       duration_s:12.5,min_clearance_mm:6.354,reason:''})
     return json(state.fixed_pick)
   }
@@ -354,10 +364,62 @@ async function run() {
       await click('退出双摄预览')
     }
     const shot = async name => { if (out) await page.screenshot({path:path.join(out, name + '.png')}) }
+    if (process.env.NEXARM_TEST_R2_SETUP_UI === '1') {
+      // The old survey remains available until a new sheet is reviewed and saved.
+      Object.assign(health,{scene_type:'open_table',sort_table:null,scene_preview:r1.table})
+      Object.assign(state,{scene_type:'open_table',config:null,collision_only_mode:true})
+      surveys.set('r1-true',r1)
+      await page.goto('https://studio.invalid/')
+      await id('nav-sorting').click()
+      await id('sort-guide-open').click()
+      assert.match(await id('guide-sheet').innerText(),/R1.*4 \/ 0/s)
+      health.scene_preview=r2.table
+      await page.reload()
+      await id('nav-sorting').click()
+      await id('sort-guide-open').click()
+      assert.match(await id('guide-sheet').innerText(),/R2.*5 \/ 1/s)
+      image=wrist=await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png'))
+      await id('guide-snapshots').click()
+      await id('guide-checked').check()
+      await id('guide-next').click()
+      assert.equal(await id('r2-slot-position').innerText(),'235 / 290 mm')
+      await id('slot-3').click()
+      assert.equal(await id('r2-slot-position').innerText(),'135 / 345 mm')
+      await id('guide-contest-stones').check()
+      await shot('r2-guide')
+      await id('guide-next').click()
+      await id('guide-confirm').check()
+      await id('guide-next').click()
+      await id('confirm-action').click()
+      await id('contest').waitFor()
+      assert.equal(state.config.table.board_model,'u_r2')
+      assert.equal(state.config.collision_only_mode,false)
+      assert.ok(!state.config.table.colored_trays)
+      assert.equal(surveys.get('r1-true'),r1)
+      assert.equal(surveys.get('r2-true'),state.config)
+      assert.deepEqual(writes.map(w=>w.action),['snapshot','snapshot','board/check','calibrate'])
+      if(await id('sort-advanced').getAttribute('aria-expanded')==='false')await id('sort-advanced').click()
+      await id('table-stress').click()
+      await id('stress-workspace').waitFor()
+      await page.getByLabel('测试轮数').fill('2')
+      await id('stress-start').click()
+      await id('stress-progress').filter({hasText:'已完成 2 / 2'}).waitFor()
+      assert.equal(writes.at(-1).body.config.table.board_model,'u_r2')
+      assert.equal(writes.at(-1).action,'stress')
+      assert.deepEqual(errors,[])
+      console.log('PASS R1/R2 startup previews, R2 strict setup, isolated surveys, dual capture, offline stress')
+      return
+    }
     if (process.env.NEXARM_TEST_FIXED_PICK_UI === '1') {
       // Chromium can be using software WebGL on machines without a GPU.
       page.setDefaultTimeout(30000)
-      const station=structuredClone(r1)
+      const station=structuredClone(process.env.NEXARM_TEST_BOARD==='r1'?r1:r2)
+      const revision=station.table.board_model==='u_r1'?'R1':'R2'
+      if(revision==='R2'){
+        Object.assign(station.table,{colored_trays:true,tray_radius_mm:40,inner_radius_mm:35,
+          bottom_radius_mm:22.5,rim_height_mm:20,floor_height_mm:3,max_drop_mm:40})
+        station.place_z=35
+      }
       station.table.surveyed=true
       station.table.contest_stones=true
       // The selected stone follows the mapped green slot, not the first number.
@@ -366,10 +428,11 @@ async function run() {
       const pick={enabled:true,ready:false,taught:false,plan_id:'',reason:'请读取抓取位。'}
       Object.assign(health,{scene_type:'open_table',sort_table:station.table})
       Object.assign(state,{scene_type:'open_table',config:station,fixed_pick:pick,phase:'idle',
-        calibration_id:'mock-r1',seg_model_id:'opencv',wrist_seg_model_id:'opencv',message:'已加载工位配置'})
+        calibration_id:'mock-'+revision,seg_model_id:'opencv',wrist_seg_model_id:'opencv',message:'已加载工位配置'})
       await page.goto('https://studio.invalid/')
       await id('nav-sorting').click()
       await id('contest').waitFor()
+      assert.ok((await id('contest').innerText()).includes(revision+' 实体板'))
       const start=id('start-batch')
       const setup=id('pick-setup')
       assert.equal(await setup.count(),0)
@@ -390,6 +453,7 @@ async function run() {
       await id('sort-stop').waitFor()
       await page.waitForRequest('**/api/follower/pulse')
       await setup.getByText('6.35 mm').waitFor()
+      await setup.getByText(revision==='R2'?'-84.7 / -160.0 mm':'-63.7 / -172.0 mm').waitFor()
       await shot('pick-ready')
       await id('preview-pick').click()
       const preview=id('pick-preview')
@@ -409,7 +473,7 @@ async function run() {
       await id('confirm-action').click()
       await id('sort-stop').waitFor()
       assert.deepEqual(writes.at(-1).body,{colors:['green'],confirmed:true,confirmed_empty:true,
-        allow_folded_open:true,calibration_id:'mock-r1',seg_model_id:'opencv',wrist_seg_model_id:'opencv',
+        allow_folded_open:true,calibration_id:'mock-'+revision,seg_model_id:'opencv',wrist_seg_model_id:'opencv',
         fixed_plan_id:pick.plan_id})
       image=wrist=await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png'))
       Object.assign(state,{phase:'running',step:'下降抓取',image,wrist_image:wrist,scene:fixedScene(station.table)})
@@ -524,7 +588,7 @@ async function run() {
       await click('查看双摄')
       await expectContactAim()
       assert.match(await heading.innerText(), /低位抓取参考\s*实时预览/)
-      // Explicitly saved calibrations retain priority over the R1 default.
+      // A saved calibration must always be displayed using its own drawing.
       state.wrist_contact_uv = [306,398]
       await expectContactAim(306,398)
       await click('退出双摄预览')
@@ -538,7 +602,7 @@ async function run() {
     // classification and setup must keep the same preview without saving it.
     for (const scene_type of ['open_table','lightbox']) {
       const isTable = scene_type === 'open_table'
-      Object.assign(health, {scene_type, sort_table:null, scene_preview:isTable ? r1.table : null})
+      Object.assign(health, {scene_type, sort_table:null, scene_preview:isTable ? r2.table : null})
       state.scene_type = scene_type
       const table = id('table-overlay')
       const lamp = page.locator('button[title="显示灯箱边界"]')
@@ -546,7 +610,7 @@ async function run() {
         // The classification tile hides its view toolbar with CSS.
         await (isTable ? table : lamp).waitFor({state:photo ? 'attached' : 'visible'})
         assert.equal(await (isTable ? lamp : table).count(), 0)
-        if (isTable) assert.match(await table.getAttribute('title'), /R1 U 型卡口/)
+        if (isTable) assert.match(await table.getAttribute('title'), /R2 U 型卡口 · 630 × 550 × 5 mm/)
       }
       await Promise.all([
         page.waitForResponse('**/api/health'),
@@ -565,6 +629,7 @@ async function run() {
         await id('sort-guide-open').click()
         await id('sort-guide').waitFor()
         assert.equal(await id('guide-next').isDisabled(),true)
+        assert.match(await id('guide-sheet').innerText(),/R2.*5 \/ 1/s)
         await btn('调整底板、标记与夹爪参数').click()
       }else{
         assert.ok(await id('sort-scan').isDisabled())
@@ -573,7 +638,72 @@ async function run() {
       assert.equal(await id('sort-auto').count(),0)
       if (isTable) {
         await id('table-calibration').waitFor()
+        assert.equal(await id('layout-r2').getAttribute('aria-pressed'), 'true')
+        assert.equal(await id('layout-r1').getAttribute('aria-pressed'), 'false')
+        const sheet=await id('r2-dimensions').innerText()
+        assert.match(sheet,/630 × 550 × 5/)
+        assert.match(sheet,/169 × 120/)
+        assert.match(sheet,/320, 110 \/ 460, 245/)
+        assert.match(await id('r2-artwork').getAttribute('href'),/board-r2-/)
+        assert.deepEqual(await id('numbered-drop').evaluateAll(els=>els.map(el=>el.getAttribute('transform'))),
+          ['translate(235 290)','translate(135 220)','translate(135 345)'])
+        assert.equal(await id('numbered-drop').first().locator('circle').getAttribute('r'),'45.5')
+        assert.equal(await id('table-geometry-error').count(),0)
+        await shot('r2-table')
+        await id('tray-setup').locator('summary').first().click()
+        assert.ok(!await id('enable-trays').isChecked())
+        assert.equal(await id('physical-tray').count(),0)
+        await id('enable-trays').check()
+        await id('table-geometry-error').filter({hasText:'核对承料面高度和最大落差'}).waitFor()
+        await id('tray-preset').click()
+        assert.equal(await id('tray-release').inputValue(),'35')
+        assert.equal(await id('table-geometry-error').count(),0)
+        assert.equal(await id('physical-tray').count(),3)
+        await id('tray-slot-2').locator('summary').click()
+        await id('tray-2-tray_radius_mm').fill('85')
+        await id('table-geometry-error').filter({hasText:'号盘重叠'}).waitFor()
+        await id('tray-2-tray_radius_mm').fill('41')
+        await id('tray-preset').click()
+        await id('tray-overrides').waitFor()
+        assert.equal(await id('tray-2-tray_radius_mm').inputValue(),'41')
+        assert.equal(await id('table-geometry-error').count(),0)
+        await shot('r2-trays')
+        await id('enable-trays').uncheck()
+        assert.equal(await id('physical-tray').count(),0)
+        await id('tray-setup').locator('summary').first().click()
+        await id('r2-trial').click()
+        assert.equal(await id('r2-trial-points').locator('circle').count(),3)
+        await id('r2-trial').click()
+        await click('完整草稿')
+        const editor=page.getByLabel('完整标定 JSON')
+        const r2Draft=JSON.parse(await editor.inputValue())
+        assert.equal(r2Draft.table.board_model,'u_r2')
+        assert.equal(r2Draft.table.corner.surface_z_mm,1)
+        assert.equal(r2Draft.pick_z,6)
+        assert.equal(r2Draft.place_z,16)
+        assert.equal(r2Draft.collision_only_mode,false)
+        assert.ok(!r2Draft.table.colored_trays)
+        assert.equal(r2Draft.table.destinations[1].tray_radius_mm,41)
+        assert.equal(r2Draft.table.tray_radius_mm,40)
+        assert.equal(r2Draft.table.surveyed,false)
+        const wrongHeight=structuredClone(r2Draft)
+        wrongHeight.table.corner.surface_z_mm=0
+        await editor.fill(JSON.stringify(wrongHeight))
+        await click('应用到草稿')
+        await page.getByText(/厚或固定座位置与图纸不符/).waitFor()
+        const wrongDrop=structuredClone(r2Draft)
+        wrongDrop.table.destinations[1]=r1.table.destinations[1]
+        await editor.fill(JSON.stringify(wrongDrop))
+        await click('应用到草稿')
+        await page.getByText(/R2 九码、取料区和三个编号落点须与图纸一致/).waitFor()
+        await editor.fill(JSON.stringify(r2Draft))
+        await click('应用到草稿')
+        await id('r2-dimensions').waitFor()
+        await id('layout-r1').click()
+        await id('r1-dimensions').waitFor()
         assert.equal(await id('layout-r1').getAttribute('aria-pressed'), 'true')
+        assert.match(await id('r1-artwork').getAttribute('href'),/board-r1-/)
+        assert.match(await id('r1-dimensions').innerText(), /800 × 600 × 4/)
         assert.match(await id('r1-dimensions').innerText(), /169 × 120/)
         assert.equal(await id('numbered-drop').count(),3)
         assert.equal(await id('table-geometry-error').count(),0)
@@ -593,7 +723,7 @@ async function run() {
         assert.equal(await id('restore-survey').count(),0)
         assert.equal(await id('trial-markers').count(),0)
         assert.ok(await page.getByLabel('标记黑框边长').isDisabled())
-        for(const [i,[x,y]] of r1Codes.entries()){
+        for(const [i,[x,y]] of printedCodes.entries()){
           const right=page.getByLabel((i+1)+' 号向右',{exact:true})
           assert.ok(await right.isDisabled())
           assert.equal(await right.inputValue(),String(x))
@@ -1512,7 +1642,11 @@ async function run() {
     installed.table.camera.wide_left=true
     surveys.set('r1-true',installed)
     const prior=structuredClone(state.config)
-    await id('open-r1').click()
+    await id('open-r2').click()
+    await id('r2-dimensions').waitFor()
+    assert.equal(writes.length,beforeR1)
+    assert.deepEqual(state.config,prior)
+    await id('layout-r1').click()
     await id('r1-dimensions').waitFor()
     assert.ok(!await id('table-contest-stones').isChecked())
     await id('table-contest-stones').check()

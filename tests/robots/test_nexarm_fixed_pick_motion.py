@@ -28,14 +28,14 @@ class Clock(threading.Event):
         return self.is_set()
 
 
-def _station(*, folded=True, physical=True):
-    cfg = template("r1")
+def _station(*, folded=True, physical=True, layout="r1"):
+    cfg = template(layout)
     cfg["collision_only_mode"] = True
     table = cfg["table"]
     table["surveyed"] = True
     if physical:
         table.update(colored_trays=True, **r1_tray.CURVED_BOWL_PRESET)
-        cfg["place_z"] = 34.0
+        cfg["place_z"] = table["corner"]["surface_z_mm"] + 34.0
     bus = TableSimulation(cfg)
     home = [968, 3045, 1071, 2073, 2050, 1550] if folded else list(bus.q)
     env = {"home": home, "limits": bus.limits, "cal": bus.cal, "lamp": None}
@@ -44,9 +44,9 @@ def _station(*, folded=True, physical=True):
     return cfg, env, taught
 
 
-@pytest.fixture(scope="module")
-def prepared():
-    cfg, env, taught = _station()
+@pytest.fixture(scope="module", params=["r1", "r2"])
+def prepared(request):
+    cfg, env, taught = _station(layout=request.param)
     plan = motion.build_plan(cfg, env, taught, Clock())
     return cfg, env, json.loads(json.dumps(plan, allow_nan=False))
 
@@ -135,8 +135,9 @@ def test_elbow_lift_holds_other_axes_at_measured_start(prepared, monkeypatch):
     assert station.bus.release_count == 1
 
 
-def test_remapped_green_goes_to_the_confirmed_destination():
-    cfg, env, taught = _station(folded=False, physical=False)
+@pytest.mark.parametrize("layout", ["r1", "r2"])
+def test_remapped_green_goes_to_the_confirmed_destination(layout):
+    cfg, env, taught = _station(folded=False, physical=False, layout=layout)
     green, red, _ = cfg["table"]["destinations"]
     green["color"], red["color"] = red["color"], green["color"]
     plan = motion.build_plan(cfg, env, taught, Clock())

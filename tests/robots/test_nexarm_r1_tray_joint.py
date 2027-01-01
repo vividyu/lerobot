@@ -54,7 +54,7 @@ def _configure_curved_bowls(
         for slot in scene.table["destinations"]:
             if slot["id"] in slot_overrides:
                 slot.update(slot_overrides[slot["id"]])
-    scene.cfg["place_z"] = 34.0
+    scene.cfg["place_z"] = 34.0 + scene.table["corner"]["surface_z_mm"]
 
 
 def _assert_independent_deliveries(scene: TableSimulation, expected_slots: list[int]) -> None:
@@ -166,7 +166,7 @@ def test_j02_slot3_occupied_skip_and_optional_recheck_recovery(
 # ============================================================================
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 @pytest.mark.parametrize("run_idx,realtime", [(1, False), (2, False), (3, True)], ids=["fast-1", "fast-2", "realtime"])
 def test_j03_three_distinct_trays_and_delivered_neighbors(
     rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch, run_idx: int, realtime: bool  # noqa: F811

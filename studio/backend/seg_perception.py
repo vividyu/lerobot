@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from . import color_vision, contest_stones, photo_planner, pick_lighting, seg_light, sort_policy, table_vision
+from .board_model import is_printed
 from .bus_manager import BASE_RIGHT_MID_X_MM, ticks_to_urdf_joints
 from .seg_runtime import COLORS, Segmenter, projection
 
@@ -431,7 +432,7 @@ def apply(
     table = runtime["table"]
     if (
         engine is None
-        or table.get("board_model") != "u_r1" or not table.get("destinations")
+        or not is_printed(table) or not table.get("destinations")
     ):
         return
     model_id = engine.active()

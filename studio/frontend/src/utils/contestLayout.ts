@@ -1,5 +1,5 @@
 import { contestColors, type Color, type NumberedDrop, type TableConfig } from '../services/colorSort'
-import { dimensions, FIXED_CLEARANCE_MM, isR1, onBoard, paperCorners } from './tableLayout'
+import { dimensions, FIXED_CLEARANCE_MM, isPrinted, onBoard, paperCorners } from './tableLayout'
 
 type Rect = number[]
 const pad = FIXED_CLEARANCE_MM + 8
@@ -44,7 +44,7 @@ export function dropProblem(table:TableConfig, entries:NumberedDrop[]):string {
     if(u<pad||v<pad||u>width-pad||v>depth-pad||(c&&u<c.width_mm+pad&&v<c.depth_mm+pad))
       return tag+'太靠近边缘或卡口，请往板内移动。'
     const region=box(p,pad)
-    if(intersects(region,pickArea,isR1(table)))return tag+'会挡住取料区，请移远一点。'
+    if(intersects(region,pickArea,isPrinted(table)))return tag+'会挡住取料区，请移远一点。'
     const hit=footprint.findIndex(r=>intersects(region,r))
     if(hit!==-1)return tag+'与定位码 '+String(hit+1).padStart(2,'0')+' 的白边或图案重叠。'
     if(table.obstacles.some(([x,y,,X,Y])=>intersects(box(p,FIXED_CLEARANCE_MM),[x,y,X,Y])))
@@ -61,7 +61,7 @@ export function dropProblem(table:TableConfig, entries:NumberedDrop[]):string {
 export const initialColors: Color[] = ['green','red','brown']
 
 export function setContestStones(table:TableConfig, enabled:boolean){
-  if (!enabled || !isR1(table)) {
+  if (!enabled || !isPrinted(table)) {
     delete table.contest_stones
     delete table.contest_third
     return

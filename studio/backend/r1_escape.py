@@ -7,6 +7,7 @@ from copy import copy
 
 import numpy as np
 
+from .board_model import is_printed
 from .color_planner import FPS, ColorPlanner
 from .photo_pose import MOTION_LIMITS
 from .wrist_clearance import check_roll_sweep
@@ -33,7 +34,7 @@ _PASSIVE_TRAVEL = MOTION_LIMITS["speed"] * 3 / FPS
 
 def candidate(arm: ColorPlanner, start: list[int]) -> bool:
     """Recognise a tightly folded R1 separately from an ordinary standby."""
-    if not arm.fixed or arm.table.get("board_model") != "u_r1" or not arm.table.get("corner"):
+    if not arm.fixed or not is_printed(arm.table) or not arm.table.get("corner"):
         return False
     arm._check_limits(start)
     angles = np.degrees(arm._angles(start))
@@ -46,7 +47,7 @@ def deep_shoulder(arm: ColorPlanner, start: list[int], *, settling: bool = False
     A stationary J5 need not be at the wrist zero when *all* rigid bodies
     already clear the ordinary margin. This never enables overlap exceptions.
     """
-    if not arm.fixed or arm.table.get("board_model") != "u_r1" or not arm.table.get("corner"):
+    if not arm.fixed or not is_printed(arm.table) or not arm.table.get("corner"):
         return False
     arm._check_limits(start)
     angles = np.degrees(arm._angles(start))
@@ -61,7 +62,7 @@ def blocked_fold(arm: ColorPlanner, start: list[int]) -> str:
     Call only after candidate() failed. A wrist angle alone never blocks an
     otherwise clear pose. Scene obstacles stay with their own path checks.
     """
-    if not arm.fixed or arm.table.get("board_model") != "u_r1" or not arm.table.get("corner"):
+    if not arm.fixed or not is_printed(arm.table) or not arm.table.get("corner"):
         return ""
     world = arm.world
     gap, first, second = world.clearance(start)
@@ -109,7 +110,7 @@ class ElbowEscape:
             (self.full_clearance and not deep_shoulder(arm, start, settling=True))
             or arm.contact or start[5] < arm.cfg["open_tick"] - 65
         ):
-            raise ValueError("仅允许从 R1 空爪折叠姿态抬肘。")
+            raise ValueError("仅允许从 R1/R2 空爪折叠姿态抬肘。")
         self.arm = arm
         self.start = start.copy()
         self.goal = start.copy()
