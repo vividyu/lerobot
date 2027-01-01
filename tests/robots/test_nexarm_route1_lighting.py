@@ -371,7 +371,8 @@ def test_r1_hover_yolo_succeeds_under_dim_shifted_light() -> None:
     sim.segmenter = engine
     report = sim.run()
     assert report["phase"] == "completed", report["message"]
-    assert engine.calls >= 1 and observed.count("夹爪视觉纠偏") == 1
+    # The strict hover check reads a stationary pair before closing once.
+    assert engine.calls >= 2 and observed.count("夹爪视觉纠偏") == 2
     assert not {"下降至观察高度", "近距复核", "下降抓取"}.intersection(observed)
     assert sim.grasp_attempts == sim.release_count == 1
     event = sim.release_events[0]

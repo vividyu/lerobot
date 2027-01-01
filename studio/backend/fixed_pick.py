@@ -360,6 +360,11 @@ class FixedPick:
         try:
             sample = fresh_front(front, cfg, sort._guard_auto, cancel=sort.cancel, on_frame=remember)
             image, runtime, board, quality = table_vision.prepare_front(sample, cfg)
+        except table_vision.ReferenceQualityError as exc:
+            # A failed colour reference on a registered board is not a missing marker.
+            if capture:
+                capture.reject(exc)
+            raise
         except ValueError as exc:
             # Only a completed acquisition may fall back to image coordinates.
             # Camera failures and cancellation must still end the request.

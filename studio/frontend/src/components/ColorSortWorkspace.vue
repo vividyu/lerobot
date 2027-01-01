@@ -284,6 +284,25 @@ watch([cameras,()=>JSON.stringify(props.calibration)],()=>{
   for(const cfg of [draft.value,...drafts.values()])cfg?.grasp_profiles?.forEach(p=>{p.verified=false})
 })
 const saved=computed(()=>!needsReview.value&&state.value?.config?.table?.surveyed ? state.value.config as OpenConfig : undefined)
+// A gripper edit can reuse the installed sheet's geometry. Replacing the camera,
+// changing the registration or failing an inspection requires a new live image.
+function boardKey(t:TableConfig) {
+  return JSON.stringify([t.board_model,t.corner,t.board_bounds,t.pick_bounds,t.place_bounds,
+    surveyKey(t),t.camera_controls.front.focus,t.board_tol_mm,t.drift_tol_mm,t.fixed_drop,t.colored_trays,
+    t.stone_height_mm,t.tray_radius_mm,t.inner_radius_mm,t.bottom_radius_mm,t.rim_height_mm,t.floor_height_mm,
+    t.obstacles,t.destinations?.map(({color,...slot})=>slot)])
+}
+const reviewedBoard=ref<string|null>()
+const geometryReady=computed(()=>{
+  const t=draft.value?.table
+  if(!t||!isPrinted(t))return true
+  if(reviewedBoard.value!==undefined)return reviewedBoard.value===boardKey(t)
+  return !!saved.value&&!draftNeedsReview.value&&boardKey(saved.value.table)===boardKey(t)
+})
+function checkGeometry(valid:boolean){
+  const t=draft.value?.table
+  if(t&&isPrinted(t))reviewedBoard.value=valid?boardKey(t):null
+}
 const geometrySignature = (cfg: OpenConfig) => {
   const { collision_only_mode: _policy, ...rest } = cfg
   return JSON.stringify({ ...rest, table: { ...rest.table, surveyed: false } })
@@ -550,6 +569,7 @@ function schedule(ms: number) {
   if (!disposed && !pending.value && (activeTask.value || props.active)) timer = window.setTimeout(refresh, ms)
 }
 watch(cameras, () => {
+  reviewedBoard.value=null
   if (activeTask.value || pending.value) return
   // Discard the old camera's image, including any status response still in flight.
   revision++
@@ -596,6 +616,7 @@ async function send(action: string, submit: () => Promise<SortState>) {
     apply(next.fixed_pick === undefined && state.value?.fixed_pick ? {...next, fixed_pick: state.value.fixed_pick} : next)
     if (action === 'scan' && next.phase === 'scanned') currentScan.value = next.scan_id
     if (action === 'calibrate' && next.phase !== 'error') {
+      reviewedBoard.value=undefined
       setup.value = false
       mode.value='live'
       draft.value=undefined
@@ -626,6 +647,7 @@ async function save(config: SortConfig) {
   if (locked.value) return
   if (config.table ? !['table','guide'].includes(mode.value)||!config.table.surveyed : !calibrating.value)return
   if(config.table){
+    if(!geometryReady.value){problem.value='请先实拍复核底板定位。';return}
     const issue=graspProblem(config as OpenConfig)
     if(issue){problem.value=issue;return}
     if(!config.grasp_profiles?.length)delete config.grasp_profiles
@@ -645,7 +667,7 @@ async function save(config: SortConfig) {
     : '请确认两台摄像头、两个工作面、夹爪映射与高度均已实测。保存会替换分拣标定并使原方案失效，不移动机械臂。'
   const ok = await props.confirmControl(text, '保存标定', '更新双摄标定？')
   await nextTick()
-  if (ok && props.active && !locked.value && (config.table ? ['table','guide'].includes(mode.value) : calibrating.value) && cameras.value === source) {
+  if (ok && props.active && !locked.value && (config.table ? geometryReady.value&&['table','guide'].includes(mode.value) : calibrating.value) && cameras.value === source) {
     await send('calibrate', () => colorSort.calibrate(config))
   }
 }
@@ -889,8 +911,9 @@ async function toggleCollisionOnly() {
     <ColorCalibration v-if="calibrating" :config="state?.config?.table ? null : state?.config ?? null" :pending="!!pending" :disabled="locked"
       @save="save" @close="setup = false; problem = ''" />
     <SortGuide v-else-if="mode==='guide'&&draft" :config="draft" :disabled="locked||fetching" :cameras="cameras"
-               @checking="inspecting=$event" @save="save" @advanced="openMode('table')"/>
+               @checking="inspecting=$event" @geometry="checkGeometry" @save="save" @advanced="openMode('table')"/>
     <TableSetup v-else-if="mode==='table'&&draft" v-model="draft" :disabled="locked||fetching" :needs-review="draftNeedsReview"
+                :cameras="cameras" :geometry-ready="geometryReady" @geometry="checkGeometry"
                 @checking="inspecting=$event" @save="save" @layout="changeLayout" @task="changeTask"/>
     <TableReach v-else-if="mode==='map'&&draft" :draft="draft" :saved="saved"/>
     <SortStress v-else-if="mode==='stress'&&draft" :draft="draft" :active="active" :locked="locked" @busy="stressBusy=$event"/>

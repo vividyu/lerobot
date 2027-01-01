@@ -63,9 +63,13 @@ const ids = (x?:number[]) => x?.map(id=>String(id).padStart(2,'0')).join(' · ')
         <div>过曝占比 <b>{{ fmt(q.clip_pct) }}%</b></div>
         <div>偏色 <b>{{ fmt(q.cast_pct) }}%</b></div>
         <div>清晰度 <b>{{ fmt(q.sharpness) }}</b></div>
-        <div v-if="q.gray_quad_uv?.length===4">底板灰块 <b>原图青框内采样</b></div>
-        <div v-if="q.gray_bgr">{{ fixed?'中性取样':'灰块' }} BGR <b>{{ q.gray_bgr.map(Math.round).join(' / ') }}</b></div>
-        <div v-if="q.corrected_gray_bgr">校正后 <b>{{ q.corrected_gray_bgr.map(Math.round).join(' / ') }}</b></div>
+        <div v-if="q.reference_source==='unavailable'">校色参考 <span class="warn">未取得一致的底板颜色</span></div>
+        <div v-else-if="q.reference_source==='front_board'">校色参考 <b>底板自动多区采样</b></div>
+        <div v-else-if="q.gray_quad_uv?.length===4">底板灰块 <b>原图标框内采样</b></div>
+        <template v-if="q.reference_source!=='unavailable'">
+          <div v-if="q.gray_bgr">{{ fixed?'中性取样':'灰块' }} BGR <b>{{ q.gray_bgr.map(Math.round).join(' / ') }}</b></div>
+          <div v-if="q.corrected_gray_bgr">校正后 <b>{{ q.corrected_gray_bgr.map(Math.round).join(' / ') }}</b></div>
+        </template>
         <template v-for="(sample,key) in q.sample_colors" :key="key">
           <div v-if="sample">{{ colors[key as Color].name }} HSV
             <span :class="sample.ok?'ok':'warn'">{{ sample.hsv?.map(Math.round).join(' / ') }} · 匹配 {{ sample.coverage_pct }}%</span>

@@ -235,6 +235,8 @@ def _printed_template(model: str) -> dict:
     cfg["wrist"]["hold_box"] = [164, 242, 307, 215]
     table = cfg["table"]
     table.update(_printed_geometry(model))
+    for key in ("front_pick", "front_place"):
+        table["profiles"][key]["board_neutral"] = True
     drops = _ARTWORK[model][1]
     table["destinations"] = [
         {"id": i, "xy": _printed_xy(model, x, y), "color": color}

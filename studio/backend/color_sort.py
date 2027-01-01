@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -594,27 +595,55 @@ class ColorSort:
             return self.cameras.acquire(index, wide_left=True)
         return self.cameras.acquire(index)
 
-    def _test_frame(self, cfg: dict, simulate: bool, name: str, *, allow_card: bool = False):
+    def _test_frame(
+        self, cfg: dict, simulate: bool, name: str, *, allow_card: bool = False, on_frame: Callable | None = None,
+    ):
+        def read(camera: Any) -> Any:
+            if name == "front":
+                return fresh_front(camera, cfg, allow_card=allow_card, on_frame=on_frame)
+            return fresh(camera)
+
         if simulate:
             sim = TableSimulation(cfg)
-            frame = fresh_front(sim.front, cfg, allow_card=allow_card) if name == "front" else sim.render_wrist()
+            frame = read(sim.front) if name == "front" else sim.render_wrist()
             return frame, {"mode": "simulated", "values": {}}
         with self._reader(self.indices()[name], name, cfg["table"]) as cam:
             controls = table_vision.configure_camera(cam, cfg["table"], name)
-            frame = fresh_front(cam, cfg, allow_card=allow_card) if name == "front" else fresh(cam)
-            return frame, controls
+            return read(cam), controls
 
     def board_check(self, req: Inspection) -> dict:
         """Check board pose and independent witnesses without granting motion."""
         with checked():
             cfg = open_config(req.config)
-            frame, controls = self._test_frame(cfg, req.simulate, "front")
-            view, runtime, board, quality = table_vision.prepare_front(frame, cfg)
-            slots = fixed_vision.observed_slots(view, runtime) if cfg["table"].get("destinations") else []
+            # An inspection is never a movement review. Retain only the latest image
+            # from this request, including when the burst lacks enough witness marks.
+            latest = deque(maxlen=1)
+            cfg["collision_only_mode"] = False
+            try:
+                frame, controls = self._test_frame(cfg, req.simulate, "front", on_frame=latest.append)
+                view, runtime, board, quality = table_vision.prepare_front(frame, cfg, inspection=True)
+            except ValueError as exc:
+                if not latest:
+                    raise
+                raw = encode(latest[0])
+                return {
+                    "geometry_ok": False, "geometry_error": str(exc), "lighting_ok": False,
+                    "image": raw, "raw_image": raw, "simulated": req.simulate, "all_slots": [],
+                }
+            warnings = quality.get("warnings", [])
+            destinations = cfg["table"].get("destinations") or []
+            if warnings:
+                # Never claim vacancy from a diagnostic image with unreliable colour.
+                slots = [{"id": s["id"], "xy": s["xy"], "state": "unknown"} for s in destinations]
+            else:
+                slots = fixed_vision.observed_slots(view, runtime) if destinations else []
             for slot in slots:
                 slot["uv"] = runtime["drop_zones"][slot["id"]][-1][:2]
             return {
                 "all_slots": slots,
+                "geometry_ok": True,
+                "lighting_ok": not warnings,
+                "lighting_warnings": warnings,
                 "board": board,
                 "quality": quality,
                 "image": encode(view),
@@ -632,6 +661,8 @@ class ColorSort:
             frame = table_vision.raw_frame(frame)
             return {
                 "quality": quality,
+                "lighting_ok": quality["ok"],
+                "lighting_warnings": [] if quality["ok"] else [quality["reason"]],
                 "image": encode(table_vision.corrected_preview(frame, quality)),
                 "raw_image": encode(frame),
                 "controls": controls,

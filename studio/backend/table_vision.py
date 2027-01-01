@@ -151,6 +151,14 @@ def _profile(table: dict, context: str) -> dict:
     return profile
 
 
+def _auto_reference(table: dict, context: str) -> bool:
+    """Resolve old surveys at use time, preserving their calibration fingerprints."""
+    profile = table["profiles"][context]
+    return profile.get("gray_board_mm") is None and profile.get(
+        "board_neutral", context.startswith("front_") and is_printed(table)
+    )
+
+
 def _controls(table: dict, camera: str) -> dict:
     controls = table.get("camera_controls", {})
     if not isinstance(controls, dict) or not set(controls) <= {"front", "wrist"}:
@@ -573,6 +581,7 @@ def _frame_overflow(points: np.ndarray) -> str:
 
 def _pose(
     frame: np.ndarray | FrontSample, table: dict, reference: dict | None, *, relaxed: bool = False,
+    reference_errors: dict[str, str] | None = None,
 ) -> dict:
     k, dist = _camera(table)
     marks = _marks(table)
@@ -710,7 +719,7 @@ def _pose(
     for ctx in ("front_pick", "front_place"):
         card = _gray_card(table, ctx)
         if card is None:
-            if table["profiles"][ctx].get("board_neutral"):
+            if _auto_reference(table, ctx):
                 continue
             u, v, w, h = table["profiles"][ctx]["gray_roi"]
             gray_quads[ctx] = np.float32([[u, v], [u + w, v], [u + w, v + h], [u, v + h]])
@@ -745,10 +754,12 @@ def _pose(
             continue
         for ctx, ref in gray_quads.items():
             if cv2.intersectConvexConvex(ref, raw[:4].astype("f"))[0] > 0:
-                if relaxed:
+                if reference_errors is not None:
+                    reference_errors[ctx] = "灰块与搜索区域重叠，请重新取样"
+                elif relaxed and not is_printed(table):
                     sort_policy.add_note(pose_warnings, f"{_LABELS[ctx]}灰块与搜索区域重叠，继续执行")
                 else:
-                    raise ValueError(f"{_LABELS[ctx]}灰块与搜索区域重叠，请重新取样")
+                    raise ReferenceQualityError(f"{_LABELS[ctx]}灰块与搜索区域重叠，请重新取样")
         if reference is not None:
             moved = _project(points, np.linalg.inv(_homography(reference, k, z)) @ _homography(board, k, z))
             drift = max(drift, float(np.linalg.norm(moved - points, axis=1).max()))
@@ -767,12 +778,13 @@ def _pose(
 
 def locate(
     frame: np.ndarray | FrontSample, table: dict, reference: dict | None = None, *, relaxed: bool = False,
+    reference_errors: dict[str, str] | None = None,
 ) -> dict:
     """Solve a fresh board pose and compare task-plane drift against a reviewed frame."""
     _check_frame(raw_frame(frame))
     validate_vision(table)
     try:
-        return _pose(frame, table, reference, relaxed=relaxed)
+        return _pose(frame, table, reference, relaxed=relaxed, reference_errors=reference_errors)
     except (cv2.error, np.linalg.LinAlgError) as exc:
         raise ValueError("底板定位失败，请检查全景画面与内参") from exc
 
@@ -833,6 +845,10 @@ class ExposureError(ValueError):
     """Only exposure failed. The caller may take another frame while stationary."""
 
 
+class ReferenceQualityError(ValueError):
+    """A captured, registered frame has no usable colour reference."""
+
+
 def _require_quality(report: dict) -> None:
     if not report["ok"]:
         if report.get("focus_only"):
@@ -850,94 +866,88 @@ def _expand_poly(poly: np.ndarray, margin_mm: float) -> np.ndarray:
     return (pts + delta / lengths * margin_mm).astype(np.float32)
 
 
-def _front_board_sample(
-    frame: np.ndarray, table: dict, board: dict, profile: dict
-) -> tuple[np.ndarray | None, list | None, str]:
-    """Sample consistent blank neutral board patches using the live ArUco pose.
-
-    Independent of fixed pixel gray_roi so moving the global camera or a local
-    glare strip never breaks exposure and white-balance normalisation.
-    """
-    k, dist = _camera(table)
-    r = np.asarray(board["rvec"], dtype=float)
-    t = np.asarray(board["tvec"], dtype=float)
+def _front_grid(table: dict, board: dict) -> np.ndarray:
+    """Project disjoint blank 20 mm squares through this burst's registered camera."""
     marks = _marks(table)
     forbidden = [_expand_poly(poly, 10.0) for poly in _paper(marks, table)]
     forbidden.extend(_expand_poly(zone[1][:4], 12.0) for zone in _zones(table))
+    for x0, y0, _, x1, y1, _ in table.get("obstacles", []):
+        forbidden.append(np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
     centres = marks[:, :, :2].mean(axis=1)
     x_min, y_min = centres.min(axis=0)
     x_max, y_max = centres.max(axis=0)
-    half = 12.0
-    step = 30.0
-    along = np.linspace(0.0, 1.0, 8)[:, None]
+    squares = []
+    for x in np.arange(x_min, x_max - 20, 24):
+        for y in np.arange(y_min, y_max - 20, 24):
+            quad = np.float32([[x, y + 20], [x + 20, y + 20], [x + 20, y], [x, y]])
+            if on_board(table, quad) and not any(cv2.intersectConvexConvex(quad, p)[0] > 0 for p in forbidden):
+                squares.append(quad[0])
+    if not squares:
+        return np.empty((0, 8, 8, 2), dtype=np.float32)
+    along = np.linspace(0, 20, 8)
+    offsets = np.stack(np.meshgrid(along, -along), axis=-1)
+    xy = np.asarray(squares)[:, None, None, :] + offsets
+    k, dist = _camera(table)
+    xyz = np.column_stack((xy.reshape(-1, 2), np.zeros(xy.size // 2)))
+    uv = cv2.projectPoints(xyz, np.asarray(board["rvec"]), np.asarray(board["tvec"]), k, dist)[0]
+    uv = uv.reshape(xy.shape).astype("f")
+    inside = ((uv >= 6) & (uv <= [633, 473])).all(axis=(1, 2, 3))
+    span = np.ptp(uv, axis=(1, 2)).min(axis=1)
+    return uv[inside & (span >= 5)]
+
+
+@dataclass(frozen=True)
+class _BoardReference:
+    """One exposure's consensus and a bounded set of outlines for the raw image."""
+
+    sample: np.ndarray | None
+    quad: list | None
+    reason: str
+    regions: list[dict]
+    valid_count: int
+    total_count: int
+
+
+def _front_board_sample(frame: np.ndarray, grid: np.ndarray, profile: dict) -> _BoardReference:
+    """Give each valid patch one vote. Never use the old fixed ROI when consensus fails."""
+    if not len(grid):
+        return _BoardReference(None, None, "未找到可见的底板空白区，请检查相机视野和障碍物", [], 0, 0)
+    pixels = cv2.remap(frame, grid.reshape(-1, 8, 2), None, cv2.INTER_LINEAR).reshape(-1, 64, 3)
+    lo, levels, hi = np.percentile(pixels, [10, 50, 90], axis=1)
     target = profile["target_gray"]
-    gain_bgr = np.asarray(profile["gain_bgr"], dtype=float)
-    max_cast = profile["max_cast_pct"]
-    patches: list[tuple[np.ndarray, list]] = []
-    reasons: dict[str, int] = {"dark": 0, "bright": 0, "cast": 0, "uneven": 0}
-    seen_any = False
-
-    xs = np.arange(x_min + half, x_max - half + 1e-6, step)
-    ys = np.arange(y_min + half, y_max - half + 1e-6, step)
-    for cx in xs:
-        for cy in ys:
-            quad = np.array(
-                [
-                    [cx - half, cy + half],
-                    [cx + half, cy + half],
-                    [cx + half, cy - half],
-                    [cx - half, cy - half],
-                ],
-                dtype=np.float32,
-            )
-            if not on_board(table, quad):
-                continue
-            if any(cv2.intersectConvexConvex(quad, poly)[0] > 0 for poly in forbidden):
-                continue
-            grid = quad[0] + along * (quad[1] - quad[0]) + along[:, None] * (quad[3] - quad[0])
-            xy = grid.reshape(-1, 2)
-            uv = cv2.projectPoints(np.column_stack((xy, np.zeros(len(xy)))), r, t, k, dist)[0].reshape(8, 8, 2)
-            if np.any(uv < 6) or np.any(uv > [633, 473]):
-                continue
-            span = np.ptp(uv.reshape(-1, 2), axis=0)
-            if min(span) < 5.0:
-                continue
-            seen_any = True
-            patch = cv2.remap(frame, uv.astype("f"), None, cv2.INTER_LINEAR)
-            lo, gray, hi = np.percentile(patch, (10, 50, 90), axis=(0, 1))
-            if min(gray) < max(28.0, 0.55 * target):
-                reasons["dark"] += 1
-                continue
-            if max(hi) >= 250 or min(target * gain_bgr / np.maximum(gray, 1.0)) < 0.5:
-                reasons["bright"] += 1
-                continue
-            if max(hi - lo) > 32:
-                reasons["uneven"] += 1
-                continue
-            if 100.0 * float(np.ptp(gray)) > max_cast * max(float(gray.mean()), 1.0):
-                reasons["cast"] += 1
-                continue
-            corners_uv = uv[[0, 0, 7, 7], [0, 7, 7, 0]].round(2).tolist()
-            patches.append((patch, corners_uv))
-
-    if len(patches) < 3:
-        if not seen_any:
-            return None, None, "底板空白区未入画，请检查全局相机视野"
-        top = max(reasons, key=reasons.get)
-        mapping = {
-            "dark": "光照不足",
-            "bright": "底板取样区过亮",
-            "cast": "灰块偏色",
-            "uneven": "底板空白区不均匀或被遮挡",
-        }
-        return None, None, mapping[top] if reasons[top] > 0 else "底板空白区参考不足"
-
-    levels = np.median([p for p, _ in patches], axis=(1, 2))
-    distance = np.abs(levels - np.median(levels, axis=0)).max(axis=1)
-    if np.count_nonzero(distance <= 20) < 3:
-        return None, None, "底板空白区亮度或色偏不一致"
-    best = int(distance.argmin())
-    return patches[best][0], patches[best][1], ""
+    gain = target * np.asarray(profile["gain_bgr"]) / np.maximum(levels, 1.0)
+    causes = {
+        "光照不足": levels.min(axis=1) < max(28.0, 0.55 * target),
+        "底板取样区过亮": (hi.max(axis=1) >= 250) | (gain.min(axis=1) < 0.5),
+        "底板空白区不均匀或被遮挡": (hi - lo).max(axis=1) > 32,
+        "底板取样区偏色": 100 * np.ptp(levels, axis=1) > profile["max_cast_pct"] * levels.mean(axis=1),
+    }
+    reasons = np.full(len(grid), "", dtype=object)
+    for reason, mask in causes.items():
+        reasons[mask & (reasons == "")] = reason
+    valid = reasons == ""
+    if valid.any():
+        distance = np.abs(levels - np.median(levels[valid], axis=0)).max(axis=1)
+        reasons[valid & (distance > 20)] = "与其他采样区亮度或颜色不一致"
+    good, bad = np.flatnonzero(reasons == ""), np.flatnonzero(reasons != "")
+    corners = grid[:, [0, 0, 7, 7], [0, 7, 7, 0]].astype(float).round(2)
+    # Keep the overlay legible even if a hand covers the entire field.
+    regions = []
+    for group in (good, bad):
+        for i in group[np.linspace(0, len(group) - 1, min(len(group), 8), dtype=int)]:
+            regions.append({"quad_uv": corners[i].tolist(), "ok": not reasons[i], "reason": reasons[i]})
+    if len(good) < 3:
+        problem = max(causes, key=lambda msg: np.count_nonzero(reasons == msg))
+        if valid.sum() >= 3:
+            problem = "底板空白区亮度或色偏不一致"
+        elif not np.any(reasons == problem):
+            problem = "底板空白区参考不足"
+        return _BoardReference(None, None, f"{problem}（至少需要 3 处一致的采样）", regions, len(good), len(grid))
+    # The median of per-square BGR medians resists a local shadow or a bright stripe.
+    neutral = np.median(levels[good], axis=0)
+    best = good[np.abs(levels[good] - neutral).max(axis=1).argmin()]
+    sample = np.rint(neutral).astype(np.uint8).reshape(1, 1, 3)
+    return _BoardReference(sample, corners[best].tolist(), "", regions, len(good), len(grid))
 
 
 def _wrist_adaptive_board_sample(frame: np.ndarray, profile: dict) -> tuple[np.ndarray | None, str]:
@@ -1030,13 +1040,16 @@ def _lighting(
     card: bool = False,
     region: np.ndarray | None = None,
     board: dict | None = None,
+    neutral: _BoardReference | None = None,
+    reference_issue: str = "",
 ) -> tuple[np.ndarray, dict]:
     _check_frame(frame)
     profile = _profile(table, context)
     gray_card = _gray_card(table, context)
-    warnings = []
+    warnings = [reference_issue] if reference_issue else []
+    regions: list[dict] = []
     quad = None
-    board_neutral = bool(profile.get("board_neutral"))
+    board_neutral = _auto_reference(table, context)
     ref_source = None
     if gray_card is not None:
         if board is None:
@@ -1044,14 +1057,16 @@ def _lighting(
         ref, quad, visible = _sample_card(frame, table, board, gray_card)
         if not visible:
             warnings.append("灰块边缘不清、移位或被遮挡，请核对位置和背景对比度")
-    elif board_neutral and context in ("front_pick", "front_place") and board is not None:
-        sampled, quad, fail_reason = _front_board_sample(frame, table, board, profile)
-        if sampled is not None:
-            ref = sampled
-            ref_source = "front_board"
-        else:
-            ref = frame[_sample(profile["gray_roi"])]
-            warnings.append(fail_reason)
+    elif board_neutral and context.startswith("front_"):
+        if neutral is None:
+            if board is None:
+                neutral = _BoardReference(None, None, "未能定位底板，无法自动校色", [], 0, 0)
+            else:
+                neutral = _front_board_sample(frame, _front_grid(table, board), profile)
+        ref, quad, regions = neutral.sample, neutral.quad, neutral.regions
+        if neutral.reason:
+            warnings.append(neutral.reason)
+        ref_source = "front_board" if ref is not None else "unavailable"
     elif board_neutral and context in ("wrist_pick", "wrist_place"):
         sampled, fail_reason = _wrist_adaptive_board_sample(frame, profile)
         if sampled is not None:
@@ -1062,6 +1077,11 @@ def _lighting(
             warnings.append(fail_reason)
     else:
         ref = frame[_sample(profile["gray_roi"])]
+    # With no consensus return an unchanged diagnostic view and no calibration gain.
+    # A fixed rectangle from a different camera pose is never an implicit fallback.
+    unavailable = ref is None
+    if unavailable:
+        ref = frame
     gray = np.median(ref, axis=(0, 1))
     target = profile["target_gray"]
     fixed_wrist = bool(table.get("fixed_drop")) and context in ("wrist_pick", "wrist_place")
@@ -1082,7 +1102,7 @@ def _lighting(
             ref_source = "wrist_board"
     chroma = 100.0 * float(np.ptp(gray)) / max(float(np.mean(gray)), 1.0)
     gain = target / np.maximum(gray, 1.0) * profile["gain_bgr"]
-    gain = np.clip(gain, 0.5, 2.0)
+    gain = np.ones(3) if unavailable else np.clip(gain, 0.5, 2.0)
     corrected = _correct(frame if card or region is None else region, gain)
     levels = np.median(_correct(ref, gain), axis=(0, 1))
     clipped = _clip_pct(frame)
@@ -1094,14 +1114,21 @@ def _lighting(
             warnings.append("光照不足")
     elif bright and ref_source is None:
         warnings.append("底板取样区过亮" if fixed_wrist else "灰块过亮")
+    if not unavailable and chroma > profile["max_cast_pct"] and "灰块偏色" not in warnings:
+        warnings.append("灰块偏色")
+    if (
+        not unavailable
+        and "灰块被遮挡或不均匀" not in warnings
+        and np.ptp(np.percentile(ref, [10, 90], axis=(0, 1)), axis=0).max() > 35
+    ):
+        warnings.append("灰块被遮挡或不均匀")
+    reference_ok = not warnings
+    if context.startswith("front_") and not board_neutral:
+        u, v, w, h = profile["gray_roi"]
+        outline = quad if quad is not None else [[u, v], [u + w, v], [u + w, v + h], [u, v + h]]
+        regions = [{"quad_uv": outline, "ok": reference_ok, "reason": "、".join(warnings)}]
     if max(clipped, local_clip) > profile["max_clip_pct"]:
         warnings.append("过曝")
-    if chroma > profile["max_cast_pct"]:
-        if "灰块偏色" not in warnings:
-            warnings.append("灰块偏色")
-    if np.ptp(np.percentile(ref, [10, 90], axis=(0, 1)), axis=0).max() > 35:
-        if "灰块被遮挡或不均匀" not in warnings:
-            warnings.append("灰块被遮挡或不均匀")
     if sharp < profile["min_sharpness"]:
         warnings.append("画面模糊或缺少纹理")
     samples = {}
@@ -1139,6 +1166,12 @@ def _lighting(
     }
     if quad is not None:
         quality["gray_quad_uv"] = quad
+    if context.startswith("front_"):
+        quality["reference_ok"] = reference_ok
+        quality["gray_regions"] = regions
+        if neutral is not None:
+            quality["gray_valid_count"] = neutral.valid_count
+            quality["gray_total_count"] = neutral.total_count
     if ref_source is not None:
         quality["reference_source"] = ref_source
     return corrected, quality
@@ -1472,9 +1505,10 @@ def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -
     region = board = None
     area = points = z = None
     raw = raw_frame(frame)
+    reference_errors: dict[str, str] = {}
     if context in ("front_pick", "front_place"):
         try:
-            board = locate(frame, table)
+            board = locate(frame, table, reference_errors=reference_errors)
         except ValueError:
             if _profile(table, context).get("gray_board_mm") is not None:
                 raise
@@ -1489,7 +1523,9 @@ def lighting_check(frame: np.ndarray | FrontSample, table: dict, context: str) -
                 raw if direct else cv2.undistort(raw, k, dist), board, k, points, z, _view(table),
                 distortion=dist if direct else None, paper=_paper(_marks(table), table) if direct else None,
             )
-    report = _lighting(raw, table, context, card=True, region=region, board=board)[1]
+    report = _lighting(
+        raw, table, context, card=True, region=region, board=board, reference_issue=reference_errors.get(context, "")
+    )[1]
     if board and context == "front_place":
         report = _review_reflection(report, frame, table, board, points, z, region)
     elif board and context == "front_pick" and area is not None and region is not None:
@@ -1516,12 +1552,16 @@ def prepare_wrist(frame: np.ndarray, cfg: dict, context: str) -> tuple[np.ndarra
 
 
 def prepare_front(
-    frame: np.ndarray | FrontSample, cfg: dict, reference: dict | None = None
+    frame: np.ndarray | FrontSample, cfg: dict, reference: dict | None = None, *, inspection: bool = False,
 ) -> tuple[np.ndarray, dict, dict, dict]:
-    """Return a stable overhead view, using distinct Z planes for stones and tray rims."""
-    relaxed = sort_policy.collision_only(cfg)
+    """Only geometry inspection may return a view with a failed colour reference."""
+    relaxed = not inspection and sort_policy.collision_only(cfg)
     table = cfg["table"]
-    board = locate(frame, table, reference, relaxed=relaxed)
+    issues: dict[str, str] = {}
+    board = locate(frame, table, reference, relaxed=relaxed, reference_errors=issues if inspection else None)
+    # Reuse coordinates within a stationary burst only. Every exposure gets fresh pixel statistics.
+    grid = None
+    references: dict[str, _BoardReference] = {}
     vision_warnings: list[str] = list(board.get("warnings") or [])
     sample = frame
     frame = raw_frame(frame)
@@ -1553,6 +1593,10 @@ def prepare_front(
             runtime["_board_pose"] = {"rvec": board["rvec"], "tvec": board["tvec"]}
     for index, (key, points, z) in enumerate(_zones(table)):
         context = "front_" + key
+        if _auto_reference(table, context) and context not in references:
+            if grid is None:
+                grid = _front_grid(table, board)
+            references[context] = _front_board_sample(frame, grid, table["profiles"][context])
         survey = _survey(points, projection)
         slot = slots[index - 1] if slots and key == "place" else None
         active = not slot or slot["xy"] == table["fixed_drop"]["xy"]
@@ -1576,7 +1620,10 @@ def prepare_front(
             frame if direct else undistorted, board, k, points, z, projection,
             distortion=dist if direct else None, paper=paper if direct else None,
         )
-        corrected, report = _lighting(frame, table, context, region=region, board=board)
+        corrected, report = _lighting(
+            frame, table, context, region=region, board=board, neutral=references.get(context),
+            reference_issue=issues.get(context, ""),
+        )
         if direct and is_printed(table) and isinstance(sample, FrontSample):
             # Verify any stationary overhead glare crossing out of the pick zone
             # before building the 3-frame history and running exposure gates.
@@ -1596,7 +1643,11 @@ def prepare_front(
                 _, crop = _zone_view(
                     prior, board, k, points, z, projection, distortion=dist, paper=paper,
                 )
-                prior_image, prior_report = _lighting(prior, table, context, region=crop, board=board)
+                previous = (
+                    _front_board_sample(prior, grid, table["profiles"][context])
+                    if context in references and grid is not None else None
+                )
+                prior_image, prior_report = _lighting(prior, table, context, region=crop, board=board, neutral=previous)
                 if prior_report["ok"]:
                     earlier.append(prior_image)
                     valid_frames += 1
@@ -1611,7 +1662,12 @@ def prepare_front(
         if slot:
             report = _review_reflection(report, sample, table, board, points, z, region)
             runtime["drop_quality"][slot["id"]] = report
-        if key == "place" and table.get("fixed_drop") and report["local_clip_only"]:
+        if inspection:
+            if not report["ok"]:
+                sort_policy.add_note(vision_warnings, report["reason"])
+        elif is_printed(table) and not report["reference_ok"]:
+            raise ReferenceQualityError(report["reason"])
+        elif key == "place" and table.get("fixed_drop") and report["local_clip_only"]:
             # A clipped patch belongs to that destination only. Never use its
             # normalised pixels as proof that the space is empty or a drop succeeded.
             runtime.setdefault("unverified_slots", {})[slot["id"] if slot else 1] = "落点局部过曝。"

@@ -53,6 +53,7 @@ export type Optics = { center: number[]; matrix: number[][] }
 export interface LightingProfile {
   gray_roi: number[]
   gray_board_mm?: number[]
+  board_neutral?: boolean
   target_gray: number
   gain_bgr: number[]
   max_clip_pct: number
@@ -149,6 +150,11 @@ export interface Quality {
   reason: string
   gray_bgr: number[]
   gray_quad_uv?: number[][]
+  reference_source?: string
+  gray_valid_count?: number
+  gray_total_count?: number
+  // Only a few representative outlines, never the total number used for calibration.
+  gray_regions?: {quad_uv:number[][]; ok:boolean; reason?:string}[]
   corrected_gray_bgr: number[]
   gain_bgr: number[]
   clip_pct: number
@@ -174,6 +180,10 @@ export function qualityReadings(report?: Quality | FrontQuality): Quality[] {
   return (Object.keys(contexts) as Context[]).flatMap(key => report[key] ?? [])
 }
 export interface TableCheck {
+  geometry_ok?: boolean
+  geometry_error?: string
+  lighting_ok?: boolean
+  lighting_warnings?: string[]
   all_slots?: {id: number; xy: number[]; uv: number[]; state: string}[]
   simulated?: boolean
   board?: BoardCheck
@@ -181,6 +191,26 @@ export interface TableCheck {
   controls?: { mode: string; values: Record<string, number> }
   image: string
   raw_image?: string
+}
+
+// Only a live, registered board can approve a station. Colour quality is
+// reported separately and re-evaluated from fresh frames before each pick.
+export function liveBoardReady(report?: TableCheck): boolean {
+  return !!report?.board && !!report.image && report.simulated === false &&
+    report.geometry_ok !== false && !report.geometry_error
+}
+
+export function lightingIssues(report: TableCheck): string[] {
+  const messages = report.lighting_warnings?.filter(Boolean) ?? []
+  if (messages.length) return [...new Set(messages)]
+  const readings = qualityReadings(report.quality).filter(q => !q.ok)
+  if (readings.length) return readings.map(q => q.reason || contexts[q.context]+'校色未通过')
+  return report.lighting_ok === false ? ['未通过照明校色检查'] : []
+}
+
+export function showRawFirst(report: TableCheck): boolean {
+  return Boolean(report.raw_image && (report.geometry_error || report.geometry_ok === false ||
+    lightingIssues(report).length > 0))
 }
 export interface Combination {
   pick: number[]; place: number[]; ok: boolean; min_mm: number | null; reason: string

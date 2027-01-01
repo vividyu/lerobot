@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { ArrowLeft, ArrowRight, Camera, Check, Crosshair, Save, Settings2 } from 'lucide-vue-next'
-import { colorSort, colorsFor, contestColorsFor, usesContestStones, type Color, type OpenConfig, type TableCheck } from '../services/colorSort'
+import { colorSort, colorsFor, contestColorsFor, liveBoardReady, showRawFirst, usesContestStones, type Color, type OpenConfig, type TableCheck } from '../services/colorSort'
 import { dimensions, graspProblem, printSpec, layoutProblem, onBoard, onRobot, uSlot as slot } from '../utils/tableLayout'
 import { dropProblem, initialColors, initialDrops, setContestStones, withDrops } from '../utils/contestLayout'
 import TableBoard from './TableBoard.vue'
 import BoardMeasure from './BoardMeasure.vue'
 import BoardMarks from './BoardMarks.vue'
+import GrayProjection from './GrayProjection.vue'
+import CalibrationNotice from './CalibrationNotice.vue'
 
 const props=defineProps<{config:OpenConfig;disabled:boolean;cameras:string}>()
-const emit=defineEmits<{checking:[busy:boolean];save:[cfg:OpenConfig];advanced:[]}>()
+const emit=defineEmits<{checking:[busy:boolean];geometry:[valid:boolean];save:[cfg:OpenConfig];advanced:[]}>()
 // Keep the colour mode and assignments local until preview and confirmation.
 const table=ref({...props.config.table})
 const sheet=computed(()=>printSpec(table.value))
@@ -44,6 +46,7 @@ const disabled=computed(()=>waiting.value||props.disabled)
 const failure=ref('')
 const pair=shallowRef<{front:string;wrist:string}>()
 const report=shallowRef<TableCheck>()
+const raw=ref(false)
 const worstFit=computed(()=>{
   const errors=Object.entries(report.value?.board?.fit_errors_mm ?? {})
   return errors.sort((a,b)=>b[1]-a[1])[0]
@@ -51,7 +54,7 @@ const worstFit=computed(()=>{
 const blank=ref(false)
 const complete=computed(()=>entries.value.length===palette.value.length&&!problem.value&&!blank.value)
 const missing=computed(()=>ids.find(n=>!entries.value.some(d=>d.id===n)))
-const previewReady=computed(()=>!!report.value?.board&&!!report.value.image&&!report.value.simulated)
+const previewReady=computed(()=>liveBoardReady(report.value))
 const labels=['向右','向下']
 
 function assign(p:number[],advance=true){
@@ -104,10 +107,14 @@ async function inspect(){
     }else if(stage===2&&complete.value) {
       confirmed.value=false
       report.value=undefined
+      emit('geometry',false)
       const result=await colorSort.board(draft(),false)
       if(source!==props.cameras)return
-      if(!result.board||!result.image||result.simulated)throw new Error('未取得实拍底板，请重新核对双摄。')
+      if(!result.image||result.simulated!==false)throw new Error('未取得实拍底板，请重新核对双摄。')
       report.value=result
+      raw.value=showRawFirst(result)||!result.board
+      if(previewReady.value)emit('geometry',true)
+      else if(!result.geometry_error&&result.geometry_ok!==false)failure.value='未取得底板定位结果，请重新拍摄。'
     }
   }catch(e){failure.value=(e as Error).message}
   finally { waiting.value=false; emit('checking',false) }
@@ -138,7 +145,9 @@ function next(){
     <section class="preview">
       <div class="spread">
         <h3>{{ step===0&&pair?'双摄实拍':step===2?'实拍与编号对照':sheet?sheet.label+' 实体板 · 底板俯视图':'底板俯视图' }}</h3>
-        <small>{{ step===1?'从板左上角向右、向下量 · mm':'仅查看 · 机械臂不移动' }}</small>
+        <button v-if="step===2&&report?.raw_image&&previewReady" class="toggle"
+                data-testid="calibration-toggle-raw" @click="raw=!raw">{{raw?'查看校正图':'查看原图'}}</button>
+        <small v-else>{{ step===1?'从板左上角向右、向下量 · mm':'仅查看 · 机械臂不移动' }}</small>
       </div>
       <div class="scene" v-if="step===0&&pair">
         <figure v-for="(image,key) in pair" :key="key">
@@ -147,9 +156,10 @@ function next(){
         </figure>
       </div>
       <div v-else-if="step===2" class="scene">
-        <svg v-if="report?.image&&report.board" viewBox="0 0 640 480" aria-label="实拍落点预览">
-          <image :href="report.image" width="640" height="480"/>
-          <BoardMarks :board="report.board" :slots="report.all_slots" :table="candidate"/>
+        <svg v-if="report?.image" viewBox="0 0 640 480" :aria-label="raw?'全景相机原图':'实拍落点预览'">
+          <image :href="raw&&report.raw_image||report.image" width="640" height="480"/>
+          <GrayProjection v-if="raw" :quality="report.quality"/>
+          <BoardMarks v-else-if="report.board" :board="report.board" :slots="report.all_slots" :table="candidate"/>
         </svg>
         <p v-else>{{ waiting?'正在核对全局摄像头、九码和目标位置…':'请检查右侧提示，核对后重试。' }}</p>
       </div>
@@ -159,10 +169,14 @@ function next(){
       <p v-if="step===0">全局摄像头看清九张定位码和取料区。夹爪摄像头需看清两指和夹持区，用于抓取对准。</p>
       <p v-if="step===1&&sheet">三个落点已印在 {{sheet.label}} 实体板上，圆心固定。点选编号查看坐标，使用右侧菜单分配颜色。</p>
       <p v-else-if="step===1">红框是取料区，紫框随落点调整。每个虚线圈直径 90 mm，圈内留白，数字印在圈外。</p>
-      <p v-if="step===2">请对照底板核对各圆心。全局画面暂时看不清落点时仍可保存，开始抓放前请确认落点空置。</p>
+      <p v-if="step===2&&report">
+        <template v-if="!previewReady">保留了全景原图，请检查底板位置和定位码后重新拍摄。</template>
+        <template v-else-if="raw">原图仅标出部分采样区，绿框有效，红色虚线框未采用。切到校正图核对落点。</template>
+        <template v-else>请核对每个编号的圆心。保存仅更新工位，抓取前会重新检查画面。</template>
+      </p>
     </section>
     <Teleport defer to="#sorting-tools">
-      <div class="guide-panel tool-forms">
+      <div class="guide-panel tool-forms" :class="{reviewing:step===2}">
         <section v-if="step===0">
           <h3>匹配这套工位 <small>毫米</small></h3>
           <div class="kv"><span>底板宽 × 深</span><strong>{{ shape.width }} × {{ shape.depth }}</strong></div>
@@ -211,13 +225,14 @@ function next(){
           <div v-for="d in entries" :key="d.id" class="kv"><span><i :style="{background:colors[d.color].swatch}"></i>
             {{colors[d.color].name}} → {{d.id}} 号</span><b>{{onBoard(table,d.xy).join(' / ')}}</b>
           </div>
-          <template v-if="report?.board">
-            <p class="ok">实拍复核
+          <template v-if="report?.board&&previewReady">
+            <p class="ok">底板定位通过
               <template v-if="report.board.samples"> · 有效帧 {{ report.board.samples.used }}/{{ report.board.samples.total }}</template>
             </p>
             <div v-if="worstFit" class="kv">定位码最大角点误差（{{ worstFit[0].padStart(2,'0') }} 号）<b>{{ worstFit[1].toFixed(2) }} mm</b></div>
             <div class="kv">独立复核码最大误差<b>{{ report.board.max_error_mm.toFixed(2) }} mm</b></div>
           </template>
+          <CalibrationNotice v-if="report" :report="report"/>
           <button class="btn-industrial" :disabled="disabled" @click="inspect"><Camera/>重新拍摄</button>
           <label class="confirm"><input type="checkbox" v-model="confirmed" :disabled="disabled||!previewReady" data-testid="guide-confirm"/>
             落点已对齐，{{sheet?'已实测从臂展开净空，':''}}底板周围已清空，实际障碍物均已登记</label>
@@ -227,7 +242,7 @@ function next(){
           <button class="btn-industrial primary" :disabled="disabled||(step===0?!checked:step===1?!complete:!confirmed||!previewReady)" data-testid="guide-next" @click="next">
             <Save v-if="step===2"/>{{step===2?'保存工位':step===1?'实拍核对落点':'下一步'}}<ArrowRight v-if="step!==2"/>
           </button>
-          <button v-if="step" class="btn-industrial" :disabled="disabled" @click="step--;failure='';confirmed=false"><ArrowLeft/>上一步</button>
+          <button v-if="step" class="btn-industrial back" :disabled="disabled" @click="step--;failure='';confirmed=false"><ArrowLeft/>上一步</button>
           <button v-if="step===0" class="sub" :disabled="disabled" @click="emit('advanced')"><Settings2/>调整底板、标记与夹爪参数</button>
         </section>
       </div>
@@ -256,11 +271,19 @@ figcaption {position:absolute;left:8px;top:8px;border-radius:6px;padding:5px 9px
 .preview p,.kv {font-size:13px;color:#b0c1d5}
 .guide-panel {font-size:13px;line-height:1.6}
 .guide-panel label.confirm:not(.field) {display:flex;gap:8px;align-items:baseline;cursor:pointer}
+.reviewing section {padding:10px 0;gap:7px}
+.reviewing section:last-child {display:grid;grid-template-columns:1fr 1.6fr}
+.reviewing .back {order:-1}
+.reviewing .warn {order:-2;grid-column:1/-1}
+@media(max-height:820px) {
+  .reviewing section {padding:8px 0;gap:5px;line-height:1.45}
+}
 .entry,.fields {display:grid;gap:8px;grid-template-columns:1fr 1fr}
 .entry {grid-template-columns:minmax(116px,1.4fr) 1fr}
 i {display:inline-block;width:11px;height:11px;border-radius:50%}
 .slot {background:var(--hover);border:1px solid var(--line);justify-content:flex-start;font-size:13px}
 .slot[aria-pressed=true] {border-color:#5999ef;background:#1d3556}
 .slot small {margin-left:auto}
+.toggle {font-size:13px;color:#bcd9ff;background:var(--hover);padding:6px 10px}
 .sub,.prompt {color:#a5caff; font-size:13px}
 </style>

@@ -379,6 +379,13 @@ async function run() {
       await click('退出双摄预览')
     }
     const shot = async name => { if (out) await page.screenshot({path:path.join(out, name + '.png')}) }
+    if (process.env.NEXARM_TEST_BOARD_LIGHTING_UI === '1') {
+      image = wrist = await page.evaluate(() => document.createElement('canvas').toDataURL())
+      await require('./board-lighting.cjs')({page, id, click, shot, health, state, surveys, r1, r2, board, quality, writes})
+      assert.deepEqual(errors, [])
+      console.log('PASS R1/R2 lighting: raw frames, sampling overlays, geometry gates and survey save')
+      return
+    }
     if (process.env.NEXARM_TEST_R2_SETUP_UI === '1') {
       // The old survey remains available until a new sheet is reviewed and saved.
       Object.assign(health,{scene_type:'open_table',sort_table:null,scene_preview:null})
@@ -1559,7 +1566,7 @@ async function run() {
     await shot('contest-destinations')
     await id('guide-next').click()
     await id('camera-drop').nth(2).waitFor()
-    await page.getByText(/全局画面暂时看不清落点时仍可保存/).waitFor()
+    await page.getByText(/保存仅更新工位，抓取前会重新检查画面/).waitFor()
     assert.ok(await id('camera-drop').evaluateAll(nodes=>nodes.every(node=>{
       const circle=node.querySelector('circle').getBoundingClientRect()
       const frame=node.ownerSVGElement.getBoundingClientRect()

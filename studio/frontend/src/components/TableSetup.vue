@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { Camera, Download, Plus, Save, Trash2, Upload } from 'lucide-vue-next'
-import { colorSort, contexts, colors, colorsFor, contestColors, usesContestStones, type Color, type Context, type TableCheck, type OpenConfig } from '../services/colorSort'
+import { colorSort, contexts, colors, colorsFor, contestColors, liveBoardReady, showRawFirst, usesContestStones, type Color, type Context, type TableCheck, type OpenConfig } from '../services/colorSort'
 import { setContestStones } from '../utils/contestLayout'
 import PrintedTraySetup from './PrintedTraySetup.vue'
 import TableBoard from './TableBoard.vue'
@@ -9,12 +9,13 @@ import BoardMarks from './BoardMarks.vue'
 import TableReadings from './TableReadings.vue'
 import BoardMeasure from './BoardMeasure.vue'
 import GrayProjection from './GrayProjection.vue'
+import CalibrationNotice from './CalibrationNotice.vue'
 import { dimensions, fixedHeights, graspProblem, isPrinted, layoutOf, layoutProblem, onBoard, onRobot, printSpec, uSlot as slot, resizeBoard, restoreSurvey, type BoardLayout } from '../utils/tableLayout'
 import { MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from '../types/studio'
 
 const config=defineModel<OpenConfig>({required:true})
-const props=defineProps<{ disabled:boolean; needsReview?:boolean }>()
-const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[layout:BoardLayout,reset?:boolean]; task:[fixed:boolean]; checking:[boolean]}>()
+const props=defineProps<{ disabled:boolean; needsReview?:boolean; cameras:string; geometryReady:boolean }>()
+const emit=defineEmits<{save:[cfg:OpenConfig]; layout:[layout:BoardLayout,reset?:boolean]; task:[fixed:boolean]; checking:[boolean]; geometry:[valid:boolean]}>()
 const pages=['底板与区域','标记与相机','照明校色','抓取参数','带载放置','完整草稿']
 const step=ref(0)
 const table=computed(()=>config.value.table)
@@ -53,6 +54,11 @@ const grayMode=computed({
   },
 })
 const camera=computed(()=>context.value.startsWith('front')?'front' as const:'wrist' as const)
+const autoAvailable=computed(()=>!!sheet.value&&camera.value==='front'&&!grayMode.value)
+const autoNeutral=computed({
+  get:()=>autoAvailable.value&&profile.value.board_neutral!==false,
+  set:(enabled:boolean)=>{profile.value.board_neutral=enabled},
+})
 const controls=computed(()=>table.value.camera_controls[camera.value])
 const hardwareFields={exposure:'曝光',white_balance:'白平衡',gain:'增益',focus:'焦距'}
 const optics=computed(()=>step.value===3?config.value.wrist:table.value.release[pose.value])
@@ -61,6 +67,9 @@ const simulation=ref(true)
 const raw=ref(false)
 const confirmed=ref(false)
 const report=shallowRef<TableCheck>()
+const lightingOnly=ref(false)
+const saveBlocked=computed(()=>simulation.value||step.value===5||!props.geometryReady||
+  report.value?.geometry_ok===false||!!report.value?.geometry_error||!!report.value?.simulated)
 const pending=ref(false)
 const locked=computed(()=>pending.value||props.disabled)
 const profileError=computed(()=>graspProblem(config.value))
@@ -116,7 +125,7 @@ const heights={pick_z:'抓取 Z',hover_mm:'预抓抬高',transit_z:'搬运 Z',pl
 const correction={yaw_deg:'参考 J1 °',max_step_mm:'单步上限 mm',max_total_mm:'累计上限 mm',max_steps:'最多次数',tolerance_mm:'对准阈值 mm'}
 const thresholds={target_gray:'目标灰度',max_clip_pct:'过曝上限 %',min_sharpness:'最低清晰度',max_cast_pct:'偏色上限 %'}
 function resetReport(){ report.value=undefined; raw.value=false; confirmed.value=false; problem.value=message.value='' }
-watch([step,context,pose,simulation],resetReport)
+watch([step,context,pose,simulation,()=>props.cameras],resetReport)
 watch(config,resetReport,{deep:true})
 watch(config,()=>{simulation.value=true;step.value=0;incomplete.value=false})
 function go(i:number) {
@@ -134,14 +143,22 @@ function toggleSample(key:Color){
   else samples[key]=[20+Object.keys(colors).indexOf(key)*24,60,12,12]
 }
 const samples=computed(()=>Object.entries(profile.value.color_samples??{}) as [Color,number[]][])
-async function inspect(){
+async function inspect(light=step.value===2){
   if(locked.value) return
   resetReport()
+  const source=props.cameras
+  lightingOnly.value=light
+  if(!light)emit('geometry',false)
   pending.value=true
   emit('checking',true)
   try {
-    report.value=step.value===2 ? await colorSort.light(config.value,simulation.value,context.value)
-                                : await colorSort.board(config.value,simulation.value)
+    const result=light ? await colorSort.light(config.value,simulation.value,context.value)
+                       : await colorSort.board(config.value,simulation.value)
+    if(source!==props.cameras)return
+    if(result.simulated!==simulation.value)throw new Error('图像来源与所选模式不符，请重新复核。')
+    report.value=result
+    raw.value=showRawFirst(result)
+    if(!light&&!simulation.value&&liveBoardReady(result))emit('geometry',true)
   } catch(e){ problem.value=(e as Error).message }
   finally { pending.value=false; emit('checking',false) }
 }
@@ -186,6 +203,7 @@ function checkShape(next:OpenConfig) {
     !Object.keys(contexts).every(k=>{
       const p=t.profiles?.[k as Context]
       return p && numeric(p.gray_roi,4)&&numeric(p.gain_bgr,3)&&
+        (p.board_neutral===undefined||typeof p.board_neutral==='boolean')&&
         (p.gray_board_mm==null||(k.startsWith('front')&&numeric(p.gray_board_mm,4)))&&
         Object.entries(p.color_samples??{}).every(([name,roi])=>Object.hasOwn(colors,name)&&numeric(roi,4))
     }))
@@ -259,7 +277,7 @@ async function upload(){
   applyDraft(await f.text())
 }
 function save(){
-  if(!confirmed.value||simulation.value||locked.value||step.value===5||profileError.value)return
+  if(!confirmed.value||saveBlocked.value||locked.value||geometryError.value||profileError.value)return
   try {
     checkShape(config.value)
     const next=JSON.parse(JSON.stringify(config.value)) as OpenConfig
@@ -281,8 +299,9 @@ function save(){
     <div class="cols">
       <section class="sample">
         <div class="spread"><h3>{{ report ? (simulation?'合成样本':'实拍复核') : '底板俯视图' }}</h3>
-          <button v-if="report?.raw_image" @click="raw=!raw">{{ raw?'查看校正图':'查看原图' }}</button>
-          <button v-else-if="sheet&&step===0" :data-testid="sheet.layout+'-trial'" :aria-pressed="showTrial"
+          <button v-if="report?.raw_image&&report.geometry_ok!==false&&!report.geometry_error"
+                  data-testid="calibration-toggle-raw" @click="raw=!raw">{{ raw?'查看校正图':'查看原图' }}</button>
+          <button v-else-if="!report&&sheet&&step===0" :data-testid="sheet.layout+'-trial'" :aria-pressed="showTrial"
                   @click="showTrial=!showTrial">{{showTrial?'隐藏试摆点':'三石试摆'}}</button>
           <small v-else>{{ table.surveyed?'已测量':'未保存的草稿' }}</small>
         </div>
@@ -290,9 +309,10 @@ function save(){
           <svg v-if="report?.image" viewBox="0 0 640 480" role="img" :aria-label="raw?'原图':'校正图'">
             <image :href="raw && report.raw_image || report.image" width="640" height="480"/>
             <BoardMarks v-if="!raw && report.board" :table="table" :board="report.board"/>
-            <GrayProjection v-if="raw||step===2" :quality="report.quality"/>
-            <g v-if="step===2" fill="none" stroke-width="2">
-              <rect v-if="!grayMode" :x="profile.gray_roi[0]" :y="profile.gray_roi[1]" :width="profile.gray_roi[2]" :height="profile.gray_roi[3]" stroke="#f3f4f8"/>
+            <GrayProjection v-if="raw||lightingOnly" :quality="report.quality"/>
+            <g v-if="lightingOnly" fill="none" stroke-width="2">
+              <rect v-if="!grayMode&&!autoNeutral&&(!report.quality||!('context' in report.quality)||!report.quality.gray_regions?.length)"
+                    :x="profile.gray_roi[0]" :y="profile.gray_roi[1]" :width="profile.gray_roi[2]" :height="profile.gray_roi[3]" stroke="#f3f4f8"/>
               <rect v-for="[name,roi] in samples" :key="name" :x="roi[0]" :y="roi[1]" :width="roi[2]" :height="roi[3]" :stroke="colors[name].swatch"/>
             </g>
           </svg>
@@ -306,7 +326,8 @@ function save(){
         <p v-else-if="!report&&drop" class="meta">A 由全局摄像头识别。{{ step===0?'点击落点框设置 B，':'' }}青色十字为 B 点，周围虚线圈内留空。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report&&table.corner" class="meta">红框为玉石中心，紫框为盘心，虚线为完整搜索区。01–06 用于定位，07–09 独立复核。</p>
         <p v-else-if="!report" class="meta">01–06 参与定位，07–09 独立复核。红色框为障碍物投影，坐标原点在底座右缘中点。</p>
-        <TableReadings v-if="report" :report="report" :fixed="!!drop" />
+        <p class="meta" v-if="report?.quality&&sheet&&(lightingOnly?camera==='front':raw)">仅标出部分采样区，绿框有效，红色虚线框未采用。</p>
+        <TableReadings v-if="report" :report="report" :fixed="!!drop" :compact="!!sheet"/>
       </section>
       <fieldset :disabled="locked">
         <template v-if="step===0">
@@ -449,7 +470,13 @@ function save(){
             <h3>双摄独立校色</h3>
             <select aria-label="照明工位" v-model="context"><option v-for="(label,key) in contexts" :key="key" :value="key">{{ drop&&key==='front_place'?'全景落点':label }}</option></select>
           </div>
-          <p v-if="drop">免灰卡模式使用白板上的中性区域。请确认两个取样框都避开标记、玉石和夹爪，且没有反光。</p>
+          <template v-if="autoAvailable">
+            <label class="check gray-mode"><input type="checkbox" v-model="autoNeutral" data-testid="auto-neutral">
+              自动选取多处底板空白区
+            </label>
+            <p v-if="autoNeutral">系统根据定位码跟踪底板，避开标记和取放区。取料和落点可分别设置。</p>
+          </template>
+          <p v-else-if="drop">免灰卡模式使用白板上的中性区域。请确认两个取样框都避开标记、玉石和夹爪，且没有反光。</p>
           <label v-else-if="camera==='front'" class="check gray-mode">
             <input type="checkbox" v-model="grayMode" data-testid="gray-mode">随底板定位灰块
           </label>
@@ -463,7 +490,7 @@ function save(){
               复制灰块位置和尺寸到{{ contexts[peer] }}
             </button>
           </template>
-          <template v-else>
+          <template v-else-if="!autoNeutral">
             <p>按 640 × 480 原图填写固定采样框（px）。<template v-if="camera==='front'">相机移动后需重新核对。</template></p>
             <div class="fields four"><label v-for="(k,i) in ['左 U','顶 V','宽度','高度']" :key="k">{{ k }}
               <input v-model.number="profile.gray_roi[i]" type="number">
@@ -600,10 +627,15 @@ function save(){
           </div>
           <p v-if="simulation" class="meta">仅用合成图像，测试不会打开设备或改写实机标定。</p>
           <p v-else class="warn">实拍会使用所选相机和当前设置。请核对设备、取样框和标记位置。</p>
-          <button v-if="step<=2" class="btn-industrial primary" data-testid="table-check" :disabled="locked||!!geometryError||!!profileError" @click="inspect">
+          <button v-if="step<=2||(sheet&&step!==5&&!simulation)" class="btn-industrial primary" data-testid="table-check" :disabled="locked||!!geometryError||!!profileError" @click="inspect()">
             <Camera/>{{ pending?'检查中…':step===2?'检查'+(drop&&context==='front_place'?'全景落点':contexts[context])+'照明':'复核全景底板' }}
           </button>
           <p v-else class="meta">底板、相机和照明检查在前三项。可达图和离线演练使用当前草稿。</p>
+          <button v-if="sheet&&step===2&&!simulation" class="btn-industrial" data-testid="table-check-board"
+                  :disabled="locked||!!geometryError||!!profileError" @click="inspect(false)">
+            <Camera/>复核全景底板
+          </button>
+          <CalibrationNotice v-if="report" :report="report"/>
         </section>
         <section>
           <h3>本次草稿</h3>
@@ -617,9 +649,10 @@ function save(){
         </section>
         <section v-if="!simulation">
           <h3>更新实机标定</h3>
-          <label class="check"><input type="checkbox" :disabled="locked||step===5" v-model="confirmed">
+          <p v-if="!geometryReady&&!pending&&!report?.geometry_error" class="warn">保存前请先复核全景底板。</p>
+          <label class="check"><input type="checkbox" :disabled="locked||saveBlocked" v-model="confirmed">
             已实测底板、双摄、障碍物、物料尺寸和{{ sheet?'指垫中心、抓放高度及三个印刷落点':drop?'指垫中心、抓放高度及 B 点':'带载参数' }}，确认更新分拣标定</label>
-          <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||step===5||!!geometryError||!!profileError" @click="save"><Save/>保存开放桌面标定</button>
+          <button class="btn-industrial caution" data-testid="table-save" :disabled="locked||!confirmed||saveBlocked||!!geometryError||!!profileError" @click="save"><Save/>保存开放桌面标定</button>
         </section>
       </div>
     </Teleport>
