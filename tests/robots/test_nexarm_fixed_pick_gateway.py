@@ -121,7 +121,7 @@ def approved(rig, fixed, tmp_path):  # noqa: F811
     return dict(**body, fixed_plan_id=info["plan_id"], colors=["green"], confirmed=True, confirmed_empty=True)
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_dual_camera_preview_single_pick_and_return(rig, fixed, approved, monkeypatch):  # noqa: F811
     preview = rig.api.get(PREFIX + "/fixed/preview").json()
     home = fixed.table["start_ticks"]
@@ -169,7 +169,7 @@ def test_dual_camera_preview_single_pick_and_return(rig, fixed, approved, monkey
     assert not rig.task.load_marker.exists()
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_only_the_approved_green_request_is_accepted(rig, fixed, approved):  # noqa: F811
     for patch in (
         {"confirmed": False},
@@ -194,7 +194,7 @@ def test_only_the_approved_green_request_is_accepted(rig, fixed, approved):  # n
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 @pytest.mark.parametrize("yolo,missing_markers", [(True, False), (True, True), (False, True)])
 def test_registered_or_raw_inference_before_playback(
     rig, fixed, approved, monkeypatch, yolo, missing_markers  # noqa: F811
@@ -239,7 +239,7 @@ def test_registered_or_raw_inference_before_playback(
     assert fixed.q[:5] == fixed.table["start_ticks"][:5]
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_cancel_during_replanning_does_not_replace_the_saved_trajectory(rig, fixed, approved, monkeypatch):  # noqa: F811
     entered = threading.Event()
 
@@ -262,7 +262,7 @@ def test_cancel_during_replanning_does_not_replace_the_saved_trajectory(rig, fix
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_reteaching_invalidates_previous_plan_even_if_point_is_unchanged(rig, fixed, approved):  # noqa: F811
     _pose(rig, _taught_ticks(fixed))
     taught = rig.post("fixed/teach", calibration_id=approved["calibration_id"])
@@ -274,7 +274,7 @@ def test_reteaching_invalidates_previous_plan_even_if_point_is_unchanged(rig, fi
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 @pytest.mark.parametrize("fault", ["stale", "occupied"])
 def test_startup_camera_failure_or_occupied_target_never_moves(rig, fixed, approved, fault):  # noqa: F811
     if fault == "stale":
@@ -289,7 +289,7 @@ def test_startup_camera_failure_or_occupied_target_never_moves(rig, fixed, appro
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_saved_plan_survives_a_new_station_and_is_inert_when_disabled(rig, fixed, approved):  # noqa: F811
     source = rig.task
     for enabled in (True, False):
@@ -309,9 +309,10 @@ def test_saved_plan_survives_a_new_station_and_is_inert_when_disabled(rig, fixed
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_tampered_return_frame_invalidates_entire_plan(rig, fixed, approved, tmp_path):  # noqa: F811
-    path = tmp_path / "fixed_pick_plan.json"
+    prefix = "fixed_pick_r2" if fixed.table["board_model"] == "u_r2" else "fixed_pick"
+    path = tmp_path / f"{prefix}_plan.json"
     edited = json.loads(path.read_text(encoding="utf-8"))
     edited["segments"][-1]["frames"][-1][0] += 10
     path.write_text(json.dumps(edited), encoding="utf-8")
@@ -320,7 +321,7 @@ def test_tampered_return_frame_invalidates_entire_plan(rig, fixed, approved, tmp
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_actual_pose_changed_after_preparation_cannot_start_motion(rig, fixed, approved):  # noqa: F811
     moved = fixed.table["start_ticks"].copy()
     moved[0] += 60
@@ -333,7 +334,7 @@ def test_actual_pose_changed_after_preparation_cannot_start_motion(rig, fixed, a
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_cached_route_needs_the_physics_engine_and_cannot_use_legacy_start(rig, fixed, approved, monkeypatch):  # noqa: F811
     assert rig.post("start", plan_id=approved["fixed_plan_id"], confirmed=True).status_code == 409
     monkeypatch.setattr("backend.photo_planner.mj", None)
@@ -343,7 +344,7 @@ def test_cached_route_needs_the_physics_engine_and_cannot_use_legacy_start(rig, 
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_grab_view_is_nonblocking_and_never_keeps_a_stale_frame(rig, fixed):  # noqa: F811
     class Stream:
         age = 0.02
@@ -360,7 +361,7 @@ def test_grab_view_is_nonblocking_and_never_keeps_a_stale_frame(rig, fixed):  # 
     assert CMD_WRITE_POS not in rig.sim.history
 
 
-@pytest.mark.parametrize("fixed", ["r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 @pytest.mark.parametrize("estop", [False, True])
 def test_stop_while_gripping_never_automatically_releases_or_returns(
     rig, fixed, approved, monkeypatch, estop  # noqa: F811

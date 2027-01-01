@@ -8,11 +8,12 @@ import numpy as np
 from pydantic import Field
 
 from . import r1_tray, table_vision
+from .board_model import board_label, is_printed
 from .bus_manager import BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM, qt
 from .color_planner import validate_table_geometry
 from .color_vision import DROP_RADIUS_MM
 from .photo_pose import StrictModel
-from .table_geometry import R1_BOUNDS, R1_CUT
+from .table_geometry import PRINTED_DATUMS, R2_BOUNDS
 
 Pair = Annotated[list[float], Field(min_length=2, max_length=2)]
 Rect = Annotated[list[float], Field(min_length=4, max_length=4)]
@@ -93,7 +94,7 @@ class OpenTable(StrictModel):
     """Describe one board relative to the fixed arm datum."""
 
     surveyed: bool
-    board_model: Literal["u_r1"] | None = None
+    board_model: Literal["u_r1", "u_r2"] | None = None
     contest_stones: Annotated[bool, Field(strict=True)] | None = None
     contest_third: Literal["taupe"] | None = None
     colored_trays: Annotated[bool, Field(strict=True)] | None = None
@@ -128,8 +129,10 @@ class OpenTable(StrictModel):
     camera_controls: dict
 
 
-def template(layout: Literal["rect", "corner", "r1"] = "rect", fixed: bool = False) -> dict:
-    """Return a fresh, unverified example. R1 always uses the printed numbered drops."""
+def template(layout: Literal["rect", "corner", "r1", "r2"] = "rect", fixed: bool = False) -> dict:
+    """Return a fresh, unverified example. Printed boards always use numbered drops."""
+    if layout == "r2":
+        return r2_template()
     if layout == "r1":
         return r1_template()
     cfg = {
@@ -181,8 +184,8 @@ def template(layout: Literal["rect", "corner", "r1"] = "rect", fixed: bool = Fal
     return cfg
 
 
-def fixed_template(layout: Literal["rect", "corner", "r1"] = "corner") -> dict:
-    """A non-authorising example for the 4 mm board and 20 mm tall jade."""
+def fixed_template(layout: Literal["rect", "corner", "r1", "r2"] = "corner") -> dict:
+    """A non-authorising example for a board and 20 mm tall jade."""
     return template(layout, fixed=True)
 
 
@@ -194,55 +197,87 @@ R1_TAGS = (
     (147, 435), (400, 323), (227, 435), (571, 276),
 )
 R1_DROPS = ((266, 294), (156, 232), (150, 344))
+# The R2 artwork retains the same nine tags and U-slot datums. All three
+# numbered centres move; the Ø91 mm printed circles do not specify tray sizes.
+R2_TAGS = R1_TAGS
+R2_DROPS = ((235, 290), (135, 220), (135, 345))
+_ARTWORK = {
+    "u_r1": (R1_TAGS, R1_DROPS, (350, 130, 460, 245)),
+    "u_r2": (R2_TAGS, R2_DROPS, (320, 110, 460, 245)),
+}
 
 
-def _r1_xy(u: float, v: float) -> list[float]:
-    return [round(R1_BOUNDS[0] + u, 3), round(R1_BOUNDS[3] - v, 3)]
+def _printed_xy(model: str, u: float, v: float) -> list[float]:
+    bounds, _ = PRINTED_DATUMS[model]
+    return [round(bounds[0] + u, 3), round(bounds[3] - v, 3)]
 
 
-def _r1_print() -> dict:
-    right, depth, height = R1_CUT
+def _printed_geometry(model: str) -> dict:
+    bounds, (right, depth, height) = PRINTED_DATUMS[model]
+    tags, drops, (x0, y0, x1, y1) = _ARTWORK[model]
+    xs, ys = zip(*drops, strict=True)
     return {
-        "board_model": "u_r1",
-        "board_bounds": list(R1_BOUNDS),
+        "board_model": model,
+        "board_bounds": list(bounds),
         "corner": {"width_mm": right, "depth_mm": depth, "surface_z_mm": height},
-        "pick_bounds": _r1_xy(350, 245) + _r1_xy(460, 130),
+        "pick_bounds": _printed_xy(model, x0, y1) + _printed_xy(model, x1, y0),
         # Centre limits of the three numbered drops, with a 3 mm UI margin.
-        "place_bounds": _r1_xy(147, 347) + _r1_xy(269, 229),
-        "marker_xy": [_r1_xy(x, y) for x, y in R1_TAGS],
+        "place_bounds": _printed_xy(model, min(xs) - 3, max(ys) + 3)
+        + _printed_xy(model, max(xs) + 3, min(ys) - 3),
+        "marker_xy": [_printed_xy(model, x, y) for x, y in tags],
         "marker_size_mm": 46.0,
         "trial_markers": False,
     }
 
 
-def r1_template() -> dict:
-    """Use the R1 print geometry with the existing camera and motion draft as initial values."""
+def _printed_template(model: str) -> dict:
     cfg = fixed_template()
     cfg["wrist"]["hold_box"] = [164, 242, 307, 215]
     table = cfg["table"]
-    table.update(_r1_print())
+    table.update(_printed_geometry(model))
+    drops = _ARTWORK[model][1]
     table["destinations"] = [
-        {"id": i, "xy": _r1_xy(x, y), "color": color}
-        for i, ((x, y), color) in enumerate(zip(R1_DROPS, ("green", "red", "brown"), strict=True), 1)
+        {"id": i, "xy": _printed_xy(model, x, y), "color": color}
+        for i, ((x, y), color) in enumerate(zip(drops, ("green", "red", "brown"), strict=True), 1)
     ]
-    table["fixed_drop"] = {"xy": _r1_xy(*R1_DROPS[0])}
+    table["fixed_drop"] = {"xy": _printed_xy(model, *drops[0])}
     table["unfold"] = {"left_mm": 200.0, "height_mm": 450.0}
+    # Absolute TCP heights move with the surface. Hover is already a distance.
+    if height := table["corner"]["surface_z_mm"]:
+        for key in ("pick_z", "place_z", "transit_z"):
+            cfg[key] += height
     return cfg
 
 
-def _check_r1_print(table: dict) -> None:
+def r1_template() -> dict:
+    """Initial settings for the original 800 × 600 mm print."""
+    return _printed_template("u_r1")
+
+
+def r2_template() -> dict:
+    """Initial settings for the 630 × 550 × 5 mm print. Require an independent survey."""
+    cfg = _printed_template("u_r2")
+    # The previous neutral sample could fall off the right edge of the smaller sheet.
+    for key in ("front_pick", "front_place"):
+        cfg["table"]["profiles"][key]["gray_roi"] = [440, 272, 16, 16]
+    return cfg
+
+
+def _check_print(table: dict) -> None:
     # A different camera, colour assignment or support can be calibrated, but
     # moving a printed target in a JSON draft must not move its physical goal.
-    for key, expected in _r1_print().items():
+    model = table["board_model"]
+    label = board_label(table)
+    for key, expected in _printed_geometry(model).items():
         if table.get(key) != expected:
-            raise ValueError(f"R1 底板参数 {key} 与印刷图不符，请恢复 R1 图纸参数。")
+            raise ValueError(f"{label}参数 {key} 与印刷图不符，请恢复相应的图纸参数。")
     if table.get("marker_corners") is not None:
-        raise ValueError("R1 使用印刷九码，请清除手贴码四角覆盖。")
+        raise ValueError(f"{label}使用印刷九码，请清除手贴码四角覆盖。")
     slots = table.get("destinations") or []
     if [(s["id"], s["xy"]) for s in slots] != [
-        (i, _r1_xy(*p)) for i, p in enumerate(R1_DROPS, 1)
+        (i, _printed_xy(model, *p)) for i, p in enumerate(_ARTWORK[model][1], 1)
     ]:
-        raise ValueError("R1 的三个编号落点必须与图纸一致，可交换对应颜色。")
+        raise ValueError(f"{label}的三个编号落点必须与图纸一致，可交换对应颜色。")
 
 
 def legacy_r1(table: dict | None) -> bool:
@@ -250,7 +285,7 @@ def legacy_r1(table: dict | None) -> bool:
     if not table or table.get("board_model") or not table.get("destinations"):
         return False
     try:
-        _check_r1_print({**table, "board_model": "u_r1"})
+        _check_print({**table, "board_model": "u_r1"})
     except (ValueError, KeyError, TypeError):
         return False
     return True
@@ -355,21 +390,23 @@ def _corner_layout(table: dict) -> None:
 def validate_open(cfg: dict) -> None:
     """Check cross-field constraints for vision, release and collision geometry."""
     table = cfg["table"]
-    if table.get("board_model") == "u_r1":
-        _check_r1_print(table)
+    if is_printed(table):
+        _check_print(table)
     elif legacy_r1(table):
         raise ValueError("检测到旧版 R1 草稿，请载入 R1 实体板并复核工位。")
+    elif table.get("board_bounds") == list(R2_BOUNDS) and table.get("destinations"):
+        raise ValueError("缺少 R2 实体板板型，请载入 R2 图纸并重新核对工位。")
     if table.get("unfold") and not (table.get("corner") and table.get("fixed_drop")):
         raise ValueError("折叠起姿展开仅适用于左上角开口底板的定点抓放。")
     slots = table.get("destinations") or []
     if table.get("contest_third") and not table.get("contest_stones"):
-        raise ValueError("请启用 R1 标准玉石配色后再选择灰棕石。")
+        raise ValueError("请启用标准玉石配色后再选择灰棕石。")
     if table.get("contest_stones") and (
-        table.get("board_model") != "u_r1" or {slot["color"] for slot in slots} != {"green", "red", "brown"}
+        not is_printed(table) or {slot["color"] for slot in slots} != {"green", "red", "brown"}
     ):
-        raise ValueError("标准玉石配色仅适用于 R1 三色落点，请分别指定浅绿、玫紫和乳白。")
-    if table.get("colored_trays") and (table.get("board_model") != "u_r1" or not slots):
-        raise ValueError("彩色实体盘模式仅适用于带编号落点的 R1 底板。")
+        raise ValueError("标准玉石配色仅适用于 R1、R2 三色落点，请分别指定浅绿、玫紫和乳白。")
+    if table.get("colored_trays") and (not is_printed(table) or not slots):
+        raise ValueError("彩色实体盘模式仅适用于带编号落点的 R1、R2 底板。")
     if slots:
         if not table.get("fixed_drop") or table["fixed_drop"]["xy"] != slots[0]["xy"]:
             raise ValueError("编号落点需要定点模式，默认 B 点应为首个落点。")

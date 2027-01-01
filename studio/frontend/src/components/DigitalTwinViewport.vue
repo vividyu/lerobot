@@ -40,7 +40,7 @@ import {
   type RobotLinkSample,
 } from '../utils/lightboxGeometry'
 import { buildMountPlate, buildTableScene } from '../utils/openTableGeometry'
-import { isR1 } from '../utils/tableLayout'
+import { printSpec } from '../utils/tableLayout'
 import type { SortRisk, TableConfig } from '../services/colorSort'
 
 const props = withDefaults(
@@ -353,7 +353,7 @@ function clearTrail() {
   }
 }
 
-// A sphere enclosing the 800 mm sheet leaves the rig tiny in top view.
+// A sphere enclosing the whole sheet leaves the rig tiny in top view.
 // Fit the two boxes separately, reserving space below for the view controls.
 function fitPrintedTable(cam: THREE.PerspectiveCamera, direction: THREE.Vector3,
                          target: THREE.Vector3, robotBox: THREE.Box3, boardBox: THREE.Box3) {
@@ -377,6 +377,8 @@ function fitPrintedTable(cam: THREE.PerspectiveCamera, direction: THREE.Vector3,
   cam.position.copy(target).addScaledVector(direction, Math.max(distance, (high - low) / (top + bottom)))
 }
 
+const boardSpec = computed(() => printSpec(props.table))
+
 function fitRobot() {
   const cam = cameraRef.value,
     ctrl = controlsRef.value,
@@ -385,7 +387,7 @@ function fitRobot() {
   const box = new THREE.Box3().setFromObject(robot)
   if (ghostRobotRef.value?.visible) box.expandByObject(ghostRobotRef.value)
   if (lightboxBuiltRef.value?.root.visible) box.expandByObject(lightboxBuiltRef.value.cavityFrame)
-  const printed = board?.visible && !props.risk && isR1(props.table)
+  const printed = board?.visible && !props.risk && boardSpec.value
   const robotBox = printed ? box.clone() : null
   if (board?.visible && !props.risk) box.expandByObject(board)
   // Keep the problem area large enough to see even with an oversized board.
@@ -1022,7 +1024,7 @@ onBeforeUnmount(() => {
     <div ref="containerRef" class="scene-mount" />
     <div v-if="!risk" class="view-info">
       <span v-if="!photo" class="muted" data-testid="scene-label">
-        {{ table ? (isR1(table) ? '开放桌面 · R1 U 型卡口' : '开放桌面') + (table.surveyed ? ' · 已标定' : ' · 示意，未标定') :
+        {{ table ? (boardSpec ? '开放桌面 · '+boardSpec.label+' U 型卡口' : '开放桌面') + (table.surveyed ? ' · 已标定' : ' · 示意，未标定') :
           (lightboxConfig.calibrated ? '灯箱 · 已标定' : '灯箱 · 示意，未标定') }}
       </span>
       <div v-if="fresh" class="source-line">
@@ -1087,7 +1089,7 @@ onBeforeUnmount(() => {
         {{ name }}
       </button>
       <i />
-      <button v-if="table" :title="isR1(table)?'R1 U 型卡口 · 800 × 600 × 4 mm · 绿色取料框、三个彩色落点、橙红障碍物':table.corner?'左上角 L 形缺口 · 红色取料、紫色落盘、橙红障碍物':'开放桌面 · 绿色取料、橙色落盘、红色障碍物'" data-testid="table-overlay"
+      <button v-if="table" :title="boardSpec?boardSpec.label+' U 型卡口 · '+boardSpec.width+' × '+boardSpec.depth+' × '+boardSpec.thickness+' mm · 绿色取料框、三个彩色落点、橙红障碍物':table.corner?'左上角 L 形缺口 · 红色取料、紫色落盘、橙红障碍物':'开放桌面 · 绿色取料、橙色落盘、红色障碍物'" data-testid="table-overlay"
               :class="{active:showTable}" @click="showTable=!showTable"><Box/>桌面</button>
       <button v-else title="显示灯箱边界" :class="{ active: showLightbox }" @click="showLightbox = !showLightbox">
         <Box />边界

@@ -1,3 +1,4 @@
+import { isPrinted, type PrintedLayout } from '../utils/tableLayout'
 import type { CameraName } from '../types/studio'
 import { requestJson } from './studioApi'
 
@@ -10,7 +11,7 @@ export const colors = {
   white: { name: '白色', swatch: '#eef1f7' },
 } as const
 export type Color = keyof typeof colors
-// The R1 competition set keeps the original wire IDs and numbered destinations.
+// The printed boards keep the original wire IDs and numbered destinations.
 export const contestColors = {
   green: { name: '浅绿', swatch: '#9bdbaa' },
   red: { name: '玫紫', swatch: '#dc73af' },
@@ -20,7 +21,7 @@ const taupeColors = { ...contestColors, brown: { name: '灰棕', swatch: '#b19a8
 const contestPalette = { ...colors, ...contestColors }
 const taupePalette = { ...colors, ...taupeColors }
 export const usesContestStones = (table?: TableConfig | null) =>
-  table?.board_model === 'u_r1' && table.contest_stones === true
+  isPrinted(table) && table?.contest_stones === true
 export const contestColorsFor = (table: TableConfig) =>
   table.contest_third === 'taupe' ? taupeColors : contestColors
 export function colorsFor(table?: TableConfig | null) {
@@ -92,7 +93,7 @@ export interface SortRisk {
   message: string
 }
 export interface TableConfig {
-  board_model?: 'u_r1'
+  board_model?: 'u_r1' | 'u_r2'
   contest_stones?: boolean
   contest_third?: 'taupe'
   colored_trays?: boolean
@@ -473,10 +474,10 @@ export const colorSort = {
   autoCapture: () => requestJson<AutoCaptureStatus>(root+'/auto-capture',{cache:'no-store',signal:AbortSignal.timeout(5000)}),
   setAutoCapture: (settings:AutoCaptureSettings) => post<AutoCaptureStatus>('/auto-capture',settings),
   openAutoCapture: () => post<AutoCaptureStatus>('/auto-capture/open',{}),
-  r1Template: () => requestJson<OpenConfig>(root+'/template?layout=r1&fixed=true',
+  printedTemplate: (layout:PrintedLayout) => requestJson<OpenConfig>(root+'/template?layout='+layout+'&fixed=true',
     {cache:'no-store',signal:AbortSignal.timeout(5000)}),
-  r1SavedLayout: () => requestJson<{config:OpenConfig|null;needs_review?:boolean}>(
-    root+'/saved-layout?layout=r1&fixed=true', {cache:'no-store',signal:AbortSignal.timeout(5000)}),
+  printedSavedLayout: (layout:PrintedLayout) => requestJson<{config:OpenConfig|null;needs_review?:boolean}>(
+    root+'/saved-layout?layout='+layout+'&fixed=true', {cache:'no-store',signal:AbortSignal.timeout(5000)}),
   template: (corner=false, fixed=false) => requestJson<OpenConfig>(
     root+'/template?layout='+(corner?'corner':'rect')+(fixed?'&fixed=true':''), {
     cache:'no-store', signal:AbortSignal.timeout(5000),

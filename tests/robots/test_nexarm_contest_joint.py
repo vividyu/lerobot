@@ -59,12 +59,14 @@ def _wait(rig, *, until_pause=False):
     pytest.fail("round did not finish")
 
 
-@pytest.mark.parametrize("fixed", ["corner", "r1"], indirect=True)
+@pytest.mark.parametrize("fixed", ["corner", "r1", "r2"], indirect=True)
 def test_numbered_round_uses_one_approval_and_one_persistent_scene(rig, fixed):  # noqa: F811
     # Sheet 3's three suggested positions, expressed in the Studio coordinate system.
     stones = STONES
     if fixed.table.get("board_model") == "u_r1":
         stones = [("green", [140.3, -80]), ("red", [230.3, -80]), ("brown", [185.3, -175])]
+    elif fixed.table.get("board_model") == "u_r2":
+        stones = [("green", [130.3, -80]), ("red", [210.3, -80]), ("brown", [170.3, -155])]
     slots = _approve(rig, fixed, stones)
     cfg = fixed.cfg
     result = _wait(rig)

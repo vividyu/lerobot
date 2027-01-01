@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from . import color_vision, seg_data, table_vision
+from .board_model import is_printed
 from .photo_pose import fingerprint
 
 COLORS = seg_data.COLORS
@@ -373,7 +374,7 @@ def router(data: seg_data.SegData, sorting: Any) -> APIRouter:
             }
             cfg = sorting.state.get("config") or {}
             table = cfg.get("table") or {}
-            if body.camera == "front" and table.get("board_model") == "u_r1" and table.get("surveyed"):
+            if body.camera == "front" and is_printed(table) and table.get("surveyed"):
                 try:
                     sorting.require_saved(cfg)
                     board = table_vision.locate(image, table)

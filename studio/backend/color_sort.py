@@ -17,6 +17,7 @@ from pydantic import Field
 from . import color_vision as vision, fixed_vision, r1_tray, seg_perception, sort_policy, table_unfold, table_vision
 from . import wrist_servo
 from .auto_capture import AutoCapture, CaptureRun, CaptureSettings
+from .board_model import PRINTED_MODELS, PrintedLayout, board_label, is_printed
 from .bus_manager import (
     STUDIO_ROOT,
     URDF_CALIBRATION_PATH,
@@ -181,12 +182,12 @@ def validate_config(data: SortConfig) -> dict:
     if data.transit_z < max(data.pick_z + data.hover_mm, data.place_z + 10):
         raise ValueError("搬运高度须覆盖预抓高度，并高于释放位置至少 10 mm。")
     if data.adaptive_pick and not (
-        data.table and data.table.board_model == "u_r1" and data.table.destinations and data.table.fixed_drop
+        data.table and is_printed(cfg.get("table")) and data.table.destinations and data.table.fixed_drop
     ):
-        raise ValueError("多抓点优化仅适用于已配置三色落点的 R1 工位。")
+        raise ValueError("多抓点优化仅适用于已配置三色落点的 R1/R2 工位。")
     if data.grasp_profiles:
-        if not data.table or data.table.board_model != "u_r1" or not data.table.destinations:
-            raise ValueError("多角度抓取仅适用于 R1 实体板。")
+        if not data.table or not is_printed(cfg.get("table")) or not data.table.destinations:
+            raise ValueError("多角度抓取仅适用于 R1/R2 实体板。")
         used = {data.roll_tick}
         for profile in data.grasp_profiles:
             if not profile.verified or profile.roll_tick in used:
@@ -255,7 +256,7 @@ def _read_survey(saved: dict) -> tuple[dict, str]:
         if issues:
             return cfg, f"彩色实体盘尺寸未确认（{'；'.join(issues)}），可先预览和标注，请补充盘底承料面高度与允许落差后再规划。"
     if cfg.get("table") and cfg["table"].get("contest_stones") and not cfg["table"]["surveyed"]:
-        return cfg, "已切换到 R1 标准工位，请复核双摄、工位和抓放高度后保存。"
+        return cfg, f"已切换到 {board_label(cfg['table'])}，请复核双摄、工位和抓放高度后保存。"
     return cfg, REVIEW_VISION if restore_fixed_vision(cfg) else ""
 
 
@@ -263,7 +264,9 @@ def _layout_key(config: dict) -> str:
     """Keep the last saved survey for each mounting arrangement on this machine."""
     if not config.get("table"):
         return "legacy"
-    if config["table"].get("board_model") == "u_r1" or legacy_r1(config["table"]):
+    if is_printed(config["table"]):
+        return PRINTED_MODELS[config["table"]["board_model"]] + "_fixed"
+    if legacy_r1(config["table"]):
         return "r1_fixed"
     layout = "corner" if config["table"].get("corner") else "table"
     return layout + ("_fixed" if config["table"].get("fixed_drop") else "")
@@ -308,7 +311,7 @@ def _describe(frame, image, runtime, board, quality, color, *, stone=None, slots
             scene["occupied_slots"] = [
                 slot for slot in slots if slot["xy"] != target and (
                     slot["state"] == "occupied"
-                    or (cfg["table"].get("board_model") == "u_r1" and slot["state"] == "unknown"
+                    or (is_printed(cfg["table"]) and slot["state"] == "unknown"
                         and not fixed_vision.lighting_only(slot))
                 )
             ]
@@ -349,12 +352,14 @@ class ColorSort:
     def __init__(
         self, bus: NexArmBusManager, cameras: CameraPool, hardware: Callable, logs: Any,
         *, default_scene: SceneType | None = None,
+        default_board: PrintedLayout | None = None,
         fixed_pick_mode: bool = False,
         record_feedback: Callable[[dict], None] | None = None,
         samples: VisionSampleStore | None = None,
     ) -> None:
         """Load the local survey and mount the sorting routes."""
         self.bus, self.cameras, self.hardware, self.logs = bus, cameras, hardware, logs
+        self.preview_layout: PrintedLayout = default_board or "r2"
         folder = STUDIO_ROOT / "data" if bus.cal_path == URDF_CALIBRATION_PATH else bus.cal_path.parent
         self.path = folder / "color_sort.json"
         self.segmenter = None
@@ -408,6 +413,13 @@ class ColorSort:
                 cfg, review = _read_survey(saved)
                 if default_scene and _scene_type(cfg) != default_scene:
                     self.state["message"] = "已有标定属于另一场景，已保留原文件。请先标定当前工位。"
+                elif default_board and cfg.get("table") and cfg["table"].get("board_model") != f"u_{default_board}":
+                    # The two prints share all tag centres. A valid homography cannot prove
+                    # the physical board revision or the height and location of its trays.
+                    self.state.update(
+                        scene_type="open_table", steps=OPEN_STEPS,
+                        message=f"已保留原工位标定。请核对并保存 {default_board.upper()} 实体板后再分拣。",
+                    )
                 elif review:
                     self.state.update(
                         config=cfg, needs_review=True, scene_type="open_table", steps=_steps(cfg),
@@ -550,7 +562,7 @@ class ColorSort:
         except OSError as exc:
             raise HTTPException(500, "无法打开采集目录，请按面板中的路径手动访问。") from exc
 
-    def saved_layout(self, layout: Literal["corner", "rect", "r1"], fixed: bool) -> dict:
+    def saved_layout(self, layout: Literal["corner", "rect", "r1", "r2"], fixed: bool) -> dict:
         """Recover only a draft. Never adopt a saved survey or issue approval IDs on read."""
         key = ("table" if layout == "rect" else layout) + ("_fixed" if fixed else "")
         with checked(), self.lock:
@@ -628,7 +640,7 @@ class ColorSort:
                 raise ValueError("B 点占用演练仅适用于定点抓放。")
             if req.scenario in ("miss_once", "empty", "blocked") and not cfg["table"].get("fixed_drop"):
                 raise ValueError("夹爪接触与空夹恢复演练仅适用于定点抓放。")
-            if req.scenario == "unfold" and _layout_key(cfg) not in ("corner_fixed", "r1_fixed"):
+            if req.scenario == "unfold" and _layout_key(cfg) not in ("corner_fixed", "r1_fixed", "r2_fixed"):
                 raise ValueError("折叠起姿展开演练仅适用于缺口底板的定点抓放。")
             # Simulation has no reference to the camera pool, active job, or a real bus.
             trial = TableSimulation(for_color(cfg, req.color), req.color, req.scenario, req.seed)
@@ -640,9 +652,9 @@ class ColorSort:
         """Create isolated simulated instances. Never attach the active bus or camera pool."""
         with checked():
             cfg = open_config(req.config)
-            if (cfg["table"].get("board_model") != "u_r1" or not cfg["table"].get("fixed_drop")
+            if (not is_printed(cfg["table"]) or not cfg["table"].get("fixed_drop")
                     or len(cfg["table"].get("destinations", [])) != 3):
-                raise ValueError("压力测试需要 R1 三色落点工位。")
+                raise ValueError("压力测试需要 R1/R2 三色落点工位。")
             return self.stress.start(cfg, req.mode, req.scenario, req.seed, req.rounds)
 
     def stress_status(self, job_id: Id) -> dict:
@@ -671,7 +683,7 @@ class ColorSort:
                 raise ValueError("组合图步长应为 0 或 5～50 mm。")
             if req.simulate:
                 env = {"cal": default_urdf_calibration(), "limits": v1_joint_limits({})}
-                if cfg["table"].get("board_model") == "u_r1":
+                if is_printed(cfg["table"]):
                     env["home"] = qt.load_sorting_config()["poses"].get("home")
             else:
                 self.require_saved(cfg)
@@ -697,7 +709,7 @@ class ColorSort:
             return {
                 "scene_type": scene,
                 "sort_table": table,
-                "scene_preview": template("r1")["table"] if scene == "open_table" and table is None else None,
+                "scene_preview": template(self.preview_layout)["table"] if scene == "open_table" and table is None else None,
             }
 
     def manual_return_scene(self, warnings: list[str]) -> tuple[dict | None, bool]:
@@ -763,7 +775,7 @@ class ColorSort:
             )
             status = dict(self.state, expires_in_ms=remaining, auto_capture=self.auto_capture.indicator())
             status["fixed_pick"] = self.fixed_pick.status()
-            if ((self.state.get("config") or {}).get("table") or {}).get("board_model") == "u_r1":
+            if is_printed((self.state.get("config") or {}).get("table")):
                 status["wrist_contact_uv"] = wrist_servo.contact_aim(self.state["config"])
                 try:
                     status["seg_model_id"] = self._seg_model()
@@ -903,18 +915,18 @@ class ColorSort:
             "cal": self.bus.get_calibration(),
             "lamp": None if table else self.bus.get_lightbox_config(),
             "limits": v1_joint_limits(config),
-            "home": config["poses"].get("home") if table and table.get("board_model") == "u_r1" else None,
+            "home": config["poses"].get("home") if is_printed(table) else None,
         }
 
     def _prepare_vision(self, cfg: dict) -> None:
         """Keep ONNX initialization outside the fresh-frame interval and all motion."""
         table = cfg.get("table") or {}
-        if table.get("board_model") == "u_r1" and table.get("destinations") and self.segmenter:
+        if is_printed(table) and table.get("destinations") and self.segmenter:
             self.segmenter.prepare_active()
 
     def _seg_model(self) -> str:
         table = (self.state.get("config") or {}).get("table") or {}
-        if self.segmenter and table.get("board_model") == "u_r1" and table.get("destinations"):
+        if self.segmenter and is_printed(table) and table.get("destinations"):
             return self.segmenter.active()
         return "opencv"
 
@@ -923,7 +935,7 @@ class ColorSort:
         if (
             self.segmenter
             and hasattr(self.segmenter, "active_wrist")
-            and table.get("board_model") == "u_r1"
+            and is_printed(table)
             and table.get("destinations")
         ):
             return self.segmenter.active_wrist()
@@ -1032,8 +1044,8 @@ class ColorSort:
         """Verify that the selected devices and zero calibration still match disk."""
         if self.state["needs_review"]:
             if (self.state["config"].get("table") or {}).get("contest_stones"):
-                raise ValueError("请复核 R1 工位、双摄和抓放高度后保存。")
-            raise ValueError(REVIEW_R1 if self.state["config"]["table"].get("board_model") == "u_r1" else REVIEW_VISION)
+                raise ValueError(f"请复核 {board_label(self.state['config']['table'])}、双摄和抓放高度后保存。")
+            raise ValueError(self.state["message"] or REVIEW_VISION)
         saved = read(self.path)
         if not saved or not cfg:
             raise ValueError("请先完成分拣双摄标定。")
@@ -1441,7 +1453,7 @@ class ColorSort:
         self.start_ticks = self.bus.sort_read()
         self._guard_auto()
         multiple = (
-            cfg["table"].get("board_model") == "u_r1"
+            is_printed(cfg["table"])
             and len(scene.get("candidates", [])) > 1
         )
         if multiple and preferred is None and (cfg.get("adaptive_pick") or self._seg_model() != "opencv"):

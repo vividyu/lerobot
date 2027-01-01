@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { Camera, Database, MapPin, FlaskConical, Focus, PanelRightOpen, Play, Route, Square, Settings2, ChevronRight, TriangleAlert, ChartNoAxesColumn } from 'lucide-vue-next'
 import { colorSort, colorsFor, usesContestStones, wristScope, scenarios, type Scenario, type OpenConfig, type TableConfig, type Color, type SortItem, type SortConfig, type SortState, type BatchItem, type SortRisk, type GrabConfirmation, type FixedPickPreview } from '../services/colorSort'
 import type { HardwareYamlConfig, TelemetrySnapshot, UrdfCalibration } from '../types/studio'
-import { describeDrop, fixedDraft, graspProblem, isR1, layoutProblem, onBoard, restoreSurvey } from '../utils/tableLayout'
+import { boards, describeDrop, fixedDraft, graspProblem, isPrinted, layoutOf, layoutProblem, onBoard, printSpec, restoreSurvey, type BoardLayout, type PrintedLayout } from '../utils/tableLayout'
 import SortGuide from './SortGuide.vue'
 import SortRiskPreview from './SortRiskPreview.vue'
 import SortPickPreview from './SortPickPreview.vue'
@@ -18,7 +18,7 @@ import ColorCalibration from './ColorCalibration.vue'
 
 const props = defineProps<{
   active: boolean
-  openTable: boolean
+  openTable: TableConfig|null
   panel: boolean
   calibration: UrdfCalibration
   telemetry: TelemetrySnapshot
@@ -45,10 +45,12 @@ const labels = {
   completed: '已完成', stopped: '已停止', error: '未完成',
 }
 const state = shallowRef<SortState>()
+const activeSheet = computed(() => printSpec(state.value?.config?.table))
 const taughtPick = computed(() => state.value?.fixed_pick?.enabled ? state.value.fixed_pick : undefined)
+const initialSheet = computed(() => printSpec(props.openTable) ?? boards.u_r2)
 const pickPreview = shallowRef<FixedPickPreview>()
 const useTable = computed(() => state.value?.config ? !!state.value.config.table :
-  state.value?.scene_type ? state.value.scene_type === 'open_table' : props.openTable)
+  state.value?.scene_type ? state.value.scene_type === 'open_table' : !!props.openTable)
 const selected = ref<Color>('green')
 const phase = computed(() => state.value?.phase ?? 'idle')
 const scene = computed(() => state.value?.scene)
@@ -70,7 +72,7 @@ const engineTitle = computed(() => wristModel.value && wristModel.value !== 'ope
   ? `全局 ${state.value?.seg_model_id}\n腕摄 ${wristModel.value}` +
     (state.value?.wrist_pick_colors?.length ? '\n腕摄仅在指定颜色预抓时使用 YOLO，其他情况使用 OpenCV。' : '')
   : state.value?.seg_model_id)
-const rankBatch = computed(() => isR1(state.value?.config?.table) && (state.value?.config?.adaptive_pick||useSegmentation.value))
+const rankBatch = computed(() => activeSheet.value && (state.value?.config?.adaptive_pick||useSegmentation.value))
 const collisionOnly = computed(() => state.value?.collision_only_mode ?? state.value?.config?.collision_only_mode ?? true)
 const sortWarnings = computed(() => state.value?.warnings ?? [])
 const warningsOpen = ref(false)
@@ -79,7 +81,7 @@ const batchHint = computed(() => {
   if (collisionOnly.value) {
     return '先到取料区上方，水平对中后垂直抓放。普通偏差自动复测纠偏。碰撞风险、急停、失联或无法确认抓放状态时会暂停。'
   }
-  if (!isR1(state.value?.config?.table)) return '确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'
+  if (!activeSheet.value) return '确认占用的落点会跳过，最后复查一次。全局画面暂时看不清落点时仍会继续。'
   const order = rankBatch.value ? '优先评估整轮抓放顺序。' : '按编号抓放。'
   return order + '落点反光或阴影不影响抓放。发现占用或障碍时先跳过，最后复查一次。'
 })
@@ -177,8 +179,8 @@ const scanReason = computed(() => {
   if (state.value?.review_reason) return state.value.review_reason
   if (props.locked) return '请先结束当前操作或任务。'
   if (state.value?.simulated) return '当前仅有演练数据，请重新读取实机标定。'
-  if (needsReview.value) return isR1(state.value?.config?.table)
-    ? '请复核 R1 工位、相机和抓放参数后保存。'
+  if (needsReview.value) return activeSheet.value
+    ? '请复核 '+activeSheet.value.label+' 工位、相机和抓放参数后保存。'
     : '请复核实测九码、全局摄像头内参和抓放参数，保存后才能执行。'
   if (unsavedFixed.value) return '定点抓放草稿尚未保存。请先复核并保存，或恢复已保存设置。'
   if (contest.value&&!slots.value.some(d=>d.color===selected.value))return '所选颜色尚未设置落点。'
@@ -193,7 +195,7 @@ const controlReason = computed(() => (!props.canOperate || !session.value)
 const autoReason = computed(() => {
   const pick = taughtPick.value
   if (pick) {
-    if (!contest.value || !isR1(state.value?.config?.table)) return '请先保存 R1 三色工位。'
+    if (!contest.value || !activeSheet.value) return '请先保存 R1 或 R2 三色工位。'
     if (state.value?.possible_load) return '请先人工核实上轮夹持状态。'
     if (scanReason.value) return scanReason.value
     if (chosen.value.length !== 1 || chosen.value[0].color !== 'green') return '请核对绿色玉石的编号落点。'
@@ -232,7 +234,7 @@ type Mode='live'|'map'|'table'|'simulate'|'guide'|'stress'
 const mode=ref<Mode>('live')
 const draft=ref<OpenConfig>()
 const draftColors=computed(()=>colorsFor(draft.value?.table))
-const stressAvailable=computed(()=>draft.value?isR1(draft.value.table):firstRun.value||isR1(state.value?.config?.table))
+const stressAvailable=computed(()=>draft.value?isPrinted(draft.value.table):firstRun.value||!!activeSheet.value)
 const stressBusy=ref(false)
 // Mode and board changes never write a survey or overwrite another mode's draft.
 const drafts=new Map<string,OpenConfig>()
@@ -245,9 +247,7 @@ function surveyKey(table:TableConfig) {
   return JSON.stringify([table.camera,table.marker_size_mm,table.marker_corners,table.trial_markers,
     table.marker_xy.map(point=>onBoard(table,point))])
 }
-type Layout='rect'|'corner'|'r1'
-const layoutOf=(table:TableConfig):Layout=>isR1(table)?'r1':table.corner?'corner':'rect'
-const keyFor=(layout:Layout,fixed:boolean)=>[layout,fixed].join('/')
+const keyFor=(layout:BoardLayout,fixed:boolean)=>[layout,fixed].join('/')
 const draftFixed=computed(()=>!!draft.value?.table.fixed_drop)
 // Approvals belong to the measured wrist optics, jaw configuration and tool heights.
 watch(()=> {
@@ -297,7 +297,7 @@ const availableScenarios=computed<Partial<Record<Scenario,string>>>(()=>{
   if(!draftFixed.value)return scenarios
   const options={...fixedScenarios}
   if(draft.value?.table.corner)options.unfold='折叠起姿'
-  if(isR1(draft.value?.table))options.angle='长条玉石 · J5 自动选角'
+  if(isPrinted(draft.value?.table))options.angle='长条玉石 · J5 自动选角'
   return options
 })
 const fixedExpectations:Partial<Record<Scenario,string>>={
@@ -324,7 +324,7 @@ const simBusy=ref(false)
 const offlineBusy=computed(()=>fetching.value||inspecting.value||simBusy.value||stressBusy.value)
 const toolsLocked=computed(()=>offlineBusy.value||activeTask.value||!!pending.value)
 const live=computed(()=>mode.value==='live'&&!calibrating.value)
-const captureAvailable=computed(()=>props.active&&live.value&&(firstRun.value||isR1(state.value?.config?.table)))
+const captureAvailable=computed(()=>props.active&&live.value&&(firstRun.value||!!activeSheet.value))
 const captureOpen=ref(false)
 watch(captureAvailable,available=>{if(!available)captureOpen.value=false})
 const titles={guide:'工位设置',live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定',stress:'压力测试'}
@@ -355,21 +355,22 @@ watch([activeTask, live, editing, captureOpen, () => props.active, () => state.v
   () => { pickPreview.value = undefined })
 
 // Reuse an existing survey in its own frame. Only an empty open station
-// starts on R1, never an old L-shaped or rectangular survey relabelled R1.
-async function r1Draft(reset=false){
-  const saved=reset?null:await colorSort.r1SavedLayout()
-  const cfg=saved?.config??await colorSort.r1Template()
-  if(!isR1(cfg.table))throw new Error('网关未返回 R1 实体板，请检查工控台版本。')
+// starts on R2. An archived template must match the requested print.
+async function printedDraft(layout:PrintedLayout,reset=false){
+  const saved=reset?null:await colorSort.printedSavedLayout(layout)
+  const cfg=saved?.config??await colorSort.printedTemplate(layout)
+  if(!cfg.table||layoutOf(cfg.table)!==layout)throw new Error('网关未返回 '+layout.toUpperCase()+' 实体板，请检查工控台版本。')
   if(!saved?.config){
     delete cfg.table.unfold
     delete cfg.grasp_profiles
     delete cfg.adaptive_pick
-    cfg.collision_only_mode = true
   }else{
     // An archived layout is a draft, not a current hardware approval.
     cfg.grasp_profiles?.forEach(p=>{p.verified=false})
-    if (cfg.collision_only_mode === undefined) cfg.collision_only_mode = true
   }
+  // Approval of continuous operation on a different sheet is not transferable.
+  if(layout==='r2')cfg.collision_only_mode=false
+  else cfg.collision_only_mode??=true
   return {cfg,review:!!saved?.needs_review}
 }
 
@@ -382,12 +383,12 @@ async function openMode(next:Mode,chooseFixed=false) {
     fetching.value=true
     try {
       const current=state.value?.config
-      const restored=!current?.table&&(chooseFixed||useTable.value)?await r1Draft():null
+      const restored=!current?.table&&(chooseFixed||useTable.value)?await printedDraft(initialSheet.value.layout):null
       const cfg=current?.table ? structuredClone(current) as OpenConfig
         : restored?.cfg??await colorSort.template(false)
       cfg.table.surveyed=false
       draft.value=cfg
-      if(!current?.table&&!isR1(cfg.table))examples.set(draft.value.table,surveyKey(draft.value.table))
+      if(!current?.table&&!isPrinted(cfg.table))examples.set(draft.value.table,surveyKey(draft.value.table))
       if(needsReview.value||restored?.review)migrated.add(draft.value.table)
     } catch(e){ problem.value=(e as Error).message; return }
     finally { fetching.value=false }
@@ -403,9 +404,9 @@ async function openGuide(){
   await openMode('table',true)
   if(props.active&&draftFixed.value&&!problem.value)mode.value='guide'
 }
-async function openR1(){
+async function openR2(){
   await openMode('table')
-  if(props.active&&!problem.value)await changeLayout('r1')
+  if(props.active&&!problem.value)await changeLayout('r2')
 }
 function restoreSaved(){
   if(!live.value||toolsLocked.value)return
@@ -416,15 +417,16 @@ function restoreSaved(){
 async function changeTask(fixed:boolean) {
   const table=draft.value?.table
   if(!table||!!table.fixed_drop===fixed)return
-  // Tray work uses a separate, editable survey. The R1 print has three fixed circles.
+  // Tray work uses a separate, editable survey. Both U-cut prints have three fixed circles.
   await changeLayout(table.corner?'corner':'rect',false,fixed)
 }
 
-async function changeLayout(layout:Layout, reset=false, fixed=draftFixed.value) {
+async function changeLayout(layout:BoardLayout, reset=false, fixed=draftFixed.value) {
   const current=draft.value
   if(!current||toolsLocked.value||mode.value!=='table')return
   const corner=layout!=='rect'
-  if(layout==='r1')fixed=true
+  const printed=layout==='r1'||layout==='r2'
+  if(printed)fixed=true
   const old=keyFor(layoutOf(current.table),draftFixed.value)
   const key=keyFor(layout,fixed)
   if(!reset&&old===key)return
@@ -435,8 +437,8 @@ async function changeLayout(layout:Layout, reset=false, fixed=draftFixed.value) 
     let next=reset?undefined:drafts.get(key)
     let example=false
     let review=false
-    if(layout==='r1'&&!next){
-      const restored=await r1Draft(reset)
+    if(printed&&!next){
+      const restored=await printedDraft(layout,reset)
       next=restored.cfg
       review=restored.review
     }else if(!reset&&!next&&(fixed||draftFixed.value)){
@@ -608,11 +610,13 @@ async function save(config: SortConfig) {
     if(issue){problem.value=issue;return}
     if(!config.grasp_profiles?.length)delete config.grasp_profiles
   }
-  // Always keep the live runtime policy instead of letting a stale geometric draft silently revert it.
-  config = { ...config, collision_only_mode: collisionOnly.value }
+  // Retain the active station's live policy on re-save. A newly activated R2
+  // always starts with strict review, independently of the previous board.
+  const newR2=config.table?.board_model==='u_r2'&&activeSheet.value?.layout!=='r2'
+  config = { ...config, collision_only_mode: newR2 ? false : collisionOnly.value }
   const source = cameras.value
   const text=config.table?.destinations?.length
-    ? '保存 '+config.table.destinations.map(d=>colorsFor(config.table)[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
+    ? (newR2?'R2 首次保存后使用严格复核模式。':'')+'保存 '+config.table.destinations.map(d=>colorsFor(config.table)[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
     : config.table?.fixed_drop
     ? '启用定点抓放，B 点'+describeDrop(config.table)+'。'+(config.table.corner?'从折叠待命位起步时，请预留张爪、抬肘和抬肩的空间。':'')+'请确认已实测板面、双摄、指垫中心和高度。保存会使原方案失效，不移动机械臂。'
     : '请确认两台摄像头、两个工作面、夹爪映射与高度均已实测。保存会替换分拣标定并使原方案失效，不移动机械臂。'
@@ -691,7 +695,7 @@ async function acknowledgeEmpty() {
 // This permission applies only to the operation confirmed here. It is never saved in the survey.
 const foldedNotice=computed(()=>taughtPick.value ? '请确认从臂在待命位，夹爪空置，托盒不承重，展开和返程通道无障碍。' :
   saved.value?.table.corner && saved.value.table.fixed_drop
-  ? '请确认夹爪空置、托盒不承重、展开路径无障碍。' + (saved.value.table.board_model === 'u_r1'
+  ? '请确认夹爪空置、托盒不承重、展开路径无障碍。' + (isPrinted(saved.value.table)
     ? '折叠起姿会先单独抬肘，再到高位待命。张爪后将重新识别玉石，按实测姿态规划抓取。'
     : '折叠待命位会先自动张开夹爪，再抬肘、抬肩展开。')
   : '')
@@ -952,17 +956,17 @@ async function toggleCollisionOnly() {
                   class="btn-industrial" :disabled="locked || !live" @click="acknowledgeEmpty">
             人工确认空爪 · 不移动
           </button>
-          <button v-if="!activeTask&&state?.config?.table&&!isR1(state.config.table)" data-testid="open-r1"
-                  class="btn-industrial" :disabled="toolsLocked" @click="openR1">
-            <MapPin/>当前为{{state.config.table.corner?' L 形板':'矩形板'}} · {{isR1(draft?.table)?'继续设置':'载入'}} R1 实体板草稿
+          <button v-if="!activeTask&&state?.config?.table&&activeSheet?.layout!=='r2'" data-testid="open-r2"
+                  class="btn-industrial" :disabled="toolsLocked" @click="openR2">
+            <MapPin/>当前为{{activeSheet?.label??(state.config.table.corner?' L 形板':'矩形板')}} · {{printSpec(draft?.table)?.layout==='r2'?'继续设置':'载入'}} R2 实体板草稿
           </button>
           <section v-if="firstRun">
             <h3>首次使用</h3>
-            <p class="meta">默认使用 R1 实体板。核对双摄和三个印刷落点的颜色，确认后保存工位。</p>
+            <p class="meta">默认使用 {{initialSheet.label}} 实体板（{{initialSheet.width}} × {{initialSheet.depth}} × {{initialSheet.thickness}} mm）。核对双摄和三个印刷落点的颜色，确认后保存工位。</p>
             <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide">开始三步设置<ChevronRight/></button>
           </section>
           <section v-if="contest" data-testid="contest">
-            <h3>{{isR1(state?.config?.table)?'R1 实体板 · ':''}}本轮抓放 <small class="engine" :title="engineTitle">{{ isR1(state?.config?.table) ? engineLabel : activeTask ? '按编号执行' : '每种颜色只抓一块' }}</small></h3>
+            <h3>{{activeSheet?activeSheet.label+' 实体板 · ':''}}本轮抓放 <small class="engine" :title="engineTitle">{{ activeSheet ? engineLabel : activeTask ? '按编号执行' : '每种颜色只抓一块' }}</small></h3>
             <label class="choice" v-for="d in slots" :key="d.id" :class="{picked:checked.includes(d.color),running:slotResult(d.id)?.state==='running'}">
               <input type="checkbox" v-model="checked" :value="d.color" :disabled="locked||!!taughtPick" :data-testid="'check-'+d.color"/>
               <i :style="{background:colors[d.color].swatch}"/>
@@ -1021,7 +1025,7 @@ async function toggleCollisionOnly() {
               <MapPin />{{ needsReview?'复核定点标定':fixed?'调整 B 点':draftFixed?'继续设置定点抓放':'定点抓放 A → B' }}
             </button>
             <p v-if="needsReview" class="warn" role="status" data-testid="survey-review">
-              {{ isR1(state?.config?.table)?'请复核 R1 工位、相机和抓放参数后保存。':'旧示例参数已替换为实测九码和全局摄像头内参草稿，请核对后保存。原标定文件未改动。' }}
+              {{ activeSheet?'请复核 '+activeSheet.label+' 工位、相机和抓放参数后保存。':'旧示例参数已替换为实测九码和全局摄像头内参草稿，请核对后保存。原标定文件未改动。' }}
             </p>
             <p v-else-if="fixed&&saved&&!contest" class="meta" data-testid="saved-drop">
               已保存 B 点{{ describeDrop(saved.table) }}。<template v-if="!activeTask">开始前请确认落点空置。</template>
@@ -1067,7 +1071,7 @@ async function toggleCollisionOnly() {
             </template>
           </section>
           <section v-if="state?.config&&(!contest||editing)">
-            <h3>{{ isR1(state.config.table)?'R1 实体板 · U 型卡口':state.config.table?.corner?'左上角 L 形缺口':state.config.table?'开放桌面':'灯箱双摄' }} <small>全局 {{ yaml.front_cam }} · 夹爪 {{ yaml.wrist_cam }}</small></h3>
+            <h3>{{ activeSheet?activeSheet.label+' 实体板 · U 型卡口':state.config.table?.corner?'左上角 L 形缺口':state.config.table?'开放桌面':'灯箱双摄' }} <small>全局 {{ yaml.front_cam }} · 夹爪 {{ yaml.wrist_cam }}</small></h3>
             <p class="meta">抓取 Z {{ state.config.pick_z }} · 松爪 Z {{ state.config.place_z }} · 搬运 Z {{ state.config.transit_z }} mm</p>
           </section>
         </div>

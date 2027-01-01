@@ -1,4 +1,4 @@
-"""One cancellable, isolated R1 simulation job. No serial, camera, filesystem or training API."""
+"""One cancellable, isolated printed-board simulation job. No serial, camera or training API."""
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ class StressJob:
             }
             self.config = deepcopy(config)
             self.worker = threading.Thread(
-                target=self._compute, args=(self.config,), name="r1-offline-stress", daemon=True
+                target=self._compute, args=(self.config,), name="table-offline-stress", daemon=True
             )
             self.worker.start()
             return self.get(self.status["id"])

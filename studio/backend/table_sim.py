@@ -14,12 +14,13 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision, fixed_vision, r1_tray, seg_perception, table_vision
+from .board_model import PRINTED_MODELS, is_printed
 from .bus_manager import default_urdf_calibration, qt, ticks_to_urdf_joints, v1_joint_limits
 from .color_planner import ColorPlanner
 from .color_task import FIXED_STEPS, OPEN_STEPS, ColorCycle, check_scene, encode, fresh_front, preflight
 from .grasp_angles import choose, closing_axis
 from .round_order import _FINGER_HALF_WIDTH_MM
-from .table_geometry import R1_BOUNDS, R1_CUT, R1_RELIEF_MM, R1_WING_MM, TIP_ABOVE_TCP_MM
+from .table_geometry import PRINTED_DATUMS, R1_RELIEF_MM, R1_WING_MM, TIP_ABOVE_TCP_MM
 
 PAINT = {
     "red": (34, 32, 194),
@@ -30,12 +31,14 @@ PAINT = {
     "brown": (48, 91, 149),
 }
 CONTEST_PAINT = {"green": (124, 156, 119), "red": (102, 64, 123), "brown": (190, 215, 220)}
-_R1_HEIGHT = 392.0
+# The virtual optical centre is fixed to the mount. R2 raises the physical
+# print by 1 mm without moving that centre or changing the lens.
+_CAMERA_Z_MM = 392.0
 # (Principal x in the output frame, optical axis in mm from the print's left edge.)
-_R1_CENTRED = (320, 400)
+_CENTRED = (320, 400)
 # Scale the [16, 976) sensor crop to 640x480. Aim 50 mm farther right to keep
 # the pick area clear of the reference patch, even in the shifted-camera trial.
-_R1_WIDE_LEFT = ((1280 / 2 - 16) * 640 / 960, 450)
+_WIDE_LEFT = ((1280 / 2 - 16) * 640 / 960, 450)
 _WIDE_FOCAL = 272.18
 _WIDE_K1 = 0.010001
 
@@ -58,19 +61,20 @@ def _canvas(level: int = 100) -> np.ndarray:
     return np.full((480, 640, 3), level, np.uint8)
 
 
-def _r1_view(table: dict) -> tuple[float, float]:
-    if table.get("board_model") == "u_r1" and table.get("camera", {}).get("wide_left") is True:
-        return _R1_WIDE_LEFT
-    return _R1_CENTRED
+def _print_view(table: dict) -> tuple[float, float]:
+    if is_printed(table) and table.get("camera", {}).get("wide_left") is True:
+        return _WIDE_LEFT
+    return _CENTRED
 
 
 def _camera_pose(table: dict, focal: float) -> tuple[np.ndarray, float]:
     """Simulate the sight line independently of the operator's intrinsic calibration."""
     if table.get("corner") is None:
         return np.array([100, 0]), 650.0
-    if table.get("board_model") == "u_r1":
-        _, aim_x = _r1_view(table)
-        return np.array([R1_BOUNDS[0] + aim_x, R1_BOUNDS[3] - 300]), _R1_HEIGHT
+    if is_printed(table):
+        _, aim_x = _print_view(table)
+        bounds, cut = PRINTED_DATUMS[table["board_model"]]
+        return np.array([bounds[0] + aim_x, bounds[3] - 300]), _CAMERA_Z_MM - cut[2]
     left, _, _, top = table["board_bounds"]
     centre = np.array([left + 280, top - 250])
     # A larger blank border needs no zoom. Allow for the shifted-camera test
@@ -83,18 +87,22 @@ def _camera_pose(table: dict, focal: float) -> tuple[np.ndarray, float]:
     return centre, height
 
 
-@lru_cache(maxsize=4)
-def _r1_background(shift: float, missing: bool, view: tuple[float, float] = _R1_CENTRED) -> np.ndarray:
+@lru_cache(maxsize=8)
+def _print_background(model: str, shift: float, missing: bool, view: tuple[float, float]) -> np.ndarray:
     """Project the actual print, independently of the tag coordinates supplied for recognition."""
     frontend = Path(__file__).resolve().parents[1] / "frontend"
-    path = frontend / "src/assets/board-r1.png"
+    revision = PRINTED_MODELS[model]
+    bounds, (right, depth, surface) = PRINTED_DATUMS[model]
+    height = _CAMERA_Z_MM - surface
+    path = frontend / f"src/assets/board-{revision}.png"
     if not path.exists():
-        path = next((frontend / "dist/assets").glob("board-r1-*.png"), None)
+        path = next((frontend / "dist/assets").glob(f"board-{revision}-*.png"), None)
     if not path:
-        raise ValueError("缺少 R1 印刷底图，请更新 Studio 前端资源。")
+        raise ValueError(f"缺少 {revision.upper()} 印刷底图，请更新 Studio 前端资源。")
     art = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if art is None or art.shape[:2] != (1800, 2400):
-        raise ValueError("R1 印刷底图应为 3 px/mm。")
+    expected = round((bounds[3] - bounds[1]) * 3), round((bounds[2] - bounds[0]) * 3)
+    if art is None or art.shape[:2] != expected:
+        raise ValueError(f"{revision.upper()} 印刷底图应为 3 px/mm。")
     # Sub-pixel sampling retains the printed quiet zones and thin guide arcs.
     principal_x, aim_x = view
     f = _WIDE_FOCAL
@@ -104,10 +112,9 @@ def _r1_background(shift: float, missing: bool, view: tuple[float, float] = _R1_
     rays = cv2.undistortPoints(
         pixels.reshape(-1, 1, 2), camera, np.array([_WIDE_K1, 0, 0, 0, 0])
     ).reshape(pixels.shape)
-    u = aim_x + (rays[..., 0] - shift / f) * _R1_HEIGHT
-    v = 300 + rays[..., 1] * _R1_HEIGHT
+    u = aim_x + (rays[..., 0] - shift / f) * height
+    v = 300 + rays[..., 1] * height
     frame = cv2.remap(art, u * 3 - 0.5, v * 3 - 0.5, cv2.INTER_LINEAR, borderValue=(88,) * 3)
-    right, depth, _ = R1_CUT
     slot = (u >= R1_WING_MM) & (u <= right) & (v >= 0) & (v <= depth)
     for cx in (R1_WING_MM + R1_RELIEF_MM, right - R1_RELIEF_MM):
         slot |= (u - cx) ** 2 + (v - depth) ** 2 <= R1_RELIEF_MM**2
@@ -117,6 +124,11 @@ def _r1_background(shift: float, missing: bool, view: tuple[float, float] = _R1_
         frame[(abs(u - 571) <= 31) & (abs(v - 276) <= 31)] = 222
     small = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_AREA)
     return cv2.convertScaleAbs(small, alpha=175 / 222)
+
+
+def _r1_background(shift: float, missing: bool, view: tuple[float, float] = _CENTRED) -> np.ndarray:
+    """Keep the original R1 training fixture pinned to its own artwork."""
+    return _print_background("u_r1", shift, missing, view)
 
 
 def _tags(img, table, project, missing):
@@ -167,8 +179,8 @@ class TableSimulation:
         """Create a private virtual arm, camera frames and placement scenario."""
         requested = cfg
         if scenario == "angle":
-            if cfg["table"].get("board_model") != "u_r1":
-                raise ValueError("长条玉石选角演练仅适用于 R1 实体板。")
+            if not is_printed(cfg["table"]):
+                raise ValueError("长条玉石选角演练仅适用于 R1 或 R2 实体板。")
             # These virtual angles never belong to the gateway's active survey.
             cfg = deepcopy(cfg)
             cfg["grasp_profiles"] = [
@@ -185,10 +197,10 @@ class TableSimulation:
         # Model the competition mount separately from the original coaxial
         # virtual camera. Never read the physical projection from an estimated
         # pixel supplied by the operator (a bad survey must still be testable).
-        r1 = cfg["table"].get("board_model") == "u_r1"
-        angled = r1 and cfg["table"].get("contest_stones")
+        printed = is_printed(cfg["table"])
+        angled = printed and cfg["table"].get("contest_stones")
         self.contact_uv = np.array([315.8, 396.4] if angled else [320., 240.])
-        if r1 and not angled and "contact_center" not in cfg["wrist"]:
+        if printed and not angled and "contact_center" not in cfg["wrist"]:
             cfg = {**cfg, "wrist": {**cfg["wrist"], "contact_center": self.contact_uv.tolist()}}
         self.cfg = cfg
         self.segmenter = None
@@ -212,7 +224,7 @@ class TableSimulation:
         self.contact_tick = round(self.cal["gripper_closed_ticks"] - self.width_mm / gap * span)
         self.limits = v1_joint_limits({})
         self.shift = 16 if scenario == "shift" else 0
-        # Extra R1 descent-only camera bias in base XY. Positive X shifts
+        # Extra descent-only camera bias in base XY. Positive X shifts
         # the physical TCP used for rendering toward +X, never the stone.
         self.wrist_bias_mm = [0.0, 0.0]
         # True virtual tool offset affects both the view and physical contact.
@@ -297,15 +309,13 @@ class TableSimulation:
         self.width_mm = stone.get("width_mm", self.width_mm)
         self.drop = None
 
-    def render_front(self):
-        """Project board marks, stone and tray at their separate physical heights."""
-        level = 175 if self.fixed else 100
-        frame = _canvas(level)
+    def _front_projection(self):
+        """Return the physical projection used for both the objects and the shadow field."""
         # The fixed notched rig uses a wide-angle lens. Its actual optics must
         # stay independent of the calibration under test, including in a bad survey.
         wide = self.fixed and self.table.get("corner")
         focal, k1 = (_WIDE_FOCAL, _WIDE_K1) if wide else (465, 0)
-        view = _r1_view(self.table)
+        view = _print_view(self.table)
         principal_x, _ = view
         centre, height = _camera_pose(self.table, focal)
 
@@ -314,10 +324,19 @@ class TableSimulation:
             uv[..., 0] += self.shift / focal
             return [principal_x, 240] + focal * uv * (1 + k1 * np.sum(uv**2, axis=-1, keepdims=True))
 
+        return project, focal, height
+
+    def render_front(self):
+        """Project board marks, stone and tray at their separate physical heights."""
+        level = 175 if self.fixed else 100
+        frame = _canvas(level)
+        project, focal, height = self._front_projection()
         corner = self.table.get("corner")
-        printed = self.table.get("board_model") == "u_r1"
+        printed = is_printed(self.table)
         if printed:
-            frame = _r1_background(self.shift, self.scenario == "occluded", view).copy()
+            frame = _print_background(
+                self.table["board_model"], self.shift, self.scenario == "occluded", _print_view(self.table)
+            ).copy()
         elif corner is not None:
             left, bottom, right, top = self.table["board_bounds"]
             tip_x, tip_y = left + corner["width_mm"], top - corner["depth_mm"]
@@ -448,11 +467,11 @@ class TableSimulation:
             rot = np.array([[c, -s], [s, c]])
             # Independent forward projection for both pickup and placement.
             # Image right is -tangent, down is -radial on the competition mount.
-            mounted = self.table.get("board_model") == "u_r1" and self.table.get("contest_stones")
+            mounted = is_printed(self.table) and self.table.get("contest_stones")
             axes = np.array([[-s, -c], [-c, s]]) if mounted else np.array([[c, -s], [-s, -c]])
             if self.fixed and self.drop is not None and step in {"夹爪复核落点", "确认脱爪"}:
                 # Project the simulated resting position, including sag or a missed drop.
-                # For R1 physical trays resting on floor F, standoff matches pick_z + hover_mm + F.
+                # For physical trays resting on floor F, standoff matches pick_z + hover_mm + F.
                 drop_survey = survey
                 if r1_tray.enabled(self.table):
                     trays = r1_tray.resolve_trays(self.table, require_confirmed=False)
@@ -466,7 +485,7 @@ class TableSimulation:
                 radii = _point(np.array([self.table["stone_radius_mm"], self.width_mm / 2]) / scale)
                 cv2.ellipse(frame, _point(uv), radii, 0, 0, 360, self.paint, -1)
             descending = (
-                self.table.get("board_model") == "u_r1"
+                is_printed(self.table)
                 and step in {"下降至观察高度", "近距复核", "下降抓取"}
             )
             if step == "夹爪视觉纠偏" or descending:
@@ -507,8 +526,8 @@ class TableSimulation:
             if self.fixed and self.grasped:
                 # Only the patch visible between the two finger pads remains in view.
                 radius = min(radius, 45)
-                if self.table.get("board_model") == "u_r1":
-                    # The R1 draft views the lifted stone below the aiming crosshair.
+                if is_printed(self.table):
+                    # The printed-board draft views the lifted stone below the aiming crosshair.
                     # Keep this independent of the operator's hold_box under test.
                     pos = np.array([318, 350])
             if self.scenario in ("angle", "stress") and not self.grasped and hasattr(self, "planner"):
@@ -606,7 +625,7 @@ class TableSimulation:
         delta = xy - self.pick
         self.pick_eccentricity = math.hypot(*delta)
         self.pick_error = self.pick_eccentricity
-        if self.table.get("board_model") != "u_r1":
+        if not is_printed(self.table):
             return self.pick_error <= 2.5
         plan = (self.planner.grasp_plan or {}) if self.cfg.get("adaptive_pick") else {}
         offset = plan.get("offset_mm", [0.0, 0.0])
@@ -719,7 +738,7 @@ class TableSimulation:
                 issue := fixed_vision.target_issue(self.table, fixed_vision.observed_slots(img, rt))
             ):
                 raise ValueError(issue)
-            home = qt.load_sorting_config()["poses"].get("home") if self.table.get("board_model") == "u_r1" else None
+            home = qt.load_sorting_config()["poses"].get("home") if is_printed(self.table) else None
             self.planner = ColorPlanner(self.cal, self.limits, None, self.cfg, home=home)
             self.planner, _ = choose(self.planner, self.q.copy(), scene, lambda: None, board, preflight)
             result["grasp_plan"] = self.planner.grasp_plan

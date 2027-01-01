@@ -9,6 +9,8 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from .board_model import is_printed
+
 # Bounds in OpenCV HSV and Lab. The warm ivory has a small positive b*,
 # unlike neutral board, white specular stripes, and the green stone's veins.
 _RANGES = {
@@ -22,7 +24,7 @@ _KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
 def enabled(cfg: dict | None) -> bool:
     table = (cfg or {}).get("table") or {}
-    return table.get("board_model") == "u_r1" and bool(table.get("contest_stones"))
+    return is_printed(table) and bool(table.get("contest_stones"))
 
 
 def pigment(cfg: dict, color: str) -> str:

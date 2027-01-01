@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from . import r1_tray, table_unfold
+from .board_model import is_printed
 from .color_planner import FPS, ColorPlanner
 from .color_task import ColorCycle, route
 from .photo_pose import MOTION_LIMITS, fingerprint
@@ -33,8 +34,8 @@ _CARRY_ENVELOPE = (*_LOADED, "松爪", "垂直撤离", _RETURN)
 def _configuration(cfg: dict) -> dict:
     """Never inherit a competition policy that allows empty closure or ignored collisions."""
     table = cfg.get("table") or {}
-    if table.get("board_model") != "u_r1" or not table.get("fixed_drop"):
-        raise ValueError("需要 R1 实体板和已标定的编号落点。")
+    if not is_printed(table) or not table.get("fixed_drop"):
+        raise ValueError("需要 R1/R2 实体板和已标定的编号落点。")
     if sum(d["color"] == "green" for d in table.get("destinations", ())) != 1:
         raise ValueError("请核对绿色玉石唯一的目标盘。")
     local = for_color(cfg, "green")

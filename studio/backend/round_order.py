@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from . import fixed_vision, grasp_angles, photo_planner, r1_tray, sort_policy
+from .board_model import is_printed
 from .photo_pose import MOTION_LIMITS
 from .table_geometry import DROP_RADIUS_MM, obstacle_clear, scene_geometry
 from .wrist_clearance import check_roll_sweep
@@ -202,7 +203,7 @@ def plan_order(
     """
     table = cfg.get("table") or {}
     numbers = sorted(item["number"] for item in pending)
-    if not numbers or table.get("board_model") != "u_r1":
+    if not numbers or not is_printed(table):
         return {"order": numbers, "reason": "按编号复核", "alternatives": []}
     # color_task also uses SortRound's Unavailable exception. Fetch the route
     # lazily and share its actual withdrawal waypoint rather than copying it.
@@ -216,7 +217,7 @@ def plan_order(
         or len(numbers) != len(set(numbers))
         or any(destinations.get(item["number"], {}).get("color") != item["color"] for item in pending)
     ):
-        raise ValueError("待抓颜色和编号与 R1 标定不一致。")
+        raise ValueError("待抓颜色和编号与 R1/R2 标定不一致。")
     stones = [item for item in scene["items"] if item["kind"] == "stone"]
     rolls = _rolls(planner, cfg, start_roll)
 

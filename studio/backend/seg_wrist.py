@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from . import color_vision, contest_stones
+from .board_model import is_printed
 
 
 def active_model(segmenter: Any, *, pregrasp_color: str | None = None) -> str:
@@ -48,7 +49,7 @@ def inspect_wrist_yolo(
     use_pick = bool(pick_align and not delivery and box is None)
     hover = (
         pregrasp and use_pick and descent_reference_area is None
-        and (cfg or {}).get("table", {}).get("board_model") == "u_r1"
+        and is_printed((cfg or {}).get("table"))
     )
     model_id = active_model(segmenter, pregrasp_color=color if hover else None)
     if model_id == "opencv":
@@ -61,7 +62,7 @@ def inspect_wrist_yolo(
     color_vision._check_frame(norm_frame)
 
     max_box = 640 * 480 / 4
-    if use_pick and descent_reference_area and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
+    if use_pick and descent_reference_area and is_printed((cfg or {}).get("table")):
         max_box = max(max_box, min(640 * 480 / 2, 3 * descent_reference_area))
 
     detections = segmenter.predict_wrist(source, model_id)

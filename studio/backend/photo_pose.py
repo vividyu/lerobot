@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from . import photo_planner as physics
+from .board_model import board_label
 from .bus_manager import NexArmBusManager, compute_tcp_pose, qt, ticks_to_urdf_joints, v1_joint_limits
 
 if TYPE_CHECKING:
@@ -341,7 +342,7 @@ class PhotoService:
             }
             if env.get("survey"):
                 table = env["survey"]["table"]
-                self.plan["return_scene"] = "R1 实体板" if table.get("board_model") == "u_r1" else "开放桌面"
+                self.plan["return_scene"] = board_label(table)
             threading.Thread(
                 target=self.compute, args=(env, start, target), daemon=True, name="photo-plan"
             ).start()
@@ -469,6 +470,12 @@ class PhotoService:
         """Rebase a single accepted return without holding the cancellation lock during planning."""
         warnings: list[str] = []
         env = self._manual_environment(warnings)
+        # Joint drift can be rebased, but the operator reviewed one specific
+        # board. Never silently transfer that approval to a different print.
+        previous = (self.return_env.get("survey") or {}).get("table") or {}
+        current = (env.get("survey") or {}).get("table") or {}
+        if previous.get("board_model") != current.get("board_model"):
+            raise RuntimeError("底板版本已切换，请重新规划返程。")
         if not isinstance(env["home"], list) or env["home"][:5] != self.return_env["home"][:5]:
             raise RuntimeError("待命位坐标已修改，请重新选择返程目标。")
         actual = self._return_start(self.bus.read_photo_pose(self.source), env, warnings)

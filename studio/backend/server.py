@@ -51,6 +51,7 @@ from backend.follower_v1 import MODE_LABELS, PAGE_ID_PATTERN, PulseWindow, devic
 from backend.instance import TITLE, gateway_lock  # noqa: E402
 from backend.mechanical import PREFIX as MECHANICAL_PREFIX, mechanical_router  # noqa: E402
 from backend.color_sort import PREFIX as SORT_PREFIX, ColorSort, SceneType  # noqa: E402
+from backend.board_model import PrintedLayout  # noqa: E402
 from backend.pairing import read_pairing, write_pairing  # noqa: E402
 from backend.vision import CameraPool, vision_router  # noqa: E402
 from backend.pick_capture import (  # noqa: E402
@@ -483,6 +484,25 @@ def read_default_scene(logs: LogHub) -> SceneType | None:
     return None
 
 
+def read_default_board(logs: LogHub) -> PrintedLayout | None:
+    """Apply a board preference only on startup. Never migrate a calibrated survey by renaming it."""
+    key = "NEXARM_DEFAULT_BOARD"
+    value = os.environ.get(key)
+    if value is None:
+        try:
+            value = dotenv_values(PROJECT_ENV, encoding="utf-8-sig", interpolate=False).get(key)
+        except (OSError, UnicodeError):
+            logs.emit("无法读取底板版本，请核对工位，按 R2 加载预览。", "warn")
+            return "r2"
+    value = (value or "").strip().lower()
+    if value in ("r1", "r2"):
+        return value
+    if value:
+        logs.emit(f"{key} 应为 r1 或 r2，请核对工位，按 R2 加载预览。", "warn")
+        return "r2"
+    return None
+
+
 def _usb_models(logs: LogHub) -> dict[str, str]:
     """Model hints apply only on initial setup. Physical identity wins on subsequent starts."""
     try:
@@ -576,6 +596,7 @@ def create_app(
     sorting = ColorSort(
         bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub,
         default_scene=read_default_scene(log_hub),
+        default_board=read_default_board(log_hub),
         fixed_pick_mode=read_fixed_pick_mode(log_hub),
         record_feedback=lambda data: _record_audit(SORT_PREFIX, "motion_feedback", data, visible=False),
     )

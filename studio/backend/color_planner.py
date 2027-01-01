@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import photo_planner as physics, r1_tray, sort_policy, wrist_servo
+from .board_model import is_printed
 from .bus_manager import (
     _URDF_CHAIN,
     BASE_RIGHT_MID_X_MM,
@@ -196,7 +197,7 @@ class ColorPlanner:
         self.check(start)
         x, y, z = self.tcp(start)
         stone = scene["stone"]
-        r1 = self.table.get("board_model") == "u_r1"
+        r1 = is_printed(self.table)
         # The wrist has already corrected the command for hand-eye bias. Anchor
         # both open and closed feedback to that same command, not to one another.
         command = stone.get("grasp_command_xy", stone["xy"]) if r1 else stone["xy"]
@@ -556,7 +557,7 @@ class ColorPlanner:
         """Bring an empty tilted hand over the pick area while turning it down."""
         from . import table_unfold
 
-        if not self.fixed or self.table.get("board_model") != "u_r1":
+        if not self.fixed or not is_printed(self.table):
             return None
         if self.world is None:
             raise ValueError("开放工位需要先核对取放场景。")

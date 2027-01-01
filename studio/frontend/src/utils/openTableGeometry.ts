@@ -1,8 +1,12 @@
 import * as THREE from 'three'
 import { BASE_RIGHT_MID_X_MM, MOUNT_HALF_X_MM, MOUNT_HALF_Y_MM, MOUNT_THICKNESS_MM } from './lightboxGeometry'
 import { colorsFor, type TableConfig, type SortRisk } from '../services/colorSort'
-import { FIXED_CLEARANCE_MM, isR1, onRobot, outline } from './tableLayout'
+import { resolvedTray, trayProblem } from './printedTray'
+import { printSpec, onRobot, outline } from './tableLayout'
 import r1Print from '../assets/board-r1.png'
+import r2Print from '../assets/board-r2.png'
+
+export const boardArtwork = {r1:r1Print,r2:r2Print}
 
 // Local coordinates of the real robot root, in metres and Z-up. The plate
 // touches the underside of base_link without moving the calibrated origin.
@@ -22,7 +26,7 @@ export function buildMountPlate(warn = false) {
 
 // Page 1 is the uncut print sheet. Map the original, Z-up cap to the full
 // sheet before rotating it into Three's Y-up world, including the left wing.
-function printR1(panel: THREE.BufferGeometry, table: TableConfig, warn: boolean) {
+function printBoard(panel: THREE.BufferGeometry, table: TableConfig, layout: keyof typeof boardArtwork, warn: boolean) {
   const [left, bottom, right, top] = table.board_bounds
   const pos = panel.getAttribute('position')
   const normal = panel.getAttribute('normal')
@@ -36,7 +40,7 @@ function printR1(panel: THREE.BufferGeometry, table: TableConfig, warn: boolean)
       uv.setXY(i, .95, .5)
     }
   }
-  const texture = new THREE.TextureLoader().load(r1Print)
+  const texture = new THREE.TextureLoader().load(boardArtwork[layout])
   texture.colorSpace = THREE.SRGBColorSpace
   texture.anisotropy = 8
   const face = new THREE.MeshStandardMaterial({
@@ -46,7 +50,7 @@ function printR1(panel: THREE.BufferGeometry, table: TableConfig, warn: boolean)
   })
   const edge = new THREE.MeshStandardMaterial({ color: warn ? 0xff3848 : 0x78818b, roughness: .82 })
   const board = new THREE.Mesh(panel, [face, edge])
-  board.name = 'board-r1'
+  board.name = 'board-'+layout
   board.receiveShadow = true
   return board
 }
@@ -57,7 +61,7 @@ export function buildTableScene(table: TableConfig, risk?:SortRisk) {
   const hits = [risk?.first,risk?.second]
   const warning = 0xff3848
   const plateWarn = hits.some(n=>n?.startsWith('底板'))
-  const printed = isR1(table)
+  const printed = printSpec(table)
   const root = new THREE.Group()
   root.position.x = BASE_RIGHT_MID_X_MM / 1000
   root.scale.setScalar(.001)
@@ -83,7 +87,7 @@ export function buildTableScene(table: TableConfig, risk?:SortRisk) {
     const panel = depth > 0
       ? new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false })
       : new THREE.ShapeGeometry(shape)
-    const solid = printed ? printR1(panel,table,plateWarn) : new THREE.Mesh(panel,new THREE.MeshBasicMaterial({
+    const solid = printed ? printBoard(panel,table,printed.layout,plateWarn) : new THREE.Mesh(panel,new THREE.MeshBasicMaterial({
       color:plateWarn?warning:0x6588a4,transparent:true,opacity:plateWarn?.42:.12,depthWrite:false,
       polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1,
     }))
@@ -99,7 +103,7 @@ export function buildTableScene(table: TableConfig, risk?:SortRisk) {
     const swatch=color?new THREE.Color(colorsFor(table)[color].swatch).getHex():0x74e6ff
     if (printed) {
       const ring = new THREE.Mesh(
-        new THREE.RingGeometry(FIXED_CLEARANCE_MM-2.5,FIXED_CLEARANCE_MM,64),
+        new THREE.RingGeometry(printed.circleRadius-1.25,printed.circleRadius+1.25,64),
         new THREE.MeshBasicMaterial({color:swatch,toneMapped:false}),
       )
       ring.rotation.x = -Math.PI/2
@@ -108,6 +112,23 @@ export function buildTableScene(table: TableConfig, risk?:SortRisk) {
     }
     region([x-14,y-1.5,x+14,y+1.5],swatch,z+1,z+1.5,.95)
     region([x-1.5,y-14,x+1.5,y+14],swatch,z+1,z+1.5,.95)
+  }
+  // Match the planner's measured tapers rather than extruding the printed 91 mm circles.
+  if (printed?.layout==='r2' && table.colored_trays && !trayProblem(table)) {
+    for(const slot of table.destinations??[]){
+      const {tray_radius_mm:outer,inner_radius_mm:inner,bottom_radius_mm:bottom,
+        rim_height_mm:rim,floor_height_mm:floor}=resolvedTray(table,slot)
+      if(floor==null)continue
+      const points=[[0,0],[outer,0],[outer,rim],[inner,rim],[bottom,floor],[0,floor]]
+      const bowl=new THREE.Mesh(
+        new THREE.LatheGeometry(points.map(([r,h])=>new THREE.Vector2(r,h)),64),
+        new THREE.MeshStandardMaterial({color:colorsFor(table)[slot.color].swatch,roughness:.72,side:THREE.DoubleSide}),
+      )
+      bowl.name='tray-'+slot.id
+      bowl.position.set(slot.xy[0],z,-slot.xy[1])
+      bowl.castShadow=bowl.receiveShadow=true
+      root.add(bowl)
+    }
   }
   table.obstacles.forEach(([x,y,z,x1,y1,z1],i)=>{
     const hit=hits.includes('固定障碍物 '+(i+1))

@@ -1,7 +1,7 @@
-"""Single source of truth for R1 numbered physical tray geometry and release margins.
+"""Single source of truth for printed-board numbered physical tray geometry and release margins.
 
-Applies strictly when ``board_model == "u_r1"`` and ``colored_trays is True`` with
-numbered ``destinations``. Bare-board R1, corner boards and dynamic same-colour
+Applies strictly to printed U-slot boards when enabled and ``colored_trays is True`` with
+numbered ``destinations``. Bare printed boards, corner boards and dynamic same-colour
 trays keep their legacy paths untouched.
 """
 
@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from .board_model import is_printed
 from .photo_pose import MOTION_LIMITS
 
 _MARGIN_MM = float(MOTION_LIMITS["margin_mm"])
@@ -30,10 +31,10 @@ CURVED_BOWL_PRESET: dict[str, float] = {
 
 
 def enabled(table: dict | None) -> bool:
-    """Return True only for R1 boards using numbered physical coloured trays."""
+    """Return True only for printed boards using numbered physical coloured trays."""
     return bool(
         isinstance(table, dict)
-        and table.get("board_model") == "u_r1"
+        and is_printed(table)
         and table.get("colored_trays") is True
         and table.get("destinations")
     )
@@ -219,7 +220,7 @@ def resolve_tray(
     """Resolve one specific numbered R1 physical tray by slot ID or fixed_drop XY."""
     specs = resolve_trays(table, require_confirmed=require_confirmed)
     if not specs:
-        raise ValueError("当前配置未启用 R1 彩色实体盘。")
+        raise ValueError("当前配置未启用 R1/R2 彩色实体盘。")
     if slot_id is not None:
         for spec in specs:
             if spec.id == slot_id:
@@ -232,7 +233,7 @@ def resolve_tray(
     for spec in specs:
         if math.hypot(spec.xy[0] - tx, spec.xy[1] - ty) <= 1e-3:
             return spec
-    raise ValueError(f"目标落点 ({tx:.1f}, {ty:.1f}) 不在已配置的 R1 实体盘列表中。")
+    raise ValueError(f"目标落点 ({tx:.1f}, {ty:.1f}) 不在已配置的 R1/R2 实体盘列表中。")
 
 
 def version_key(table: dict | None, *, require_confirmed: bool = False) -> tuple:

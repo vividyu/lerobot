@@ -720,6 +720,33 @@ def test_confirm_unloaded_only_resolves_the_matching_interruption(desktop):
 
 
 @engine
+@pytest.mark.parametrize("swap", [False, True])
+def test_r2_manual_return_uses_new_survey_and_invalidates_on_board_swap(desktop, swap):
+    from backend.table_config import template
+
+    api, bus, dev, sorting = desktop
+    cfg = template("r2")
+    cfg["table"]["surveyed"] = True
+    result = api.post("/api/color-sort/calibrate", json={"config": cfg, "confirmed": True})
+    assert result.status_code == 200, result.text
+    plan = plan_return(api, bus)
+    assert plan["return_scene"] == "R2 实体板" and plan["executable"], plan
+    assert not dev.writes
+    if swap:
+        survey_r1(api)
+    bus._snapshot.ts = time.time()
+    reply = api.post("/api/photo-pose/execute", json={"plan_id": plan["plan_id"]})
+    assert reply.status_code == 200
+    outcome = wait(api, plan["plan_id"])
+    if swap:
+        assert outcome["state"] == "failed" and "底板版本" in outcome["message"]
+        assert not dev.writes
+    else:
+        assert outcome["state"] == "completed" and dev.writes
+        assert dev.writes == plan["trajectory"]["sampled_ticks"][1:]
+
+
+@engine
 @pytest.mark.parametrize("case", ["survey", "load", "joint", "jaw", "success", "end_bias", "during"])
 def test_r1_return_guard_and_confirmed_execution(desktop, case):
     api, bus, dev, sorting = desktop

@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from . import photo_planner as physics, r1_tray, sort_policy
+from .board_model import board_label, is_printed
 from .bus_manager import (
     _GRIPPER_TIP_OFFSET,
     BASE_RIGHT_MID_X_MM,
@@ -26,13 +27,19 @@ R1_ALIGN_MM = 5.0  # Shared by visual servoing, measured pickup and payload geom
 # coplanar registration edges, never for collision clearance or path bounds.
 _EDGE_EPS = 1e-4
 
-# R1 drawing, in mm. The mount sits against the right and bottom datums.
+# R1 and R2 drawings, in mm. The mount sits against the right and bottom datums.
 # Its centre is (164, 60) from the printed top left. The existing "corner"
 # fields describe the right edge and depth, not the clear slot width (169).
 R1_BOUNDS = (-219.7, -540.0, 580.3, 60.0)
 R1_CUT = (248.0, 120.0, 0.0)
 R1_WING_MM = 79.0
 R1_RELIEF_MM = 2.5
+# R2 trims only the right and bottom edges. Both panels rest on the same
+# desk as the 4 mm mount. Studio Z=0 stays at the top of that mount.
+R2_BOUNDS = (-219.7, -490.0, 410.3, 60.0)
+R2_THICKNESS_MM = 5.0
+R2_CUT = (248.0, 120.0, R2_THICKNESS_MM - MOUNT_THICKNESS_MM)
+PRINTED_DATUMS = {"u_r1": (R1_BOUNDS, R1_CUT), "u_r2": (R2_BOUNDS, R2_CUT)}
 
 # Measured on the URDF jaw meshes. The nominal TCP runs along one edge of
 # the pads. The centre is 12.5 mm further along link5 local Z, so the shift
@@ -87,11 +94,11 @@ def _cut_gap(table: dict, low_x: float, high_x: float, high_y: float) -> float:
     of the board. A degenerate span gives the clearance for a circular footprint.
     """
     right, bottom = _notch_tip(table)
-    r1 = table.get("board_model") == "u_r1"
-    left = table["board_bounds"][0] + R1_WING_MM if r1 else -math.inf
+    printed = is_printed(table)
+    left = table["board_bounds"][0] + R1_WING_MM if printed else -math.inf
     dx, dy = max(left - high_x, low_x - right), bottom - high_y
     gap = math.hypot(max(dx, 0), max(dy, 0)) + min(max(dx, dy), 0)
-    if r1:
+    if printed:
         # The upper halves of the two relief circles are already inside the slot.
         for center in (left + R1_RELIEF_MM, right - R1_RELIEF_MM):
             rx = max(low_x - center, center - high_x, 0)
@@ -125,24 +132,31 @@ def _mount_gap(x0: float, y0: float, x1: float, y1: float) -> float:
 def _validate_mount(table: dict, cfg: dict) -> None:
     x0, y0, x1, y1 = table["board_bounds"]
     cut = table.get("corner")
-    r1 = table.get("board_model") == "u_r1"
+    printed = is_printed(table)
     if cut is None:
-        if r1:
-            raise ValueError("R1 底板缺少 U 型卡口定位参数。")
+        if printed:
+            raise ValueError(f"{board_label(table)}缺少 U 型卡口定位参数。")
         if _mount_gap(x0, y0, x1, y1) <= _MARGIN:
             raise ValueError("底板没有完整容纳机械臂底座及下方固定座。")
         return
-    label = "R1 U 型卡口" if r1 else "左上角缺口"
+    label = f"{board_label(table)} U 型卡口" if printed else "左上角缺口"
     if not isinstance(cut, dict):
         raise ValueError(f"{label}配置无效。")
     width, depth, z = _vector(
         [cut.get(k) for k in ("width_mm", "depth_mm", "surface_z_mm")], 3, label
     )
-    if r1:
-        if not np.allclose(table["board_bounds"], R1_BOUNDS, atol=1e-6, rtol=0):
-            raise ValueError("R1 底板应为 800 × 600 mm，固定座中心距左侧 164 mm、距上侧 60 mm。")
-        if not np.allclose((width, depth, z), R1_CUT, atol=1e-6, rtol=0):
-            raise ValueError("R1 卡口右边距板左侧 248 mm，槽深 120 mm，板面与固定座齐平。")
+    if printed:
+        bounds, slot = PRINTED_DATUMS[table["board_model"]]
+        if not np.allclose(table["board_bounds"], bounds, atol=1e-6, rtol=0):
+            raise ValueError(
+                f"{board_label(table)}应为 {bounds[2] - bounds[0]:g} × {bounds[3] - bounds[1]:g} mm，"
+                "固定座中心距左侧 164 mm、距上侧 60 mm。"
+            )
+        if not np.allclose((width, depth, z), slot, atol=1e-6, rtol=0):
+            raise ValueError(
+                f"{label}右边距板左侧 {slot[0]:g} mm，槽深 {slot[1]:g} mm，"
+                f"板面相对固定座高度为 {slot[2]:g} mm。"
+            )
     if not (0 < width < x1 - x0 and 0 < depth < y1 - y0):
         raise ValueError(f"{label}宽、深必须大于零且小于底板宽、深。")
     if not -MOUNT_THICKNESS_MM <= z <= 100 or cfg["pick_z"] <= z:
@@ -150,7 +164,7 @@ def _validate_mount(table: dict, cfg: dict) -> None:
     # The fixed base can touch both datum edges. Its complete footprint must fit
     # in the missing rectangle, even when the mounting plate is offset or oversized.
     right, bottom = _notch_tip(table)
-    left = x0 + R1_WING_MM if r1 else x0
+    left = x0 + R1_WING_MM if printed else x0
     if _mount_gap(left, bottom, right, y1) < -1e-6:
         raise ValueError(
             f"{label}未完整容纳底座下方的 {2 * MOUNT_HALF_X_MM:g}×{2 * MOUNT_HALF_Y_MM:g} mm 固定座，"
@@ -175,8 +189,8 @@ def validate_table_geometry(table: dict, cfg: dict, *, require_confirmed: bool =
         if key == "board_bounds":
             _validate_mount(table, cfg)
         elif not on_board(table, np.array([[x0, y0], [x1, y1]])):
-            if table.get("board_model") == "u_r1":
-                raise ValueError("取放区必须位于 R1 底板内，避开 U 型卡口和槽底避空。")
+            if is_printed(table):
+                raise ValueError(f"取放区必须位于 {board_label(table)}内，避开 U 型卡口和槽底避空。")
             raise ValueError("取放区必须位于底板内，避开左上角缺口。")
     p, d = table["pick_bounds"], table["place_bounds"]
     if min(p[2], d[2]) >= max(p[0], d[0]) and min(p[3], d[3]) >= max(p[1], d[1]):
@@ -254,8 +268,8 @@ def check_footprint(xy: list[float], radius: float, table: dict, label: str) -> 
     surface = 0.0
     if table.get("corner") is not None:
         if _cut_gap(table, x, x, y) <= budget:
-            if table.get("board_model") == "u_r1":
-                raise ValueError(f"{label}轮廓过于靠近 R1 卡口或槽底避空。")
+            if is_printed(table):
+                raise ValueError(f"{label}轮廓过于靠近 {board_label(table)}卡口或槽底避空。")
             raise ValueError(f"{label}轮廓过于靠近左上角缺口。")
         surface = table["corner"]["surface_z_mm"]
     dx = max(0, abs(x + BASE_RIGHT_MID_X_MM) - MOUNT_HALF_X_MM)
@@ -279,7 +293,7 @@ def validate_targets(
     if fixed and math.dist(tray, fixed["xy"]) > _EDGE_EPS:
         raise ValueError("B 点与已确认的落点不一致。")
     center = pick
-    if table.get("board_model") == "u_r1" and observed_xy is not None:
+    if is_printed(table) and observed_xy is not None:
         # The printed line is a placement guide. A selected grasp offset, wrist
         # correction or a measured encoder residual can cross that line only
         # if both the original footprint and the shifted footprint are safe.
@@ -336,7 +350,7 @@ def _outline_hull(table: dict, item: dict, *, target: bool = False) -> np.ndarra
     """Enclose the observed footprint plus a full uncertainty disk in Studio mm."""
     points = item.get("outline_mm")
     if (
-        table.get("board_model") != "u_r1" or not table.get("fixed_drop") or not table.get("destinations")
+        not is_printed(table) or not table.get("fixed_drop") or not table.get("destinations")
         or item.get("kind") != "stone" or item.get("color") not in COLORS or item.get("unverified")
         or not isinstance(points, (list, tuple)) or not 3 <= len(points) <= MAX_OUTLINE_POINTS
     ):
@@ -375,7 +389,7 @@ def _expand_hull(hull: np.ndarray, padding: float) -> np.ndarray:
 def _obstacle_hull(table: dict, item: dict) -> np.ndarray | None:
     """Only a complete, consistent image contour can replace the old enclosing disk."""
     explicit = item.get("obstacle") or item.get("color") == "obstacle"
-    if not explicit and (not item.get("unverified") or table.get("board_model") != "u_r1"):
+    if not explicit and (not item.get("unverified") or not is_printed(table)):
         return None
     if explicit and (item.get("clipped") is not False or item.get("unverified") is not True):
         raise ValueError("障碍物轮廓被裁切或未核实，请检查相机视野。")
@@ -539,7 +553,7 @@ def release_target(
 
 def stationary_stone_height(table: dict) -> float:
     """Cover R1 survey error for every stationary stone, including while unfolding."""
-    return table["stone_height_mm"] + (table["uncertainty_mm"] if table.get("board_model") == "u_r1" else 0)
+    return table["stone_height_mm"] + (table["uncertainty_mm"] if is_printed(table) else 0)
 
 
 def scene_geometry(
@@ -574,7 +588,7 @@ def scene_geometry(
         )
     source = stone.get("source_xy", stone["xy"])
     center = stone.get("observed_xy")
-    if table.get("board_model") == "u_r1" and center is not None:
+    if is_printed(table) and center is not None:
         # Do not let a replan reset the wrist or encoder budget. After trial
         # lift, source stays at the actual pickup rather than following TCP.
         reference = _vector(center, 2, "观测中心")
@@ -638,7 +652,7 @@ def scene_geometry(
         if slot["state"] == "empty" or math.dist(slot["xy"], tray["xy"]) <= _EDGE_EPS:
             continue
         slot_spec = tray_specs.get(slot.get("id"))
-        if table.get("board_model") == "u_r1" and slot["state"] == "unknown":
+        if is_printed(table) and slot["state"] == "unknown":
             xy = _vector(slot["xy"], 2, "未核实落点")
             radius = slot_spec.outer_radius_mm if slot_spec is not None else DROP_RADIUS_MM
         else:
@@ -721,8 +735,8 @@ class TableWorld(physics.CollisionWorld):
         self.shape = shape
         self.grasp_z = cfg["pick_z"] if grasp_z is None else grasp_z
         table = cfg["table"]
-        if pick_exit and not (returning and table.get("board_model") == "u_r1" and sort_policy.collision_only(cfg)):
-            raise ValueError("仅 R1 空爪返程可规划取料区垂直退出。")
+        if pick_exit and not (returning and is_printed(table) and sort_policy.collision_only(cfg)):
+            raise ValueError("仅 R1、R2 空爪返程可规划取料区垂直退出。")
         physical_only = returning and manual_return
         physical_trays = r1_tray.resolve_trays(table, require_confirmed=not physical_only) if r1_tray.enabled(table) else ()
         self.tray_key = r1_tray.version_key(table, require_confirmed=not physical_only) if physical_trays else ()
@@ -759,7 +773,7 @@ class TableWorld(physics.CollisionWorld):
             underside = min(desk, surface - 0.01)
             box(panels[0], [right, y0, underside, x1, y1, surface])
             box(panels[1], [x0, y0, underside, right, bottom, surface])
-            if table.get("board_model") == "u_r1":
+            if is_printed(table):
                 # Keep both R2.5 recesses conservatively filled for motion clearance;
                 # _cut_gap excludes them exactly when checking board support.
                 panels += ("底板左定位翼",)

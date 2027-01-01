@@ -27,6 +27,7 @@ SORT = "/api/color-sort"
 def studio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     env = tmp_path / ".env"
     monkeypatch.delenv(KEY, raising=False)
+    monkeypatch.delenv("NEXARM_DEFAULT_BOARD", raising=False)
     monkeypatch.setattr(server, "PROJECT_ENV", env)
     ports = dict(follower_port="SIM_F", leader_port="SIM_L", baudrate=1_000_000)
     hardware = SimpleNamespace(**ports, front_cam="0", wrist_cam="1", fps="30")
@@ -63,7 +64,9 @@ def check_scene(api: TestClient, expected: str, saved: dict | None = None) -> No
         preview = health["scene_preview"]
         assert preview["corner"] and preview["surveyed"] is False
         left, bottom, right, top = preview["board_bounds"]
-        assert (right - left, top - bottom) == pytest.approx((800, 600))
+        assert preview["board_model"] == "u_r2"
+        assert (right - left, top - bottom) == pytest.approx((630, 550))
+        assert preview["corner"]["surface_z_mm"] == 1
     else:
         assert health.get("scene_preview") is None
     if saved is None:

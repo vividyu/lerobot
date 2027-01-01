@@ -83,7 +83,7 @@ def _open_camera(
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
                 size = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
                 if size != (1280, 720) or _camera_format(cap) != "MJPG":
-                    raise _IncompatibleCamera("全局摄像头未能启用 1280 × 720 MJPG，无法使用 R1 宽幅取景。")
+                    raise _IncompatibleCamera("全局摄像头未能启用 1280 × 720 MJPG，无法使用 底板宽幅取景。")
                 return cap, "MJPG"
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -737,7 +737,7 @@ class CameraPool:
                             state = "starting"
                         err = cap.error or ("连接停滞，等待新帧" if state == "recovering" else "")
                     item.update(
-                        profile="R1 宽幅" if cap.wide_left else ("低负载预览" if cap.preview else "标准采集"),
+                        profile="底板宽幅" if cap.wide_left else ("低负载预览" if cap.preview else "标准采集"),
                         width=cap.width,
                         height=cap.height,
                         format=cap.format,
@@ -868,7 +868,7 @@ class CameraPool:
             if cap is not None and cap.wide_left != wide_left:
                 if not (preview and share_view):
                     occupant = (
-                        ("R1 宽幅" if cap.wide_left else "标准 640×480")
+                        ("底板宽幅" if cap.wide_left else "标准 640×480")
                         + ("任务" if cap.users > cap.preview_users else "预览")
                     )
                     raise HTTPException(
@@ -881,7 +881,7 @@ class CameraPool:
                 front = getattr(hardware, "front_cam", None)
                 prefer_yuy2 = str(front).isdigit() and int(front) == index
                 if wide_left and not (_DSHOW and prefer_yuy2):
-                    raise HTTPException(409, "R1 宽幅取景仅支持当前全局摄像头的 DirectShow 采集。")
+                    raise HTTPException(409, "底板宽幅取景仅支持当前全局摄像头的 DirectShow 采集。")
                 wrist = getattr(hardware, "wrist_cam", None)
                 if str(front).isdigit() and str(wrist).isdigit() and int(front) == int(wrist):
                     raise HTTPException(409, "请为全局和夹爪设置不同的摄像头编号。")
@@ -940,7 +940,7 @@ class CameraPool:
                     if cap.users or (alive and not cap.stopped.is_set()):
                         occ_role = _ROLE_LABELS.get(getattr(cap, "role", ""), f"设备 {idx}")
                         occ_mode = (
-                            "R1 宽幅" if cap.wide_left
+                            "底板宽幅" if cap.wide_left
                             else ("预览" if cap.preview else "标准采集")
                         )
                         raise HTTPException(

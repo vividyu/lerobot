@@ -63,6 +63,22 @@ def test_isolated_simulation_stress_and_preferences(offline, monkeypatch):  # no
     assert not any(sink.status()["today"].values())
 
 
+def test_r2_capture_identifies_board_in_sample_metadata(tmp_path):
+    archive = AutoCapture(tmp_path)
+    library = SegData(tmp_path / "seg")
+    archive.bind(library)
+    run = archive.begin(template("r2"), "r2-cal")
+    assert run is not None
+    run.observe(image(), None)
+    archive.close()
+    state = drained(archive)
+    assert not state["last_error"]
+    file = next((archive.root / state["day"] / "front").glob("*_round_start_*.json"))
+    sample = json.loads(file.read_text(encoding="utf-8"))
+    assert sample["board_model"] == "u_r2" and sample["calibration_id"] == "r2-cal"
+    assert len(library.overview()["samples"]) == 1
+
+
 def test_manual_opt_out_survives_restart(tmp_path):
     archive = AutoCapture(tmp_path)
     assert archive.settings.enabled

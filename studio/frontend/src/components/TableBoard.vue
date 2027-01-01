@@ -3,8 +3,9 @@ import { computed, useId } from 'vue'
 import { colorsFor } from '../services/colorSort'
 import type { TableConfig, Combination, BoardCheck, Context } from '../services/colorSort'
 import { BASE_RIGHT_MID_X_MM as base, MOUNT_HALF_X_MM as halfX, MOUNT_HALF_Y_MM as halfY, MOUNT_THICKNESS_MM } from '../utils/lightboxGeometry'
-import { FIXED_CLEARANCE_MM, dimensions, dropAllowed, isR1, onBoard, onRobot, outline, paperCorners, r1 } from '../utils/tableLayout'
-import r1Print from '../assets/board-r1.png'
+import { FIXED_CLEARANCE_MM, dimensions, dropAllowed, printSpec, onBoard, onRobot, outline, paperCorners, uSlot } from '../utils/tableLayout'
+import { resolvedTray } from '../utils/printedTray'
+import { boardArtwork } from '../utils/openTableGeometry'
 
 const props = defineProps<{
   table: TableConfig
@@ -22,7 +23,7 @@ const colors = computed(() => colorsFor(props.table))
 const emit = defineEmits<{ pick: [point:number[]]; place: [pair:Combination]; drop:[point:number[]] }>()
 const gridId=useId()
 const cutId=useId()
-const printed=computed(()=>isR1(props.table))
+const printed=computed(()=>printSpec(props.table))
 const polygon=computed(()=>outline(props.table).map(point=>point.join(',')).join(' '))
 const paper=computed(()=>props.table.marker_xy.map((_,i)=>
   paperCorners(props.table,i).map(p=>onBoard(props.table,p).join(',')).join(' ')))
@@ -88,8 +89,8 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
       <clipPath v-if="printed" :id="cutId"><polygon :points="polygon"/></clipPath>
     </defs>
     <polygon data-testid="table-outline" :points="polygon" stroke="#74879b" :stroke-width="printed?0.5:2" :fill="printed?'#dedede':'url(#'+gridId+')'"/>
-    <image v-if="printed" :clip-path="'url(#'+cutId+')'" :href="r1Print" :width="width" :height="height"
-           preserveAspectRatio="none" data-testid="r1-artwork" pointer-events="none"/>
+    <image v-if="printed" :clip-path="'url(#'+cutId+')'" :href="boardArtwork[printed.layout]" :width="width" :height="height"
+           preserveAspectRatio="none" :data-testid="printed.layout+'-artwork'" pointer-events="none"/>
     <path v-else-if="corner" :d="'M0 '+corner.depth_mm+'V0H'+corner.width_mm" stroke="#ffbd73" stroke-width="2" stroke-dasharray="6 6" fill="none"/>
     <g :transform="loc([-base,0])">
       <title>固定座 {{ 2*halfX }} × {{ 2*halfY }} × {{ MOUNT_THICKNESS_MM }} mm，与机械臂底座同心</title>
@@ -128,8 +129,8 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
             :fill="color" fill-opacity=".11" :stroke="color" stroke-width="2" :stroke-dasharray="corner?'none':'6 5'" />
       <text v-if="pad&&!printed" v-bind="regionLabel(bounds,pad)" :style="{fill:color}" pointer-events="none">{{ name }}</text>
     </g>
-    <g v-if="printed && trialPositions" data-testid="r1-trial-points">
-      <circle v-for="[u,v] in r1.samples" :key="u" :cx="u" :cy="v" r="7" fill="#00615b" stroke="white" stroke-width="2">
+    <g v-if="printed && trialPositions" :data-testid="printed.layout+'-trial-points'">
+      <circle v-for="[u,v] in printed.samples" :key="u" :cx="u" :cy="v" r="7" fill="#00615b" stroke="white" stroke-width="2">
         <title>试摆中心 {{u}}, {{v}} mm</title>
       </circle>
     </g>
@@ -143,7 +144,12 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
     <g v-if="table.destinations?.length" pointer-events="none">
       <g v-for="entry in table.destinations" :key="entry.id" data-testid="numbered-drop" :transform="loc(entry.xy)" :color="colors[entry.color].swatch">
         <title>{{entry.id}} 号 · {{colors[entry.color].name}}</title>
-        <circle :r="FIXED_CLEARANCE_MM" fill="currentColor" :fill-opacity="printed ? .28 : .14" stroke="currentColor" :stroke-width="editNumber===entry.id?4:2" :stroke-dasharray="editNumber===entry.id?'':'6 4'"/>
+        <circle :r="printed?.circleRadius??FIXED_CLEARANCE_MM" fill="currentColor" :fill-opacity="printed ? .28 : .14" stroke="currentColor" :stroke-width="editNumber===entry.id?4:2" :stroke-dasharray="editNumber===entry.id?'':'6 4'"/>
+        <g v-if="printed && table.colored_trays" fill="currentColor" stroke="currentColor" data-testid="physical-tray">
+          <circle :r="Math.max(0,resolvedTray(table,entry).tray_radius_mm)" fill-opacity=".45"/>
+          <circle :r="Math.max(0,resolvedTray(table,entry).inner_radius_mm)" fill="white" fill-opacity=".36"/>
+          <circle :r="Math.max(0,resolvedTray(table,entry).bottom_radius_mm)" fill-opacity=".2"/>
+        </g>
         <path v-if="printed" d="M-10 0H10 M0 -10V10" stroke="#16272c" stroke-width="2"/>
         <template v-else>
           <circle r="18" fill="currentColor"/>
@@ -171,8 +177,8 @@ const label = (p:number[]) => p.map(v=>v.toFixed(1)).join(', ')
       <circle :r="current === pair ? 11 : 8" :fill="pair.ok ? '#47d294' : '#ff7676'" :stroke="current === pair?'white':'#1b2734'" stroke-width="3" />
     </g>
     <g v-if="printed" pointer-events="none" text-anchor="middle">
-      <text :x="width/2" :y="height-41" style="fill:#2a434b">R1 · {{ width }} × {{ height }} × {{ MOUNT_THICKNESS_MM }} mm</text>
-      <text :x="width/2" :y="height-17" style="fill:#2a434b">U 型卡口 {{ r1.right-r1.left }} × {{ r1.depth }} mm</text>
+      <text :x="width/2" :y="height-41" style="fill:#2a434b">{{ printed.label }} · {{ width }} × {{ height }} × {{ printed.thickness }} mm</text>
+      <text :x="width/2" :y="height-17" style="fill:#2a434b">U 型卡口 {{ uSlot.right-uSlot.left }} × {{ uSlot.depth }} mm</text>
     </g>
     <g v-else pointer-events="none" text-anchor="end">
       <text :x="width-14" :y="height-16">{{ width }} × {{ height }} mm</text>

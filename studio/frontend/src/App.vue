@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { printSpec } from './utils/tableLayout'
 import { computed, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   AlertOctagon,
@@ -1157,7 +1158,7 @@ onBeforeUnmount(() => {
             <button data-testid="training-policy" :aria-pressed="!jade" :class="{ active: !jade }" @click="trainingMode = 'policy'">抓取策略 · LeRobot</button>
             <button data-testid="training-jade" :aria-pressed="jade" :class="{ active: jade }" @click="trainingMode = 'jade'"><Gem />玉石识别 · YOLO</button>
           </div>
-          <small v-if="jade" class="ml-auto">R1　/　全景取料区　·　实例分割</small>
+          <small v-if="jade" class="ml-auto">{{printSpec(openTable)?.label??'开放桌面'}}　/　全景取料区　·　实例分割</small>
         </div>
         <JadeWorkspace
           :active="jade"
@@ -1175,7 +1176,7 @@ onBeforeUnmount(() => {
           :active="sorting"
           :calibration="calibration"
           @control="navigate('control')"
-          :open-table="!!openTable"
+          :open-table="openTable"
           :panel="panel"
           :telemetry="telemetry"
           :can-operate="canOperate && !pulseError"

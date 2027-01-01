@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from . import contest_stones, r1_tray, sort_policy
+from .board_model import is_printed
 
 # OpenCV hue occupies [0, 179]. Leave uncertain orange, cyan and violet out of the bands.
 _HUE = {"red": (0, 9), "yellow": (20, 34), "green": (36, 85), "blue": (96, 133), "brown": (10, 19)}
@@ -511,7 +512,7 @@ def in_pick_guide(table: dict, xy: list) -> bool:
     distance = min(x - x0, y - y0, x1 - x, y1 - y)
     # Treat fractions of half a displayed tenth as on the line. Preserve
     # the original centroid for every collision, offset and correction check.
-    return distance >= 0 or (table.get("board_model") == "u_r1" and distance > -0.05 + 1e-10)
+    return distance >= 0 or (is_printed(table) and distance > -0.05 + 1e-10)
 
 
 def _candidates(items, candidates, table, reference, held_projection):
@@ -575,7 +576,7 @@ def scan(
         segmented = kind == "stone" and contest and "_seg_masks" in cfg
         # A merged green silhouette can span both stones while the red mask
         # still looks compact. Changing the requested colour must not erase it.
-        r1 = contest and table.get("board_model") == "u_r1"
+        r1 = contest and is_printed(table)
         protect_all = segmented or r1
         layers = masks
         if contest_stones.enabled(cfg) and not segmented:
@@ -1046,7 +1047,7 @@ def inspect_wrist(
         and cfg["table"].get("profiles", {}).get("wrist_pick", {}).get("board_neutral")
     )
     max_box = 640 * 480 / 4
-    if use_pick and descent_reference_area and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
+    if use_pick and descent_reference_area and is_printed((cfg or {}).get("table")):
         # Only an already identified stone may grow in the near view. Edges,
         # direct colour support and the scale-normalised reference still apply.
         max_box = max(max_box, min(640 * 480 / 2, 3 * descent_reference_area))
@@ -1237,7 +1238,7 @@ def r1_stock_mount(cfg: dict) -> bool:
     """
     table, wrist = cfg.get("table") or {}, cfg.get("wrist") or {}
     return bool(
-        table.get("board_model") == "u_r1" and table.get("fixed_drop") and table.get("contest_stones")
+        is_printed(table) and table.get("fixed_drop") and table.get("contest_stones")
         and wrist.get("center") == [320, 240]
         and wrist.get("matrix") == [[0.2, 0], [0, -0.2]] and wrist.get("yaw_deg") == 0
         and wrist.get("hold_box") == [164, 242, 307, 215]
@@ -1338,7 +1339,7 @@ def _stable_board_shadow(
 ) -> bool:
     """Prove a local penumbra was present on the registered R1 board before pickup."""
     table = cfg["table"]
-    if table.get("board_model") != "u_r1" or before is None or before.shape != frame.shape:
+    if not is_printed(table) or before is None or before.shape != frame.shape:
         return False
     target = table["profiles"]["front_pick"]["target_gray"]
     # Only the narrow range between the exposure floor and the ordinary

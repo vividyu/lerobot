@@ -31,6 +31,7 @@ from . import (
     table_vision,
     wrist_servo,
 )
+from .board_model import is_printed
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
 from .grip_contact import EmptyGrip, GripCloseInterruptedError, close_until_contact
@@ -89,7 +90,7 @@ FAST_FIXED_STEPS = [
 def fixed_steps(cfg: dict) -> list[str]:
     if not sort_policy.collision_only(cfg):
         return FIXED_STEPS
-    if cfg["table"].get("board_model") == "u_r1":
+    if is_printed(cfg["table"]):
         return FAST_FIXED_STEPS
     return [step for step in FAST_FIXED_STEPS if step != wrist_servo.STAGES[0]]
 
@@ -142,7 +143,7 @@ def check_neighbors(
             return False
         table = (cfg or {}).get("table") or {}
         if not cfg or not before.get("outline_mm") or not (
-            cfg.get("adaptive_pick") or table.get("board_model") == "u_r1"
+            cfg.get("adaptive_pick") or is_printed(table)
         ):
             return True
         if not after.get("outline_mm"):
@@ -350,11 +351,11 @@ def route(cfg: dict, pick: list, place: list, *, grasp_z: float | None = None) -
         "接近玉石": ([*pick, high], opened, False),
         "移至预抓高度": ([*pick, z + cfg["hover_mm"]], opened, True),
     }
-    if fixed and (not fast or table.get("board_model") == "u_r1"):
+    if fixed and (not fast or is_printed(table)):
         # Keep an observation plane with room to correct even in a fast R1 round.
         hover = cfg["hover_mm"]
         middle = z + min(21, hover * 0.525)
-        if table.get("board_model") == "u_r1":
+        if is_printed(table):
             middle = min(z + hover, max(middle, wrist_servo.clearance_z(cfg) + wrist_servo.HOVER_SAG_MM + 1))
         stages["下降至观察高度"] = ([*pick, middle], opened, True)
         if not fast:
@@ -519,7 +520,7 @@ class ColorCycle:
         self.table = cfg.get("table")
         self.fixed = (self.table or {}).get("fixed_drop")
         self.fast = bool(self.relaxed and self.fixed)
-        self.servo_enabled = bool(self.fixed and self.table.get("board_model") == "u_r1")
+        self.servo_enabled = bool(self.fixed and is_printed(self.table))
         self._reference: wrist_servo.Reference | None = None
         self._hover_uv: list[float] | None = None
         self._hover_z: float | None = None
@@ -712,7 +713,7 @@ class ColorCycle:
         for slot in observations:
             if slot["xy"] == self.fixed["xy"] or fixed_vision.lighting_only(slot):
                 continue
-            if self.table.get("board_model") == "u_r1" and slot["state"] == "unknown":
+            if is_printed(self.table) and slot["state"] == "unknown":
                 known[slot["id"]] = slot
                 continue
             if slot["state"] != "occupied":
@@ -760,7 +761,7 @@ class ColorCycle:
         raw, image, cfg, board, quality = observe_at_rest(observe, self.cancel, self.guard) if self.fixed else observe()
         self.runtime_cfg = cfg
         self.latest_raw, self.latest_board = raw, board
-        if self.table.get("board_model") == "u_r1":
+        if is_printed(self.table):
             # This is the last registered overhead view, not a synchronised camera pair.
             self.front_context = {
                 "observed_at": time.time(), "board": board, "quality": quality,
@@ -2362,7 +2363,7 @@ class ColorCycle:
         # R1 can still inspect B over A, including the last exposure before
         # transfer. Once above B the gripper itself covers the footprint.
         # No vacancy inference there: rely on the existing wrist and TCP checks.
-        if self.fixed and over_pick is not None and self.table.get("board_model") == "u_r1":
+        if self.fixed and over_pick is not None and is_printed(self.table):
             scene["slots"] = fixed_vision.observed_slots(frame, self.runtime_cfg)
             self.check_occupancy(scene)
         self.publish(image=encode(frame), scene=scene)
@@ -3781,7 +3782,7 @@ class ColorCycle:
 
     def _run(self, start: list) -> None:
         def _initial_observe() -> None:
-            if self.fixed and self.table.get("board_model") == "u_r1":
+            if self.fixed and is_printed(self.table):
                 # The parked wrist faces the room. Only an exposure taken over
                 # the stone in align() can validate the pickup lighting profile.
                 self.guard()

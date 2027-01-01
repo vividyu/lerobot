@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from . import color_vision as vision
+from .board_model import is_printed
 from .table_geometry import R1_ALIGN_MM, TIP_ABOVE_TCP_MM
 
 STAGES = ("下降至观察高度", "近距复核", "下降抓取")
@@ -36,7 +37,7 @@ R1_CONTACT_UV = (319.0, 395.0)
 def contact_aim(cfg: dict) -> list[float] | None:
     """Resolve the pickup-only second plane without rewriting a saved survey."""
     table, wrist = cfg.get("table") or {}, cfg.get("wrist") or {}
-    if table.get("board_model") != "u_r1" or not table.get("fixed_drop"):
+    if not is_printed(table) or not table.get("fixed_drop"):
         return None
     if wrist.get("contact_center") is not None:
         return list(wrist["contact_center"])
