@@ -9,6 +9,7 @@ import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -171,6 +172,11 @@ def test_dual_camera_preview_single_pick_and_return(rig, fixed, approved, monkey
 
 @pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_only_the_approved_green_request_is_accepted(rig, fixed, approved):  # noqa: F811
+    original = rig.task.path.read_bytes()
+    for enabled in (True, False):
+        assert rig.post("mode", collision_only_mode=enabled).status_code == 409
+    assert rig.task.path.read_bytes() == original
+    assert rig.task.status()["fixed_pick"]["plan_id"] == approved["fixed_plan_id"]
     for patch in (
         {"confirmed": False},
         {"confirmed_empty": False},
@@ -310,6 +316,19 @@ def test_saved_plan_survives_a_new_station_and_is_inert_when_disabled(rig, fixed
 
 
 @pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
+def test_planner_upgrade_keeps_taught_pose_but_rejects_old_motion(rig, fixed, approved, monkeypatch):  # noqa: F811
+    task = rig.task.fixed_pick
+    previous_pose = task.pose_path.read_bytes()
+    monkeypatch.setattr(f"{type(task).__module__}._REPLAY_VERSION", 999)
+    status = rig.task.status()["fixed_pick"]
+    assert status["taught"] and not status["ready"] and "规划版本" in status["reason"]
+    assert rig.api.get(PREFIX + "/fixed/preview").status_code == 409
+    assert rig.post("auto", **approved).status_code == 409
+    assert task.pose_path.read_bytes() == previous_pose
+    assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_tampered_return_frame_invalidates_entire_plan(rig, fixed, approved, tmp_path):  # noqa: F811
     prefix = "fixed_pick_r2" if fixed.table["board_model"] == "u_r2" else "fixed_pick"
     path = tmp_path / f"{prefix}_plan.json"
@@ -359,6 +378,55 @@ def test_grab_view_is_nonblocking_and_never_keeps_a_stale_frame(rig, fixed):  # 
     rig.task.fixed_pick._show_wrist(camera)
     assert not rig.task.status()["wrist_image"]
     assert CMD_WRITE_POS not in rig.sim.history
+
+
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
+@pytest.mark.parametrize(
+    "camera,fault,step",
+    [
+        ("front", "stopped", "接近玉石"),
+        ("wrist", "stopped", "搬运至 B 点"),
+        ("front", "stale", "搬运至 B 点"),
+        ("wrist", "duplicate", "搬运至 B 点"),
+    ],
+)
+def test_stream_loss_stops_saved_trajectory_at_last_write(
+    rig, fixed, approved, monkeypatch, camera, fault, step  # noqa: F811
+):
+    acquire = rig.acquire
+    feedback = fixed.fixed_feedback
+    captures = {}
+    writes = []
+
+    @contextmanager
+    def observe(idx):
+        with acquire(idx) as stream:
+            captures[idx] = stream
+            yield stream
+
+    def disconnect(current, goal):
+        actual = feedback(current, goal)
+        if current == step and not writes:
+            stream = captures[getattr(rig.hw, camera + "_cam")]
+            if fault == "stopped":
+                stream.stopped.set()
+            elif fault == "stale":
+                monkeypatch.setattr(type(stream), "timestamp", property(lambda cam: 0.0))
+            else:
+                stream.duplicate = True
+            writes.append(rig.sim.history.count(CMD_WRITE_POS))
+        return actual
+
+    monkeypatch.setattr(rig, "acquire", observe)
+    monkeypatch.setattr(fixed, "fixed_feedback", disconnect)
+    assert rig.post("auto", **approved).status_code == 200
+    state = _wait(rig)
+    assert state["phase"] in ("stopped", "error") and state["step"] == step
+    assert ("全局" if camera == "front" else "夹爪") in state["message"]
+    assert writes == [rig.sim.history.count(CMD_WRITE_POS)]
+    held = step == "搬运至 B 点"
+    assert bool(fixed.grasped) == state["possible_load"] == rig.task.load_marker.exists() == held
+    assert not fixed.release_count
 
 
 @pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)

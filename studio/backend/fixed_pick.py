@@ -1,4 +1,4 @@
-"""Server-owned R1 teaching records and motion plans. No frame input from HTTP clients."""
+"""Server-owned R1/R2 teaching records and motion plans. No frame input from HTTP clients."""
 
 from __future__ import annotations
 
@@ -30,8 +30,9 @@ from .sort_round import SortRound, for_color
 if TYPE_CHECKING:
     from .color_sort import Automatic, ColorSort
 
-# Bump when the planner's motion contract changes. Files belong to one station.
+# Keep compatible taught poses when changing the motion planner or replay semantics.
 _FORMAT = 1
+_REPLAY_VERSION = 2
 _OBSERVE = "识别玉石与落点"
 
 
@@ -60,7 +61,13 @@ def _load(path: Path, name: str) -> dict:
 
 
 def _context(cfg: dict, env: dict) -> str:
-    return fingerprint({"config": cfg, "environment": env, "motion": MOTION_LIMITS, "version": _FORMAT})
+    return fingerprint({
+        "config": cfg,
+        "environment": env,
+        "motion": MOTION_LIMITS,
+        "replay": _REPLAY_VERSION,
+        "version": _FORMAT,
+    })
 
 
 class FixedPick:
@@ -134,7 +141,7 @@ class FixedPick:
             or plan.get("taught_ticks") != pose["ticks"]
             or plan.get("pick_xy") != pose["pick_xy"]
         ):
-            raise ValueError("示教点、工位、待命位或关节参数已改变，请重新生成路径。")
+            raise ValueError("示教点、工位、待命位、关节参数或规划版本已改变，请重新生成路径。")
         return plan
 
     def status(self) -> dict:
@@ -410,6 +417,7 @@ class FixedPick:
                     guard,
                     publish,
                     mark_load,
+                    cameras=(front, wrist),
                     cancel=sort.cancel,
                 )
             with sort.lock:

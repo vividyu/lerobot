@@ -1,4 +1,4 @@
-"""Compile and replay one surveyed R1 transfer. Only the five arm axes are recorded."""
+"""Compile and replay one surveyed R1/R2 transfer. Only the five arm axes are recorded."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ from typing import Any
 
 import numpy as np
 
-from . import r1_tray, table_unfold
+from . import r1_tray, sort_camera, table_unfold
 from .board_model import is_printed
-from .color_planner import FPS, ColorPlanner
-from .color_task import ColorCycle, route
+from .color_planner import FPS, LIFT_STEPS, ColorPlanner
+from .color_task import CameraRecoveryFailedError, ColorCycle, route
 from .photo_pose import MOTION_LIMITS, fingerprint
 from .sort_round import for_color
 from .table_geometry import DROP_RADIUS_MM, TableWorld
@@ -230,7 +230,7 @@ def _validate(
         if step == _RETURN:
             arm = back.planner
         arm.step = step
-        arm.world.carry(step in _CARRY_ENVELOPE, lifting=step == _PROOF)
+        arm.world.carry(step in _CARRY_ENVELOPE, lifting=step in LIFT_STEPS)
         if step in _JAW:
             if any(q[:5] != previous[:5] for q in frames):
                 raise ValueError(f"{step} · 夹爪动作不能改变其他关节。")
@@ -254,13 +254,27 @@ def _validate(
         raise ValueError("返程目标与已保存的待命位不一致。")
 
 
+def _join(actual: list[int], path: list[list[int]], grip: int) -> list[list[int]]:
+    """Bound commanded steps without mistaking measured sag for a command jump."""
+    # Keep the stored path immutable. The same speed profile as unfolding takes
+    # up the residual at the segment boundary before the next recorded sweep.
+    frames = table_unfold._interpolate(actual, [*path[0][:5], actual[5]])
+    frames.extend([*q[:5], grip] for q in path[1:])
+    return frames
+
+
 class _FixedCycle(ColorCycle):
-    """Use the normal strict feedback and contact probe, independent of the preview feed."""
+    """Use the same control lease, feedback, camera and contact guards as live picking."""
 
     def guard(self) -> None:
         if self.cancel.is_set():
             raise InterruptedError("分拣已停止。")
         self.validate()
+        try:
+            super().guard()
+        except sort_camera.CameraGap as exc:
+            # Unlike a live task, an approved replay cannot replan from a new scene.
+            raise CameraRecoveryFailedError(f"{exc}，已停止示教回放。") from exc
 
     def read(self) -> list[int]:
         self.guard()
@@ -268,13 +282,6 @@ class _FixedCycle(ColorCycle):
         self.guard()
         self.planner._check_limits(actual)
         return list(actual)
-
-    def arrival(self, expected: list[int], actual: list[int]) -> None:
-        # Never splice a large initial jump into an offline trajectory, even if
-        # the individual endpoint and the previous sweep were both feasible.
-        if max(abs(a - b) for a, b in zip(expected[:5], actual[:5], strict=True)) > _MAX_STEP:
-            raise RuntimeError(f"{self.planner.step} · 实测关节偏离轨迹，已停止。")
-        self.check_grip(actual)
 
     def certify_load(self, closed: list[int], legs: list[dict], back: TableReturn) -> None:
         """Check every remaining loaded sweep at the measured aperture and payload eccentricity."""
@@ -287,9 +294,9 @@ class _FixedCycle(ColorCycle):
                 break
             self.guard()
             arm.step = leg["step"]
-            arm.world.carry(True, lifting=arm.step == _PROOF)
-            held = [[*q[:5], arm.contact["hold"]] for q in leg["frames"][1:]]
-            _check_leg(arm, [actual, *held], loaded=True)
+            arm.world.carry(True, lifting=arm.step in LIFT_STEPS)
+            held = _join(actual, leg["frames"], arm.contact["hold"])
+            _check_leg(arm, held, loaded=True)
             actual = [*leg["frames"][-1][:5], arm.contact["actual"]]
         x, y, z = arm.tcp(actual)
         arm.check_release_target([x, y], self.scene, release_z=z)
@@ -313,7 +320,7 @@ class _FixedCycle(ColorCycle):
                 raise RuntimeError("尚未确认夹爪张开，已停止。")
             self.cancel.wait(0.05)
             sample = self.read()
-            self.arrival(actual, sample)
+            self.check_grip(sample)
             self.planner.check(sample)
             check_roll_sweep(self.planner.cal, actual[4], sample[4])
             if actual != sample:
@@ -328,7 +335,8 @@ class _FixedCycle(ColorCycle):
         arm.world = table_unfold._departure_world(arm, self.scene)
         start = self.read()
         arm.step = "待命位"
-        self.arrival(arm.home, start)
+        if max(abs(a - b) for a, b in zip(arm.home[:5], start[:5], strict=True)) > 18:
+            raise RuntimeError("起姿偏离示教轨迹，请先回待命位。")
         if (
             min(abs(start[5] - tick) for tick in (arm.home[5], arm.cfg["open_tick"]))
             > table_unfold.OPEN_TOLERANCE
@@ -344,24 +352,23 @@ class _FixedCycle(ColorCycle):
                 self.planner = arm = back.planner
             arm.step = step
             actual = self.read()
-            self.arrival(path[0], actual)
+            self.check_grip(actual)
             if step in _JAW:
                 actual = self.settled_read(actual)
-                self.arrival(path[0], actual)
+                self.check_grip(actual)
                 if step == "合爪":
                     self.scene = arm.measured_pick(actual, self.scene)
                     arm.set_scene(self.scene)
                     frames = arm.segment(actual, None, arm.cfg["close_tick"], step=step)
                     mark_load(True)
                     closed = self.contact_close(frames)
-                    self.arrival(actual, closed)
+                    self.check_grip(closed)
                     self.certify_load(closed, legs[i + 1 :], back)
                     continue
                 if step == "松爪":
                     x, y, z = arm.tcp(actual)
                     arm.check_release_target([x, y], self.scene, release_z=z)
                     arm.contact = None
-                # The only live interpolation is the stationary J6 profile.
                 # Starting at the stored full-close setpoint would crush a stone.
                 frames = arm.segment(actual, None, arm.cfg["open_tick"], step=step)
                 if step == "松爪":
@@ -377,8 +384,7 @@ class _FixedCycle(ColorCycle):
                     grip = arm.cfg["open_tick"]
                 if step not in _LOADED and abs(actual[5] - grip) > table_unfold.OPEN_TOLERANCE:
                     raise RuntimeError(f"{step} · 空爪开度已改变。")
-                arm.world.carry(step in _CARRY_ENVELOPE, lifting=step == _PROOF)
-                frames = [actual, *([*q[:5], grip] for q in path[1:])]
+                arm.world.carry(step in _CARRY_ENVELOPE, lifting=step in LIFT_STEPS)
                 if step == table_unfold.ESCAPE_STEP:
                     # Preserve the recorded J3 increments, holding every other axis at
                     # its measured value. Never pull a settling shoulder back into a fold.
@@ -386,12 +392,16 @@ class _FixedCycle(ColorCycle):
                     frames = [[*actual[:2], actual[2] + q[2] - path[0][2], *actual[3:]] for q in path]
                     if frames[-1] != escape.goal:
                         raise ValueError("抬肘行程与已核验的单轴展开不一致。")
+                else:
+                    frames = _join(actual, path, grip if step in _LOADED else actual[5])
                 _check_leg(arm, frames, loaded=step in _LOADED)
             self.guard()
             end = self.execute_segment(
                 step, frames, unfolding=step not in _JAW and step.startswith("展开 · "), escape=escape
             )
-            self.arrival(path[-1], end)
+            self.check_grip(end)
+            if step not in _JAW and not table_unfold.leg_moved(actual, frames[-1], end):
+                raise RuntimeError(f"{step} · 未检测到有效运动，已停止示教回放。")
             if step == _PROOF:
                 arm.measured_lift(end, self.scene)
             elif step in _OPEN:
@@ -411,7 +421,8 @@ def execute_plan(
     publish: Callable,
     mark_load: Callable[[bool], None],
     *,
-    cancel: threading.Event | None = None,
+    cameras: tuple[Any, Any],
+    cancel: threading.Event,
 ) -> None:
     """Consume one gateway-selected plan in the existing exclusive sort worker."""
     guard()
@@ -426,7 +437,7 @@ def execute_plan(
     stages = _stages(arm, scene)
     back = TableReturn(env, cfg)
     cycle = _FixedCycle(
-        bus, arm, cfg, scene, "green", cancel or threading.Event(), publish, guard, None, None
+        bus, arm, cfg, scene, "green", cancel, publish, guard, *cameras
     )
     cycle.servo_enabled = False
     _validate(plan, arm, back, scene, stages, cycle.guard)

@@ -307,8 +307,10 @@ async function mock(route) {
     const scene_type = body.config.table ? 'open_table' : 'lightbox'
     if (body.config.table) surveys.set(surveyKey(body.config.table),body.config)
     Object.assign(health, {scene_type, sort_table:body.config.table ?? null, scene_preview:null})
-    Object.assign(state, {scene_type, config:body.config, needs_review:false,phase:'idle',scene:null,scan_id:'',plan_id:'',image:'',wrist_image:'',corrections:[],
+    Object.assign(state, {scene_type, config:body.config, collision_only_mode:body.config.collision_only_mode, needs_review:false,phase:'idle',scene:null,scan_id:'',plan_id:'',image:'',wrist_image:'',corrections:[],
       message:'已保存标定',calibration_id:(body.config.table?.destinations?'d':'a').repeat(32),step:'',steps:body.config.table?.fixed_drop?fixedSteps:state.steps})
+  } else if (action === 'mode') {
+    Object.assign(state, {collision_only_mode:body.collision_only_mode,config:{...state.config,...body},calibration_id:'e'.repeat(32)})
   } else if (action === 'scan') {
     const valid = body.color === 'green'
     Object.assign(state, {phase:'scanned', image, color:body.color, scan_id: valid ? 'a'.repeat(32) : '', plan_id:'', message:'请核对识别结果。', scene:state.config.table?.fixed_drop?fixedScene(state.config.table):{
@@ -366,13 +368,17 @@ async function run() {
     const shot = async name => { if (out) await page.screenshot({path:path.join(out, name + '.png')}) }
     if (process.env.NEXARM_TEST_R2_SETUP_UI === '1') {
       // The old survey remains available until a new sheet is reviewed and saved.
-      Object.assign(health,{scene_type:'open_table',sort_table:null,scene_preview:r1.table})
+      Object.assign(health,{scene_type:'open_table',sort_table:null,scene_preview:null})
       Object.assign(state,{scene_type:'open_table',config:null,collision_only_mode:true})
       surveys.set('r1-true',r1)
       await page.goto('https://studio.invalid/')
       await id('nav-sorting').click()
+      await id('open-r2').click()
+      assert.match(await id('guide-sheet').innerText(),/R2.*5 \/ 1/s)
+      await id('table-back').click()
       await id('sort-guide-open').click()
       assert.match(await id('guide-sheet').innerText(),/R1.*4 \/ 0/s)
+      assert.equal(writes.length,0)
       health.scene_preview=r2.table
       await page.reload()
       await id('nav-sorting').click()
@@ -390,6 +396,7 @@ async function run() {
       await id('guide-next').click()
       await id('guide-confirm').check()
       await id('guide-next').click()
+      await page.getByText(/R2 首次保存后使用严格复核模式.*连续运行模式/).waitFor()
       await id('confirm-action').click()
       await id('contest').waitFor()
       assert.equal(state.config.table.board_model,'u_r2')
@@ -398,6 +405,12 @@ async function run() {
       assert.equal(surveys.get('r1-true'),r1)
       assert.equal(surveys.get('r2-true'),state.config)
       assert.deepEqual(writes.map(w=>w.action),['snapshot','snapshot','board/check','calibrate'])
+      await id('sort-mode-toggle').filter({hasText:'严格复核模式'}).click()
+      await id('sort-mode-toggle').filter({hasText:'连续运行模式'}).waitFor()
+      assert.equal(writes.at(-1).action,'mode')
+      assert.deepEqual(writes.at(-1).body,{collision_only_mode:true})
+      assert.equal(state.config.table.board_model,'u_r2')
+      assert.equal(surveys.get('r1-true'),r1)
       if(await id('sort-advanced').getAttribute('aria-expanded')==='false')await id('sort-advanced').click()
       await id('table-stress').click()
       await id('stress-workspace').waitFor()
@@ -433,6 +446,8 @@ async function run() {
       await id('nav-sorting').click()
       await id('contest').waitFor()
       assert.ok((await id('contest').innerText()).includes(revision+' 实体板'))
+      await id('color-sort').getByRole('heading',{name:'固定示教抓放',exact:true}).waitFor()
+      assert.equal(await id('sort-mode-toggle').count(),0)
       const start=id('start-batch')
       const setup=id('pick-setup')
       assert.equal(await setup.count(),0)
@@ -482,6 +497,8 @@ async function run() {
       Object.assign(state,{phase:'completed',message:'动作完成，落盘未核实。',step:'回待命位',
         verification:{delivery_status:'unverified',cleared:false}})
       await id('contest').getByText('落盘待核实').waitFor()
+      await id('color-sort').getByText('动作完成 · 落盘待核实').waitFor()
+      assert.equal(await id('sort-mode-toggle').count(),0)
       assert.doesNotMatch(await page.locator('body').innerText(),/已放好/)
       await shot('pick-complete')
       await id('sort-advanced').click()

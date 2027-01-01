@@ -47,12 +47,13 @@ const labels = {
 const state = shallowRef<SortState>()
 const activeSheet = computed(() => printSpec(state.value?.config?.table))
 const taughtPick = computed(() => state.value?.fixed_pick?.enabled ? state.value.fixed_pick : undefined)
-const initialSheet = computed(() => printSpec(props.openTable) ?? boards.u_r2)
+const initialSheet = computed(() => printSpec(props.openTable) ?? boards.u_r1)
 const pickPreview = shallowRef<FixedPickPreview>()
 const useTable = computed(() => state.value?.config ? !!state.value.config.table :
   state.value?.scene_type ? state.value.scene_type === 'open_table' : !!props.openTable)
 const selected = ref<Color>('green')
 const phase = computed(() => state.value?.phase ?? 'idle')
+const checkDelivery = computed(() => !!taughtPick.value && phase.value === 'completed')
 const scene = computed(() => state.value?.scene)
 const color = computed(() => state.value?.color || selected.value)
 const contestStones = computed(() => usesContestStones(state.value?.config?.table))
@@ -77,7 +78,7 @@ const collisionOnly = computed(() => state.value?.collision_only_mode ?? state.v
 const sortWarnings = computed(() => state.value?.warnings ?? [])
 const warningsOpen = ref(false)
 const batchHint = computed(() => {
-  if (taughtPick.value) return '按示教位置和朝向摆好玉石。抓放后从臂自动返回待命位，请核对落盘。'
+  if (taughtPick.value) return '只放一块绿玉，按示教位置和朝向摆好。画面不参与纠偏。自动返回待命位后请人工核对落盘。'
   if (collisionOnly.value) {
     return '先到取料区上方，水平对中后垂直抓放。普通偏差自动复测纠偏。碰撞风险、急停、失联或无法确认抓放状态时会暂停。'
   }
@@ -134,7 +135,8 @@ const slotStatus=(id:number)=>{
   if(!item)return activeTask.value?'未选':''
   if(item.state==='completed'){
     if(item.delivery_status==='empty_grip')return '空夹已过'
-    if(item.delivery_status==='unverified')return taughtPick.value?'落盘待核实':'未核实完成'
+    if(taughtPick.value)return '落盘待核实'
+    if(item.delivery_status==='unverified')return '未核实完成'
     return '已放好'
   }
   return (item.rechecks?'复查 · ':'')+resultLabels[item.state]
@@ -328,7 +330,8 @@ const captureAvailable=computed(()=>props.active&&live.value&&(firstRun.value||!
 const captureOpen=ref(false)
 watch(captureAvailable,available=>{if(!available)captureOpen.value=false})
 const titles={guide:'工位设置',live:'同色抓放',map:'可达图',simulate:'离线演练',table:'开放桌面标定',stress:'压力测试'}
-const title=computed(()=>calibrating.value?'灯箱双摄标定':live.value&&simple.value?'智能分拣':live.value&&fixed.value?'定点抓放 A → B':titles[mode.value])
+const title=computed(()=>calibrating.value?'灯箱双摄标定':live.value&&taughtPick.value?'固定示教抓放':
+  live.value&&simple.value?'智能分拣':live.value&&fixed.value?'定点抓放 A → B':titles[mode.value])
 const stage=ref<HTMLElement>()
 
 // A missing survey must not replace the startup preview with a lightbox.
@@ -354,8 +357,7 @@ watch([activeTask, live, editing, captureOpen, () => props.active, () => state.v
   () => taughtPick.value?.plan_id, () => taughtPick.value?.ready, () => JSON.stringify(props.calibration)],
   () => { pickPreview.value = undefined })
 
-// Reuse an existing survey in its own frame. Only an empty open station
-// starts on R2. An archived template must match the requested print.
+// An archived survey can only seed a draft for its own print.
 async function printedDraft(layout:PrintedLayout,reset=false){
   const saved=reset?null:await colorSort.printedSavedLayout(layout)
   const cfg=saved?.config??await colorSort.printedTemplate(layout)
@@ -399,9 +401,10 @@ async function openMode(next:Mode,chooseFixed=false) {
   }
 }
 
-async function openGuide(){
+async function openGuide(layout?:PrintedLayout){
   if(toolsLocked.value||locked.value)return
   await openMode('table',true)
+  if(layout && props.active && !problem.value)await changeLayout(layout)
   if(props.active&&draftFixed.value&&!problem.value)mode.value='guide'
 }
 async function openR2(){
@@ -521,7 +524,7 @@ function apply(next: SortState) {
   if (['completed','stopped','error'].includes(next.phase)) {
     invalidate()
     if (oldPhase !== next.phase && ['running','planning'].includes(oldPhase)) {
-      emit('notify', next.message || labels[next.phase], next.phase === 'completed' ? 'ok' : 'warn')
+      emit('notify', next.message || labels[next.phase], next.phase === 'completed' && !checkDelivery.value ? 'ok' : 'warn')
     }
   }
 }
@@ -612,11 +615,14 @@ async function save(config: SortConfig) {
   }
   // Retain the active station's live policy on re-save. A newly activated R2
   // always starts with strict review, independently of the previous board.
-  const newR2=config.table?.board_model==='u_r2'&&activeSheet.value?.layout!=='r2'
-  config = { ...config, collision_only_mode: newR2 ? false : collisionOnly.value }
+  const sheet = printSpec(config.table)
+  const switchSheet = sheet && sheet.layout !== activeSheet.value?.layout
+  const newR2 = switchSheet && sheet.layout === 'r2'
+  config = { ...config, collision_only_mode: switchSheet ? !newR2 && (config.collision_only_mode ?? true) : collisionOnly.value }
+  const policy = newR2 && !taughtPick.value ? 'R2 首次保存后使用严格复核模式，可在分拣页顶栏切换到连续运行模式。' : ''
   const source = cameras.value
   const text=config.table?.destinations?.length
-    ? (newR2?'R2 首次保存后使用严格复核模式。':'')+'保存 '+config.table.destinations.map(d=>colorsFor(config.table)[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
+    ? policy+'保存 '+config.table.destinations.map(d=>colorsFor(config.table)[d.color].name+' → '+d.id+' 号').join('、')+'。保存后旧预检失效，机械臂不会移动。'
     : config.table?.fixed_drop
     ? '启用定点抓放，B 点'+describeDrop(config.table)+'。'+(config.table.corner?'从折叠待命位起步时，请预留张爪、抬肘和抬肩的空间。':'')+'请确认已实测板面、双摄、指垫中心和高度。保存会使原方案失效，不移动机械臂。'
     : '请确认两台摄像头、两个工作面、夹爪映射与高度均已实测。保存会替换分拣标定并使原方案失效，不移动机械臂。'
@@ -809,10 +815,10 @@ function stop() {
   void send('stop', colorSort.stop)
 }
 async function toggleCollisionOnly() {
-  if (locked.value || !live.value) return
+  if (taughtPick.value || locked.value || !live.value) return
   const next = !collisionOnly.value
   await send('mode', () => colorSort.setMode(next))
-  if (!problem.value) {
+  if (!problem.value && collisionOnly.value === next) {
     emit('notify', next ? '已切换为连续运行模式。' : '已切换为严格复核模式。', 'ok')
   }
 }
@@ -822,10 +828,10 @@ async function toggleCollisionOnly() {
   <div v-if="active||mode==='stress'" v-show="active" ref="stage" class="sort" data-testid="color-sort">
     <header>
       <h2>{{ title }}</h2>
-      <span v-if="live" role="status" :class="{ok:phase==='completed',warn:phase==='error'||statusError}">
-        {{ statusError || uncertain ? '状态待确认' : stale ? '待重新识别' : labels[phase] }}
+      <span v-if="live" role="status" :class="{ok:phase==='completed'&&!checkDelivery,warn:phase==='error'||statusError||checkDelivery}">
+        {{ statusError || uncertain ? '状态待确认' : stale ? '待重新识别' : checkDelivery ? '动作完成 · 落盘待核实' : labels[phase] }}
       </span>
-      <button v-if="live && state?.config" data-testid="sort-mode-toggle"
+      <button v-if="live && state?.config && !taughtPick" data-testid="sort-mode-toggle"
               :class="collisionOnly ? 'mode-pill relaxed' : 'mode-pill strict'"
               :disabled="locked"
               :title="collisionOnly ? '当前为连续运行模式；点击切回严格复核' : '当前为严格复核模式；点击切换连续运行模式'"
@@ -845,7 +851,7 @@ async function toggleCollisionOnly() {
         <Square />{{ pending === 'stop' ? '停止中…' : '停止分拣' }}
       </button>
       <template v-else-if="!calibrating">
-        <button v-if="mode!=='guide'&&(!firstRun||!live)&&(useTable||draftFixed)" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide"><MapPin/>{{contest?'设置向导':'设置工位'}}</button>
+        <button v-if="mode!=='guide'&&(!firstRun||!live)&&(useTable||draftFixed)" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide()"><MapPin/>{{contest?'设置向导':'设置工位'}}</button>
         <button v-if="live&&simple" :aria-expanded="editing" :class="{active:editing}" class="ml-auto" data-testid="sort-advanced" @click="editing=!editing"><Settings2/>高级设置</button>
         <template v-if="mode!=='guide'&&(!live||!simple||editing)">
         <button data-testid="table-setup" class="ml-auto" :class="{active:mode==='table'}" :disabled="toolsLocked" @click="openMode('table')"><Focus/>开放标定</button>
@@ -963,7 +969,8 @@ async function toggleCollisionOnly() {
           <section v-if="firstRun">
             <h3>首次使用</h3>
             <p class="meta">默认使用 {{initialSheet.label}} 实体板（{{initialSheet.width}} × {{initialSheet.depth}} × {{initialSheet.thickness}} mm）。核对双摄和三个印刷落点的颜色，确认后保存工位。</p>
-            <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide">开始三步设置<ChevronRight/></button>
+            <button class="btn-industrial primary" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide(initialSheet.layout)">开始 {{initialSheet.label}} 三步设置<ChevronRight/></button>
+            <button v-if="initialSheet.layout==='r1'" data-testid="open-r2" class="btn-industrial" :disabled="locked||toolsLocked" @click="openGuide('r2')"><MapPin/>改用 R2 实体板</button>
           </section>
           <section v-if="contest" data-testid="contest">
             <h3>{{activeSheet?activeSheet.label+' 实体板 · ':''}}本轮抓放 <small class="engine" :title="engineTitle">{{ activeSheet ? engineLabel : activeTask ? '按编号执行' : '每种颜色只抓一块' }}</small></h3>
@@ -972,7 +979,7 @@ async function toggleCollisionOnly() {
               <i :style="{background:colors[d.color].swatch}"/>
               <b>{{colors[d.color].name}}</b><span>→ {{d.id}} 号</span>
               <small :class="{ok:slotResult(d.id)?.state==='completed'&&!taughtPick,
-                warn:(taughtPick&&slotResult(d.id)?.delivery_status==='unverified')||['skipped','deferred','interrupted'].includes(slotResult(d.id)?.state??'')}">{{slotStatus(d.id)}}</small>
+                warn:(taughtPick&&slotResult(d.id)?.state==='completed')||['skipped','deferred','interrupted'].includes(slotResult(d.id)?.state??'')}">{{slotStatus(d.id)}}</small>
               <p v-if="slotResult(d.id)?.reason">{{slotResult(d.id)?.reason}}</p>
             </label>
             <template v-if="!activeTask">

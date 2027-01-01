@@ -1,4 +1,4 @@
-"""End-to-end checks of the R1 hover-to-grasp handoff using a private virtual arm."""
+"""End-to-end checks of printed-board hover-to-grasp handoff using a private virtual arm."""
 
 from __future__ import annotations
 
@@ -7,18 +7,24 @@ import math
 import numpy as np
 import pytest
 
-from studio.backend import color_task, color_vision, wrist_servo
+from studio.backend import color_task, color_vision, r1_tray, table_config, wrist_servo
 from studio.backend.sort_paths import ClearanceError
 from studio.backend.table_sim import TableSimulation
-from tests.robots.test_nexarm_collision_only_mode import _r1_relaxed_cfg
 from tests.robots.test_nexarm_r13_hover import setup, stone
 
 pytestmark = pytest.mark.base
 
 
-@pytest.mark.parametrize("offset", [0, 4, 9, 17])
-def test_horizontal_then_single_vertical_with_surveyed_wrist(offset):
-    cfg = _r1_relaxed_cfg()
+@pytest.mark.parametrize("layout", ["r1", "r2"])
+@pytest.mark.parametrize("offset", [0, 4, 9, 17, 23])
+def test_horizontal_then_single_vertical_with_surveyed_wrist(layout, offset):
+    cfg = table_config.template(layout)
+    cfg["collision_only_mode"] = True
+    cfg["place_z"] = 34.0 + cfg["table"]["corner"]["surface_z_mm"]
+    cfg["table"].update(
+        surveyed=True, contest_stones=True, contest_third="taupe", colored_trays=True,
+        **r1_tray.CURVED_BOWL_PRESET,
+    )
     # A calibrated competition wrist uses the link-4 image axes.
     cfg["wrist"]["matrix"] = [[0, -.2], [-.2, 0]]
     sim = TableSimulation(cfg)
@@ -53,8 +59,8 @@ def test_horizontal_then_single_vertical_with_surveyed_wrist(offset):
     state = sim.run(allow_folded_open=True)
     assert state["phase"] == "completed", state["message"]
     moves = state["corrections"]
-    assert len(moves) == (0 if offset <= 5 else 1)
-    assert len(exposures) == len(set(exposures)) == 1 + len(moves)
+    assert len(moves) == (0 if offset <= 5 else 1 if offset <= 20 else 2)
+    assert len(exposures) == len(set(exposures)) == min(1 + len(moves), 2)
     assert motions == ["夹爪视觉纠偏"] * len(moves) + ["下降抓取"]
     assert all(math.hypot(*move) <= wrist_servo.HOVER_STEP_MM for move in moves)
     assert sim.grasp_attempts == sim.release_count == 1 and sim.pick_error <= 5

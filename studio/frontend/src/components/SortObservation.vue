@@ -259,7 +259,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
             <template v-if="compact">
             <div v-if="state?.batch">
-              <span>{{taughtPick?'动作完成':'已放好'}}</span><b>{{state.batch.items.filter(row=>row.state==='completed').length}} / {{state.batch.items.length}}</b>
+              <span>动作完成</span><b>{{state.batch.items.filter(row=>row.state==='completed').length}} / {{state.batch.items.length}}</b>
             </div>
             <div v-if="activeTask&&state?.color"><span>{{colors[state.color].name}}</span><span>{{state.step||'规划中'}}</span></div>
             <div v-if="verification&&wristCheck">
@@ -267,6 +267,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
             <p v-if="scene?.occlusion_note" class="meta" data-testid="global-occlusion">{{ scene.occlusion_note }}</p>
             <p v-if="state?.review_reason" class="warn">请打开「设置向导」复核并保存工位。</p>
+            <p v-else-if="taughtPick&&phase==='completed'" class="warn">请人工核对玉石是否落盘。</p>
             <p v-else-if="state?.batch&&!activeTask" class="meta">各颜色的结果见右侧清单。</p>
             <p v-else-if="!activeTask" class="meta">核对勾选项后，点击「开始抓放」{{taughtPick?'自动识别并抓放':'自动识别并规划'}}。</p>
             </template>
@@ -362,9 +363,9 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
         </div>
       </div>
       <section class="progress">
-        <strong role="status" :class="{ warn: interrupted, ok: phase === 'completed' }">
+        <strong role="status" :class="{ warn: interrupted || (taughtPick && phase === 'completed'), ok: phase === 'completed' && !taughtPick }">
           <template v-if="interrupted && state?.step && !(state.message || '').startsWith(state.step)">{{ state.step }} · </template>
-          {{ compact&&phase==='idle'?'已加载工位配置 · 落点随玉石颜色自动匹配。':stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
+          {{ compact&&phase==='idle'?(taughtPick?'已加载工位配置 · 按示教位置抓放单块绿玉。':'已加载工位配置 · 落点随玉石颜色自动匹配。'):stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
         <p v-if="state?.recovery_message || state?.recovery_count" role="status" data-testid="sort-recovery">
           <template v-if="interrupted && !state.recovery_count">空抓恢复已中断，未重抓。</template>

@@ -492,14 +492,14 @@ def read_default_board(logs: LogHub) -> PrintedLayout | None:
         try:
             value = dotenv_values(PROJECT_ENV, encoding="utf-8-sig", interpolate=False).get(key)
         except (OSError, UnicodeError):
-            logs.emit("无法读取底板版本，请核对工位，按 R2 加载预览。", "warn")
-            return "r2"
+            logs.emit("无法读取底板版本，请核对工位，按 R1 加载预览。", "warn")
+            return "r1"
     value = (value or "").strip().lower()
     if value in ("r1", "r2"):
         return value
     if value:
-        logs.emit(f"{key} 应为 r1 或 r2，请核对工位，按 R2 加载预览。", "warn")
-        return "r2"
+        logs.emit(f"{key} 应为 r1 或 r2，请核对工位，按 R1 加载预览。", "warn")
+        return "r1"
     return None
 
 

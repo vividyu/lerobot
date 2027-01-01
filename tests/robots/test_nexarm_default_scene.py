@@ -64,9 +64,9 @@ def check_scene(api: TestClient, expected: str, saved: dict | None = None) -> No
         preview = health["scene_preview"]
         assert preview["corner"] and preview["surveyed"] is False
         left, bottom, right, top = preview["board_bounds"]
-        assert preview["board_model"] == "u_r2"
-        assert (right - left, top - bottom) == pytest.approx((630, 550))
-        assert preview["corner"]["surface_z_mm"] == 1
+        assert preview["board_model"] == "u_r1"
+        assert (right - left, top - bottom) == pytest.approx((800, 600))
+        assert preview["corner"]["surface_z_mm"] == 0
     else:
         assert health.get("scene_preview") is None
     if saved is None:

@@ -17,7 +17,8 @@ pytestmark = pytest.mark.base
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_yolo_selects_largest_eligible_contour_at_every_height() -> None:
+@pytest.mark.parametrize("layout", ["r1", "r2"])
+def test_yolo_selects_largest_eligible_contour_at_every_height(layout) -> None:
     raw = np.zeros((480, 640, 3), np.uint8)
     # A large, narrow, notched silhouette and a smaller high-confidence detection.
     # Its centre is more than 30 mm from the cross. The motion controller
@@ -40,7 +41,7 @@ def test_yolo_selects_largest_eligible_contour_at_every_height() -> None:
     expected = [moments[k] / moments["m00"] for k in ("m10", "m01")]
     for reference in (None, 13000):
         result = color_vision.inspect_wrist(
-            raw, "green", cfg=table_config.r1_template(), raw_frame=raw, segmenter=engine,
+            raw, "green", cfg=table_config.template(layout), raw_frame=raw, segmenter=engine,
             pick_align=True, pregrasp=reference is None, descent_reference_area=reference,
         )
         assert result["ok"] and result["detector"] == "yolo"
@@ -51,17 +52,18 @@ def test_yolo_selects_largest_eligible_contour_at_every_height() -> None:
 
     detections.append(dict(color="obstacle", score=0.35, points=points))
     blocked = color_vision.inspect_wrist(
-        raw, "green", cfg=table_config.r1_template(), raw_frame=raw, segmenter=engine, pick_align=True,
+        raw, "green", cfg=table_config.template(layout), raw_frame=raw, segmenter=engine, pick_align=True,
     )
     assert blocked["reject_code"] == "obstacle_overlap" and blocked["selected"] is None
 
 
-def test_opencv_uses_the_visible_area_of_each_patch_in_the_aim_window() -> None:
+@pytest.mark.parametrize("layout", ["r1", "r2"])
+def test_opencv_uses_the_visible_area_of_each_patch_in_the_aim_window(layout) -> None:
     image = np.full((480, 640, 3), 136, np.uint8)
     cv2.circle(image, (270, 240), 40, (37, 160, 15), -1)
     cv2.circle(image, (370, 240), 20, (37, 160, 15), -1)
     cv2.circle(image, (535, 240), 50, (37, 160, 15), -1)
-    result = color_vision.inspect_wrist(image, "green", cfg=table_config.r1_template(), pick_align=True)
+    result = color_vision.inspect_wrist(image, "green", cfg=table_config.template(layout), pick_align=True)
     assert result["ok"] and result["detector"] == "opencv"
     assert result["selected"][0] == pytest.approx((290, 240), abs=1.0)
     assert sum(item["reject_code"] == "out_of_focus" for item in result["candidates"]) == 1

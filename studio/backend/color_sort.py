@@ -359,7 +359,7 @@ class ColorSort:
     ) -> None:
         """Load the local survey and mount the sorting routes."""
         self.bus, self.cameras, self.hardware, self.logs = bus, cameras, hardware, logs
-        self.preview_layout: PrintedLayout = default_board or "r2"
+        self.preview_layout: PrintedLayout = default_board or "r1"
         folder = STUDIO_ROOT / "data" if bus.cal_path == URDF_CALIBRATION_PATH else bus.cal_path.parent
         self.path = folder / "color_sort.json"
         self.segmenter = None
@@ -507,6 +507,8 @@ class ColorSort:
     def set_mode(self, req: ModeSwitch) -> dict:
         """Switch between collision-only competition mode and strict audit mode."""
         with checked(), self.lock:
+            if self.fixed_pick.enabled:
+                raise ValueError("固定示教使用已核验的轨迹，不能切换比赛运行模式。")
             if self.busy():
                 raise ValueError("分拣任务进行中，请结束后再切换运行模式。")
             bus_state = self.bus.get_snapshot().get("state")

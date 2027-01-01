@@ -1,4 +1,4 @@
-"""Stored R1 trajectory tests with MuJoCo, virtual contact and no serial/camera I/O."""
+"""Stored R1/R2 trajectory tests with MuJoCo, virtual contact and no serial/camera I/O."""
 
 import json
 import math
@@ -58,7 +58,7 @@ class Station:
         sim.q = list(self.env["home"])
         sim.planner = ColorPlanner(**self.env, cfg=self.cfg)
         sim.pick = np.array(self.plan["pick_xy"]) + sim.tool_offset_mm
-        self.clock = Clock()
+        self.clock = sim.cancel = Clock()
         self.events = []
         self.load = []
 
@@ -81,6 +81,7 @@ class Station:
             self.publish,
             self.load.append,
             cancel=self.clock,
+            cameras=(self.bus.front, self.bus.wrist),
         )
 
 
@@ -133,6 +134,56 @@ def test_elbow_lift_holds_other_axes_at_measured_start(prepared, monkeypatch):
     station.run()
     assert len(lifts) == 1 and lifts[0][-1][2] > initial[2]
     assert station.bus.release_count == 1
+
+
+@pytest.mark.parametrize(
+    "step,axis,offset",
+    [
+        (motion.table_unfold.ESCAPE_STEP, 2, -13),
+        (motion.table_unfold.ESCAPE_STEP, 2, -14),
+        (motion.table_unfold.ESCAPE_STEP, 2, -28),
+        (motion.table_unfold.HIGH_STEP, 2, -40),
+        ("接近玉石", 2, -37),
+        ("接近玉石", 1, 48),
+        ("搬运至 B 点", 1, 40),
+    ],
+)
+def test_replay_blends_from_feedback_without_altering_saved_route(prepared, monkeypatch, step, axis, offset):
+    station = Station(prepared)
+    bus = station.bus
+    send = bus.fixed_feedback
+    stream = bus.sort_segment
+    path = next(s["frames"] for s in station.plan["segments"] if s["step"] == step)
+    start, end = path[0][axis], path[-1][axis]
+    limit = math.ceil(MOTION_LIMITS["speed"] / station.plan["fps"]) + 1
+    measured = []
+
+    def offset_readback(current, goal):
+        send(current, goal)
+        if current == step:
+            # Reproduce a steady shoulder offset during loaded transport,
+            # and proportional undertravel during empty-arm approach.
+            fraction = 1 if step == "搬运至 B 点" else np.clip((goal[axis] - start) / (end - start), 0.0, 1.0)
+            bus.q[axis] += round(float(fraction) * offset)
+        return bus.q.copy()
+
+    def inspect(frames, guard, feedback):
+        # Check the first physical command too: a safe saved trajectory does
+        # not guarantee continuity at the measured boundary between legs.
+        assert frames[0][:5] == bus.q[:5]
+        assert np.abs(np.diff(np.asarray(frames)[:, :5], axis=0)).max(initial=0) <= limit
+        stream(frames, guard, feedback)
+        if station.events[-1] == step:
+            measured.append(bus.q[axis] - end)
+
+    monkeypatch.setattr(bus, "fixed_feedback", offset_readback)
+    monkeypatch.setattr(bus, "sort_segment", inspect)
+    station.run()
+    assert measured == [offset]
+    assert station.load == [True, False] and bus.release_count == 1
+    assert bus.release_events[0]["independent_contained"]
+    assert bus.q == [*station.env["home"][:5], station.cfg["open_tick"]]
+    assert station.plan == prepared[-1]
 
 
 @pytest.mark.parametrize("layout", ["r1", "r2"])
@@ -211,34 +262,40 @@ def test_no_contact_or_jammed_gripper_never_transfers(prepared, scenario):
     assert not station.bus.release_count and station.events[-1] == "合爪"
 
 
-@pytest.mark.parametrize("fault", ["cancel", "feedback", "slip", "stuck", "drift"])
+@pytest.mark.parametrize("fault", ["cancel", "lease", "feedback", "slip", "stuck", "tray", "frozen", "limit"])
 def test_loaded_fault_preserves_interlock_and_never_auto_returns(prepared, fault):
     station = Station(prepared)
     bus = station.bus
     send = bus.fixed_feedback
-    fails_at = "松爪" if fault == "stuck" else "搬运至 B 点"
-    sent_after_cancel = []
+    fails_at = {"stuck": "松爪", "tray": "下降至释放高度"}.get(fault, "搬运至 B 点")
+    sent_after_stop = []
 
     def write(step, goal):
         if step != fails_at:
             return send(step, goal)
-        if station.clock.is_set():
-            sent_after_cancel.append(goal)
+        if not bus.pick_valid(station.clock):
+            sent_after_stop.append(goal)
         if fault == "cancel":
             station.clock.set()
+        if fault == "lease":
+            bus.cancel = Clock()  # A different owner took the lease, without cancelling our local token.
         if fault == "feedback":
             raise RuntimeError("反馈中断")
-        if fault == "stuck":
+        if fault in ("stuck", "frozen"):
             return bus.q
         send(step, goal)
         if fault == "slip":
             bus.q[5] += 60
-        if fault == "drift":
-            bus.q[1] += 40
+        if fault == "tray":
+            bus.q[0] -= 55
+            bus.q[1] -= 40
+        if fault == "limit":
+            bus.q[1] = bus.limits[1][1] + 1
         return bus.q
 
     bus.fixed_feedback = write
-    with pytest.raises((ValueError, RuntimeError, InterruptedError)):
+    reason = {"tray": "实体盘", "limit": "J2 限位", "lease": "电脑控制已失效", "frozen": "有效"}.get(fault)
+    with pytest.raises((ValueError, RuntimeError, InterruptedError), match=reason):
         station.run()
-    assert station.load == [True] and not sent_after_cancel
+    assert station.load == [True] and not sent_after_stop
     assert station.events[-1] == fails_at and not bus.release_count

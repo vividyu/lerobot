@@ -60,11 +60,11 @@ def test_r1_aruco_ids_centres_quiet_zones_and_drawing_datums():
     ]
 
 
-def test_r1_template_remains_available_but_the_default_preview_is_r2(api, tmp_path):
+def test_r1_default_preview_is_not_a_survey(api, tmp_path):
     cfg = api.get("template?layout=r1&fixed=true").json()
     assert cfg == template("r1") and not cfg["table"]["surveyed"]
     assert _gateway(tmp_path).scene_info() == {
-        "scene_type": "open_table", "scene_preview": template("r2")["table"], "sort_table": None,
+        "scene_type": "open_table", "scene_preview": cfg["table"], "sort_table": None,
     }
     assert api.post("calibrate", json={"config": cfg, "confirmed": True}).status_code == 409
     assert api.post("scan", json={"color": "green"}).status_code == 409

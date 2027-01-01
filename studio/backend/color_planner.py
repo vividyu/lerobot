@@ -47,7 +47,7 @@ _ARM_SELF_BODIES = frozenset({
     "camera_link", "gripper_link", "gripper_base_link", "left_jaw_link", "right_jaw_link",
 })
 _MARGIN = MOTION_LIMITS["margin_mm"]
-_LIFT_STEPS = ("", "试提核验", "提起核验")  # Unnamed, vertical loaded IK is also a lift.
+LIFT_STEPS = ("", "试提核验", "提起核验")  # Unnamed, vertical loaded IK is also a lift.
 _DOWN_RANGE = math.radians(15)
 # Geometry from the same calibrated URDF chain used by Studio's live TCP.
 _BASE, _SHOULDER, _ELBOW, _WRIST, _ROLL = [np.asarray(j[1]) * 1000 for j in _URDF_CHAIN]
@@ -271,7 +271,7 @@ class ColorPlanner:
             )
 
     def measured_lift(self, actual: list[int], scene: dict) -> dict:
-        """Keep support contact through trial lift only, restoring clearance before transfer."""
+        """Allow initial support contact during vertical lift, restoring clearance before transfer."""
         if not self.fixed or self.world is None:
             raise ValueError("缺少接触证据，无法确认试提。")
         if not self.contact:
@@ -279,7 +279,7 @@ class ColorPlanner:
                 sort_policy.add_note(self.warnings, "未检测到夹爪接触证据，按空夹继续搬运")
             else:
                 raise ValueError("缺少接触证据，无法确认试提。")
-        self.world.carry(True, lifting=self.step == "试提核验")
+        self.world.carry(True, lifting=self.step in LIFT_STEPS)
         self.check(actual)
         x, y, z = self.tcp(actual)
         stone = scene["stone"]
@@ -352,7 +352,7 @@ class ColorPlanner:
     def _within_lift_support(self, xyz: list[float] | np.ndarray) -> bool:
         """Use the same pickup anchor for the lift start, a resumed lift and each readback."""
         drift = math.dist(xyz[:2], self._pick)
-        if self.step in _LIFT_STEPS:
+        if self.step in LIFT_STEPS:
             return drift <= 15 and xyz[2] >= self.world.grasp_z - 5
         # Manual withdrawal keeps its own tighter bounds.
         return drift <= 2 and xyz[2] >= self.world.grasp_z - self.table["uncertainty_mm"]
@@ -820,7 +820,7 @@ class ColorPlanner:
             lift = (
                 carrying
                 and vertical
-                and self.step in _LIFT_STEPS
+                and self.step in LIFT_STEPS
                 and math.dist(xyz[:2], source[:2]) <= 1
                 and self._within_lift_support(source)
                 and xyz[2] > source[2]
