@@ -17,6 +17,7 @@ from tests.robots.test_nexarm_collision_only_mode import _configure_relaxed_sim,
 from tests.robots.test_nexarm_contest_joint import _approve, _wait
 from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
 from tests.robots.test_nexarm_folded_open import _standby
+from tests.robots.test_nexarm_r13_hover import stock_projection
 from tests.robots.test_nexarm_vertical_joint import _trace
 
 pytestmark = pytest.mark.base
@@ -64,7 +65,7 @@ def test_virtual_mount_does_not_follow_changes_to_operator_contact_landmark() ->
     ("red", ROSE, HOVER, (294, 172), (5, 0, 48)),
     ("green", GREEN, [1381, 1470, 2397, 2860, 2046, 1199], (307, 200), (25, 65, 9)),
 ])
-def test_legacy_oblique_camera_does_not_chase_the_cross_at_hover(color, xy, pose, uv, paint) -> None:
+def test_wrist_projection_is_independent_of_global_target_at_hover(color, xy, pose, uv, paint) -> None:
     """The same measured poses and centroids as the field captures, with synthetic pixels."""
     cfg = for_color(_r1_relaxed_cfg(), color)
     cfg["table"]["profiles"]["wrist_pick"]["board_neutral"] = True
@@ -92,13 +93,17 @@ def test_legacy_oblique_camera_does_not_chase_the_cross_at_hover(color, xy, pose
     cycle._last_hover_error = math.inf
     proposal = cycle._align(pose, xy)
     assert frames == [0] and sim.writes == 0
-    if math.dist(planner.tcp(pose)[:2], xy) <= wrist_servo.ALIGN_MM:
-        assert proposal is None
-    else:
-        planned, delta, _, z = proposal
-        assert 0 < math.hypot(*delta) <= wrist_servo.HOVER_STEP_MM
-        assert math.dist(planned["stone"]["xy"], xy) < 1
-        assert z == planner.tcp(pose)[2]
+    planned, delta, error, z = proposal
+    aim, residual = stock_projection(cycle, pose, uv)
+    assert cycle._snapshot_aim["aim_uv"] == pytest.approx(aim, abs=.01)
+    assert error == pytest.approx(math.hypot(*residual), abs=.15)
+    assert wrist_servo.ALIGN_MM < math.hypot(*delta) <= wrist_servo.HOVER_STEP_MM
+    assert delta == pytest.approx(residual, abs=.15)
+    assert planned["stone"]["xy"] == pytest.approx(np.add(planner.tcp(pose)[:2], delta))
+    assert z == planner.tcp(pose)[2]
+    # A second global estimate cannot move the cross or hide the same residual.
+    assert cycle._align(pose, planner.tcp(pose)[:2])[1] == delta
+    assert frames == [0, 0] and not sim.writes
     assert cycle._pick_view(5)["wrist"]["center"] == [319, 395]
     assert cfg == original
 
@@ -124,7 +129,9 @@ def test_single_rose_observation_does_not_override_a_control_or_clearance_fault(
             elif fault == "blocked":
                 sim.planner.check = blocked
             elif fault == "visible":
-                return render()
+                # The virtual wrist must see the measured pitch after preload.
+                from tests.robots.test_nexarm_r13_joint import _exposure
+                return _exposure(sim, decoy=False)
             return np.full((480, 640, 3), 160, np.uint8)
         return render()
 
@@ -146,9 +153,10 @@ def test_single_rose_observation_does_not_override_a_control_or_clearance_fault(
             assert "障碍物净距不足" in result["message"]
         return
     assert result["phase"] == "completed", result["message"]
-    assert len(seen) == (0 if fault == "low" else 1)
+    assert len(seen) == {"low": 0, "visible": 2, "none": 1}[fault]
     names = [s for s, _ in segments]
-    assert "夹爪视觉纠偏" not in names and "下降至观察高度" not in names and "近距复核" not in names
+    assert names.count("夹爪视觉纠偏") == (2 if fault == "visible" else 0)
+    assert "下降至观察高度" not in names and "近距复核" not in names
     assert sim.grasp_attempts == sim.release_count == 1
     if fault == "low":
         assert "下降抓取" not in names
@@ -156,7 +164,11 @@ def test_single_rose_observation_does_not_override_a_control_or_clearance_fault(
         return
     assert names.count("下降抓取") == 1
     down = segments[names.index("下降抓取")][1]
-    assert math.dist(down[0, :2], ROSE) == pytest.approx(4.81, abs=.1)
+    if fault == "visible":
+        assert seen[0] < seen[1]
+        assert math.dist(down[0, :2] + sim.tool_offset_mm, ROSE) < 1
+    else:
+        assert math.dist(down[0, :2], ROSE) == pytest.approx(4.81, abs=.1)
     assert np.linalg.norm(down[:, :2] - down[0, :2], axis=1).max() <= 1
     assert down[-1, 2] == pytest.approx(5, abs=.4)
 

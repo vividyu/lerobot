@@ -12,7 +12,7 @@ from studio.backend import wrist_servo
 from studio.backend.color_planner import FPS
 from studio.backend.hover_load import HoverLoad, MAX_LEAD
 from studio.backend.photo_pose import MOTION_LIMITS
-from tests.robots.test_nexarm_r13_hover import ROOT, STEP, setup
+from tests.robots.test_nexarm_r13_hover import ROOT, STEP, assert_stock_step, setup, stock_projection
 
 pytestmark = pytest.mark.base
 
@@ -112,15 +112,23 @@ def test_report_15_reobserves_after_drift_and_only_proposes_a_converging_step():
     sim.wrist.render = lambda: cv2.imdecode(np.fromfile(next(shots), np.uint8), cv2.IMREAD_COLOR)
     sim.q = trace["motion_feedback"][-3]["actual"]
     _, delta, task._last_hover_error, _ = task._align(sim.q, xy)
-    assert delta == pytest.approx(np.subtract(xy, task.planner.tcp(sim.q)[:2]), abs=.02)
-    task.corrections.append(delta)
+    assert_stock_step(task, sim.q, [318.07, 183.61], delta, task._last_hover_error)
+    global_error = math.dist(xy, task.planner.tcp(sim.q)[:2])
+    assert global_error == pytest.approx(6.70, abs=.02)
+    # Reproduce the pose after the original command, not the new proposal.
+    assert trace["proposed_delta"] == [4.15, -3.89]
+    task.corrections.append(trace["proposed_delta"])
     sim.q = trace["motion_feedback"][-1]["actual"]
     start = task.planner.tcp(sim.q)[:2]
-    assert math.dist(start, xy) > task._last_hover_error
+    assert math.dist(start, xy) > global_error
     _, move, error, _ = task._align(sim.q, xy)
-    assert error > task._last_hover_error
+    uv = [316.24, 156.24]
+    assert_stock_step(task, sim.q, uv, move, error)
+    assert error > wrist_servo.HOVER_STEP_MM > task._last_hover_error
     assert math.hypot(*move) <= wrist_servo.HOVER_STEP_MM
     assert math.dist(np.add(start, move), xy) < math.dist(start, xy)
+    _, residual = stock_projection(task, sim.q, uv)
+    assert math.dist(move, residual) < 2
     assert next(shots, None) is None and not sim.writes
 
 

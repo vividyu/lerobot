@@ -68,7 +68,9 @@ def test_real_r17_exposure_reaches_vertical_descent_then_estop(rig, fixed, monke
 
     def exposure(scene, *, decoy):
         seen.append(scene.q.copy())
-        return images[len(seen) - 1].copy()
+        # Both captured exposures were taken at the same original pose.
+        # Simulate a missed detection after the new first correction.
+        return images[0].copy() if len(seen) == 1 else np.full_like(images[0], 160)
 
     def stream(frames, guard, feedback):
         def check(target, actual):
@@ -84,9 +86,12 @@ def test_real_r17_exposure_reaches_vertical_descent_then_estop(rig, fixed, monke
     # Keep the original synthetic front camera for this wrist-only recording.
     # There is no separately registered global image or post-motion exposure.
     result, run = joint._round(rig, fixed, monkeypatch, field, replay_slip=False, register=False)
-    assert seen == [field.hover], (seen, result["message"])
+    assert len(seen) == 2 and seen[0] == field.hover and seen[1] != field.hover, (seen, result["message"])
     assert joint.LOW in run.streams
-    assert not result["corrections"] and not any(s == joint.ALIGN for s, _, _ in run.writes)
+    assert len(result["corrections"]) == run.leg == 1
+    assert 5 < np.linalg.norm(result["corrections"][0]) <= 15
+    assert any(s == joint.ALIGN for s, _, _ in run.writes)
+    assert any(w["code"] == "wrist_align" for w in result["warnings"])
     assert stop and rig.mgr.get_snapshot()["estop"], result["message"]
     assert CMD_WRITE_POS not in rig.sim.history[stop[0]:]
     assert not fixed.grasp_attempts and not fixed.release_count

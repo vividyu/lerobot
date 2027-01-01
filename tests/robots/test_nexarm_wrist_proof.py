@@ -127,8 +127,9 @@ def test_same_veined_stone_through_lift_release_and_withdrawal(geometry, side_li
     assert result["phase"] == "completed", (result["message"], seen)
     assert sim.grasp_attempts == sim.release_count == 1
     assert seen["试提核验"] == seen["松爪前复核"] == 45
-    assert seen["夹爪复核落点"] > seen["确认脱爪"] > 45
-    assert result["verification"]["tray_frames"] == result["verification"]["empty_frames"] == 2
+    assert seen["夹爪复核落点"] > 45 and "确认脱爪" not in seen
+    assert result["verification"]["tray_frames"] == 2 and result["verification"]["empty_frames"] == 0
+    assert result["verification"]["jaw_open"] and not result["possible_load"]
 
 
 @pytest.mark.parametrize(
@@ -137,7 +138,6 @@ def test_same_veined_stone_through_lift_release_and_withdrawal(geometry, side_li
         ("试提核验", 34, "尺寸或轮廓", False),
         ("松爪前复核", 34, "持物不一致", False),
         ("夹爪复核落点", 84, "尺寸或轮廓", True),
-        ("确认脱爪", 61, "尺寸或轮廓", True),
     ],
 )
 def test_same_center_swap_during_transport_or_landing_is_not_success(step, radius, reason, released):
@@ -161,4 +161,5 @@ def test_same_center_swap_during_transport_or_landing_is_not_success(step, radiu
     result = sim.run()
     assert result["phase"] == "error" and reason in result["message"], result["message"]
     assert calls == 2 and sim.release_count == int(released)
+    assert result["possible_load"] is (not released)
     assert not (result.get("verification") or {}).get("cleared")

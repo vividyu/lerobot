@@ -70,7 +70,7 @@ def test_seven_tick_shift_still_blocks_loaded_and_post_release_recovery(monkeypa
     monkeypatch.setattr(sort_camera, "wait_for_pair", shift)
     with pytest.raises(color_task.CameraRecoveryFailedError, match="姿态变化"):
         cycle._recover_at_rest(
-            "确认脱爪" if post_action else "持物核验", sort_camera.CameraGap("断流"), post_action=post_action,
+            "夹爪复核落点" if post_action else "持物核验", sort_camera.CameraGap("断流"), post_action=post_action,
         )
     assert not cycle.bus.writes
 

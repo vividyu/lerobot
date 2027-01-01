@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from studio.backend import color_task, color_vision, seg_runtime, seg_train, table_vision, wrist_servo
-from tests.robots.test_nexarm_r13_hover import ROOT, setup
+from tests.robots.test_nexarm_r13_hover import ROOT, assert_stock_step, setup
 from tests.robots.test_nexarm_r17_feedback import _archive
 
 pytestmark = pytest.mark.base
@@ -35,7 +35,7 @@ def _setup_replay():
 
 
 @pytest.mark.skipif(not os.getenv("NEXARM_WRIST_R17_PACKAGE"), reason="Needs pregrasp ONNX package")
-def test_r21_onnx_eight_frames_but_first_frame_no_longer_needs_a_side_step(tmp_path: Path) -> None:
+def test_r21_onnx_eight_frames_first_view_disagrees_with_global_alignment(tmp_path: Path) -> None:
     data, task, sim = _setup_replay()
     rows = data["source_samples"]
     assert len(rows) == 8 and len(data["trace"]) == 262
@@ -47,19 +47,18 @@ def test_r21_onnx_eight_frames_but_first_frame_no_longer_needs_a_side_step(tmp_p
     task.segmenter = engine
     captures = []
     task.samples = SimpleNamespace(record_wrist=lambda **event: captures.append(event))
-    images = iter(_image(row) for row in rows[:2])
-    sim.wrist.render = lambda: next(images)
-    task.align(sim.q)
-    # R21 moved at 4.96 mm. The 5 mm policy diverges here; later archived
-    # images are independent detector checks, not the outcome of this policy.
-    assert data["corrections"] and not task.corrections and not sim.writes
+    sim.wrist.render = lambda: _image(rows[0])
+    _, delta, error, _ = task._align(sim.q, data["global_xy"])
+    # The global point is within 5 mm but the wrist sees a larger residual.
+    # Do not replay photographs from the old movement as new feedback.
+    assert data["corrections"] == [[2.5, -3.38]] and not sim.writes
     assert 4.8 < math.dist(task.planner.tcp(sim.q)[:2], data["global_xy"]) <= wrist_servo.ALIGN_MM
     assert len(captures) == 1 and not captures[0]["confirm_captured"]
     for event, row in zip(captures, rows[:1], strict=True):
         entry = event["report"]["candidates"][0]
         assert entry["from_yolo"] and entry["center_uv"] == pytest.approx(row["uv"], abs=.2)
         assert entry["yolo_score"] == pytest.approx(row["score"], abs=.002)
-        assert event["extra"]["aim_uv"] == pytest.approx(row["extra"]["aim_uv"], abs=1)
+        assert_stock_step(task, sim.q, row["uv"], delta, error, snapshot=event["extra"])
     for row in rows[1:]:
         raw = _image(row)
         assert task.planner.tcp(row["extra"]["ticks"]) == pytest.approx(row["extra"]["pad_xyz_mm"], abs=.01)

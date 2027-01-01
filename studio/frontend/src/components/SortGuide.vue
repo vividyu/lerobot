@@ -156,7 +156,7 @@ function next(){
       <div v-else class="scene">
         <TableBoard :table="step===1?candidate:table" :edit-number="step===1&&!disabled&&!sheet?active:undefined" @drop="assign" />
       </div>
-      <p v-if="step===0">全局摄像头看清九张定位码和取料区。夹爪摄像头需看清两指和夹持区，松爪后用它复核落点。</p>
+      <p v-if="step===0">全局摄像头看清九张定位码和取料区。夹爪摄像头需看清两指和夹持区，用于抓取对准。</p>
       <p v-if="step===1&&sheet">三个落点已印在 {{sheet.label}} 实体板上，圆心固定。点选编号查看坐标，使用右侧菜单分配颜色。</p>
       <p v-else-if="step===1">红框是取料区，紫框随落点调整。每个虚线圈直径 90 mm，圈内留白，数字印在圈外。</p>
       <p v-if="step===2">请对照底板核对各圆心。全局画面暂时看不清落点时仍可保存，开始抓放前请确认落点空置。</p>

@@ -119,6 +119,7 @@ def test_bad_images_or_cancel_cannot_unlock_a_parked_worker(monkeypatch, fault):
         ("接近玉石", "resume"),
         ("移至预抓高度", "moved"),
         ("搬运至 B 点", "lost"),
+        ("垂直撤离", "resume"),
         ("合爪", "contact"),
         ("松爪", "release"),
         ("接近玉石", "repeat"),
@@ -146,6 +147,8 @@ def test_only_revalidated_phases_can_resume(step, fault):
     if fault == "resume":
         assert result["phase"] == "completed", result["message"]
         assert arm.grasp_attempts == arm.release_count == 1
+        assert result["verification"]["jaw_open"] and not result["possible_load"]
+        assert result["verification"]["empty_frames"] == 0 and result["verification"]["tray_frames"] == 2
     else:
         assert result["phase"] == "error", result["message"]
         assert arm.writes == paused_at[-1] and not arm.release_count
@@ -238,7 +241,6 @@ def test_c04_fresh_and_observe_at_rest_classify_recoverable_vs_terminal_errors()
         ("hold", "试提核验", "wrist"),
         ("pre_release", "松爪前复核", "wrist"),
         ("post_release_landing", "夹爪复核落点", "wrist"),
-        ("post_release_detached", "确认脱爪", "wrist"),
     ],
 )
 def test_c04_first_frame_503_at_rest_recovers_without_replaying_grasp_or_release(

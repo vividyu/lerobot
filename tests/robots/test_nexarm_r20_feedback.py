@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from studio.backend import color_vision as vision, seg_runtime, seg_train, wrist_servo
-from tests.robots.test_nexarm_r13_hover import ROOT, setup
+from tests.robots.test_nexarm_r13_hover import ROOT, STEP, assert_stock_step, setup
 from tests.robots.test_nexarm_r17_feedback import _archive
 from tests.robots.test_nexarm_r19_feedback import _replay
 
@@ -168,17 +168,31 @@ def test_r20_real_onnx_uses_one_observation_at_each_measured_pose(tmp_path: Path
         return cv2.imdecode(np.fromfile(files.pop(0), np.uint8), cv2.IMREAD_COLOR)
 
     sim.wrist.render = render
-    task.align(sim.q)
+    # Evaluate each saved pose separately. Only the archived horizontal leg has
+    # corresponding readbacks; never reuse them for the new, longer request.
+    first_pose = sim.q.copy()
+    _, first_move, first_error, _ = task._align(first_pose, data["global_xy"])
+    assert_stock_step(task, first_pose, observed[0][0]["uv"], first_move, first_error)
+    recorded_move = np.subtract(leg["nominal_xyz_mm"][:2], p.tcp(first_pose)[:2])
+    assert recorded_move == pytest.approx([3.33, -4.0])
+    assert math.dist(recorded_move, first_move) > 5
+    assert task.move(STEP, leg["nominal_xyz_mm"]) == after
+    task.corrections.append(recorded_move.tolist())
+    _, next_move, next_error, _ = task._align(after, data["global_xy"])
+    assert_stock_step(task, after, observed[1][0]["uv"], next_move, next_error)
     assert len(observed) == len(samples) == 2 and not files
     for (obs, obj), row in zip(observed, [data["source_pair"][0], data["raw_failure_replay"]], strict=True):
         assert obj["from_yolo"] and obj["yolo_score"] == pytest.approx(row["score"], abs=.003)
         assert obs["uv"] == pytest.approx(row["uv"], abs=.3)
-    residual = observed[-1][0]["delta"]
-    assert np.linalg.norm(residual) < 3
-    assert math.dist(np.add(p.tcp(after)[:2], residual), data["global_xy"]) < 1
+    predictions = [
+        np.add(p.tcp(q)[:2], obs["delta"])
+        for q, (obs, _) in zip((first_pose, after), observed, strict=True)
+    ]
+    assert math.dist(*predictions) < 1
+    assert wrist_servo.ALIGN_MM < next_error < first_error
+    assert math.dist(p.tcp(after)[:2], data["global_xy"]) < 2
     assert len(sent) == len(task.corrections) == 1
     (report,) = task.motion_history
     assert report["actual"] == after and sim.q == after
-    assert task._hover_uv == pytest.approx([304.54, 219.16], abs=1)
     assert all(not event["confirm_captured"] for event in samples)
     assert not sim.grasp_attempts

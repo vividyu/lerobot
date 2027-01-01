@@ -106,7 +106,8 @@ def test_fixed_drop_contact_hold_and_leader_exclusion(rig, reviewed) -> None:  #
     result = rig.start(ticket)
     assert result["phase"] == "completed", (result["step"], result["message"])
     assert result["corrections"] and not result["drop_corrections"]
-    assert result["verification"]["cleared"] and result["verification"]["empty_frames"] == 2
+    assert result["verification"]["cleared"] and result["verification"]["jaw_open"]
+    assert result["verification"]["empty_frames"] == 0 and result["verification"]["tray_frames"] == 2
     assert scene.release_count == 1 and math.dist(scene.drop, [24, -188]) < 7
     assert math.dist(result["verification"]["landed_xy"], scene.drop) < 2
     assert rig.post("start", plan_id=ticket, confirmed=True).status_code == 409
@@ -118,8 +119,8 @@ def test_fixed_drop_contact_hold_and_leader_exclusion(rig, reviewed) -> None:  #
     contact = result["contact"]
     assert contact["actual"] == scene.contact_tick
     hold = contact["hold"]
-    assert hold == contact["target"] and 55 < hold - contact["actual"] <= 135
-    assert min(grip) == opened and max(grip) == hold < closed
+    assert hold == contact["target"] == closed > contact["actual"]
+    assert min(grip) == opened and max(grip) == hold == closed
     assert grip.index(opened) < grip.index(hold) and grip[-1] == opened
     held = goals[grip.index(hold) : len(goals) - grip[::-1].index(hold)]
     assert all(q[5] == hold for q in held)
@@ -177,7 +178,9 @@ def test_auto_scans_plans_and_transfers_once(rig, fixed, scenario: str) -> None:
     assert fixed.release_count == 1 and math.dist(fixed.drop, fixed.destination) < 7
     assert math.dist(result["verification"]["landed_xy"], fixed.drop) < 2
     goals = [struct.unpack("<6h", data)[5] for cmd, data in rig.sim.payloads if cmd == CMD_WRITE_POS]
-    assert max(goals) <= 2180 and goals[-1] == fixed.cfg["open_tick"]
+    assert max(goals) == result["contact"]["hold"] == fixed.cfg["close_tick"]
+    assert sum(a < fixed.cfg["close_tick"] == b for a, b in zip(goals, goals[1:], strict=False)) == fixed.grasp_attempts
+    assert goals[-1] == fixed.cfg["open_tick"]
     assert rig.sim.step("STEP 20")["pos"] == fixed.q
 
 

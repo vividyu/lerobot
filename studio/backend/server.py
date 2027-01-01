@@ -27,7 +27,9 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
+from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, Callable, Literal
 
 import uvicorn
@@ -80,6 +82,7 @@ PROJECT_ENV = (FINSH_ROOT.parent.parent if FINSH_ROOT.parent.name == "robot" els
 DEFAULT_AUDIT_LOG_PATH = STUDIO_ROOT / "logs" / "studio_audit.jsonl"
 DEFAULT_PAIRING_PATH = STUDIO_ROOT / "data" / "follower_pairing.json"
 _LOG = logging.getLogger(__name__)
+_CAMERA_LOG = logging.getLogger("nexarm.camera")
 
 
 def _gateway_notice(message: str) -> None:
@@ -585,12 +588,18 @@ def create_app(
         bus._log_cb = log_hub.emit
     shutdown_flag = threading.Event()
     teach_fast = read_teach_fast_mode(log_hub)
+
+    def camera_log(message: str, level: str) -> None:
+        log_hub.emit(message, level)
+        _CAMERA_LOG.log(logging.WARNING if level == "warn" else logging.INFO, message)
+
     pool = CameraPool(
         lambda: shutdown_flag.is_set() or jobs.status()["uses_camera"],
         read_hardware=lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML),
         teach_fast=teach_fast,
         identity_path=STUDIO_ROOT / "data" / "camera_identity.json" if bus_manager is None else None,
         preferred_usb=_usb_models(log_hub) if bus_manager is None else None,
+        camera_log=camera_log,
     )
     jobs = ExternalJobManager(log_hub, on_release_cameras=pool.release)
     sorting = ColorSort(
@@ -1648,11 +1657,28 @@ def main() -> int:
     )
     server = uvicorn.Server(config)
     app.state.uvicorn_server = server
+    # Console I/O must not block the camera reader or a sorting recovery.
+    # Keep camera events separate from the request audit and teaching data.
+    queue: SimpleQueue[logging.LogRecord] = SimpleQueue()
+    handler = QueueHandler(queue)
+    console = logging.StreamHandler()
+    console.setFormatter(logging.Formatter("%(asctime)s [双摄] %(levelname)s %(message)s"))
+    listener = QueueListener(queue, console)
+    old_level, old_propagate = _CAMERA_LOG.level, _CAMERA_LOG.propagate
+    _CAMERA_LOG.setLevel(logging.INFO)
+    _CAMERA_LOG.propagate = False
+    _CAMERA_LOG.addHandler(handler)
+    listener.start()
     try:
         with gateway_lock(STUDIO_ROOT / "logs", "running"):
             server.run()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
+    finally:
+        _CAMERA_LOG.removeHandler(handler)
+        _CAMERA_LOG.setLevel(old_level)
+        _CAMERA_LOG.propagate = old_propagate
+        listener.stop()
     return 0
 
 

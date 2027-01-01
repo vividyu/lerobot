@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Literal, TypedDict
 
 import cv2
 
@@ -17,6 +18,19 @@ from .dshow_paths import device_key, video_inputs
 _ROLES = {"front": "全局", "wrist": "夹爪"}
 _USB = re.compile(r"[0-9a-f]{4}:[0-9a-f]{4}")
 _KEY = re.compile(rf"(?:{_USB.pattern}/)?[0-9a-f]{{16}}")
+
+
+class _CameraDiagnostics(TypedDict):
+    identity: str
+    expected_model: str
+    binding_mode: Literal["manual", "model", "index"]
+    configured_model: str
+    model_match: bool | None
+
+
+def _display_model(value: str) -> str:
+    """Do not echo malformed environment values to the API or logs."""
+    return value.upper() if _USB.fullmatch(value) else ""
 
 
 def _directshow() -> bool:
@@ -118,18 +132,33 @@ class CameraIdentity:
             self._save(indices or {}, {}, manual)
             self._generation += 1
 
-    def expected_model(self, role: str) -> str:
-        with self._lock:
-            if self._manual:
-                return ""
-            model = self._preferred.get(role) or self._remembered_models.get(role, "")
-            return model.upper()
+    def _model_hint_locked(self, role: str) -> str:
+        if self._manual:
+            return ""
+        return self._preferred.get(role) or self._remembered_models.get(role, "")
 
-    def label(self, role: str) -> str:
+    def diagnostics(self, role: str) -> _CameraDiagnostics:
+        """Report the cached identity and how this role would bind without a saved key."""
         with self._lock:
             key = self._bindings.get(role, "")
+            manual = self._manual
+            hint = self._model_hint_locked(role)
+            configured = self._preferred.get(role, "")
         model, _, digest = key.rpartition("/")
-        return f"{model.upper()} · {digest[:8]}" if model else digest[:8]
+        configured_model = _display_model(configured)
+        return {
+            "identity": f"{model.upper()} · {digest[:8]}" if model else digest[:8],
+            "expected_model": _display_model(hint),
+            "binding_mode": "manual" if manual else ("model" if hint else "index"),
+            "configured_model": configured_model,
+            "model_match": model.upper() == configured_model if model and configured_model else None,
+        }
+
+    def expected_model(self, role: str) -> str:
+        return self.diagnostics(role)["expected_model"]
+
+    def label(self, role: str) -> str:
+        return self.diagnostics(role)["identity"]
 
     def _snapshot(self, paths: dict[int, str] | None = None) -> tuple[int, dict[int, str]]:
         with self._lock:
@@ -152,7 +181,7 @@ class CameraIdentity:
         for role, index in indices.items():
             if role in pending:
                 continue
-            model = (self._preferred.get(role) or self._remembered_models.get(role)) if not self._manual else None
+            model = self._model_hint_locked(role)
             if model:
                 if not _USB.fullmatch(model):
                     raise RuntimeError(f"{_ROLES[role]}摄像头 USB 型号配置无效")
@@ -203,10 +232,7 @@ class CameraIdentity:
             expected = self._bindings.get(role)
             matches = [i for i, key in paths.items() if key == expected]
             if len(matches) != 1:
-                expected_model = (
-                    (self._preferred.get(role) or self._remembered_models.get(role, "")).upper()
-                    if not self._manual else ""
-                )
+                expected_model = _display_model(self._model_hint_locked(role))
                 if expected_model:
                     raise RuntimeError(
                         f"{_ROLES[role]}摄像头未找到唯一匹配的预期型号（{expected_model}），"

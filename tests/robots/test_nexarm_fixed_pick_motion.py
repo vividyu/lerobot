@@ -121,6 +121,16 @@ def test_model_preset_rejects_a_shifted_pick_before_first_write(preset):
     assert not station.bus.writes
 
 
+def test_payload_bridge_retains_full_close_while_compensating_arm_drift() -> None:
+    actual = [1300, 1587, 1875, 2451, 2052, 1781]
+    path = [[1300, 1592, 1875, 2451, 2052, 2833], [1300, 1597, 1875, 2451, 2052, 2833]]
+    before = deepcopy(path)
+    frames = motion._join(actual, path, 2833)
+    assert len(frames) > 2 and frames[0] == actual
+    assert all(q[5] == 2833 for q in frames[1:])
+    assert frames[-1] == path[-1] and path == before
+
+
 def test_closed_loop_with_real_bowl_and_folded_standby(prepared, monkeypatch):
     cfg, env, plan = prepared
     assert cfg["collision_only_mode"]

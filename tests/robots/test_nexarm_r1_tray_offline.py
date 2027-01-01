@@ -616,10 +616,11 @@ def test_o10_dropout_recovery_and_single_release_idempotency() -> None:
     assert ev["independent_rim_clearance_mm"] > 5.0
     assert ev["independent_contained"] is True
 
-    # 2) Post-release sticky stone must NOT be marked completed or trigger a second release.
+    # 2) The jaws opened, but a missing landing must not count as a verified delivery.
     sticky = table_sim.TableSimulation(cfg, scenario="sticky")
     sticky.set_stones([("green", [185.0, -130.0])])
     res_sticky = sticky.run()
-    assert res_sticky["phase"] == "error" and res_sticky["possible_load"] is True
+    assert res_sticky["phase"] == "error" and res_sticky["possible_load"] is False
+    assert res_sticky["verification"]["jaw_open"] and res_sticky["verification"]["tray_frames"] < 2
     assert sticky.release_cmd_count == 1 and sticky.release_count == 1
     assert sticky.release_events[0]["detached"] is False

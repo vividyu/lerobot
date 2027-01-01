@@ -276,7 +276,8 @@ def test_j06_post_release_rim_and_sticky_never_mark_completed(
     _approve(rig, fixed, [("green", [185.0, -130.0])], colors=["green"])
     result = _wait(rig)
     assert result["phase"] == "error", result
-    assert result["possible_load"] is True
+    assert result["possible_load"] is False
+    assert result["verification"]["jaw_open"] and result["verification"]["tray_frames"] < 2
     assert fixed.release_cmd_count == 1 and fixed.release_count == 1
     if fault == "rim":
         assert "超出有效内半径" in result["message"]

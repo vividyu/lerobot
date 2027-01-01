@@ -147,10 +147,14 @@ class FastPreview:
             if not reader.users:
                 reader.request_stop("订阅已关闭")
 
-    def stop(self, reason: str = "快速示教已停止") -> None:
+    def stop(self, reason: str = "快速示教已停止", *, clear_profiles: bool = False) -> None:
         with self.lock:
             self.epoch += 1
             self.duplicate = False
+            # _publish checks the epoch under this lock before remembering a
+            # working profile. A retiring reader cannot refill the reset cache.
+            if clear_profiles:
+                self.profiles.clear()
             for reader in self.readers.values():
                 reader.request_stop(reason)
 
@@ -192,6 +196,7 @@ class FastPreview:
                         age_ms=round(max(0, age) * 1000) if age is not None else None,
                         fps=None,
                         format=reader.format,
+                        timings_ms=reader.timings_ms.copy(),
                         width=reader.width,
                         height=reader.height,
                         generation=reader.generation or self.generation[role],
@@ -211,6 +216,7 @@ class FastPreview:
                         age_ms=None,
                         fps=None,
                         format="",
+                        timings_ms={},
                         width=0,
                         height=0,
                         generation=self.generation[role],
@@ -277,6 +283,8 @@ class _Reader:
         self.requested = ""
         self.profile = 0
         self.driver_fps: float | None = None
+        self.timings_ms: dict[str, int] = {}
+        self._startup_at = self._warmup_at = 0.0
         self.last_error = ""
         self.last_check = 0.0
         self.retries = 0
@@ -324,6 +332,7 @@ class _Reader:
             state=state, error=error, age_ms=round(max(0, age) * 1000) if age is not None else None,
             fps=fps, format=self.format, width=self.width, height=self.height,
             requested=self.requested, driver_fps=self.driver_fps, generation=self.generation,
+            timings_ms=self.timings_ms.copy(),
             seq=self.seq, index=self.open_index, last_frame_monotonic=self.stamp or None,
             identity_verified=self.identity_verified and self.open_index is not None,
             signature=self.signatures[-1][1] if self.signatures else None,
@@ -346,8 +355,17 @@ class _Reader:
             else:
                 await asyncio.sleep(0.02)
 
+    def _finish_stage(self, stage: str, start: float) -> float:
+        """Measure completed setup stages on the gateway clock, outside the capture loop."""
+        now = time.perf_counter()
+        with self.owner.lock:
+            self.check()
+            self.timings_ms[stage] = round((now - start) * 1000)
+        return now
+
     def _opened(
         self, index: int, profile: int, fmt: str, fps: float | None, paths: dict[int, str] | None = None,
+        *, negotiating_since: float,
     ) -> None:
         try:
             self.owner.identity.verify(self.role, self.indices, index, paths=paths)
@@ -357,6 +375,8 @@ class _Reader:
         width, height, rate, fourcc = PROFILES[profile]
         with self.owner.lock:
             self.check()
+            self._warmup_at = time.perf_counter()
+            self.timings_ms["negotiate"] = round((self._warmup_at - negotiating_since) * 1000)
             self.identity_verified = verified
             self.profile, self.format, self.driver_fps = profile, fmt, fps
             self.requested = f"{width}x{height}@{rate} {fourcc or 'native'}"
@@ -380,6 +400,9 @@ class _Reader:
             self.stamp, self.packet = stamp, packet
             self.state, self.error = "live", ""
             if self.seq == 1:
+                now = time.perf_counter()
+                self.timings_ms["warmup"] = round((now - self._warmup_at) * 1000)
+                self.timings_ms["total"] = round((now - self._startup_at) * 1000)
                 # Only remember a negotiated profile after it has delivered a usable frame.
                 self.owner.profiles[self.role] = self.profile
             if not self.signatures or self.signatures[-1][1] != signature:
@@ -397,6 +420,10 @@ class _Reader:
         if verify:
             self.last_check = stamp
         if self.seq == 1:
+            self.owner.counters[self.role].event(
+                f"快速示教首帧 · 请求 {self.requested} · 实际 {self.width}×{self.height} "
+                f"{self.format or '驱动未报告格式'} · {self.timings_ms['total']} ms"
+            )
             _LOG.info("示教 %s #%s 连接 %d · %dx%d %s %s fps", self.role, self.open_index,
                       self.generation, self.width, self.height, self.format, self.driver_fps)
         return verify
@@ -408,12 +435,18 @@ class _Reader:
             with self.owner.negotiation(self.check):
                 self.stop.wait(max(0.0, self.owner.next_open - time.perf_counter()))
                 self.check()
+                start = time.perf_counter()
                 index = self.owner.resolve(self)
+                opening = self._finish_stage("enumerate", start)
                 try:
                     cap = cv2.VideoCapture(index, cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY)
                     if not cap.isOpened():
                         raise RuntimeError("摄像头不可用或已占用")
-                    self._opened(index, *negotiate(cap, profile, self.owner.video_format, self.check))
+                    negotiating = self._finish_stage("open", opening)
+                    self._opened(
+                        index, *negotiate(cap, profile, self.owner.video_format, self.check),
+                        negotiating_since=negotiating,
+                    )
                 finally:
                     self.owner.next_open = time.perf_counter() + _STAGGER
             for frame in images(cap, self.owner.grab, self.stop, self.driver_fps):
@@ -425,20 +458,26 @@ class _Reader:
 
     def _isolated(self, profile: int) -> None:
         # No driver operation (including enumeration) holds the shared open lock.
+        # Include process launch in enumeration. The stagger belongs only to total.
+        start = time.perf_counter()
         with driver.isolated_camera(self.stop) as worker:
             devices = worker.receive("设备识别", driver.OPEN_TIMEOUT)
             self.check()
             index = self.owner.resolve(self, {int(i): key for i, key in devices["paths"].items()})
+            self._finish_stage("enumerate", start)
             with self.owner.negotiation(self.check):
                 self.stop.wait(max(0.0, self.owner.next_open - time.perf_counter()))
                 self.check()
                 self.owner.next_open = time.perf_counter() + _STAGGER
+            opening = time.perf_counter()
             worker.select(index, profile)
             stage = worker.receive("打开", driver.OPEN_TIMEOUT)
+            negotiating = self._finish_stage("open", opening)
             config = worker.receive(stage["stage"], driver.OPEN_TIMEOUT)
             self._opened(
                 index, config["profile"], config["format"], config["fps"],
                 {int(i): key for i, key in config["paths"].items()},
+                negotiating_since=negotiating,
             )
             while not self.stop.is_set():
                 if self.seq:
@@ -451,11 +490,16 @@ class _Reader:
                     worker.request_paths()
 
     def run(self) -> None:
+        self._startup_at = time.perf_counter()
         attempt = 0
         isolated = _native_windows()
         profile = self.owner.profiles.get(self.role, 0) if isolated else 0
         while not self.stop.is_set():
             previous = self.generation
+            # Stages describe the current attempt. Total also includes any
+            # failed setup attempts and backoff before the first usable frame.
+            with self.owner.lock:
+                self.timings_ms.clear()
             try:
                 if isolated:
                     self._isolated(profile)
@@ -464,8 +508,9 @@ class _Reader:
             except Exception as exc:
                 if self.stop.is_set():
                     break
-                self.owner.counters[self.role].gap(str(exc))
+                self.owner.counters[self.role].gap(str(exc), startup=not self.seq)
                 if self.generation != previous and self.seq:
+                    self._startup_at = time.perf_counter()
                     attempt = 0
                     profile = self.owner.profiles.get(self.role, 0) if isolated else 0
                 elif self.generation != previous or isinstance(exc, (TimeoutError, cv2.error, driver.DriverError)):
@@ -484,5 +529,10 @@ class _Reader:
                 with self.owner.lock:
                     self.open_index = None
                     self.identity_verified = False
-            self.stop.wait(min(5.0, 0.25 * 2 ** min(attempt, 5)))
+            delay = min(5.0, 0.25 * 2 ** min(attempt, 5))
+            if not self.stop.is_set():
+                self.owner.counters[self.role].event(
+                    f"快速示教准备重连 · {delay:.2f} 秒后重试", "warn", key="fast-retry",
+                )
+            self.stop.wait(delay)
             attempt += 1

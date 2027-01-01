@@ -321,7 +321,7 @@ def _describe(frame, image, runtime, board, quality, color, *, stone=None, slots
             else:
                 scene["reason"] = issue
         elif any(s["xy"] == target and fixed_vision.lighting_only(s) for s in slots):
-            scene["occlusion_note"] = "落点有反光或阴影，按编号坐标放置。松爪后由夹爪摄像头复核。"
+            scene["occlusion_note"] = "落点有反光或阴影，按编号坐标放置。松爪后请核对落点。"
     if sort_policy.collision_only(cfg) and runtime.get("_vision_warnings"):
         for msg in runtime["_vision_warnings"]:
             sort_policy.add_note(scene.setdefault("warnings", []), msg)
@@ -809,10 +809,12 @@ class ColorSort:
     def publish(self, **values) -> None:
         """Update related operator fields atomically."""
         with self.lock:
-            # Mark before the first close write and clear only on verified delivery
-            # or explicit operator recovery. A gateway restart must keep this fact.
+            # Track a possible load across restarts until the jaws have opened
+            # or an operator clears the marker. Landing has separate evidence.
             contact = values.get("contact")
-            if self.state["possible_load"] and contact and contact.get("contact_detected", True):
+            # Full closure does not measure grip force. Unknown contact still
+            # requires the load interlock until release is verified.
+            if self.state["possible_load"] and contact and contact.get("contact_detected") is not False:
                 self.load_marker.write_text("holding\n", encoding="utf-8")
             if "possible_load" in values:
                 if values["possible_load"]:
@@ -1636,7 +1638,7 @@ class ColorSort:
         if item and cycle.fast and (self.state["verification"] or {}).get("delivery_status") == "empty_grip":
             self._clear_miss(cycle, after_release=True)
             self.publish(possible_load=False)
-            return ClearedMiss("合爪未检测到接触，已空爪撤离。", delivery_status="empty_grip")
+            return ClearedMiss("全闭后检测到空夹，已空爪撤离。", delivery_status="empty_grip")
         self.publish(possible_load=False)
         if item:
             table = cfg["table"]
@@ -1681,12 +1683,12 @@ class ColorSort:
                     )
                 else:
                     self._perform(front, wrist, capture, allow_folded_open=allow_folded_open)
-                    message = "已确认脱爪和落盘，请核对画面。" if table else "已完成单次抓放，检测到盘内变化，请核对画面。"
+                    message = "已完成单次抓放，检测到盘内变化，请核对画面。"
                     if table and table.get("fixed_drop"):
                         if sort_policy.collision_only(self.state.get("config")):
                             ver = self.state.get("verification") or {}
                             if ver.get("delivery_status") == "empty_grip":
-                                message = "已完成单次直抓动作（合爪未检测到明显接触，未确认落盘，请现场核对）。"
+                                message = "已完成单次直抓动作（全闭后疑似空夹，未确认落盘，请现场核对）。"
                             elif ver.get("delivery_status") == "confirmed":
                                 message = "已确认玉石离开 A 点，夹爪摄像头复核通过，估算落点在 B 点范围内。"
                             else:

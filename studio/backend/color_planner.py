@@ -171,6 +171,21 @@ class ColorPlanner:
         self.departure: Departure | None = None
         self._pick: list[float] | None = None
 
+    def select_payload(self, step: str, loaded: bool, *, lifting: bool = False) -> None:
+        """Bind only the active tray to opening or straight withdrawal, never to transfer."""
+        release_tray = None
+        if (step == "松爪" or (step == "垂直撤离" and not loaded)) and r1_tray.enabled(self.table):
+            release_tray = r1_tray.resolve_tray(self.table).id
+        self.world.carry(loaded, lifting, release_tray=release_tray)
+
+    def opened_at_drop(self, scene: dict, actual: list[int]) -> None:
+        """Use the measured release position for this cycle and any camera recovery."""
+        self.contact = None
+        if r1_tray.enabled(self.table):
+            scene["released_xy"] = self.tcp(actual)[:2]
+            self.set_scene(scene)
+        self.world.carry(False)
+
     def set_scene(self, scene: dict) -> None:
         """Bind only the observed scene. Corrected destinations remain separate."""
         if self.table:
@@ -178,6 +193,13 @@ class ColorPlanner:
             geometry = scene_geometry(
                 self.table, scene, use_outlines=True, relaxed=self.relaxed, warnings=self.warnings,
             )
+            if "released_xy" in scene and r1_tray.enabled(self.table):
+                # The encoder projection is an estimate, not a verified landing.
+                # Leave the real jaws, neighbours and stationary stone in MuJoCo.
+                radius, tray, extras = geometry
+                size = max(self.table["stone_radius_mm"], scene["stone"].get("radius_mm", 0))
+                stone = (*scene["released_xy"], size, self.table["stone_height_mm"])
+                geometry = radius, tray, (*extras, stone)
             grasp_z = scene["stone"].get("grasp_z_mm", self.cfg["pick_z"])
             tray_key = r1_tray.version_key(self.table, require_confirmed=True) if r1_tray.enabled(self.table) else ()
             if (
@@ -804,8 +826,8 @@ class ColorPlanner:
             raise ValueError("保持开度返程仅用于垂直退出。")
         carrying = xyz is not None and grip == self.closed and return_payload is None
         if carrying and self.contact:
-            # A collision-checked close request is not an instruction to keep
-            # squeezing after contact. Keep the payload active at this aperture.
+            # Preserve the commanded setpoint. The sweep below separately
+            # includes the actual aperture around the payload.
             grip = self.contact["hold"]
             self._check_limits([*start[:5], grip])
         initial = np.asarray([*start[:5], grip if carrying else start[5]])
@@ -826,15 +848,13 @@ class ColorPlanner:
                 and self._within_lift_support(source)
                 and xyz[2] > source[2]
             )
-            # In collision-only mode, retain conservative payload-vs-structure collision
-            # checks during opening and post-release retreat so a sticky stone still
-            # respects rigid tray walls, board panels and fixed obstacles.
-            sticky_guard = self.relaxed and self.step in ("松爪", "夹爪复核落点", "垂直撤离", "移出落点", "移出盘面")
             if return_payload is not None:
                 self._pick = source[:2].tolist()
                 self.world.carry(return_payload, lifting=return_payload)
             else:
-                self.world.carry(carrying or sticky_guard, lift)
+                opening = self.step == "松爪" and xyz is None and (self.relaxed or self.fixed)
+                rising = vertical and xyz is not None and xyz[2] > source[2] and list(xyz[:2]) == list(source[:2])
+                self.select_payload(self.step if opening or rising else "", carrying or opening, lifting=lift)
         self.check(start)
         angles = self._angles(start)
         pitch = sum(angles[1:4])

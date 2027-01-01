@@ -111,8 +111,8 @@ const unfoldSteps = ['展开 · 抬肘','展开 · 抬肩','展开 · 对正底�
 const unfoldWarning = /请确认夹爪空置.*先自动张开夹爪，再抬肘、抬肩展开/
 const fixedSteps = ['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降至观察高度','近距复核',
   '下降抓取','合爪前预检','合爪','试提核验','提起核验','搬运至 B 点','释放前缓降','下降至释放高度',
-  '松爪前复核','松爪','夹爪复核落点','垂直撤离','确认脱爪','移出落点','复核落点']
-const contact = {target:1891, actual:1781, hold:1891}
+  '松爪前复核','松爪','夹爪复核落点','垂直撤离','移出落点','复核落点']
+const contact = {target:2833, actual:1781, hold:2833}
 const graspPlan = {roll_tick:2220,angle_deg:15.1,width_mm:22.7,clearance_mm:6.8,offset_mm:[1.2,-0.9],point_count:5,candidates:[
   {roll_tick:2048,width_mm:45.8,reason:'夹取宽度超限'},
   {roll_tick:2220,width_mm:22.7,clearance_mm:6.8,neighbor_mm:16.45,reason:'已选用'},
@@ -286,23 +286,25 @@ async function mock(route) {
   if (action === 'simulate') {
     if(body.config.table.fixed_drop) {
       const scene=fixedScene(body.config.table)
-      const failure={occupied:'B 点有物体，未执行',blocked:'夹爪过早受阻',empty:'重抓后仍为空爪'}[body.scenario]
+      const failure={occupied:'B 点有物体，未执行',blocked:'夹爪过早受阻',empty:'重抓后仍为空爪',
+        sticky:'B 点夹爪复核失败 · 未观察到玉石落在 B 点'}[body.scenario]
       const ok=!failure
+      const opened=ok||body.scenario==='sticky'
       const steps=body.scenario==='unfold'?[...unfoldSteps,...fixedSteps]:fixedSteps
       return json({...state,config:body.config,simulated:true,phase:ok?'completed':'error',steps,
         grasp_plan:body.scenario==='angle'?graspPlan:null,
         scene,initial:{scene,image},image,raw_image:image,mask_image:image,wrist_image:wrist,
-        contact:ok?contact:null,...(['miss_once','empty'].includes(body.scenario)?retry:{}),
-        simulation:{destination_xy:scene.destination.xy,tray_xy:null,writes:body.scenario==='occupied'?0:100,release_count:ok?1:0,release_error_mm:ok?1:null},
-        verification:ok?{source:'wrist',empty_frames:2,cleared:true,tray_frames:2,landed_xy:scene.destination.xy}:null,
+        step:opened?(ok?'复核落点':'夹爪复核落点'):'',
+        contact:opened?contact:null,...(['miss_once','empty'].includes(body.scenario)?retry:{}),
+        simulation:{destination_xy:scene.destination.xy,tray_xy:null,writes:body.scenario==='occupied'?0:100,release_count:opened?1:0,release_error_mm:ok?1:null},
+        verification:opened?{source:'wrist',jaw_open:true,cleared:ok,tray_frames:ok?2:0,landed_xy:ok?scene.destination.xy:undefined}:null,
         message:failure||'模拟已确认 B 点落地'})
     }
     const ok=['normal','random','shift','loaded'].includes(body.scenario)
     const released=ok||['sticky','outside','rim','covered'].includes(body.scenario)
-    const sticky=body.scenario==='sticky'
-    const verification=released?{empty_frames:sticky?0:2,cleared:!sticky,tray_frames:ok?2:0}:undefined
+    const verification=released?{jaw_open:true,cleared:true,tray_frames:ok?2:0}:undefined
     return json({...state,config:body.config,image,raw_image:image,mask_image:image,wrist_image:wrist,
-      verification,step:released?(sticky?'确认脱爪':'复核落点'):'',
+      verification,step:released?'复核落点':'',
       simulated:true,simulation:{writes:released?120:0,release_count:released?1:0,release_error_mm:ok?1.2:null,seed:42,pick_xy:[154,100],tray_xy:[174,-150]},
       phase:ok?'completed':'error',message:ok?'已完成模拟抓放':'模拟拒绝 · '+body.scenario,board,
       quality,alignment:released?{stage:'释放高度',margin_mm:15,error_mm:1.2,delta:[1.2,0],stone_uv:[322,238],tray_uv:[327,238]}:null,
@@ -361,6 +363,10 @@ async function run() {
     page.setDefaultTimeout(5500)
     page.on('pageerror', err => errors.push(err.message))
     const id = name => page.getByTestId(name)
+    const checkRelease = async frames => {
+      await page.getByText('张爪回读',{exact:true}).locator('..').filter({hasText:'已张开'}).waitFor()
+      await page.getByText(frames+' / 2 帧',{exact:true}).waitFor()
+    }
     const btn = name => page.getByRole('button',{name,exact:true})
     const click = name => btn(name).click()
     async function checkSortPreview(wide) {
@@ -1179,7 +1185,7 @@ async function run() {
       assert.equal(writes.at(-1).body.scenario,value)
       if (['normal','shift','random','loaded'].includes(value)) {
         await id('release-check').getByText('已移出盘面').waitFor()
-        assert.equal(await page.getByText('2 / 2 帧',{exact:true}).count(),2)
+        await checkRelease(2)
         assert.equal(await id('release-manual').count(),0)
         if(value==='random') await page.getByText('随机种子 42').waitFor()
         await page.getByText('带载第 1 次').waitFor()
@@ -1191,7 +1197,8 @@ async function run() {
       if(['sticky','outside','rim','covered'].includes(value)){
         await id('release-manual').waitFor()
         await id('sim-expected').waitFor()
-        await page.getByText('停止步骤 · '+(value==='sticky'?'确认脱爪':'复核落点')).waitFor()
+        await checkRelease(0)
+        await page.getByText('停止步骤 · 复核落点').waitFor()
         assert.equal(await page.locator('svg[aria-label="夹爪复核快照"] .reticle').count(),0)
         if(value==='sticky') await shot('sim-sticky')
       }
@@ -1295,7 +1302,13 @@ async function run() {
       assert.equal(p.gray_board_mm,undefined)
     }
     await page.getByText('夹爪估算落点 X / Y').waitFor()
-    await page.getByText('脱爪确认').waitFor()
+    await checkRelease(2)
+    await page.getByLabel('合成场景').selectOption('sticky')
+    await id('sim-run').click()
+    await page.getByText('停止步骤 · 夹爪复核落点').waitFor()
+    await checkRelease(0)
+    await id('release-manual').waitFor()
+    assert.equal(await page.getByText('夹爪估算落点 X / Y').count(),0)
     await page.getByLabel('合成场景').selectOption('occupied')
     await id('sim-run').click()
     await page.getByText('B 点有物体，未执行').first().waitFor()
@@ -1333,7 +1346,7 @@ async function run() {
     assert.ok(await id('sort-auto').isDisabled())
     assert.equal(await id('sort-start').count(),0)
     await id('restore-saved').click()
-    assert.deepEqual(writes.slice(beforeFixed).map(w=>w.action),[...Array(5).fill('simulate'),'calibrate','scan','plan'])
+    assert.deepEqual(writes.slice(beforeFixed).map(w=>w.action),[...Array(6).fill('simulate'),'calibrate','scan','plan'])
     // Automatic entry needs a live session and an unchanged survey. No separate
     // scan, plan or motion requests should be sent by the client.
     const beforeAuto=writes.length
@@ -1387,12 +1400,13 @@ async function run() {
     Object.assign(state,{phase:'running',step:'空夹撤离',message:'空夹撤离',recovery_message:'正在预检撤离路径。'})
     await id('sort-recovery').filter({hasText:/重抓 0 \/ 1 次.*正在预检撤离路径/}).waitFor()
     Object.assign(state,{phase:'running',scene:fixedScene(state.config.table),image,wrist_image:wrist,contact,...retry,
-      step:'提起核验',message:'接触停爪后提起核验',corrections:[[1.25,-2.3]]})
+      step:'提起核验',message:'全行程合爪后提起核验',corrections:[[1.25,-2.3]]})
     await id('sort-contact').waitFor()
     assert.match(await id('sort-progress').innerText(),/一键抓放.*提起核验/)
     assert.match(await id('sort-recovery').innerText(),/重抓 1 \/ 1 次.*首次空抓/)
-    await page.getByText('1891 / 1781',{exact:true}).waitFor()
-    await page.getByText('1891',{exact:true}).waitFor()
+    assert.match(await id('sort-contact').innerText(), /全行程合爪/)
+    await page.getByText('全闭目标',{exact:true}).locator('..').filter({hasText:'2833'}).waitFor()
+    await page.getByText('合爪后实测',{exact:true}).locator('..').filter({hasText:'1781'}).waitFor()
     await page.getByText('1.3 / -2.3',{exact:true}).waitFor()
     await shot('sort-auto')
     await id('nav-control').click()
@@ -1407,9 +1421,10 @@ async function run() {
     assert.equal(await id('sort-recovery').count(),0)
     Object.assign(state,{phase:'completed',step:'复核落点',message:'已确认玉石落在 B 点范围内。',
       scene:fixedScene(state.config.table),image,wrist_image:wrist,contact,
-      verification:{source:'wrist',empty_frames:2,cleared:true,tray_frames:2,landed_xy:[15,-174]}})
+      verification:{source:'wrist',jaw_open:true,cleared:true,tray_frames:2,landed_xy:[15,-174]}})
     await id('release-check').filter({hasText:'夹爪摄像头复核'}).waitFor()
     await id('release-check').getByText('已移出落点').waitFor()
+    await checkRelease(2)
     await page.getByText('15.0 / -174.0 mm',{exact:true}).waitFor()
     assert.equal(await id('sort-interrupted').count(),0)
     assert.equal(await id('sort-stop').count(),0)

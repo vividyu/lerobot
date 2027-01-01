@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 import zlib
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 import cv2
@@ -39,24 +41,52 @@ def grab_frame(cap: cv2.VideoCapture) -> np.ndarray | None:
 class UsbCounters:
     """Keep counts across page changes. Normal opens and failed retries are not recoveries."""
 
-    def __init__(self) -> None:
+    def __init__(self, label: str = "", emit: Callable[[str, str], None] | None = None) -> None:
         self.lock = threading.Lock()
+        self._label = label
+        self._emit = emit
+        self._last_event: dict[str, float] = {}
+        self._gap_since = 0.0
         self.interrupted = False
         self.interruptions = self.reconnects = 0
         self.last_error = ""
 
-    def gap(self, reason: str) -> None:
+    def event(self, message: str, level: str = "info", *, key: str = "") -> None:
+        """Rate-limit negotiation retries, never suppress a transition to or from a gap."""
+        if self._emit is None:
+            return
+        if key:
+            now = time.monotonic()
+            with self.lock:
+                if now - self._last_event.get(key, -math.inf) < 5.0:
+                    return
+                self._last_event[key] = now
+        try:
+            self._emit(f"{self._label}摄像头 · {message}", level)
+        except Exception:
+            # Diagnostics must never prevent image delivery or recovery.
+            pass
+
+    def gap(self, reason: str, *, startup: bool = False) -> None:
         with self.lock:
-            if not self.interrupted:
+            first = not self.interrupted
+            if first:
                 self.interruptions += 1
+                self._gap_since = time.monotonic()
             self.last_error = reason
             self.interrupted = True
+        if first:
+            self.event(f"{'启动失败' if startup else '画面中断'} · {reason}", "warn")
 
     def good(self) -> None:
         with self.lock:
-            if self.interrupted:
-                self.reconnects += 1
-                self.interrupted = False
+            if not self.interrupted:
+                return
+            elapsed = time.monotonic() - self._gap_since
+            self.reconnects += 1
+            self.interrupted = False
+            self._last_event.clear()
+        self.event(f"画面恢复 · 距首次异常 {elapsed:.2f} 秒", "ok")
 
     def status(self) -> dict[str, Any]:
         with self.lock:

@@ -469,7 +469,7 @@ class TableSimulation:
             # Image right is -tangent, down is -radial on the competition mount.
             mounted = is_printed(self.table) and self.table.get("contest_stones")
             axes = np.array([[-s, -c], [-c, s]]) if mounted else np.array([[c, -s], [-s, -c]])
-            if self.fixed and self.drop is not None and step in {"夹爪复核落点", "确认脱爪"}:
+            if self.fixed and self.drop is not None and step == "夹爪复核落点":
                 # Project the simulated resting position, including sag or a missed drop.
                 # For physical trays resting on floor F, standoff matches pick_z + hover_mm + F.
                 drop_survey = survey
@@ -519,7 +519,7 @@ class TableSimulation:
         over_stone = (
             step in {"", "移至预抓高度", "夹爪视觉纠偏", "下降至观察高度", "近距复核", "下降抓取", "合爪前预检"}
             if self.fixed
-            else step not in {"提起核验", "确认脱爪", "移出盘面", "复核落点"}
+            else step not in {"提起核验", "移出盘面", "复核落点"}
         )
         if self.grasped or over_stone:
             radius = round(self.table["stone_radius_mm"] / scale)

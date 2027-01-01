@@ -347,7 +347,7 @@ function save(){
                               @incomplete="incomplete=$event" @change-value="editPoint(drop!.xy,i,$event)"/>
               </label>
             </div>
-            <p>机械臂 X / Y　{{ drop.xy.join(' / ') }} mm · 免灰卡 · 接触停爪</p>
+            <p>机械臂 X / Y　{{ drop.xy.join(' / ') }} mm · 免灰卡 · 全行程合爪</p>
             <p>只改当前草稿。先用离线演练验证，实机使用前须实测并保存。</p>
           </div>
           <template v-if="sheet">
@@ -547,7 +547,7 @@ function save(){
         </template>
         <template v-if="step===4&&drop">
           <h3>{{ sheet?'定点放置 · 编号落点':'定点放置 · B 点' }}</h3>
-          <p>全局摄像头通过定位码确定落点。抓取前请确认落点空置。松爪后由夹爪摄像头核对玉石位置和脱爪情况。</p>
+          <p>全局摄像头通过定位码确定落点。抓取前请确认落点空置。夹爪张开后垂直撤离，请核对玉石落点。</p>
           <p>{{ sheet?sheet.label+' 圆心固定，可在设置向导交换颜色。':'在「底板与区域」调整 B 点。' }}请在「抓取参数」复核松爪高度和夹爪持料框。</p>
         </template>
         <template v-if="step===4&&!drop">

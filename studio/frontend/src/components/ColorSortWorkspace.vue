@@ -302,7 +302,7 @@ const simulationError=computed(()=>{
 })
 const expectations:Partial<Record<Scenario,string>>={
   loaded:'预抓和提起时，夹爪与玉石暂时挡住原位。移开后应确认原位已空，再继续放置。',
-  sticky:'松爪后玉石仍粘在夹爪上。空爪确认应失败，不能报落盘成功。',
+  sticky:'夹爪已张开，盘内没有新增玉石。落盘复核应失败。',
   outside:'玉石落到盘外。松爪后应停止并提示核对落点。',
   rim:'玉石压住盘沿。即使一部分落在盘内，也不能报成功。',
   covered:'松爪后看不清盘面。无法确认落点时应停止，等待人工核对。',
@@ -321,7 +321,7 @@ const availableScenarios=computed<Partial<Record<Scenario,string>>>(()=>{
 })
 const fixedExpectations:Partial<Record<Scenario,string>>={
   loaded:expectations.loaded,
-  sticky:'松爪后仍粘在夹爪上，空爪确认应失败。',
+  sticky:'夹爪已张开，落点未找到玉石。落盘复核应失败。',
   occupied:'B 点被占用，应在移动前停止。',
   miss_once:'首次空抓后重新观察，复核通过后重抓一次，再放至 B 点。',
   empty:'重抓一次后仍为空爪，应停止，不向 B 点搬运。',
@@ -329,7 +329,7 @@ const fixedExpectations:Partial<Record<Scenario,string>>={
   unfold:'模拟从折叠待命位展开。夹爪已张开时直接抬肘、抬肩。演练不会让机械臂动作。',
   angle:'用虚拟档位比较长条玉石的夹取宽度和全路径净距，无需录入备用档位。结果仅供演练。',
   outside:'玉石偏离指定位置，应提示核对 B 点。',
-  covered:'松爪后全局画面中的 B 点被挡住。夹爪摄像头确认玉石落在 B 点并已脱爪后，抓放应正常完成。',
+  covered:'松爪后全局画面中的 B 点被挡住。夹爪摄像头确认玉石落在 B 点后，抓放应正常完成。',
 }
 const expectation=computed(()=>(draftFixed.value?fixedExpectations:expectations)[scenario.value])
 const simColor=ref<Color>('green')
@@ -706,7 +706,7 @@ async function preparePick(action: 'teach-pick' | 'preset-pick' | 'plan-pick' | 
   })
   schedule(0)
 }
-const fixedReview = '夹爪分步合拢，接触后保持。确认空抓后重新观察，通过检查后最多重抓一次。松爪后由夹爪摄像头复核落点和脱爪情况。'
+const fixedReview = '确认空抓后最多重抓一次。实测夹爪张开后空爪垂直撤离，请核对玉石落点。'
 async function acknowledgeEmpty() {
   const id = state.value?.load_id
   if (!id || !state.value?.possible_load || !props.active || !live.value || locked.value) return
@@ -792,7 +792,7 @@ async function runBatch(resume = false){
   const instructions = fixedPlan
     ? '请确认底板和底座未移位，只放一块玉石，'+(preset.value?'玉石中心对准预设点（'+(pickPosition.value?.placement??'取料框右下方')+'）':'按示教位置和朝向摆好')+'，目标盘留空。双摄识别后按已生成的轨迹抓放，画面不参与纠偏。动作结束自动回待命位，请人工核对落盘。确认人员已离开运动范围，并准备随时急停。'
     : '从臂将'+order+'，每色最多一块，跳过的目标最后复查一次。'+
-    '松爪后由夹爪摄像头复核落点。请确认' + (previous ? '' : '夹爪和所选落点空置、') +
+    '夹爪张开后垂直撤离，请现场核对落盘。请确认' + (previous ? '' : '夹爪和所选落点空置、') +
     '底板与底座未移动、人员已离开运动范围，并准备随时急停。'
   const check=await confirmGrab(summary+'。'+instructions,
     previous ? '已核对，继续本轮' : '确认并开始', previous ? '继续本轮抓放？' : '开始本轮抓放？')
@@ -813,7 +813,7 @@ async function start() {
   if (!live.value || locked.value || reason.value || !approved.value || phase.value !== 'ready') return
   const expected = plan.value!
   const review = fixed.value ? fixedReview : state.value?.config?.table
-    ? '松爪并确认脱爪后，夹爪还会沿来路方向水平移开，复核玉石是否落在盘内。'
+    ? '夹爪张开后先垂直抬起，再沿来路方向水平移开，复核落点。'
     : ''
   const action=fixed.value
     ? '从臂将全开夹爪，纠偏后合爪夹取 A 点'+name(target.value!)+'，放至 B 点（'+describeDrop(mappedTable()!)+'）。'
@@ -1092,7 +1092,7 @@ async function toggleCollisionOnly() {
                         :disabled="locked || !!autoReason || !saved" @click="autoPick">
                   <Play />一键抓放
                 </button>
-                <p class="meta" data-testid="auto-reason">{{ autoReason || '自动识别、预检和抓放，松爪后由夹爪摄像头复核落点。确认空抓后最多重抓一次。' }}</p>
+                <p class="meta" data-testid="auto-reason">{{ autoReason || '自动识别、预检和抓放。夹爪张开后垂直撤离，请核对玉石落点。' }}</p>
                 <h3>分步操作 <small>先查看目标与路径</small></h3>
               </template>
               <button class="btn-industrial" data-testid="sort-scan" :disabled="locked || !!scanReason" @click="scan">

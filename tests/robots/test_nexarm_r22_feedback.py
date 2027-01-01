@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from studio.backend import seg_runtime, seg_train, wrist_servo
-from tests.robots.test_nexarm_r13_hover import ROOT, setup
+from tests.robots.test_nexarm_r13_hover import ROOT, assert_stock_step, setup
 from tests.robots.test_nexarm_r17_feedback import _archive
 from tests.robots.test_nexarm_r19_feedback import _replay
 
@@ -74,8 +74,15 @@ def test_r22_single_smooth_leg_requires_fresh_exposure_at_measured_pose(tmp_path
         obj = event["report"]["candidates"][0]
         assert obj["from_yolo"] and obj["center_uv"] == pytest.approx(row["uv"], abs=.2)
         assert obj["yolo_score"] == pytest.approx(row["score"], abs=.002)
-        assert event["extra"]["aim_uv"] == pytest.approx(row["extra"]["aim_uv"], abs=1)
-    assert task.corrections[0] == pytest.approx(np.subtract(data["global_xy"], measured["start"][:2]), abs=.02)
+        pose = row["extra"]["ticks"]
+        assert_stock_step(
+            task, pose, obj["center_uv"], task.corrections[0], task._last_hover_error, snapshot=event["extra"]
+        )
+    # The recorded request belongs to the original global estimate and its supplied readbacks.
+    historical = data["correction"]
+    assert historical["aim_uv"] == pytest.approx(rows[0]["extra"]["aim_uv"], abs=1)
+    assert historical["error_mm"] == pytest.approx(math.dist(data["global_xy"], measured["start"][:2]))
+    assert np.add(measured["start"][:2], historical["delta_mm"]) == pytest.approx(data["target_xy"])
     assert len(sent) == 1 and len(sent[0]) > 3
     assert all(q[5] == readings[0][5] for q in sent[0])
     assert task.motion_history[-1]["actual"] == readings[-1]

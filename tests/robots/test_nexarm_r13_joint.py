@@ -246,7 +246,8 @@ def test_r13_reverse_and_sink_reobserves_before_descent(rig, fixed, monkeypatch,
     origin, drift, goal = (np.asarray(fixed.planner.tcp(q)) for q in (HOVER, SLIP, run.writes[second - 1][1]))
     assert origin[2] - drift[2] > 6
     assert (drift[:2] - origin[:2]) @ (goal[:2] - origin[:2]) < 0
-    assert state["corrections"][0] == pytest.approx([3.38, -3.89], abs=0.02)
+    # Independent camera projection includes the two millimetres of initial sag.
+    assert state["corrections"][0] == pytest.approx([3.36, -3.95], abs=0.02)
     if fault == "swap":
         assert math.hypot(*state["corrections"][1]) > 14.9
         _empty(fixed, state, run)

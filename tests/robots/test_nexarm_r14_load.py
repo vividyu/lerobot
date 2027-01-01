@@ -13,7 +13,7 @@ from studio.backend.color_planner import FPS
 from studio.backend.hover_load import HoverLoad, MAX_LEAD
 from studio.backend.photo_pose import MOTION_LIMITS
 from studio.backend.sort_paths import ClearanceError
-from tests.robots.test_nexarm_r13_hover import LIFT, ROOT, STEP, setup
+from tests.robots.test_nexarm_r13_hover import LIFT, ROOT, STEP, assert_stock_step, setup
 
 pytestmark = pytest.mark.base
 HOVER = [1384, 1470, 2397, 2860, 2045, 1199]
@@ -47,13 +47,13 @@ def test_report_14_replay_two_images_and_both_failing_lifts():
     planner.set_scene(task.scene)
     sim.q = HOVER.copy()
     task._last_hover_error = math.inf
-    for shot in images:
-        task._hover_uv = None
+    assert trace["proposed_delta"] == [3.64, -3.62]
+    assert math.dist(trace["stone_xy_mm"], planner.tcp(sim.q)[:2]) == pytest.approx(6.05, abs=.02)
+    for shot, sample in zip(images, samples, strict=True):
         sim.wrist.render = lambda: cv2.imdecode(np.fromfile(shot, np.uint8), cv2.IMREAD_COLOR)
         _, delta, error, z = task._align(sim.q, trace["stone_xy_mm"])
-        assert delta == pytest.approx(np.subtract(trace["stone_xy_mm"], planner.tcp(sim.q)[:2]), abs=.02)
-        assert z == 42.5 and error == pytest.approx(6.05, abs=.02)
-        assert task._hover_uv == pytest.approx([290.23, 229.32], abs=1)
+        assert z == 42.5 and error == pytest.approx(10.49, abs=.02)
+        assert_stock_step(task, sim.q, sample["center_uv"], delta, error)
         assert not sim.writes
 
 

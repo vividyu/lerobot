@@ -193,7 +193,7 @@ def test_c03_local_overexposure_and_wrist_quality_warn_instead_of_blocking() -> 
     assert wq.get("bypassed") is True and wq.get("warnings")
 
 
-def test_c04_empty_grip_and_uncertain_contact_return_warning_without_raising() -> None:
+def test_c04_empty_grip_only_after_full_closure() -> None:
     class _EmptyBus:
         def __init__(self, start_q: list[int], *, lag: int = 0) -> None:
             self.q = list(start_q)
@@ -201,7 +201,7 @@ def test_c04_empty_grip_and_uncertain_contact_return_warning_without_raising() -
 
         def sort_segment(self, block, guard, check) -> None:
             for want in block[1:]:
-                self.q = [*want[:5], want[5] - self.lag]
+                self.q = [*want[:5], max(qt.GRIPPER_MIN, want[5] - self.lag)]
                 check(want, list(self.q))
 
         def sort_read(self) -> list[int]:
@@ -214,23 +214,23 @@ def test_c04_empty_grip_and_uncertain_contact_return_warning_without_raising() -
 
     # Strict mode raises EmptyGrip when nothing resists the jaws.
     with pytest.raises(grip_contact.EmptyGrip):
-        grip_contact.close_until_contact(
+        grip_contact.close_full_stroke(
             _EmptyBus(start, lag=0), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=False,
         )
 
-    # Collision-only mode stops safely at probe limit and returns warning payload.
-    result = grip_contact.close_until_contact(
+    # Collision-only mode stops safely at the calibrated endpoint and returns warning payload.
+    result = grip_contact.close_full_stroke(
         _EmptyBus(start, lag=0), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=True,
     )
     assert result["contact_detected"] is False
     assert "空夹" in result["warning"]
-    assert result["target"] == result["hold"] <= grip_contact._PROBE_LIMIT
+    assert result["target"] == result["hold"] == qt.GRIPPER_MAX
 
-    # Weak/uncertain lag (40 ticks) also warns instead of raising.
-    weak = grip_contact.close_until_contact(
+    # A residual gap does not change the full-close command or prove an empty grip.
+    weak = grip_contact.close_full_stroke(
         _EmptyBus(start, lag=40), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=True,
     )
-    assert weak["contact_detected"] is False and weak["warning"]
+    assert weak["hold"] == qt.GRIPPER_MAX and not weak.get("free_travel")
 
 
 def test_c05_motion_feedback_relaxed_ignores_drift_and_small_lag_but_stops_on_hard_jam() -> None:
@@ -801,12 +801,12 @@ def test_r08_a1_j6_66_and_immediate_block_stop_zero_extra_writes() -> None:
             def sort_read(self) -> list[int]:
                 return list(self.q)
 
-        res = grip_contact.close_until_contact(
+        res = grip_contact.close_full_stroke(
             _Bus(), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=True,
         )
-        assert res["contact_detected"] is False and res["hold"] <= grip_contact._PROBE_LIMIT
+        assert res["contact_detected"] is False and res["hold"] == qt.GRIPPER_MAX
 
-    # Part 2: Abnormal J6 read on frame index 0, 2, or 5 of a 6-frame block stops immediately (0 extra sends!).
+    # Part 2: Abnormal J6 read on frame index 0, 2, or 5 of the trajectory stops immediately (0 extra sends!).
     start = [1024, 1730, 2089, 2803, 2048, qt.GRIPPER_MIN]
     frames = [[*start[:5], t] for t in range(qt.GRIPPER_MIN, qt.GRIPPER_MAX + 1, 8)]
     if frames[-1][5] != qt.GRIPPER_MAX:
@@ -820,7 +820,8 @@ def test_r08_a1_j6_66_and_immediate_block_stop_zero_extra_writes() -> None:
                 self.q = list(start)
 
             def sort_segment(self, block, guard, check) -> None:
-                for idx, want in enumerate(block[1:]):
+                for want in block[1:]:
+                    idx = len(sent_ticks)
                     sent_ticks.append(want[5])
                     # Inject +47 jump above target (> _FREE_LAG=25) at bad_idx.
                     actual_j6 = want[5] + 47 if idx == bad_idx else want[5]
@@ -830,12 +831,11 @@ def test_r08_a1_j6_66_and_immediate_block_stop_zero_extra_writes() -> None:
             def sort_read(self) -> list[int]:
                 return list(self.q)
 
-        res = grip_contact.close_until_contact(
-            _FaultBus(), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=True,
-        )
+        with pytest.raises(grip_contact.GripCloseInterruptedError, match="J6 位置异常"):
+            grip_contact.close_full_stroke(
+                _FaultBus(), frames, lambda: None, lambda _w, _a: None, pause=lambda _s: None, allow_empty=True,
+            )
         assert len(sent_ticks) == bad_idx + 1, f"Sent extra closing frames after fault at {bad_idx}: {sent_ticks}"
-        assert res["hold"] == res["target"] == sent_ticks[-1]
-        assert res["warning"]
 
 
 def test_r08_a2_a3_seg_glare_and_stale_marker_burst() -> None:

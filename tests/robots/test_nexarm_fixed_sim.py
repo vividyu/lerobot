@@ -54,7 +54,8 @@ def test_simulation_keeps_b_fixed_and_requires_no_saved_calibration(offline, sce
     assert 4 < sim["release_error_mm"] < 7  # Known lateral sag, not a perfect commanded landing.
     assert math.dist(state["verification"]["landed_xy"], sim["destination_xy"]) < 8
     assert state["verification"]["source"] == "wrist"
-    assert state["verification"]["tray_frames"] == state["verification"]["empty_frames"] == 2
+    assert state["verification"]["tray_frames"] == 2 and state["verification"]["empty_frames"] == 0
+    assert state["verification"]["jaw_open"] and not state["possible_load"]
     if scenario == "random":
         assert sim["pick_xy"] != pytest.approx([183.6, -129.3])
     assert service.status() == original and not service.path.exists()
@@ -80,7 +81,7 @@ def test_contact_stops_closure_and_preserves_last_setpoint_through_lift_and_drop
     assert len(batches) > 1 and max(batches) <= 6
     contact = result["contact"]
     assert contact["actual"] == sim.contact_tick
-    assert 1195 < sim.contact_tick < contact["hold"] == contact["target"] < 2833
+    assert 1195 < sim.contact_tick < contact["hold"] == contact["target"] == 2833
     for step in ("合爪", "试提核验", "提起核验", "搬运至 B 点", "释放前缓降", "下降至释放高度"):
         assert goals[step] == (contact["hold"], sim.contact_tick)
 
@@ -189,7 +190,7 @@ def test_stone_lost_during_transfer_stops_before_descent() -> None:
         ("dark", "光照", 0),
         ("occluded", "复核码", 0),
         ("slip", "持物", 0),
-        ("sticky", "粘爪", 1),
+        ("sticky", "B 点", 1),
         ("outside", "B 点", 1),
         ("rim", "B 点", 1),
     ],
@@ -202,5 +203,8 @@ def test_failed_trial_never_claims_a_delivery(offline, scenario: str, reason: st
     assert result["phase"] == "error" and reason in result["message"]
     stats = result["simulation"]
     assert stats["release_count"] == releases
+    if releases:
+        assert not result["possible_load"] and result["verification"]["jaw_open"]
+        assert result["step"] == "夹爪复核落点"
     assert (stats["writes"] == 0) == (scenario in {"occupied", "dark", "occluded"})
     assert not result["plan_id"] and not result["scan_id"]

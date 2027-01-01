@@ -32,7 +32,7 @@ READINGS = [
 ]
 
 
-def _camera(scene: TableSimulation, shift_u: int) -> np.ndarray:
+def _camera(scene: TableSimulation, shift_u: int, old_mount: bool) -> np.ndarray:
     """Project the physical stone, without calling any Studio wrist projection."""
     x, y, z = scene.planner.tcp(scene.q)
     joints = ticks_to_urdf_joints(scene.q, scene.cal)
@@ -43,16 +43,21 @@ def _camera(scene: TableSimulation, shift_u: int) -> np.ndarray:
     scale = 0.2 * (1 + (z - 43.6) / 180)
     u = -(s * dx + c * dy) / scale
     v = -(c * dx - s * dy + (z - 5) * math.tan(pitch)) / scale
-    fraction = np.clip((z - 5) / 38.6, 0, 1)
-    uv = [319 + u - fraction * 14 + shift_u, 396 + v - fraction * 177]
+    # Preserve the offset mount from R20 alongside the standard R1 fixture.
+    if old_mount:
+        fraction = np.clip((z - 5) / 38.6, 0, 1)
+        uv = [319 + u - fraction * 14 + shift_u, 396 + v - fraction * 177]
+    else:
+        fraction = np.clip((z - 5) / 40, 0, 1)
+        uv = [319 + u + fraction + shift_u, 396 + v - fraction * 156]
     frame = np.full((480, 640, 3), 175, np.uint8)
     return cv2.circle(frame, tuple(np.rint(uv).astype(int)), round(12.5 / scale), scene.paint, -1)
 
 
-def _round(rig, scene, patch, case):
+def _round(rig, scene, patch, case, *, old_mount=False):
     def camera(leg):
         shift = {"offset": 6, "bias": 37, "decoy": 105}.get(case, 0) if leg else 0
-        return _camera(scene, shift)
+        return _camera(scene, shift, old_mount)
 
     return _replay_tail(rig, scene, patch, GREEN, HOVER, AFTER, READINGS, camera, case)
 
@@ -78,6 +83,25 @@ def test_r20_false_match_cannot_be_reported_as_a_delivery(rig, fixed, monkeypatc
     clearance = [fixed.planner.tcp(q) for _, _, q in run.writes[first:]]
     assert max(math.dist(p[:2], clearance[0][:2]) for p in clearance) < 1.
     assert clearance[-1][2] > 23 and fixed.q[5] == fixed.cfg["open_tick"]
+
+
+@pytest.mark.parametrize("case", ["two", "offset", "bias", "decoy"])
+def test_r20_offset_mount_requires_real_contact_before_delivery(rig, fixed, monkeypatch, case):  # noqa: F811
+    # A (305,219) fixture viewed through the default (320,240) calibration
+    # produces another stroke even at the recorded near-target position.
+    state, run = _round(rig, fixed, monkeypatch, case, old_mount=True)
+    descent = next(i for i, (s, _, _) in enumerate(run.writes) if s == LOW)
+    assert run.leg == 2 and run.views[-1][1] == AFTER
+    assert run.views[-1][0] < descent
+    xy = fixed.planner.tcp(run.writes[descent - 1][2])[:2]
+    # The projected stone has a 12.5 mm radius. Check the lateral miss as
+    # well as encoder contact and independent containment of each delivery.
+    if case == "decoy":
+        assert math.dist(xy, GREEN) > 12.5
+        _empty(fixed, state, run)
+    else:
+        assert math.dist(xy, GREEN) < 12.5
+        _delivered(fixed, state, (1, 2) if case == "two" else (1,))
 
 
 @pytest.mark.parametrize("fault", ["estop", "serial"])

@@ -72,15 +72,15 @@ def require_empty_jaws(
                 raw_frame, frame, color, np.asarray(cfg["wrist"]["hold_box"], float), cfg, segmenter,
             )
             if rep is not None and np.count_nonzero(rep["masks"]["merged"][y : y + h, x : x + w]) >= max(8, 0.005 * w * h):
-                raise ValueError("夹持区仍检测到目标，可能粘爪或视线受阻。")
+                raise ValueError("夹持区仍检测到目标，请检查夹持区或视线遮挡。")
     pixels, _ = vision.wrist_mask(frame, color, cfg)
     mask = pixels[y : y + h, x : x + w]
     if np.count_nonzero(mask) >= max(8, 0.005 * w * h):
-        raise ValueError("夹持区仍有目标颜色，可能粘爪或视线受阻。")
+        raise ValueError("夹持区仍有目标颜色，请检查夹持区或视线遮挡。")
     # A dark cover or blown-out patch is not evidence of empty fingers.
     levels = np.max(crop, axis=2)
     if np.mean((levels < 24) | (levels > 250)) > 0.12:
-        raise ValueError("夹持区域过暗或过曝，无法确认脱爪。")
+        raise ValueError("夹持区域过暗或过曝，无法确认夹持区是否空置。")
 
 
 def wrist_landing(
@@ -112,7 +112,7 @@ def wrist_landing(
     radius = float(np.linalg.norm(edges, axis=1).max())
     # Do not certify a small patch between the pads as the entire released stone.
     if not 0.55 * stone["radius_mm"] <= radius <= 1.5 * stone["radius_mm"]:
-        raise ValueError("B 点近照与玉石尺寸不符，可能粘爪或遮挡。")
+        raise ValueError("B 点近照与玉石尺寸不符，请检查落点和遮挡。")
     if tray is not None:
         error, margin = r1_tray.post_release_radial_margin(
             xy.tolist(), tray, stone["radius_mm"], radius, table["uncertainty_mm"]
@@ -128,27 +128,6 @@ def wrist_landing(
     if error + max(stone["radius_mm"], radius) + table["uncertainty_mm"] >= vision.DROP_RADIUS_MM:
         raise ValueError(f"玉石偏离 B 点 {error:.1f} mm，超出落点范围。")
     return xy, contour
-
-
-def wrist_detached(
-    frame: np.ndarray,
-    cfg: dict,
-    color: str,
-    near_contour: np.ndarray,
-    *,
-    raw_frame: np.ndarray | None = None,
-    segmenter: object | None = None,
-) -> np.ndarray:
-    """A released stone recedes during vertical withdrawal. A stuck one travels with the camera."""
-    uv, contour = vision.wrist_object(
-        frame, color, cfg=cfg, delivery=True, raw_frame=raw_frame, segmenter=segmenter,
-    )
-    # Compare in the image only. The hover calibration does not apply at transit height.
-    if cv2.pointPolygonTest(near_contour, tuple(map(float, uv)), False) < 0:
-        raise ValueError("抬高后同色目标已偏离近照轮廓，无法确认是同一块玉石。")
-    if cv2.contourArea(contour) >= 0.90 * cv2.contourArea(near_contour):
-        raise ValueError("抬高后玉石轮廓未缩小，可能粘爪。")
-    return contour
 
 
 def require_clear_view(tcp: list, board: dict, table: dict, tray: dict) -> None:

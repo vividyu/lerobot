@@ -59,6 +59,31 @@ def stone(u, v):
     return cv2.ellipse(frame, (u, v), (65, 57), 10, 0, 360, (25, 65, 9), -1)
 
 
+def stock_projection(task, pose, uv) -> tuple[np.ndarray, np.ndarray]:
+    """Independent R1 reference from recorded joints and pixel coordinates only."""
+    yaw, shoulder, elbow, pitch, _ = task.planner._angles(pose)
+    tilt = shoulder + elbow + pitch - math.pi / 2
+    height = np.clip(task.planner.tcp(pose)[2] - 5., 0., 40.)
+    # Optical axes on link4. Project the two surveyed image planes, not the global pick.
+    aim = np.array([319 + height / 40, 395 - 155 * height / 40 - height * math.sin(tilt) / .2])
+    right, down = np.subtract(uv, aim) * .2
+    tangent = np.array([math.sin(yaw), math.cos(yaw)])
+    radial = np.array([math.cos(yaw), -math.sin(yaw)])
+    return aim, -tangent * right - radial * down / math.cos(tilt)
+
+
+def assert_stock_step(task, pose, uv, delta, error, *, snapshot=None) -> None:
+    """Check direction, unbounded error and the single-move limit independently."""
+    aim, residual = stock_projection(task, pose, uv)
+    distance = np.linalg.norm(residual)
+    assert task._hover_uv is None
+    assert (snapshot or task._snapshot_aim)["aim_uv"] == pytest.approx(aim, abs=.01)
+    assert error == pytest.approx(distance, abs=.02)
+    assert distance > 5.
+    assert delta == pytest.approx(residual * min(1., 15. / distance), abs=.02)
+    assert math.hypot(*delta) <= 15.
+
+
 def test_projection_uses_height_and_link4_pitch_but_not_finger_roll():
     task, _, _ = setup()
     task._hover_uv = [273.239, 192.185]
@@ -101,26 +126,22 @@ def test_real_report_13_frames_replay_until_the_paths_diverge():
 
     sim.wrist.render = frame
     assert math.dist(task.planner.tcp(POSES[0])[:2], PICK) == pytest.approx(5.155, abs=.001)
-    _, delta, _, _ = task._align(sim.q, PICK)
-    assert delta == pytest.approx(np.subtract(PICK, task.planner.tcp(sim.q)[:2]), abs=.02)
+    assert data["commands_xy_mm"][0] == [2.87, -3.30]
+    _, delta, error, _ = task._align(sim.q, PICK)
+    assert_stock_step(task, sim.q, data["samples"][0]["center_uv"], delta, error)
     assert exposures == [POSES[0]] and not sim.writes
-    assert any(v and v.get("aim_uv") == task._hover_uv for _, v, _ in events)
+    assert any(v and v.get("aim_uv") == task._snapshot_aim["aim_uv"] for _, v, _ in events)
     # Forensic replay of the remaining old photos, never fed to the new position.
-    # Compare against the previous R20 projection, plus only the R21
-    # near-plane shift proportional to the measured distance descended.
-    anchor_shift = np.subtract(task._hover_uv, [290.07, 224.52])  # single vs archived pair
-    projected = [[295.17, 237.98], [297.76, 250.53], [301.79, 262.58]]
     for row, pair in zip(data["readbacks"], data["frame_groups"], strict=True):
         q = row["q"]
         z = task.planner.tcp(q)[2]
-        view = wrist_servo.pick_view(task.cfg, z, tilt=task._wrist_tilt(q)) if q == POSES[0] else task._pick_view(z, q)
+        view = task._pick_view(z, q)
         yaw = math.degrees(task.planner._angles(q)[0])
         for idx in pair:
             raw = images[idx]
             image, _ = color_task.table_vision.prepare_wrist(raw, task.cfg, "wrist_pick")
             obs, _ = color_task.vision.correction_report(image, view, "green", yaw, pick_align=True, raw_frame=raw)
             assert obs["uv"] == pytest.approx(data["samples"][idx]["center_uv"], abs=.4)
-        if q != POSES[0]:
-            u, v = projected[POSES.index(q) - 1]
-            expected = [u, v + 71 * (43 - z) / 38] + anchor_shift * ((z - 5) / 38)
-            assert view["wrist"]["center"] == pytest.approx(expected, abs=.1)
+            aim, residual = stock_projection(task, q, obs["uv"])
+            assert view["wrist"]["center"] == pytest.approx(aim, abs=.01)
+            assert obs["delta"] == pytest.approx(residual, abs=.01)

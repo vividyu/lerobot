@@ -12,7 +12,7 @@ import pytest
 
 from studio.backend import seg_runtime, seg_train, sort_camera, wrist_servo
 from studio.backend.sort_paths import ClearanceError
-from tests.robots.test_nexarm_r13_hover import ROOT, STEP, setup
+from tests.robots.test_nexarm_r13_hover import ROOT, STEP, assert_stock_step, setup
 from tests.robots.test_nexarm_r17_feedback import _archive
 
 pytestmark = pytest.mark.base
@@ -93,7 +93,13 @@ def test_logged_pair_and_feedback_stop_at_first_unrecorded_exposure(tmp_path):
         expected = sample["candidates"][0]
         assert value["from_yolo"] and value["yolo_score"] == pytest.approx(expected["yolo_score"], abs=0.002)
         assert value["center_uv"] == pytest.approx(expected["center_uv"], abs=0.2)
-    assert task.corrections[0] == pytest.approx(np.subtract(xy, task.planner.tcp(HOVER)[:2]), abs=.02)
+    request = data["step_request"]
+    assert request["delta_mm"] == [3.59, -3.56]
+    assert np.add(task.planner.tcp(HOVER)[:2], request["delta_mm"]) == pytest.approx(TARGET[:2])
+    assert request["error_mm"] == pytest.approx(math.dist(xy, task.planner.tcp(HOVER)[:2]))
+    # The historical polls were injected; they cannot validate the result of this different command.
+    uv = captures[0]["report"]["candidates"][0]["center_uv"]
+    assert_stock_step(task, HOVER, uv, task.corrections[0], task._last_hover_error, snapshot=captures[0]["extra"])
     (report,) = task.motion_history
     assert report["actual"] == TAIL and report["load_feedback"]
     assert len(sent) == 1 and len(task.corrections) == 1

@@ -4,15 +4,27 @@ import { Camera, Cable, Usb, X } from 'lucide-vue-next'
 import { requestJson } from '../services/studioApi'
 import { CAMERA_LABELS, type CameraName, type HardwareYamlConfig } from '../types/studio'
 
+const bindingLabels = { manual: '手动按编号', model: '按 USB 型号自动匹配', index: '按保存编号' }
+const stages = [
+  ['enumerate', '启动及枚举'], ['open', '打开'], ['negotiate', '协商及复核'], ['warmup', '首帧预热'],
+] as const
+type StartupTimings = Partial<Record<typeof stages[number][0] | 'total', number>>
+
 interface CameraInfo {
   state: 'idle' | 'starting' | 'online' | 'recovering' | 'releasing' | 'error'
   device: string | number | null
   index?: number | null
   identity: string
   expected_model?: string
+  binding_mode?: keyof typeof bindingLabels
+  configured_model?: string
+  model_match?: boolean | null
   age_ms: number | null
   fps: number | null
   format: string
+  requested?: string
+  driver_fps?: number | null
+  timings_ms?: StartupTimings
   width: number
   height: number
   reconnects: number
@@ -50,6 +62,17 @@ const states = {
   offline: '未连接', stale: '反馈过期', unknown: '待核实',
 }
 const data = shallowRef<Snapshot>()
+const cameras = computed(() => {
+  const snapshot = data.value
+  if (!snapshot) return []
+  return cameraNames.map(role => {
+    const info = snapshot.cameras[role]
+    const match = info.identity && info.configured_model ? info.model_match : null
+    return { ...info, role, match }
+  })
+})
+const searchLabel = computed(() => cameras.value.length && cameras.value.every(c => c.configured_model || c.expected_model)
+  ? '重新查找原设备' : '重新查找双摄')
 const failed = shallowRef(false)
 const binding = shallowRef(false)
 const canBind = computed(() => !!data.value && !binding.value && !props.locked &&
@@ -94,17 +117,14 @@ function refresh() {
 async function rebind(mode: 'auto' | 'manual' = 'auto') {
   if (!canBind.value) return
   const { front_cam, wrist_cam } = props.yaml
-  const frontInfo = data.value?.cameras.front
-  const wristInfo = data.value?.cameras.wrist
-  const summary =
-    `全局：保存编号 ${front_cam} / 当前编号 ${frontInfo?.index ?? '—'} / 来源 ${frontInfo?.identity || '未核实'}` +
-    `${frontInfo?.expected_model ? ` / 预期型号 ${frontInfo.expected_model}` : ''}\n` +
-    `夹爪：保存编号 ${wrist_cam} / 当前编号 ${wristInfo?.index ?? '—'} / 来源 ${wristInfo?.identity || '未核实'}` +
-    `${wristInfo?.expected_model ? ` / 预期型号 ${wristInfo.expected_model}` : ''}`
+  const summary = cameras.value.map(c =>
+    `${CAMERA_LABELS[c.role]} · 保存编号 ${props.yaml[`${c.role}_cam`]} / 当前编号 ${c.index ?? '—'} / 来源 ${c.identity || '未核实'}` +
+    (c.configured_model ? ` / .env 型号 ${c.configured_model}` : c.expected_model ? ` / 预期型号 ${c.expected_model}` : '')
+  ).join('\n')
   const confirmed = mode === 'auto'
     ? await props.confirmControl(
-        `将关闭双摄预览并清除旧 USB 路径记录，优先按预期 USB 型号重新查找原设备（无唯一匹配时保持未绑定，不会自动切到内置相机）。同时会清空旧识别结果与分拣计划。\n${summary}`,
-        '确认重新查找', '重新查找原设备')
+        `将关闭双摄预览，清除旧 USB 路径、识别结果和分拣计划。下次采集时按配置或记忆的型号查找，无法唯一匹配时保持未绑定。没有型号记录的摄像头将按保存编号查找。请核对画面和标定。\n${summary}`,
+        '确认重新查找', searchLabel.value)
     : await props.confirmControl(
         `将关闭双摄预览并覆盖 USB 型号匹配，改为严格按已保存编号（全局 ${front_cam}、夹爪 ${wrist_cam}）手动绑定，同时清空旧识别结果与分拣计划。请确认编号无误，完成后先预览并复核标定。\n${summary}`,
         '确认手动重绑', '手动按编号重绑双摄')
@@ -145,31 +165,55 @@ onBeforeUnmount(() => {
       <button title="关闭 USB 诊断" @click="emit('close')"><X /></button>
     </header>
     <div v-if="data" class="grid-devices">
-      <article v-for="role in cameraNames" :key="role" :data-testid="'usb-' + role">
-        <h3><Camera />{{ CAMERA_LABELS[role] }}<small>配置 {{ data.cameras[role].device ?? '—' }} · 实际 {{ data.cameras[role].index ?? '—' }}</small>
-          <strong :class="data.cameras[role].state">{{ states[data.cameras[role].state] }}</strong>
+      <article v-for="cam in cameras" :key="cam.role" :data-testid="'usb-' + cam.role">
+        <h3><Camera />{{ CAMERA_LABELS[cam.role] }}<small>配置 {{ cam.device ?? '—' }} · 实际 {{ cam.index ?? '—' }}</small>
+          <strong :class="cam.state">{{ states[cam.state] }}</strong>
         </h3>
         <dl>
-          <dt>来源</dt><dd>{{ data.cameras[role].identity || '尚未核实' }}</dd>
-          <template v-if="data.cameras[role].expected_model">
-            <dt>预期型号</dt><dd>{{ data.cameras[role].expected_model }}</dd>
+          <dt>来源</dt><dd>{{ cam.identity || '尚未核实' }}</dd>
+          <template v-if="cam.binding_mode">
+            <dt>首次绑定</dt>
+            <dd>{{ bindingLabels[cam.binding_mode] }}<span v-if="cam.binding_mode === 'manual' && cam.configured_model" class="warn"> · 已跳过型号筛选</span></dd>
           </template>
-          <dt>采集</dt><dd>{{ data.cameras[role].profile || '—' }}</dd>
-          <template v-if="data.cameras[role].state === 'releasing'">
-            <dt>退场等待</dt><dd>{{ age(data.cameras[role].releasing_ms ?? null) }}<template v-if="data.cameras[role].close_reason"> · {{ data.cameras[role].close_reason }}</template></dd>
+          <template v-if="cam.configured_model !== undefined">
+            <dt>.env 型号</dt>
+            <dd>{{ cam.configured_model || '未配置' }}
+              <span v-if="cam.match === false" class="warn"> · 不匹配，请核对来源</span>
+              <span v-else-if="cam.match" class="ok"> · 型号一致</span>
+              <span v-else-if="cam.configured_model" class="muted"> · 待核对</span>
+            </dd>
           </template>
-          <dt>格式</dt>
-          <dd v-if="data.cameras[role].width">
-            {{ data.cameras[role].width }} × {{ data.cameras[role].height }} · {{ data.cameras[role].format || '未知' }}
+          <template v-if="cam.expected_model && cam.expected_model !== cam.configured_model">
+            <dt>预期型号</dt><dd>{{ cam.expected_model }}</dd>
+          </template>
+          <dt>采集</dt><dd>{{ cam.profile || '—' }}</dd>
+          <template v-if="cam.state === 'releasing'">
+            <dt>退场等待</dt><dd>{{ age(cam.releasing_ms ?? null) }}<template v-if="cam.close_reason"> · {{ cam.close_reason }}</template></dd>
+          </template>
+          <template v-if="cam.requested">
+            <dt>请求格式</dt><dd>{{ cam.requested.replace(/native$/i, '驱动默认') }}</dd>
+          </template>
+          <dt>实际格式</dt>
+          <dd v-if="cam.width || cam.format">
+            <template v-if="cam.width">{{ cam.width }} × {{ cam.height }} · </template>{{ cam.format || '驱动未报告格式' }}
           </dd>
           <dd v-else>—</dd>
-          <dt>最新帧</dt><dd>{{ age(data.cameras[role].age_ms) }}
-            <template v-if="data.cameras[role].fps != null"> · {{ data.cameras[role].fps?.toFixed(1) }} FPS</template>
+          <template v-if="cam.driver_fps != null">
+            <dt>驱动帧率</dt><dd>{{ cam.driver_fps.toFixed(1) }} FPS</dd>
+          </template>
+          <dt>最新帧</dt><dd>{{ age(cam.age_ms) }}
+            <template v-if="cam.fps != null"> · {{ cam.fps.toFixed(1) }} FPS</template>
           </dd>
-          <dt>本次运行</dt><dd>中断 {{ data.cameras[role].interruptions }} 次 · 重连 {{ data.cameras[role].reconnects }} 次</dd>
+          <dt>本次运行</dt><dd>中断 {{ cam.interruptions }} 次 · 重连 {{ cam.reconnects }} 次</dd>
         </dl>
-        <p v-if="data.cameras[role].error" class="warn">{{ data.cameras[role].error }}</p>
-        <p v-else-if="data.cameras[role].last_error" class="muted">最近中断 · {{ data.cameras[role].last_error }}</p>
+        <div v-if="cam.timings_ms?.total != null" class="startup">
+          <div>上次启动 {{ cam.timings_ms.total }} ms <small>含等待与重试</small></div>
+          <template v-for="[key, label] in stages" :key="key">
+            <span v-if="cam.timings_ms[key] != null">{{ label }} {{ cam.timings_ms[key] }} ms</span>
+          </template>
+        </div>
+        <p v-if="cam.error" class="warn">{{ cam.error }}</p>
+        <p v-else-if="cam.last_error" class="muted">最近中断 · {{ cam.last_error }}</p>
       </article>
       <article v-for="arm in armNames" :key="arm" :data-testid="'usb-' + arm">
         <h3><Cable />{{ arm === 'leader' ? '主臂' : '从臂' }}<small>{{ data.serial[arm].port || '未设置' }}</small>
@@ -187,8 +231,8 @@ onBeforeUnmount(() => {
     <footer>
       <div>预期接线（未实测）<br /><small>2K 全局直连电脑，夹爪和两臂串口共用独立供电集线器。</small></div>
       <div class="rebind-actions">
-        <button :disabled="!canBind" data-testid="usb-rebind" :title="locked ? '任务进行中，暂不能重新查找' : '换 USB 口后优先按原 USB 型号重新查找双摄'"
-          @click="rebind('auto')">{{ binding ? '处理中…' : '重新查找原设备' }}</button>
+        <button :disabled="!canBind" data-testid="usb-rebind" :title="locked ? '任务进行中，暂不能重新查找' : '按型号重新查找，无型号记录时使用保存编号'"
+          @click="rebind('auto')">{{ binding ? '处理中…' : searchLabel }}</button>
         <button :disabled="!canBind" class="secondary" data-testid="usb-rebind-manual" :title="locked ? '任务进行中，暂不能手动重绑' : '按已保存的设备编号手动更换来源'"
           @click="rebind('manual')">手动按编号重绑</button>
       </div>
@@ -204,7 +248,7 @@ onBeforeUnmount(() => {
   container-type: inline-size;
 }
 header, h3, footer { display: flex; gap: 8px; align-items: center; }
-header { position: sticky; top: 0; background: var(--panel); padding: 10px 0; }
+header { position: sticky; top: 0; background: var(--panel); padding: 10px 0; flex-wrap: wrap; }
 h2, h3 { font-size: 15px; font-weight: 600; }
 h3 { font-size: 14px; flex-wrap: wrap; }
 header button, strong { margin-left: auto; }
@@ -215,9 +259,12 @@ strong, h3 small { font-size: 12px; font-weight: 400; color: var(--muted); }
 footer button.secondary { color: #d5dde8; background: #1e242c; border: 1px solid #3c4654; }
 .grid-devices { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; }
 article { border: 1px solid var(--line); border-radius: 7px; background: #15191e; padding: 12px; overflow-wrap: anywhere; }
-dl { display: grid; grid-template-columns: 70px 1fr; gap: 6px; margin-top: 10px; font-size: 13px; }
+dl { display: grid; grid-template-columns: 62px minmax(0,1fr); gap: 4px 6px; margin-top: 10px; font-size: 13px; }
 dt { color: var(--muted); }
 dd { user-select: text; }
+.startup { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 8px; font-size: 12px;
+  border-top: 1px solid var(--line); margin-top: 8px; padding-top: 7px; color: var(--muted); }
+.startup div { grid-column: 1 / -1; color: #d5dde8; }
 p { margin-top: 8px; }
 footer { justify-content: space-between; flex-wrap: wrap; margin-top: 14px; }
 footer button { color: #a9caff; background: #21334b; border: 1px solid #3a587d; }

@@ -104,7 +104,13 @@ def test_r21_last_read_before_descent_anchors_actual_vertical(rig, fixed, monkey
 def test_r21_no_low_view_or_lateral_correction(rig, fixed, monkeypatch, case):  # noqa: F811
     state, run, _ = _round(rig, fixed, monkeypatch, case)
     first, path, actual = _descent(fixed, run)
-    assert run.views[-1][0] == first and len(run.views) == 2
+    # The first move overshoots on this no-load fixture. The final view now
+    # measures the residual before the second correction, not the descent pose.
+    assert len(run.views) == run.leg == 2
+    last_view, pose = run.views[-1]
+    assert last_view < first and all(s == ALIGN for s, _, _ in run.writes[last_view:first])
+    assert math.dist(_Replay(fixed).pose(pose)[:2], GREEN) > 5
+    assert math.dist(path[0, :2], GREEN) < 1
     drift = math.dist(path[-1, :2], _Replay(fixed).pose(actual)[:2])
     if case == "cross":
         assert drift < 1
@@ -131,6 +137,9 @@ def test_r21_interrupted_descent_never_closes(rig, fixed, monkeypatch, case):  #
     state, run, _ = _round(rig, fixed, monkeypatch, case)
     assert run.streams.count(LOW) == 1
     if case == "stuck":
-        _stuck(fixed, state, run, run.views[-1][1])
+        # Freeze at the final measured horizontal position, after the last view.
+        first = next(i for i, (s, _, _) in enumerate(run.writes) if s == LOW)
+        assert run.writes[first - 1][0] == ALIGN and first > run.views[-1][0]
+        _stuck(fixed, state, run, run.writes[first - 1][2])
     else:
         _stopped(rig, fixed, state, run)

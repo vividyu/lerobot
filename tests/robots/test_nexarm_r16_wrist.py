@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from studio.backend import color_vision as vision, table_config, table_vision
-from tests.robots.test_nexarm_r13_hover import PICK, ROOT, setup
+from tests.robots.test_nexarm_r13_hover import PICK, ROOT, assert_stock_step, setup
+from tests.robots.test_nexarm_r17_feedback import _archive
 
 pytestmark = pytest.mark.base
 
@@ -123,6 +124,7 @@ def test_recorded_wrist_recheck(cfg, path, prior, aim, expected):
 
 
 def test_field_replay_uses_one_exposure_at_each_recorded_hover_pose():
+    trace = _archive(16)
     directory = ROOT / "studio/data/vision_samples/2026-12-31"
     files = [directory / name / "raw_wrist.png" for name in (
         "134533_358_bb1d6494", "134533_358_ce6302f5", "134536_007_1cb5d5fd",
@@ -144,15 +146,18 @@ def test_field_replay_uses_one_exposure_at_each_recorded_hover_pose():
 
     sim.wrist.render = render
     sim.q = [1380, 1563, 2178, 2728, 2044, 1198]
-    # The first observation was already 4.38 mm from the registered pick.
+    # Global registration used to accept this pose. The measured wrist error exceeds 5 mm.
     assert 4.3 < np.linalg.norm(np.subtract(xy, task.planner.tcp(sim.q)[:2])) < 4.5
-    for count in (1, 2):
-        assert task._align(sim.q, xy) is None
+    for count, uv in enumerate(([323.93, 195.72], [323.06, 196.37]), 1):
+        _, delta, error, z = task._align(sim.q, xy)
+        assert z == 44.0 and 9.3 < error < 9.5
+        assert_stock_step(task, sim.q, uv, delta, error)
         assert len(calls) == count and not task.corrections and not sim.writes
     # Independently replay the historical post-shift pose.
-    task.corrections.append([2.78, -2.46])
+    assert trace["proposed_delta"] == [2.78, -2.46]
+    task.corrections.append(trace["proposed_delta"])
     sim.q = [1380, 1570, 2166, 2724, 2045, 1199]
     _, delta, error, z = task._align(sim.q, xy)
-    assert delta == pytest.approx([5.56, -4.60], abs=.1)
-    assert error == pytest.approx(7.22, abs=.1) and z == pytest.approx(44.9)
+    assert_stock_step(task, sim.q, [324.38, 181.88], delta, error)
+    assert error == pytest.approx(11.49, abs=.02) and z == pytest.approx(44.9)
     assert calls == [0, 0, 0] and not sim.writes and not sim.grasp_attempts

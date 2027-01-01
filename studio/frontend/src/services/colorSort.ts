@@ -45,7 +45,7 @@ export const contexts = {
 } as const
 export const scenarios = {
   normal: '正常抓放', random: '随机摆放', shift: '全景偏移', dark: '光照不足', occluded: '标记遮挡', slip: '带载滑移',
-  loaded: '提起时遮住原位', sticky: '松爪后粘连', outside: '玉石落在盘外', rim: '玉石压住盘沿', covered: '盘面被遮挡',
+  loaded: '提起时遮住原位', sticky: '松爪后未落盘', outside: '玉石落在盘外', rim: '玉石压住盘沿', covered: '盘面被遮挡',
 } as const
 export type Scenario = keyof typeof scenarios | 'occupied' | 'miss_once' | 'empty' | 'blocked' | 'unfold' | 'angle'
 export type Context = keyof typeof contexts
@@ -355,8 +355,8 @@ export interface SortState extends TableCheck {
   } | null
   wrist_quality?: Quality
   verification?: {
-    source?: 'wrist'
-    empty_frames?: number
+    source?: 'wrist' | 'fast_direct'
+    jaw_open?: boolean
     tray_frames?: number
     cleared: boolean
     landed_xy?: number[]

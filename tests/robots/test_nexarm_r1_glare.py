@@ -264,7 +264,8 @@ def test_oem_two_stones_from_standby_with_saturated_stripe(rig, fixed, scene, mo
         (1, "completed"), (3, "completed"),
     ], status["batch"]
     assert fixed.release_count == fixed.grasp_attempts == 2
-    assert status["verification"]["cleared"] and status["verification"]["empty_frames"] == 2
+    assert status["verification"]["cleared"] and status["verification"]["jaw_open"]
+    assert status["verification"]["empty_frames"] == 0 and not status["possible_load"]
     assert status["verification"]["tray_frames"] == 2
     for (color, _, xy), index in zip(fixed.releases, [0, 2], strict=True):
         slot = fixed.table["destinations"][index]

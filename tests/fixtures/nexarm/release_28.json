@@ -1,0 +1,421 @@
+{
+  "model": {
+    "margin_mm": 5,
+    "grasp_z_mm": 5.2,
+    "stone_shape_mm": [
+      24.74642491965732,
+      40,
+      []
+    ],
+    "config": {
+      "table": {
+        "surveyed": true,
+        "board_model": "u_r1",
+        "contest_stones": true,
+        "contest_third": "taupe",
+        "colored_trays": true,
+        "fixed_drop": {
+          "xy": [
+            46.3,
+            -234.0
+          ]
+        },
+        "destinations": [
+          {
+            "id": 1,
+            "xy": [
+              46.3,
+              -234.0
+            ],
+            "color": "green"
+          },
+          {
+            "id": 2,
+            "xy": [
+              -63.7,
+              -172.0
+            ],
+            "color": "red"
+          },
+          {
+            "id": 3,
+            "xy": [
+              -69.7,
+              -284.0
+            ],
+            "color": "brown"
+          }
+        ],
+        "unfold": {
+          "left_mm": 200.0,
+          "height_mm": 450.0
+        },
+        "trial_markers": false,
+        "board_bounds": [
+          -219.7,
+          -540.0,
+          580.3,
+          60.0
+        ],
+        "corner": {
+          "width_mm": 248.0,
+          "depth_mm": 120.0,
+          "surface_z_mm": 0.0
+        },
+        "pick_bounds": [
+          130.3,
+          -185.0,
+          240.3,
+          -70.0
+        ],
+        "place_bounds": [
+          -72.7,
+          -287.0,
+          49.3,
+          -169.0
+        ],
+        "obstacles": [],
+        "start_ticks": [
+          1252,
+          1730,
+          2089,
+          2803,
+          2048,
+          1550
+        ],
+        "stone_radius_mm": 23.0,
+        "tray_radius_mm": 40.0,
+        "inner_radius_mm": 35.0,
+        "bottom_radius_mm": 22.5,
+        "stone_height_mm": 20.0,
+        "rim_height_mm": 20.0,
+        "floor_height_mm": 3.0,
+        "max_drop_mm": 40.0,
+        "uncertainty_mm": 2.0,
+        "reserve_mm": 0.0,
+        "release": {
+          "hover": {
+            "center": [
+              320.0,
+              240.0
+            ],
+            "matrix": [
+              [
+                0.25,
+                0.0
+              ],
+              [
+                0.0,
+                -0.25
+              ]
+            ]
+          },
+          "lower": {
+            "center": [
+              320.0,
+              240.0
+            ],
+            "matrix": [
+              [
+                0.2,
+                0.0
+              ],
+              [
+                0.0,
+                -0.2
+              ]
+            ]
+          },
+          "yaw_deg": 0.0,
+          "max_step_mm": 4.0,
+          "max_total_mm": 8.0,
+          "tolerance_mm": 2.0,
+          "max_steps": 3
+        },
+        "camera": {
+          "fx": 272.18,
+          "fy": 272.18,
+          "cx": 416.0,
+          "cy": 240,
+          "dist": [
+            0.010001,
+            0,
+            0,
+            0,
+            0
+          ],
+          "wide_left": true
+        },
+        "marker_xy": [
+          [
+            101.3,
+            18.0
+          ],
+          [
+            226.3,
+            18.0
+          ],
+          [
+            351.3,
+            18.0
+          ],
+          [
+            351.3,
+            -375.0
+          ],
+          [
+            87.3,
+            -375.0
+          ],
+          [
+            -72.7,
+            -375.0
+          ],
+          [
+            180.3,
+            -263.0
+          ],
+          [
+            7.3,
+            -375.0
+          ],
+          [
+            351.3,
+            -216.0
+          ]
+        ],
+        "marker_size_mm": 46.0,
+        "board_tol_mm": 3.0,
+        "drift_tol_mm": 2.0,
+        "profiles": {
+          "front_pick": {
+            "gray_roi": [
+              471,
+              85,
+              16,
+              16
+            ],
+            "board_neutral": true,
+            "target_gray": 128,
+            "gain_bgr": [
+              1,
+              1,
+              1
+            ],
+            "max_clip_pct": 7,
+            "min_sharpness": 5,
+            "max_cast_pct": 25
+          },
+          "front_place": {
+            "gray_roi": [
+              471,
+              85,
+              16,
+              16
+            ],
+            "board_neutral": true,
+            "target_gray": 128,
+            "gain_bgr": [
+              1,
+              1,
+              1
+            ],
+            "max_clip_pct": 7,
+            "min_sharpness": 5,
+            "max_cast_pct": 25
+          },
+          "wrist_pick": {
+            "gray_roi": [
+              516,
+              140,
+              16,
+              16
+            ],
+            "board_neutral": true,
+            "target_gray": 128,
+            "gain_bgr": [
+              1,
+              1,
+              1
+            ],
+            "max_clip_pct": 7,
+            "min_sharpness": 5,
+            "max_cast_pct": 25
+          },
+          "wrist_place": {
+            "gray_roi": [
+              516,
+              140,
+              16,
+              16
+            ],
+            "board_neutral": true,
+            "target_gray": 128,
+            "gain_bgr": [
+              1,
+              1,
+              1
+            ],
+            "max_clip_pct": 7,
+            "min_sharpness": 5,
+            "max_cast_pct": 25
+          }
+        },
+        "camera_controls": {
+          "front": {},
+          "wrist": {}
+        }
+      },
+      "pick": [],
+      "place": [],
+      "wrist": {
+        "center": [
+          320.0,
+          240.0
+        ],
+        "matrix": [
+          [
+            0.2,
+            0.0
+          ],
+          [
+            0.0,
+            -0.2
+          ]
+        ],
+        "yaw_deg": 0.0,
+        "hold_box": [
+          164.0,
+          242.0,
+          307.0,
+          215.0
+        ]
+      },
+      "pick_z": 5.0,
+      "place_z": 34.0,
+      "hover_mm": 40.0,
+      "transit_z": 80.0,
+      "roll_tick": 2048,
+      "collision_only_mode": true,
+      "open_tick": 1195,
+      "close_tick": 2833
+    }
+  },
+  "cal": {
+    "zero_ticks": [
+      1024,
+      2048,
+      1024,
+      2048,
+      2048,
+      2833
+    ],
+    "sign": [
+      1,
+      -1,
+      -1,
+      1,
+      1,
+      1
+    ],
+    "offset_deg": [
+      0.0,
+      0.0,
+      10.3,
+      79.0,
+      0.0,
+      0.0
+    ],
+    "gripper_open_ticks": 1195,
+    "gripper_closed_ticks": 2833,
+    "jaw_max_travel_m": 0.025
+  },
+  "limits": [
+    [
+      1,
+      4094
+    ],
+    [
+      1,
+      4094
+    ],
+    [
+      1,
+      4094
+    ],
+    [
+      1,
+      4094
+    ],
+    [
+      1,
+      4094
+    ],
+    [
+      1195,
+      2833
+    ]
+  ],
+  "contact": {
+    "target": 2833,
+    "actual": 2326,
+    "hold": 2833,
+    "contact_detected": null
+  },
+  "round_id": "821934114c0c4ec7be058682ca1f7978",
+  "measured": {
+    "合爪": [
+      1298,
+      1586,
+      1877,
+      2455,
+      2050,
+      2326
+    ],
+    "提起核验": [
+      1298,
+      1725,
+      1945,
+      2687,
+      2053,
+      2326
+    ],
+    "搬运至 B 点": [
+      1776,
+      1733,
+      1945,
+      2693,
+      2052,
+      2326
+    ],
+    "下降至释放高度": [
+      1776,
+      1667,
+      1854,
+      2507,
+      2051,
+      2326
+    ],
+    "松爪": [
+      1776,
+      1665,
+      1854,
+      2507,
+      2051,
+      1199
+    ]
+  },
+  "retreat_start": [
+    1776,
+    1663,
+    1854,
+    2507,
+    2051,
+    1199
+  ],
+  "prior_gap_mm": 4.755642198133618,
+  "prior_pair": [
+    "夹持物",
+    "实体盘 1 盘壁 3"
+  ]
+}

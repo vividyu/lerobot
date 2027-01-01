@@ -34,7 +34,7 @@ from . import (
 from .board_model import is_printed
 from .bus_manager import NexArmBusManager, ticks_to_urdf_joints
 from .color_planner import ColorPlanner
-from .grip_contact import EmptyGrip, GripCloseInterruptedError, close_until_contact
+from .grip_contact import EmptyGrip, GripCloseInterruptedError, close_full_stroke
 from .hover_load import HoverLoad
 from .motion_feedback import MotionFeedback, MotionStallError
 from .sort_paths import ClearanceError
@@ -61,13 +61,13 @@ STEPS = [
 
 OPEN_STEPS = [
     *STEPS[:5], "合爪前预检", *STEPS[5:8], "带载视觉纠偏", STEPS[8], "松爪前复核",
-    *STEPS[9:11], "确认脱爪", "移出盘面", STEPS[11],
+    *STEPS[9:11], "移出盘面", STEPS[11],
 ]
 
 FIXED_STEPS = [
     *STEPS[:4], "下降至观察高度", "近距复核", STEPS[4], "合爪前预检", "合爪",
     "试提核验", "提起核验", "搬运至 B 点", "释放前缓降", STEPS[8], "松爪前复核",
-    "松爪", "夹爪复核落点", "垂直撤离", "确认脱爪", "移出落点", STEPS[11],
+    "松爪", "夹爪复核落点", "垂直撤离", "移出落点", STEPS[11],
 ]
 
 FAST_FIXED_STEPS = [
@@ -424,6 +424,7 @@ def preflight(
         departure = table_unfold.plan_departure(planner, start, scene, guard)
     current = departure.targets[-1] if departure else start
     saved_mode = planner.world._mode if (cfg.get("table") and planner.world is not None) else None
+    saved_tray = planner.world.release_tray if saved_mode is not None else None
     path_summary = []
     try:
         for step in list(stages)[list(stages).index(first) :]:
@@ -443,7 +444,7 @@ def preflight(
                 raise ValueError(f"{step} · {exc}") from exc
     finally:
         if saved_mode is not None and planner.world is not None:
-            planner.world.carry(saved_mode > 0, lifting=(saved_mode == 1))
+            planner.world.carry(saved_mode > 0, lifting=(saved_mode == 1), release_tray=saved_tray)
     guard()
     planner.path_summary = path_summary
     return departure
@@ -820,11 +821,12 @@ class ColorCycle:
                 changed = True
         if changed:
             saved_mode = self.planner.world._mode if self.planner.world is not None else 0
+            saved_tray = self.planner.world.release_tray if self.planner.world is not None else None
             self.planner.set_scene(self.scene)
             if self.planner.departure is not None:
                 self.planner.departure.refresh(self.planner, self.scene)
             if self.planner.world is not None:
-                self.planner.world.carry(saved_mode > 0, lifting=(saved_mode == 1))
+                self.planner.world.carry(saved_mode > 0, lifting=(saved_mode == 1), release_tray=saved_tray)
         return changed
 
     def wrist_frame(self, context="wrist_pick", *, released=False):
@@ -1001,6 +1003,10 @@ class ColorCycle:
                 self.tray_frame()
                 rel_z = xyz[2] if (step == "下降至释放高度" and xyz is not None) else None
                 self.planner.check_release_target(self.planner.tcp(actual)[:2], self.scene, release_z=rel_z)
+            elif step == "垂直撤离":
+                # After opening, B is expected to be occupied. Recheck the board
+                # and surrounding obstacles without asking for an empty target.
+                self.front_frame(over_pick=actual)
             else:
                 self.tray_frame(update=loaded, over_pick=actual)
             self.guard()
@@ -1226,15 +1232,15 @@ class ColorCycle:
             return
         if self.relaxed and contact.get("contact_detected") is False:
             return
-        if abs(actual[5] - contact["actual"]) > 40 or contact["hold"] - actual[5] < 25:
-            msg = f"夹持开度变化，接触时 J6 {contact['actual']}，当前 {actual[5]}"
+        if abs(actual[5] - contact["actual"]) > 40:
+            msg = f"夹持开度变化，合爪后 J6 {contact['actual']}，当前 {actual[5]}"
             if self.relaxed:
                 self.warn("grip_drift", msg + "，继续执行")
                 return
             raise RuntimeError(msg + "，请检查是否滑脱。")
 
     def contact_close(self, frames: list[list[int]]) -> list[int]:
-        """Limit only the fixed-point grasp and bind the checked aperture to this cycle."""
+        """Keep the full-close command and the measured aperture separate."""
         if self.relaxed:
             previous = frames[0]
             peak = [0] * 5
@@ -1251,7 +1257,7 @@ class ColorCycle:
                 for i in range(5):
                     peak[i] = max(peak[i], abs(actual[i] - target[i]))
 
-            contact = close_until_contact(
+            contact = close_full_stroke(
                 self.bus,
                 frames,
                 self.guard,
@@ -1262,14 +1268,14 @@ class ColorCycle:
             self.planner.contact = contact
             self._last_contact_detected = contact.get("contact_detected", True)
             if self.fast and self.servo_enabled and contact.get("free_travel"):
-                contact["warning"] = "合爪试探全程未检测到接触，复核后在原位张爪。"
+                contact["warning"] = "已发全闭目标，实测夹爪完全闭合，复核空夹后原位张爪。"
             if contact.get("warning") or contact.get("contact_detected") is False:
-                note = contact.get("warning") or "达到合爪上限仍未检测到明显接触，继续执行。"
+                note = contact.get("warning") or "合爪回读需复核。"
                 if not (self.servo_enabled and contact.get("free_travel")):
                     self.warn("empty_grip", note)
                 self.publish(contact=contact, message=note)
             else:
-                self.publish(contact=contact, message="已检测到夹爪受阻，保持当前目标，准备提起。")
+                self.publish(contact=contact, message="已发全闭目标，保持闭合，准备提起。")
             self.guard()
             actual = self.bus.sort_read()
             target = [*frames[0][:5], contact["hold"]]
@@ -1283,8 +1289,8 @@ class ColorCycle:
             })
             if self.fast and self.servo_enabled and contact.get("free_travel"):
                 if abs(actual[5] - contact["actual"]) > 6:
-                    raise GripCloseInterruptedError("合爪试探后夹爪开度仍在变化，无法确认空夹。")
-                raise EmptyGrip("合爪试探未检测到接触。")
+                    raise GripCloseInterruptedError("全闭后夹爪开度仍在变化，无法确认空夹。")
+                raise EmptyGrip("实测夹爪完全闭合，疑似空夹。")
             return actual
         monitor = MotionFeedback("合爪", frames[0], relaxed=self.relaxed)
         previous = frames[0]
@@ -1305,17 +1311,17 @@ class ColorCycle:
                 previous = list(actual)
             monitor.sample(target, actual)
 
-        contact = close_until_contact(
+        contact = close_full_stroke(
             self.bus, frames, self.guard, stationary, pause=self.cancel.wait, allow_empty=self.relaxed,
         )
         self.planner.contact = contact
         self._last_contact_detected = contact.get("contact_detected", True)
         if contact.get("warning") or contact.get("contact_detected") is False:
-            note = contact.get("warning") or "达到合爪上限仍未检测到明显接触，继续执行。"
+            note = contact.get("warning") or "合爪回读需复核。"
             self.warn("empty_grip", note)
             self.publish(contact=contact, message=note)
         else:
-            self.publish(contact=contact, message="已检测到夹爪受阻，保持当前目标，等待试提核验。")
+            self.publish(contact=contact, message="已发全闭目标，保持闭合，等待试提核验。")
         self.guard()
         actual = self.bus.sort_read()
         target = [*frames[0][:5], contact["hold"]]
@@ -1478,7 +1484,6 @@ class ColorCycle:
                         f"松爪后 J6 仍为 {actual[5]} ticks（接触值 {contact_j6}，需张开至 ≤{required_j6}），"
                         "疑似卡爪，未确认释放，已停止并保留持物标记。"
                     )
-            self.planner.contact = None
         if not self.table and xyz is not None:
             pos = self.planner.tcp(actual)
             if abs(pos[2] - xyz[2]) > 9 or math.dist(pos[:2], xyz[:2]) > 16:
@@ -1491,6 +1496,11 @@ class ColorCycle:
                 self.warn("jaw_open", f"夹爪开度偏差（J6 实测 {actual[5]}，目标 {grip}），继续执行")
             else:
                 raise RuntimeError(f"夹爪未打开至标定开度，J6 实测 {actual[5]}。")
+        if self.table and step == "松爪":
+            # Opening feedback ends the carrying phase. The next movement is a
+            # separate, empty-arm trajectory planned from a new six-axis read.
+            self.planner.opened_at_drop(self.scene, actual)
+            self.publish(possible_load=False)
         if grip == self.cfg["close_tick"] and actual[5] <= self.cfg["open_tick"] + 15:
             if self.relaxed:
                 self.warn("jaw_close", f"夹爪未明显合拢（J6 实测 {actual[5]}），继续执行")
@@ -1631,15 +1641,9 @@ class ColorCycle:
 
         if not np.isfinite(obs["delta"]).all():
             raise _AlignmentRejected("夹爪视觉纠偏结果无效。")
+        # Compare every observation with the projected pad centre. Registering the
+        # first centroid to the global estimate would hide the very error we measure.
         delta = aim(obs["delta"])
-        if r1 and not self.corrections and vision.r1_stock_mount(self.cfg):
-            # The stock optical centre is not a measured pad centre. Register it
-            # once to the global pick and FK, then use the wrist residual directly.
-            delta = np.subtract(origin, [x, y]).tolist()
-            _, matrix = vision.wrist_plane(hover_view, yaw)
-            self._hover_uv = (obs["uv"] - np.linalg.solve(matrix, np.subtract(delta, offset))).tolist()
-            self._hover_z, self._hover_tilt = z, self._wrist_tilt(actual)
-            self.publish(wrist_servo=self._snapshot_status(name, actual))
         error = math.hypot(*delta)
         if r1:
             self._record_wrist(
@@ -2110,10 +2114,10 @@ class ColorCycle:
         return actual
 
     def verify_fixed_delivery(self, original: dict) -> None:
-        """Observe the released stone at B, then confirm separation before moving sideways."""
+        """Withdraw vertically after opening. The optional landing check measures B only."""
         if self.fast:
             place_z = self.planner.tcp(self.bus.sort_read())[2]
-            # Vertical retreat is a real motion leg with sticky_guard collision protection.
+            # Replan from live feedback, with the opened fingers and stationary stone.
             high = self.move("垂直撤离")
             if self.planner.tcp(high)[2] <= place_z + 1.0:
                 raise MotionStallError("垂直撤离未有效抬升，已停止后续动作。")
@@ -2121,6 +2125,7 @@ class ColorCycle:
             delivery_status = "empty_grip" if self._last_contact_detected is False else "unverified"
             proof: dict[str, Any] = {
                 "source": "fast_direct",
+                "jaw_open": True,
                 "empty_frames": 0,
                 "cleared": True,
                 "tray_frames": 0,
@@ -2132,6 +2137,7 @@ class ColorCycle:
             return
         proof = {
             "source": "wrist",
+            "jaw_open": True,
             "empty_frames": 0,
             "cleared": False,
             "tray_frames": 0,
@@ -2143,9 +2149,8 @@ class ColorCycle:
         centers: list = []
         contours: list = []
         landed_ok = True
-        detach_ok = True
 
-        def _observe_landing() -> tuple[list, list]:
+        def _observe_landing() -> list:
             pair_centers, pair_contours = [], []
             proof["tray_frames"] = 0
             for i in range(2):
@@ -2167,10 +2172,10 @@ class ColorCycle:
                 pair_contours.append(contour)
                 proof["tray_frames"] = i + 1
                 self.report("夹爪复核落点", verification=proof.copy())
-            return pair_centers, pair_contours
+            return pair_centers
 
         try:
-            centers, contours = self._run_at_rest("夹爪复核落点", _observe_landing, post_action=True)
+            centers = self._run_at_rest("夹爪复核落点", _observe_landing, post_action=True)
         except (ValueError, RuntimeError, cv2.error) as exc:
             if self._is_hard_fault(exc):
                 raise
@@ -2179,54 +2184,20 @@ class ColorCycle:
             self.warn("post_release_landing", f"B 点落点复核告警（{exc}），继续撤离")
             landed_ok = False
             centers = [list(destination(self.scene)["xy"])]
-            contours = []
 
         # Vertical retreat is a real motion leg; never swallow collision or stall faults here.
         high = self.move("垂直撤离")
         if self.planner.tcp(high)[2] <= self.planner.tcp(near)[2]:
             if self.relaxed:
                 raise MotionStallError("垂直撤离未有效抬升，已禁止横向移出落点。")
-            raise ValueError("B 点夹爪复核失败 · 夹爪尚未抬高，无法确认脱爪。")
-
-        def _observe_detached() -> None:
-            self.report("确认脱爪")
-            previous = None
-            proof["empty_frames"] = 0
-            for i in range(2):
-                self.guard()
-                self.validate()
-                image = self.wrist_frame("wrist_place", released=True)
-                detached = table_evidence.wrist_detached(
-                    image, self.cfg, self.color, min(contours, key=cv2.contourArea),
-                    raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
-                )
-                if previous is not None and not vision.consistent_wrist_contours(previous, detached, max_shift_px=6):
-                    raise ValueError("撤离后两帧目标位置、尺寸或轮廓不稳定。")
-                previous = detached
-                proof["empty_frames"] = i + 1
-                self.report("确认脱爪", verification=proof.copy())
-
-        if contours:
-            try:
-                self._run_at_rest("确认脱爪", _observe_detached, post_action=True)
-            except (ValueError, RuntimeError, cv2.error) as exc:
-                if self._is_hard_fault(exc):
-                    raise
-                if not self.relaxed:
-                    raise ValueError(f"B 点夹爪复核失败 · {exc}") from exc
-                self.warn("post_release_detach", f"脱爪复核告警（{exc}），继续移出落点")
-                detach_ok = False
-        elif not self.relaxed:
-            raise ValueError("B 点夹爪复核失败 · 缺少落点轮廓。")
-        else:
-            detach_ok = False
+            raise ValueError("B 点夹爪复核失败 · 夹爪尚未抬高，未启动横移。")
 
         self.move("移出落点")
         self.validate()
         delivery_status = (
             "empty_grip"
             if self._last_contact_detected is False
-            else ("confirmed" if landed_ok and detach_ok else "unverified")
+            else ("confirmed" if landed_ok else "unverified")
         )
         proof.update(
             cleared=True,
@@ -2239,35 +2210,14 @@ class ColorCycle:
         )
 
     def verify_delivery(self, before: np.ndarray, original: dict) -> None:
-        """After opening, verify detachment, clear the tray and check two unobstructed frames."""
-        proof = {"empty_frames": 0, "cleared": False, "tray_frames": 0}
-
-        def _observe_empty() -> None:
-            proof["empty_frames"] = 0
-            self.report("确认脱爪", verification=proof.copy())
-            for i in range(2):
-                self.guard()
-                self.validate()
-                image = self.wrist_frame("wrist_place", released=True)
-                table_evidence.require_empty_jaws(
-                    image, self.cfg, self.color, raw_frame=self.latest_wrist_raw, segmenter=self.segmenter,
-                )
-                proof["empty_frames"] = i + 1
-                self.report("确认脱爪", verification=proof.copy())
-
-        try:
-            self._run_at_rest("确认脱爪", _observe_empty, post_action=True)
-        except (ValueError, RuntimeError, cv2.error) as exc:
-            if not self.relaxed or self._is_hard_fault(exc):
-                raise
-            self.warn("post_release_detach", f"脱爪复核告警（{exc}），继续移出盘面")
-
+        """Check the tray after lifting clear, without a second wrist gate."""
+        proof = {"jaw_open": True, "empty_frames": 0, "cleared": False, "tray_frames": 0}
         self.move("移出盘面")
 
         def _observe_tray() -> None:
-            self.report("复核落点")
             last = None
             proof["tray_frames"] = 0
+            self.report("复核落点", verification=proof.copy())
             for i in range(2):
                 self.guard()
                 self.validate()
@@ -2418,7 +2368,7 @@ class ColorCycle:
         self.validate()
         if self.recovered:
             raise RuntimeError("重抓仍未检测到接触，已停止。请检查玉石位置、宽度和抓取高度。")
-        self.report("空夹撤离", recovery_message="首次合爪未检测到接触，正在预检撤离路径。")
+        self.report("空夹撤离", recovery_message="首次全闭后检测到空夹，正在预检撤离路径。")
         lift, view = fixed_recovery.retreat(
             self.planner, self.cfg, self.scene, self.latest_board, self.bus.sort_read(), self.guard,
         )

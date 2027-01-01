@@ -943,6 +943,7 @@ class TableWorld(physics.CollisionWorld):
             against = np.array(avoid + extra, dtype=int)
             self._pairs.append((np.r_[a, against], np.r_[b, np.full_like(against, payload)]))
         self._mode = -1
+        self.release_tray: int | None = None
         self.carry(False)
 
     @property
@@ -950,11 +951,21 @@ class TableWorld(physics.CollisionWorld):
         """Whether only the initial payload/support contact is exempt."""
         return self._mode == 1
 
-    def carry(self, loaded: bool, lifting: bool = False) -> None:
-        """Switch collision pairs on grasp and permit only intentional initial support contact."""
+    def carry(self, loaded: bool, lifting: bool = False, *, release_tray: int | None = None) -> None:
+        """Select the payload and the local contact pairs for a numbered plastic tray."""
         mode = (1 if lifting else 2) if loaded else 0
-        if self._mode != mode:
+        if (self._mode, self.release_tray) != (mode, release_tray):
             self.a, self.b = self._pairs[mode]
+            if release_tray is not None:
+                # While opening, only the virtual payload can touch the rim. Once
+                # detached, only the withdrawing fingers may brush that same rim.
+                rim = f"实体盘 {release_tray} 盘壁 "
+                allowed = {"夹持物"} if loaded else {"left_jaw_link", "right_jaw_link"}
+                keep = np.array([
+                    not (self.names[i].startswith(rim) and self.names[j] in allowed)
+                    for i, j in zip(self.a, self.b, strict=True)
+                ])
+                self.a, self.b = self.a[keep], self.b[keep]
             bodies = self.model.geom_bodyid
             fixed = (bodies == 0) | (self.model.body_mocapid[bodies] >= 0)
             mask = fixed[self.a] | fixed[self.b]
@@ -971,6 +982,7 @@ class TableWorld(physics.CollisionWorld):
             )
             self.relaxed_a, self.relaxed_b = self.a[relaxed_mask], self.b[relaxed_mask]
             self._mode = mode
+            self.release_tray = release_tray
             self.cache.clear()
 
     def place_tray(self, xy: list) -> None:

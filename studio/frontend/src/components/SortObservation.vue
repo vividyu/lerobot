@@ -99,7 +99,7 @@ const wristCheck=computed(()=>verification.value?.source==='wrist')
 const interrupted=computed(()=>phase.value==='error'||phase.value==='stopped')
 const verifyManually=computed(()=>verification.value &&
   interrupted.value &&
-  ((verification.value.empty_frames??0)<2||!verification.value.cleared||(verification.value.tray_frames??0)<2))
+  (!verification.value.jaw_open||!verification.value.cleared||(verification.value.tray_frames??0)<2))
 const external=computed(()=>!!props.state?.config?.table?.release.external)
 
 watch([()=>props.state?.scan_id,phase],([id,current],[previous])=>{
@@ -269,7 +269,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
             <div v-if="activeTask&&state?.color"><span>{{colors[state.color].name}}</span><span>{{state.step||'规划中'}}</span></div>
             <div v-if="verification&&wristCheck">
-              <span>夹爪摄像头</span><b>落点 {{ verification.tray_frames }}/2 帧 · 脱爪 {{ verification.empty_frames }}/2 帧</b>
+              <span>夹爪摄像头</span><b>落点 {{ verification.tray_frames }}/2 帧</b>
             </div>
             <p v-if="scene?.occlusion_note" class="meta" data-testid="global-occlusion">{{ scene.occlusion_note }}</p>
             <p v-if="state?.review_reason" class="warn">请打开「设置向导」复核并保存工位。</p>
@@ -283,14 +283,15 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               <h3 data-testid="release-check">{{ wristCheck?'夹爪摄像头复核':'松爪后复核' }}
                 <small>{{ verification.cleared?'已移出':'尚未移出' }}{{ fixed?'落点':'盘面' }}</small>
               </h3>
-              <div><span>{{ wristCheck?'脱爪确认':'空爪确认' }}</span><b>{{ verification.empty_frames }} / 2 帧</b></div>
-              <div><span>{{ fixed?'玉石在 B 点':'玉石在盘内' }}</span><b>{{ verification.tray_frames }} / 2 帧</b></div>
-              <div v-if="fixed&&verification.landed_xy"><span>{{ wristCheck?'夹爪估算落点':'实测落点' }} X / Y</span><b>{{ xy(verification.landed_xy) }} mm</b></div>
+              <div><span>张爪回读</span><b>{{ verification.jaw_open?'已张开':'未确认' }}</b></div>
+              <p v-if="verification.delivery_status==='unverified'" class="warn">请人工核对玉石是否落盘。</p>
+              <div v-else-if="verification.source!=='fast_direct'"><span>{{ fixed?'玉石在 B 点':'玉石在盘内' }}</span><b>{{ verification.tray_frames }} / 2 帧</b></div>
+              <div v-if="fixed&&verification.landed_xy&&verification.landed_source!=='planned'"><span>{{ wristCheck?'夹爪估算落点':'实测落点' }} X / Y</span><b>{{ xy(verification.landed_xy) }} mm</b></div>
             </template>
             <template v-if="contact">
-              <h3 data-testid="sort-contact">接触停爪 <small>J6 · ticks</small></h3>
-              <div><span>合爪目标 / 实测</span><b>{{ contact.target }} / {{ contact.actual }}</b></div>
-              <div><span>保持目标</span><b>{{ contact.hold }}</b></div>
+              <h3 data-testid="sort-contact">全行程合爪 <small>J6 · ticks</small></h3>
+              <div><span>全闭目标</span><b>{{ contact.target }}</b></div>
+              <div><span>合爪后实测</span><b>{{ contact.actual }}</b></div>
             </template>
             <div v-if="state?.simulation" data-testid="sim-outcome">
               <span>模拟释放偏差</span>

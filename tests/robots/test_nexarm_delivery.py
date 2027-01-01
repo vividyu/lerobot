@@ -30,17 +30,14 @@ def test_new_scenarios_in_gateway(offline, scenario):  # noqa: F811
     assert data["simulation"]["release_count"] == 1
     assert not data["plan_id"] and not data["scan_id"]
     proof = data["verification"]
+    assert proof["jaw_open"] and proof["empty_frames"] == 0
+    assert not data["possible_load"]
     if scenario == "loaded":
         assert data["phase"] == "completed", data["message"]
-        assert proof == {"empty_frames": 2, "cleared": True, "tray_frames": 2}
+        assert proof["cleared"] and proof["tray_frames"] == 2
     else:
         assert data["phase"] == "error" and "人工复核" in data["message"]
-        assert proof["tray_frames"] == 0
-        if scenario == "sticky":
-            assert proof["empty_frames"] == 0 and not proof["cleared"]
-            assert data["step"] == "确认脱爪" and "粘爪" in data["message"]
-        else:
-            assert proof["empty_frames"] == 2 and data["step"] == "复核落点"
+        assert proof["tray_frames"] == 0 and data["step"] == "复核落点"
 
 
 @pytest.mark.parametrize("scenario", ["sticky", "loaded", "covered"])
@@ -52,13 +49,16 @@ def test_release_position_is_latched_in_firmware_simulator(rig, monkeypatch, sce
     assert sim.release_count == 1
     assert not result["plan_id"]
     proof = result["verification"]
+    assert proof["jaw_open"] and proof["empty_frames"] == 0
+    assert not result["possible_load"]
+    assert math.dist(sim.planner.tcp(sim.q)[:2], sim.tray) > 90
     if scenario == "sticky":
         assert sim.grasped and sim.drop is None
-        assert result["phase"] == "error" and result["step"] == "确认脱爪"
-        assert not proof["cleared"] and math.dist(sim.planner.tcp(sim.q)[:2], sim.tray) < 10
+        # An open command permits withdrawal. A missing tray change still fails delivery.
+        assert result["phase"] == "error" and result["step"] == "复核落点"
+        assert proof["tray_frames"] == 0
     else:
         assert not sim.grasped and math.dist(sim.drop, sim.tray) < 2.5
-        assert math.dist(sim.planner.tcp(sim.q)[:2], sim.tray) > 90
         assert result["phase"] == ("completed" if scenario == "loaded" else "error")
     count = rig.sim.history.count(97)
     assert rig.post("start", plan_id=plan["plan_id"], confirmed=True).status_code == 409
@@ -79,6 +79,8 @@ def test_late_failures_never_approve_delivery(fault):
             sim.grasped = True
             sim.drop = None
             sim.scenario = "sticky"
+        if sent[-1] == "垂直撤离" and fault == "stop":
+            sim.cancel.set()
 
     def front():
         if sim.result["step"] == "复核落点":
@@ -96,8 +98,7 @@ def test_late_failures_never_approve_delivery(fault):
         return sim.render_front()
 
     def wrist():
-        if sim.result["step"] == "确认脱爪" and fault == "stop":
-            sim.cancel.set()
+        assert sim.release_count == 0, "The overhead tray check must not take post-release wrist frames."
         if sim.result["step"] == "夹爪视觉纠偏" and fault == "wrist":
             return np.full((480, 640, 3), 100, dtype=np.uint8)
         return sim.render_wrist()
@@ -110,10 +111,15 @@ def test_late_failures_never_approve_delivery(fault):
         assert sim.release_count == 0 and "松爪" not in sent
         assert ("下降抓取" in sent) == (fault == "source")
     else:
-        assert sim.release_count == 1 and "人工复核" in data["message"]
-        if fault in {"sticky_after_lift", "stop"}:
+        assert sim.release_count == 1 and not data["possible_load"]
+        if fault == "stop":
             assert sent[-1] == "垂直撤离" and "移出盘面" not in sent
+            assert sim.cancel.is_set() and "停止" in data["message"]
+        elif fault == "sticky_after_lift":
+            assert sent[-1] == "移出盘面" and data["step"] == "复核落点"
+            assert data["verification"]["tray_frames"] == 0 and "人工复核" in data["message"]
         else:
+            assert "人工复核" in data["message"]
             assert observations == [0, 1] and data["verification"]["tray_frames"] == 1
 
 

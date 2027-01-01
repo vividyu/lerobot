@@ -101,6 +101,7 @@ def test_r23_archived_wrist_exposures(with_model: bool, tmp_path: Path) -> None:
         engine.models.activate(model["id"], engine.prepare_loaded_wrist, target="wrist")
         assert engine.wrist_pick_colors(engine.active_wrist()) == ("green",)
     seen = []
+    centers = {}
     for sample in data["wrist_samples"]:
         path = ROOT / sample["file"]
         if not path.is_file():
@@ -116,6 +117,7 @@ def test_r23_archived_wrist_exposures(with_model: bool, tmp_path: Path) -> None:
         assert result["ok"], (path, result["error"])
         assert result["detector"] == ("yolo" if with_model and sample["color"] == "green" else "opencv")
         uv, _, entry = result["selected"]
+        centers[sample["file"]] = uv
         if sample["color"] == "red":
             assert 18 < entry["focus_dist_mm"] < 19
         if path.parent.name == "173926_451_0eea1d68":
@@ -128,12 +130,12 @@ def test_r23_archived_wrist_exposures(with_model: bool, tmp_path: Path) -> None:
     assert len(seen) == 10 and "173926_451_0eea1d68" in seen
 
     if with_model:
-        _replay_r23_hover(data, engine)
+        _replay_r23_hover(data, engine, centers)
 
 
-def _replay_r23_hover(data, engine):
+def _replay_r23_hover(data, engine, centers):
     """Apply the single-shot rules independently at recorded poses, never infer new feedback."""
-    from tests.robots.test_nexarm_r13_hover import setup
+    from tests.robots.test_nexarm_r13_hover import assert_stock_step, setup
 
     task, sim, _ = setup()
     task.segmenter = engine
@@ -143,16 +145,25 @@ def _replay_r23_hover(data, engine):
         task.color = sample["color"]
         sim.q = sample["extra"]["ticks"]
         sim.wrist.render = lambda: cv2.imdecode(np.fromfile(ROOT / sample["file"], np.uint8), cv2.IMREAD_COLOR)
-        return task._align(sim.q, task.scene["stone"]["xy"])
+        _, delta, error, _ = task._align(sim.q, task.scene["stone"]["xy"])
+        assert_stock_step(task, sim.q, centers[sample["file"]], delta, error)
+        return error
 
     task.scene["stone"]["xy"] = data["motion_feedback"][5]["nominal_xyz_mm"][:2]
-    _, delta, error, _ = proposal(green)
-    assert error == pytest.approx(11.77, abs=.02) and delta == pytest.approx([8.76, -7.86], abs=.01)
-    task.corrections.append(delta)
-    assert proposal(after) is None
+    original = np.subtract(task.scene["stone"]["xy"], green["extra"]["pad_xyz_mm"][:2])
+    assert green["delta_mm"] == pytest.approx(original)
+    assert np.linalg.norm(green["delta_mm"]) == pytest.approx(11.77, abs=.02)
+    assert green["delta_mm"] == pytest.approx([8.76, -7.86], abs=.01)
+    assert proposal(green) > 15
+    # The second image followed this original partial command, not the 15 mm step.
+    leg = data["green_correction"]
+    recorded_move = np.subtract(leg["nominal_xyz_mm"][:2], leg["legs"][0]["from_xyz"][:2])
+    assert recorded_move == pytest.approx([5.95, -5.34])
+    task.corrections.append(recorded_move.tolist())
+    assert np.linalg.norm(after["delta_mm"]) < 5
+    assert 5 < proposal(after) < 10
     task.corrections.clear()
-    task._hover_uv = task._hover_z = None
-    task._hover_tilt = 0
     task.scene["stone"]["xy"] = data["scene"]["stone"]["xy"]
-    assert proposal(rose) is None
+    assert np.linalg.norm(np.subtract(task.scene["stone"]["xy"], rose["extra"]["pad_xyz_mm"][:2])) < 2
+    assert proposal(rose) > 15
     assert not sim.writes

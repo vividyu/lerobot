@@ -45,6 +45,8 @@ _PREVIEW_STALE_S = 0.5
 _REOPEN_STALE_S = 0.65
 _RAW_FORMATS = frozenset({"YUY2", "YUYV", "UYVY", "NV12", "I420"})
 _WARM_FRAMES = 5
+_MJPG_WAKE_S = 2.9  # Allow two slow DirectShow misses on a confirmed MJPG preview.
+_PREVIEW_WARMUP_S = 4.0  # Per transport, including valid but sporadic frames.
 _GENERATIONS = count(1)
 _ROLE_LABELS = {"front": "全局", "wrist": "夹爪"}
 
@@ -67,6 +69,7 @@ def _negotiation_lock(check: Callable[[], None] | None) -> Iterator[None]:
 
 def _open_camera(
     index: int, *, mode: str, check: Callable[[], None] | None = None,
+    retry_mjpg15: bool = False,
 ) -> tuple[cv2.VideoCapture, str]:
     """Negotiate a transport on the supplied physical device. Empty mode leaves FOURCC alone."""
     with _negotiation_lock(check):
@@ -105,10 +108,11 @@ def _open_camera(
             cap.set(cv2.CAP_PROP_FPS, 30 if mode == "MJPG" else 15)
             if mode:
                 cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                if mode == "MJPG" and _camera_format(cap) in _RAW_FORMATS:
-                    # Some UVC devices silently keep their native raw mode at
-                    # 30 Hz. A second FPS selection can also reset FOURCC.
-                    cap.set(cv2.CAP_PROP_FPS, 15)
+                if (mode == "MJPG" or retry_mjpg15) and _camera_format(cap) in _RAW_FORMATS:
+                    # A 30 Hz request may require 15 Hz instead. A new overhead
+                    # preview handle can need a second FOURCC even on recovery.
+                    if mode == "MJPG":
+                        cap.set(cv2.CAP_PROP_FPS, 15)
                     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
             return cap, _camera_format(cap)
         except Exception:
@@ -206,6 +210,7 @@ class Capture:
         self.error = ""
         self.fatal_error = ""
         self.format = ""
+        self.requested = ""
         self._requested: tuple[dict[str, float], Future[dict[str, float]]] | None = None
         self._reopen_deadline = 0.0
         self.frame: np.ndarray | None = None
@@ -247,10 +252,17 @@ class Capture:
             raise RuntimeError(f"相机 {self.index} 恢复已取消或超时")
 
     def _open(self, mode: str, check: Callable[[], None] | None = None) -> tuple[cv2.VideoCapture, str]:
+        began = time.perf_counter()
         index = self.identity.resolve(self.role, self.indices) if self.identity else self.index
         if self.stopped.is_set():
             raise RuntimeError("预览已结束")
-        cap, actual = _open_camera(index, mode=mode, check=check)
+        cap, actual = _open_camera(
+            index, mode=mode, check=check,
+            retry_mjpg15=(
+                self.preview and self.prefer_yuy2 and mode == "MJPG15"
+                and (self._established_mode is None or self.format == "MJPG")
+            ),
+        )
         try:
             if self.identity:
                 self.identity.verify(self.role, self.indices, index)
@@ -260,10 +272,25 @@ class Capture:
             cap.release()
             raise
         self.open_index = index
+        self.requested = {
+            "R1_MJPG": "1280x720@15 MJPG",
+            "MJPG": "640x480@30 MJPG",
+            "MJPG15": "640x480@15 MJPG",
+            "YUY2": "640x480@15 YUY2",
+        }.get(mode, "640x480@15 native" if _DSHOW else "640x480 native")
         self.generation = next(_GENERATIONS)
         self.signatures.clear()
         self.duplicate = False
+        self.counters.event(
+            f"打开设备 {index} · 请求 {self.requested} · 回报 {actual or '驱动未报告格式'}"
+            f" · {(time.perf_counter() - began) * 1000:.0f} ms", key=f"open:{mode}",
+        )
         return cap, actual
+
+    def _log_fallback(self, mode: str, next_mode: str, reason: str) -> None:
+        self.counters.event(
+            f"切换格式 {mode} → {next_mode or '驱动默认'} · {reason}", "warn", key=f"fallback:{mode}",
+        )
 
     def _same_source(self, stamp: float, signature: int | None) -> bool:
         self.signatures.append((stamp, signature))
@@ -301,7 +328,7 @@ class Capture:
                         if self.timestamp:
                             attempt = 0
                         self.error = str(exc)
-                        self.counters.gap(self.error)
+                        self.counters.gap(self.error, startup=self._established_mode is None)
                         self.frame, self.timestamp = None, 0.0
                         self.recent.clear()
                         self.cv.notify_all()
@@ -317,6 +344,7 @@ class Capture:
                     if self._established_mode is None and not self.preview:
                         self.fatal_error = str(exc)
                         break
+                    self.counters.event(f"准备重连 · {delay:.2f} 秒后重试", "warn", key="retry")
                     self.stopped.wait(delay)
                     attempt += 1
         finally:
@@ -326,6 +354,8 @@ class Capture:
         cap = None
         manual = self._manual
         recovering = self._established_mode is not None
+        session_start = time.perf_counter()
+        standard_preview = self.preview and not self.wide_left
         health = FrameHealth()
         try:
             modes = ["MJPG", ""] if _DSHOW else [""]
@@ -352,6 +382,7 @@ class Capture:
                         # pending native grab must return before this point.
                         recovering = True
                         assert cap is not None
+                        session_start = time.perf_counter()
                         cap.release()
                         cap = None
                         cap = self._restore(mode)
@@ -362,6 +393,9 @@ class Capture:
                         last = 0.0
                 if cap is None:
                     self.format = ""
+                    self.requested = ""
+                    if standard_preview:
+                        health = FrameHealth()
                     warm = 0
                     last = 0.0
                     slow = 0
@@ -375,6 +409,7 @@ class Capture:
                     except cv2.error:
                         if not modes:
                             raise
+                        self._log_fallback(mode, modes[0], "驱动打开或协商失败")
                         continue
                     if mode == "YUY2" and self.format != "YUY2":
                         modes.pop(0)  # MJPG was negotiated on the same handle.
@@ -419,12 +454,19 @@ class Capture:
                 except cv2.error:
                     if established or not modes:
                         raise
+                    self._log_fallback(mode, modes[0], "驱动取帧异常")
                     cap.release()
                     cap = None
                     continue
                 stamp = time.perf_counter()
                 if self.stopped.is_set():
                     break
+                # Bound the entire preview attempt, even if intermittent good
+                # frames alternate with failures or a fallback renegotiates.
+                warming_preview = standard_preview and (not established or recovering) and not self._reopen_deadline
+                if warming_preview and stamp - session_start >= self.first_frame_timeout:
+                    raise RuntimeError(f"相机 {self.index} 预热超时，未能连续取得稳定画面")
+                missed_grab = frame is None
                 if self.wide_left and frame is not None:
                     if frame.shape != (720, 1280, 3) or frame.dtype != np.uint8:
                         raise _IncompatibleCamera("全局摄像头宽幅画面尺寸或格式已改变，请检查取景。")
@@ -482,7 +524,15 @@ class Capture:
                     grace = 1.9 if mode == "YUY2" else 0.9
                     if mode == "YUY2" and not peer and duration >= 0.9:
                         grace = 4.9
+                    elif (
+                        standard_preview and not established and mode == "MJPG15"
+                        and self.format == "MJPG" and missed_grab and duration >= 0.9
+                    ):
+                        grace = _MJPG_WAKE_S
+                        if stamp - started < grace:
+                            self.counters.event(f"{self.error} · 继续等待 MJPG 首帧", "warn", key="wake")
                     if modes and not established and stamp - started >= grace:
+                        self._log_fallback(mode, modes[0], self.error)
                         cap.release()
                         cap = None
                         continue
@@ -508,6 +558,14 @@ class Capture:
                         and peer
                         and (not peer.timestamp or peer.format in _RAW_FORMATS)
                     ):
+                        if warming_preview and stamp - started >= _PREVIEW_WARMUP_S:
+                            reason = f"相机 {self.index} 预热超时，未连续取得 {_WARM_FRAMES} 帧"
+                            if recovering or not modes:
+                                raise RuntimeError(reason)
+                            self._log_fallback(mode, modes[0], reason)
+                            cap.release()
+                            cap = None
+                            continue
                         self.stopped.wait(max(0.0, 0.008 - (stamp - before)))
                         continue
                 established = True
@@ -520,6 +578,7 @@ class Capture:
                             continue  # An old-handle grab finished after request_reopen().
                         self._check_reopen()
                         self._reopen_deadline = 0.0
+                    first_frame = recovering or self._established_mode is None
                     recovering = False
                     self._established_mode = mode
                     self.counters.good()
@@ -529,6 +588,11 @@ class Capture:
                     self.timestamp = stamp
                     self.recent.append((self.timestamp, frame))
                     self.cv.notify_all()
+                if first_frame:
+                    self.counters.event(
+                        f"首帧就绪 · {self.width}×{self.height} {self.format or '驱动未报告格式'}"
+                        f" · {(stamp - session_start) * 1000:.0f} ms", "ok",
+                    )
                 # Prevent a busy loop for non-blocking drivers without adding
                 # a fixed delay to every real, blocking camera read.
                 self.stopped.wait(max(0.0, 0.008 - (stamp - before)))
@@ -636,6 +700,7 @@ class CameraPool:
     def __init__(
         self, reserved: Callable[[], bool], *, read_hardware: Callable | None = None, teach_fast: bool = False,
         identity_path: Path | None = None, preferred_usb: dict[str, str] | None = None,
+        camera_log: Callable[[str, str], None] | None = None,
     ) -> None:
         """Use a reservation predicate shared with exclusive external jobs."""
         self.devices: dict[int, Capture] = {}
@@ -644,7 +709,7 @@ class CameraPool:
         self.reserved = reserved
         self.read_hardware = read_hardware
         self.identity = CameraIdentity(identity_path, lambda: _camera_paths(), preferred_usb=preferred_usb)
-        self.counters = {role: UsbCounters() for role in ("front", "wrist")}
+        self.counters = {role: UsbCounters(label, camera_log) for role, label in _ROLE_LABELS.items()}
         self.fast = (
             FastPreview(_negotiation_lock, _grab_frame, _camera_format, self.identity, self.counters)
             if teach_fast else None
@@ -662,7 +727,8 @@ class CameraPool:
     def rebind(self, indices: dict[str, int], *, manual: bool = True) -> None:
         """Invalidate both subscriptions together. Never reinterpret an old handle as the opposite role."""
         with self.lock:
-            self.stop_fast("双摄重新绑定")
+            if self.fast:
+                self.fast.stop("双摄重新绑定", clear_profiles=True)
             for cap in self.devices.values():
                 cap.stop("双摄重新绑定")
             for role in self.preview_revision:
@@ -682,8 +748,7 @@ class CameraPool:
             role_label = _ROLE_LABELS[role]
             item = dict(
                 device=device,
-                identity=self.identity.label(role),
-                expected_model=self.identity.expected_model(role),
+                **self.identity.diagnostics(role),
                 state="idle",
                 profile="未采集",
                 age_ms=None,
@@ -702,7 +767,7 @@ class CameraPool:
             )
             quick = fast.get(role)
             cap = devices.get(device) if device is not None else None
-            if cap is None:
+            if cap is None or getattr(cap, "role", "") not in ("", role):
                 cap = next((c for c in devices.values() if getattr(c, "role", "") == role), None)
             if quick and (quick["state"] != "idle" or quick.get("releasing")):
                 item.update({
@@ -710,6 +775,7 @@ class CameraPool:
                     for k in (
                         "age_ms", "fps", "format", "width", "height", "error", "index",
                         "subscribers", "thread_alive", "releasing_ms", "close_reason", "generation",
+                        "requested", "driver_fps", "timings_ms",
                     )
                 })
                 item["profile"] = "快速示教"
@@ -741,6 +807,7 @@ class CameraPool:
                         width=cap.width,
                         height=cap.height,
                         format=cap.format,
+                        requested=getattr(cap, "requested", ""),
                         index=cap.open_index,
                         age_ms=round(max(0, age) * 1000) if age is not None else None,
                         state=state,

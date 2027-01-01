@@ -254,7 +254,7 @@ def test_wrist_pick_merges_visible_patches_and_rejects_unusable_views(fault: str
         vision.wrist_center(frame, cfg, "green", pick_align=True)
 
 
-def test_transport_keeps_its_own_size_box_and_detachment_requirements() -> None:
+def test_transport_and_landing_keep_their_own_size_and_position_requirements() -> None:
     """Mineral veins can contribute to shape, never substitute for the phase-specific evidence."""
     cfg = _fixed_cfg()
     veined = _veined_dark_jade((320, 240), radius=74, vein_side="bottom", side_light=True, circular=True)
@@ -265,15 +265,13 @@ def test_transport_keeps_its_own_size_box_and_detachment_requirements() -> None:
     assert pick_rep["ok"]
     stone = {"radius_mm": 18, "color": "green"}
     tcp = [13.6, -179.3, 45.0]
-    xy, near = table_evidence.wrist_landing(veined, cfg, stone, tcp, 0)
+    xy, _ = table_evidence.wrist_landing(veined, cfg, stone, tcp, 0)
     assert xy == pytest.approx(tcp[:2], abs=0.5)
     assert not vision.holding(veined, cfg, "green")  # exceeds hold_box
     with pytest.raises(ValueError, match="尺寸不符"):
         table_evidence.wrist_landing(veined, cfg, {**stone, "radius_mm": 6}, tcp, 0)
     with pytest.raises(ValueError, match="偏离 B 点"):
         table_evidence.wrist_landing(veined, cfg, stone, [50, -179.3, 45], 0)
-    with pytest.raises(ValueError, match="未缩小"):
-        table_evidence.wrist_detached(veined, cfg, "green", near)
 
 
 def test_vision_sample_store_resilience(tmp_path: Path) -> None:
@@ -383,8 +381,9 @@ def test_folded_joint_veined_jade_single_b_and_contest_slot1(rig, fixed, monkeyp
     )
     assert fixed.grasp_attempts == fixed.release_count == 1
     assert seen["试提核验"] == seen["松爪前复核"] == 45
-    assert seen["夹爪复核落点"] > seen["确认脱爪"] > 45
-    assert result["verification"]["cleared"] and result["verification"]["empty_frames"] == 2
+    assert seen["夹爪复核落点"] > 45 and "确认脱爪" not in seen
+    assert result["verification"]["cleared"] and result["verification"]["jaw_open"]
+    assert result["verification"]["empty_frames"] == 0 and not result["possible_load"]
     assert result["verification"]["tray_frames"] == 2
     target_xy = slots[0]["xy"] if slots else fixed.cfg["table"]["fixed_drop"]["xy"]
     assert math.dist(result["verification"]["landed_xy"], target_xy) + fixed.table["stone_radius_mm"] < 45

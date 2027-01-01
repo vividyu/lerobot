@@ -2,6 +2,7 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -116,6 +117,60 @@ def test_persistent_manual_rebind_respects_configuration_and_does_not_restore_ol
         reloaded.resolve("front", {"front": 1, "wrist": 0})
 
 
+def test_diagnostics_distinguish_manual_override_from_configured_model(tmp_path: Path) -> None:
+    path = tmp_path / "identity.json"
+    roles = camera.CameraIdentity(path, preferred_usb=MODELS)
+    assert roles.diagnostics("front") == {
+        "identity": "", "expected_model": "2BDF:029A", "binding_mode": "model",
+        "configured_model": "2BDF:029A", "model_match": None,
+    }
+    assert not path.exists()
+    roles.reset(PAIR, manual=True)
+    saved = path.read_bytes()
+    assert roles.diagnostics("front")["binding_mode"] == "manual"
+    assert roles.diagnostics("front")["model_match"] is None
+    assert roles.resolve("front", PAIR, paths={0: WRIST, 2: BUILTIN}, persist=False) == 2
+    front = roles.diagnostics("front")
+    assert front == {
+        "identity": "3277:0096 · " + device_key(BUILTIN).split("/")[1][:8],
+        "expected_model": "", "binding_mode": "manual",
+        "configured_model": "2BDF:029A", "model_match": False,
+    }
+    assert front["identity"] == roles.label("front")
+    assert front["expected_model"] == roles.expected_model("front")
+    assert roles.diagnostics("wrist")["model_match"] is True
+    assert path.read_bytes() == saved
+    roles.reset(PAIR, manual=False)
+    assert roles.diagnostics("front")["binding_mode"] == "model"
+    assert roles.resolve("front", PAIR, paths={0: WRIST, 1: FRONT, 2: BUILTIN}) == 1
+    assert roles.diagnostics("front")["model_match"] is True
+
+
+def test_diagnostics_distinguish_remembered_models_and_index_fallback(tmp_path: Path) -> None:
+    path = tmp_path / "identity.json"
+    roles = camera.CameraIdentity(path)
+    assert roles.diagnostics("front")["binding_mode"] == "index"
+    assert roles.resolve("front", PAIR, paths={0: "a" * 16, 2: FRONT}) == 2
+    restored = camera.CameraIdentity(path, preferred_usb={"wrist": MODELS["wrist"]})
+    front = restored.diagnostics("front")
+    assert front["binding_mode"] == "model" and front["expected_model"] == "2BDF:029A"
+    assert front["configured_model"] == "" and front["model_match"] is None
+    wrist = restored.diagnostics("wrist")
+    assert wrist["identity"] == "aaaaaaaa" and wrist["configured_model"] == "32E6:9005"
+    assert wrist["model_match"] is None
+
+
+def test_invalid_model_not_exposed_and_not_used_as_index_fallback(tmp_path: Path) -> None:
+    path = tmp_path / "identity.json"
+    roles = camera.CameraIdentity(path, preferred_usb={"front": FRONT})
+    info = roles.diagnostics("front")
+    assert info["configured_model"] == info["expected_model"] == roles.expected_model("front") == ""
+    assert info["binding_mode"] == "model" and info["model_match"] is None
+    with pytest.raises(RuntimeError, match="配置无效"):
+        roles.resolve("front", PAIR, paths={0: WRIST, 2: FRONT})
+    assert not path.exists()
+
+
 def test_reset_and_diagnostics_never_wait_on_native_enumeration():
     started = threading.Event()
     resume = threading.Event()
@@ -132,6 +187,7 @@ def test_reset_and_diagnostics_never_wait_on_native_enumeration():
             assert started.wait(2)
             pool.submit(roles.reset).result(1)
             assert pool.submit(roles.label, "front").result(1) == ""
+            assert pool.submit(roles.diagnostics, "front").result(1)["binding_mode"] == "manual"
         finally:
             resume.set()
         with pytest.raises(RuntimeError, match="配置已变更"):

@@ -1,7 +1,9 @@
 """Exercise the Studio preview protocol and hot-plug supervision using fake USB only."""
 
 import asyncio
+import logging
 import time
+from typing import Any
 
 import pytest
 
@@ -9,6 +11,26 @@ from tests.robots.test_nexarm_fast_camera import read, rig, until  # noqa: F401
 from tests.robots.test_nexarm_studio_backend import OLD_PORTS, camera_settings  # noqa: F401
 
 pytestmark = pytest.mark.base
+
+
+def test_camera_events_reach_timestamped_studio_and_gateway_logs(
+    camera_settings: tuple[Any, ...], caplog: pytest.LogCaptureFixture,
+) -> None:
+    api, _, _ = camera_settings
+    sorting = api.app.state.color_sort
+    counters = sorting.cameras.counters["wrist"]
+    with caplog.at_level(logging.INFO, logger="nexarm.camera"):
+        counters.gap("首次取帧超时", startup=True)
+        counters.gap("设备忙")
+        for _ in range(2):
+            counters.event("准备重连", "warn", key="retry")
+        counters.good()
+        counters.good()
+    entries = [row for row in sorting.logs.recent() if row["message"].startswith("夹爪摄像头 · ")]
+    assert [row["level"] for row in entries] == ["warn", "warn", "ok"]
+    assert all(row["ts"] for row in entries)
+    assert [r.message for r in caplog.records if r.name == "nexarm.camera"] == [row["message"] for row in entries]
+    assert counters.status() == {"interruptions": 1, "reconnects": 1, "last_error": "设备忙"}
 
 
 def test_diagnostics_and_rejected_requests_do_not_open_devices(camera_settings):

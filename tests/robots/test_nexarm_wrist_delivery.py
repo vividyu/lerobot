@@ -43,11 +43,12 @@ def test_covered_slot_in_oem_round(rig, fixed, monkeypatch, scenario):  # noqa: 
     assert observations and set(observations) == {(0, "unknown")}
     assert fixed.grasp_attempts == fixed.release_count == 1, state["message"]
     proof = state["verification"]
-    assert proof["source"] == "wrist"
+    assert proof["source"] == "wrist" and proof["jaw_open"]
+    assert proof["empty_frames"] == 0 and not state["possible_load"]
     if scenario == "normal":
         assert state["phase"] == "completed", state["message"]
         assert state["batch"]["items"][0]["rechecks"] == 0
-        assert proof["cleared"] and proof["empty_frames"] == proof["tray_frames"] == 2
+        assert proof["cleared"] and proof["tray_frames"] == 2
         assert math.dist(proof["landed_xy"], fixed.releases[0][2]) < 1
     else:
         assert state["phase"] == "error" and "人工复核" in state["message"]
@@ -55,7 +56,7 @@ def test_covered_slot_in_oem_round(rig, fixed, monkeypatch, scenario):  # noqa: 
         assert state["batch"]["items"][0]["state"] == "interrupted"
 
 
-@pytest.mark.parametrize("defect", ["missing", "other_color", "stuck", "cancel", "moved", "rolled"])
+@pytest.mark.parametrize("defect", ["missing", "other_color", "cancel", "moved"])
 def test_no_success_on_unverified_wrist_result(defect: str) -> None:
     sim = TableSimulation(fixed_template())
     near = []
@@ -73,18 +74,35 @@ def test_no_success_on_unverified_wrist_result(defect: str) -> None:
                     sim.cancel.set()
                 elif defect == "moved":
                     return np.roll(image, 36, axis=1)
-        if sim.result["step"] == "确认脱爪" and defect == "stuck":
-            return near[-1].copy()
-        if sim.result["step"] == "确认脱爪" and defect == "rolled":
-            return np.roll(image, 150, axis=1)
         return image
 
     sim.wrist.render = render
     result = sim.run()
     assert len(near) == 2 and sim.release_count == 1, result["message"]
     assert result["phase"] == "error" and "人工复核" in result["message"]
+    assert not result["possible_load"] and result["verification"]["jaw_open"]
     assert not result["verification"]["cleared"] and "landed_xy" not in result["verification"]
     assert math.dist(sim.planner.tcp(sim.q)[:2], sim.destination) < 10
+
+
+def test_open_jaws_only_need_the_two_landing_views() -> None:
+    sim = TableSimulation(fixed_template())
+    post_release = []
+
+    def render():
+        if sim.release_count:
+            post_release.append(sim.result["step"])
+        return sim.render_wrist()
+
+    sim.wrist.render = render
+    result = sim.run()
+    assert result["phase"] == "completed", result["message"]
+    assert sim.grasp_attempts == sim.release_count == 1
+    assert post_release == ["夹爪复核落点"] * 2
+    proof = result["verification"]
+    assert proof["tray_frames"] == 2 and proof["empty_frames"] == 0
+    assert proof["jaw_open"] and proof["cleared"] and not result["possible_load"]
+    assert math.dist(proof["landed_xy"], sim.drop) < 1
 
 
 @pytest.mark.parametrize("yaw", [0, 75, -115])

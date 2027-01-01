@@ -15,7 +15,7 @@ from .color_planner import FPS, LIFT_STEPS, ColorPlanner
 from .color_task import CameraRecoveryFailedError, ColorCycle, route
 from .photo_pose import MOTION_LIMITS, fingerprint
 from .sort_round import for_color
-from .table_geometry import DROP_RADIUS_MM, TableWorld
+from .table_geometry import DROP_RADIUS_MM
 from .table_return import TableReturn
 from .wrist_clearance import check_roll_sweep
 
@@ -30,9 +30,7 @@ _SEQUENCE = ("张开夹爪", "接近玉石", "移至预抓高度", "下降抓取
 _MAX_STEP = math.ceil(MOTION_LIMITS["speed"] / FPS) + 1
 _OPEN = ("张开夹爪", table_unfold.OPEN_STEP, "松爪")
 _JAW = (*_OPEN, "合爪")
-# Open feedback proves that the jaws moved. It cannot prove that a stone
-# detached. Preserve its collision envelope even while withdrawing and parking.
-_CARRY_ENVELOPE = (*_LOADED, "松爪", "垂直撤离", _RETURN)
+_CARRY_ENVELOPE = (*_LOADED, "松爪")
 
 
 def _configuration(cfg: dict) -> dict:
@@ -166,7 +164,6 @@ def build_plan(cfg: dict, env: dict, taught_ticks: list[int] | None, cancel: thr
         current = frames[-1]
     home = [*arm.home[:5], cfg["open_tick"]]
     back = TableReturn(env, cfg)
-    back.world.carry(True)
     result = back.plan(current, home, cancel)
     segments.append({"step": _RETURN, "frames": result["frames"]})
     plan = {
@@ -252,7 +249,7 @@ def _validate(
         if step == _RETURN:
             arm = back.planner
         arm.step = step
-        arm.world.carry(step in _CARRY_ENVELOPE, lifting=step in LIFT_STEPS)
+        arm.select_payload(step, step in _CARRY_ENVELOPE, lifting=step in LIFT_STEPS)
         if step in _JAW:
             if any(q[:5] != previous[:5] for q in frames):
                 raise ValueError(f"{step} · 夹爪动作不能改变其他关节。")
@@ -281,6 +278,9 @@ def _join(actual: list[int], path: list[list[int]], grip: int) -> list[list[int]
     # Keep the stored path immutable. The same speed profile as unfolding takes
     # up the residual at the segment boundary before the next recorded sweep.
     frames = table_unfold._interpolate(actual, [*path[0][:5], actual[5]])
+    # Bridge arm drift without relaxing the previous full-close setpoint.
+    for q in frames[1:]:
+        q[5] = grip
     frames.extend([*q[:5], grip] for q in path[1:])
     return frames
 
@@ -305,7 +305,7 @@ class _FixedCycle(ColorCycle):
         self.planner._check_limits(actual)
         return list(actual)
 
-    def certify_load(self, closed: list[int], legs: list[dict], back: TableReturn) -> None:
+    def certify_load(self, closed: list[int], legs: list[dict]) -> None:
         """Check every remaining loaded sweep at the measured aperture and payload eccentricity."""
         arm = self.planner
         self.scene = arm.measured_pick(closed, self.scene, require_open=False)
@@ -322,20 +322,8 @@ class _FixedCycle(ColorCycle):
             actual = [*leg["frames"][-1][:5], arm.contact["actual"]]
         x, y, z = arm.tcp(actual)
         arm.check_release_target([x, y], self.scene, release_z=z)
-        # The measured contact can move the payload below or off the nominal TCP.
-        # Keep those dimensions for withdrawal in the fully reserved return world.
-        back.world = back.planner.world = TableWorld(
-            arm.cal,
-            arm.cfg,
-            arm.world.shape,
-            arm.reserve,
-            grasp_z=arm.world.grasp_z,
-            returning=True,
-        )
-        back.world.carry(True)
-        _check_leg(back.planner, legs[-1]["frames"])
 
-    def open_check(self, actual: list[int]) -> None:
+    def open_check(self, actual: list[int]) -> list[int]:
         """Require consecutive open readings before permitting an empty-arm withdrawal."""
         for _ in range(2):
             if abs(actual[5] - self.cfg["open_tick"]) > table_unfold.OPEN_TOLERANCE:
@@ -350,6 +338,7 @@ class _FixedCycle(ColorCycle):
             actual = sample
         if abs(actual[5] - self.cfg["open_tick"]) > table_unfold.OPEN_TOLERANCE:
             raise RuntimeError("松爪后开度异常，已停止。")
+        return actual
 
     def play(self, legs: list[dict], back: TableReturn, mark_load: Callable[[bool], None]) -> None:
         arm = self.planner
@@ -385,17 +374,14 @@ class _FixedCycle(ColorCycle):
                     mark_load(True)
                     closed = self.contact_close(frames)
                     self.check_grip(closed)
-                    self.certify_load(closed, legs[i + 1 :], back)
+                    self.certify_load(closed, legs[i + 1 :])
                     continue
                 if step == "松爪":
                     x, y, z = arm.tcp(actual)
                     arm.check_release_target([x, y], self.scene, release_z=z)
                     arm.contact = None
-                # Starting at the stored full-close setpoint would crush a stone.
+                # Open from the measured position, not the stored command.
                 frames = arm.segment(actual, None, arm.cfg["open_tick"], step=step)
-                if step == "松爪":
-                    arm.world.carry(True)
-                    _check_leg(arm, frames)
             else:
                 unfolding = step.startswith("展开 · ")
                 if unfolding:
@@ -406,7 +392,7 @@ class _FixedCycle(ColorCycle):
                     grip = arm.cfg["open_tick"]
                 if step not in _LOADED and abs(actual[5] - grip) > table_unfold.OPEN_TOLERANCE:
                     raise RuntimeError(f"{step} · 空爪开度已改变。")
-                arm.world.carry(step in _CARRY_ENVELOPE, lifting=step in LIFT_STEPS)
+                arm.select_payload(step, step in _LOADED, lifting=step in LIFT_STEPS)
                 if step == table_unfold.ESCAPE_STEP:
                     # Preserve the recorded J3 increments, holding every other axis at
                     # its measured value. Never pull a settling shoulder back into a fold.
@@ -427,8 +413,9 @@ class _FixedCycle(ColorCycle):
             if step == _PROOF:
                 arm.measured_lift(end, self.scene)
             elif step in _OPEN:
-                self.open_check(end)
+                end = self.open_check(end)
                 if step == "松爪":
+                    arm.opened_at_drop(self.scene, end)
                     mark_load(False)
                 start = end
         self.guard()

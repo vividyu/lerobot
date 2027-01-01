@@ -21,6 +21,7 @@ from studio.backend.photo_planner import mj
 from studio.backend.photo_pose import MOTION_LIMITS
 from studio.backend.table_geometry import tool_offset
 from studio.backend.table_sim import TableSimulation
+from studio.backend.wrist_servo import MAX_CORRECTIONS
 from tests.robots import test_nexarm_v1 as v1
 from tests.robots.test_nexarm_collision_only_mode import _configure_relaxed_sim
 from tests.robots.test_nexarm_color_joint import Scene
@@ -69,7 +70,7 @@ def _trace(rig: Scene, fixed: TableSimulation, monkeypatch: pytest.MonkeyPatch) 
         return sent
 
     def wrist() -> np.ndarray:
-        exposures.append(dict(step=rig.task.state["step"], t=elapsed()))
+        exposures.append(dict(step=rig.task.state["step"], color=rig.task.state["color"], t=elapsed()))
         return render()
 
     monkeypatch.setattr(rig.mgr, "sort_segment", segment)
@@ -141,9 +142,17 @@ def test_vertical_commands_reach_each_bowl(
         for e in fixed.release_events
     )
     views = [view["step"] for view in trace["wrist"]]
-    assert views.count("夹爪视觉纠偏") == count
+    # One initial view, then a new view only after a real horizontal correction.
+    # No exposure follows the last permitted correction.
+    for color, _ in STONES[:count]:
+        moves = [s for s in trace["segments"] if s["color"] == color and s["step"] == "夹爪视觉纠偏"]
+        shots = [v for v in trace["wrist"] if v["color"] == color and v["step"] == "夹爪视觉纠偏"]
+        assert len(moves) <= MAX_CORRECTIONS
+        assert len(shots) == min(1 + len(moves), MAX_CORRECTIONS)
+        for shot, move in zip(shots[1:], moves, strict=False):
+            assert shot["t"] > move["goals"][-1]["t"]
     assert {"下降至观察高度", "近距复核", "下降抓取", "合爪前预检"}.isdisjoint(views)
-    assert len(views) <= 2 * count
+    assert len(views) - views.count("夹爪视觉纠偏") <= count
     assert len(trace["feedback"]) > 0
     assert sum(len(s["goals"]) for s in trace["segments"]) == rig.sim.history.count(CMD_WRITE_POS)
 
@@ -196,7 +205,7 @@ def test_vertical_commands_reach_each_bowl(
             assert poses[:, 3].max() <= 1, step
         assert seen >= LIFTS | {"接近玉石", "合爪", "搬运至 B 点", "松爪"}
         assert {"下降至观察高度", "近距复核"}.isdisjoint(seen)
-        assert len(holds) == 1 and fixed.contact_tick <= next(iter(holds)) < fixed.cfg["close_tick"]
+        assert len(holds) == 1 and fixed.contact_tick < next(iter(holds)) == fixed.cfg["close_tick"]
 
 
 @pytest.mark.parametrize(
