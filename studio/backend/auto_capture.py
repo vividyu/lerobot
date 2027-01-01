@@ -32,7 +32,7 @@ EVENTS = ("round_start", "before_pick", "after_pick", "wrist", "failure")
 class CaptureSettings(StrictModel):
     """Optional local preference. No paths, device handles or labels from clients."""
 
-    enabled: bool = True
+    enabled: bool = False
     round_start: bool = True
     before_pick: bool = True
     after_pick: bool = True

@@ -19,6 +19,7 @@ from lerobot.motors.nexarm.nexarm import CMD_WRITE_POS
 from studio.backend import photo_planner
 from studio.backend.bus_manager import qt
 from studio.backend.color_planner import ColorPlanner
+from studio.backend.table_config import fixed_template
 from studio.backend.table_sim import TableSimulation
 from tests.robots import test_nexarm_v1 as v1
 from tests.robots.test_nexarm_color_joint import PREFIX
@@ -29,6 +30,7 @@ from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
 pytestmark = pytest.mark.base
 KEY = "NEXARM_FIXED_PICK_MODE"
 PICK = [185.0, -125.0]
+PRESET_PICK = [200.3, -145.0]
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +66,7 @@ def test_switch_is_resolved_once_without_hardware(
         assert not info["ready"] and not info["taught"]
         assert api.get(PREFIX + "/fixed/preview").status_code == 409
         assert api.post(PREFIX + "/fixed/plan", json={"calibration_id": "a" * 32}).status_code == 409
+        assert api.post(PREFIX + "/fixed/preset", json={"calibration_id": "a" * 32}).status_code == 409
 
 
 def _pose(station, ticks):
@@ -91,25 +94,28 @@ def _taught_ticks(scene):
     return scene.planner._ik(hover, math.pi / 2, cfg["roll_tick"], cfg["open_tick"], 0)
 
 
-@pytest.fixture
-def approved(rig, fixed, tmp_path):  # noqa: F811
+def _ready_station(rig, fixed, tmp_path):
     if photo_planner.mj is None:
         pytest.skip("MuJoCo required to prepare a complete route")
     cfg = fixed.cfg
     home = fixed.table["start_ticks"]
     assert rig.mgr.config_path.parent == rig.task.path.parent == tmp_path
     qt.save_sorting_config({"poses": {"home": home}}, rig.mgr.config_path)
-    fixed.set_stones([("green", PICK)])
     fixed.planner = ColorPlanner(fixed.cal, fixed.limits, None, cfg, home=home)
-    # A repeatable fixture places the stone under the taught tool. No wrist correction is expected.
+    # Keep positioning noise separate from the choice of pickup coordinates.
     fixed.tool_offset_mm = [0.0, 0.0]
+    return {"calibration_id": rig.task.status()["calibration_id"]}
+
+
+@pytest.fixture
+def approved(rig, fixed, tmp_path):  # noqa: F811
+    body = _ready_station(rig, fixed, tmp_path)
+    fixed.set_stones([("green", PICK)])
     _pose(rig, _taught_ticks(fixed))
-    calibration = rig.task.status()["calibration_id"]
-    body = {"calibration_id": calibration}
     assert rig.api.post(PREFIX + "/fixed/teach", json=body).status_code == 409
     taught = rig.post("fixed/teach", **body)
     assert taught.status_code == 200, taught.text
-    assert taught.json()["taught"] and not taught.json()["ready"]
+    assert taught.json()["source"] == "taught" and taught.json()["taught"] and not taught.json()["ready"]
     plan = _with_pulses(rig, rig.post, "fixed/plan", **body)
     assert plan.status_code == 200, plan.text
     info = plan.json()
@@ -117,9 +123,117 @@ def approved(rig, fixed, tmp_path):  # noqa: F811
     assert info["pick_xy"] == pytest.approx(PICK, abs=0.5)
     assert info["place_xy"] == fixed.destination.tolist()
     assert info["duration_s"] > 0
-    _pose(rig, home)
+    _pose(rig, fixed.table["start_ticks"])
     assert CMD_WRITE_POS not in rig.sim.history
     return dict(**body, fixed_plan_id=info["plan_id"], colors=["green"], confirmed=True, confirmed_empty=True)
+
+
+def _check_preset(info, table):
+    assert info["source"] == "preset" and not info["taught"]
+    assert info["pick_xy"] == pytest.approx(PRESET_PICK, abs=0.5)
+    x, y = info["pick_xy"]
+    _, bottom, right, _ = table["pick_bounds"]
+    assert info["inset_mm"] == pytest.approx([40, 40], abs=0.5)
+    assert info["inset_mm"] == pytest.approx([right - x, y - bottom], abs=0.5)
+    board = table["board_bounds"]
+    assert info["board_xy"] == pytest.approx([420, 205], abs=0.5)
+    assert info["board_xy"] == pytest.approx([x - board[0], board[3] - y], abs=0.5)
+    green = next(slot for slot in table["destinations"] if slot["color"] == "green")
+    assert (info["number"], info["place_xy"]) == (green["id"], green["xy"])
+    return green["xy"]
+
+
+@pytest.mark.parametrize("layout", ["r1", "r2"])
+def test_offline_preset_preview_never_opens_serial_or_cameras(studio, layout):  # noqa: F811
+    if photo_planner.mj is None:
+        pytest.skip("MuJoCo required to prepare a complete route")
+    cfg = fixed_template(layout)
+    cfg["table"]["surveyed"] = True
+    # This fixture fails on any camera acquisition or bus open, including at shutdown.
+    with studio("open_table") as api:
+        task = api.app.state.color_sort
+        qt.save_sorting_config({"poses": {"home": cfg["table"]["start_ticks"]}}, task.bus.config_path)
+        saved = api.post(PREFIX + "/calibrate", json={"config": cfg, "confirmed": True})
+        assert saved.status_code == 200, saved.text
+        body = {"calibration_id": saved.json()["calibration_id"]}
+        assert api.post(PREFIX + "/fixed/preset", json=body).status_code == 200
+        plan = api.post(PREFIX + "/fixed/plan", json=body)
+        assert plan.status_code == 200, plan.text
+        _check_preset(plan.json(), cfg["table"])
+        preview = api.get(PREFIX + "/fixed/preview").json()
+        assert preview["frames"] and preview["plan_id"] == plan.json()["plan_id"]
+        assert not task.fixed_pick.pose_path.exists()
+
+
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
+@pytest.mark.parametrize("remap", [False, True])
+def test_default_preset_uses_board_model_without_teaching_then_transfers_and_parks(
+    rig, fixed, tmp_path, monkeypatch, remap  # noqa: F811
+):
+    if remap:
+        first, second, _ = fixed.table["destinations"]
+        first["color"], second["color"] = second["color"], first["color"]
+        fixed.destination = np.array(second["xy"])
+        saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
+        assert saved.status_code == 200, saved.text
+    body = _ready_station(rig, fixed, tmp_path)
+    home = fixed.table["start_ticks"]
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.mgr, "read_photo_pose", lambda *a: pytest.fail("preset cannot sample a taught pose"))
+        info = rig.api.get(PREFIX + "/status").json()["fixed_pick"]
+        destination = _check_preset(info, fixed.table)
+        assert not info["ready"] and not info["plan_id"]
+        assert rig.api.get(PREFIX + "/fixed/preview").status_code == 409
+        fixed.set_stones([("green", PRESET_PICK)])
+        plan = _with_pulses(rig, rig.post, "fixed/plan", **body)
+        assert plan.status_code == 200, plan.text
+        ready = plan.json()
+        assert ready["ready"] and ready["plan_id"]
+        _check_preset(ready, fixed.table)
+        assert ready["pick_xy"] == pytest.approx(info["pick_xy"], abs=0.5)
+        preview = rig.api.get(PREFIX + "/fixed/preview").json()
+        assert preview["plan_id"] == ready["plan_id"]
+        assert preview["frames"][0][:5] == preview["frames"][-1][:5] == home[:5]
+        assert CMD_WRITE_POS not in rig.sim.history
+
+    request = dict(**body, fixed_plan_id=ready["plan_id"], colors=["green"], confirmed=True, confirmed_empty=True)
+    accepted = rig.post("auto", **request)
+    assert accepted.status_code == 200, accepted.text
+    state = _wait(rig)
+    assert state["phase"] == "completed", (state["step"], state["message"])
+    assert state["image"] and state["wrist_image"]
+    assert fixed.grasp_attempts == fixed.release_count == 1 and fixed.pick_eccentricity < 1
+    release = fixed.release_events[0]
+    assert release["detached"] and release["color"] == "green"
+    assert math.dist(release["tcp_at_release"][:2], destination) < 1
+    assert math.dist(release["drop_xy"], destination) < 7  # Includes the virtual stone's post-release sag.
+    assert rig.sim.step("STEP 20")["pos"] == [*home[:5], fixed.cfg["open_tick"]]
+    assert not state["possible_load"] and not rig.task.load_marker.exists()
+    assert rig.task.auto_capture.indicator() == "off"
+    assert not rig.task.auto_capture.root.exists()
+
+
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
+def test_switch_back_to_preset_preserves_teaching_and_invalidates_old_plan(rig, fixed, approved):  # noqa: F811
+    body = {"calibration_id": approved["calibration_id"]}
+    saved = rig.task.fixed_pick.pose_path
+    taught = saved.read_bytes()
+    assert rig.api.post(PREFIX + "/fixed/preset", json=body).status_code == 409
+    assert rig.post("fixed/preset", calibration_id="b" * 32).status_code == 409
+    assert rig.post("fixed/preset", **body, pick_xy=PICK).status_code == 422
+    assert rig.task.status()["fixed_pick"]["plan_id"] == approved["fixed_plan_id"]
+    switch = rig.post("fixed/preset", **body)
+    assert switch.status_code == 200, switch.text
+    info = switch.json()
+    _check_preset(info, fixed.table)
+    assert not info["ready"] and not info["plan_id"] and math.dist(info["pick_xy"], PICK) > 1
+    assert rig.api.get(PREFIX + "/fixed/preview").status_code == 409
+    assert rig.post("auto", **approved).status_code == 409
+    replacement = _with_pulses(rig, rig.post, "fixed/plan", **body)
+    assert replacement.status_code == 200, replacement.text
+    assert replacement.json()["ready"] and replacement.json()["plan_id"] != approved["fixed_plan_id"]
+    assert rig.post("auto", **approved).status_code == 409
+    assert saved.read_bytes() == taught and CMD_WRITE_POS not in rig.sim.history
 
 
 @pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)

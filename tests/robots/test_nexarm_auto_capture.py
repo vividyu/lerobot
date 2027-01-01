@@ -41,13 +41,14 @@ def test_isolated_simulation_stress_and_preferences(offline, monkeypatch):  # no
     api, sort = offline
     sink = sort.auto_capture
     state = api.get("auto-capture").json()
-    assert state["settings"]["enabled"] and not sink.root.exists()
+    assert not state["settings"]["enabled"] and not sink.root.exists()
     assert state["settings"]["deduplicate"] and state["settings"]["to_yolo"]
-    assert sink.indicator() == "on"
+    assert api.get("status").json()["auto_capture"] == "off"
     for invalid in ({"session": "../foo"}, {"enabled": "true"}, {"directory": ".."}, {"frame": [1]}):
         assert api.post("auto-capture", json=invalid).status_code == 422
     settings = dict(state["settings"], enabled=True, session="学校 A-03")
     assert api.post("auto-capture", json=settings).json()["active_session"] == "学校 A-03"
+    assert sink.indicator() == "on"
     assert sink.begin({"table": {"board_model": "corner"}}, "") is None
     opened = []
     monkeypatch.setattr(os, "startfile", opened.append, raising=False)
@@ -63,10 +64,21 @@ def test_isolated_simulation_stress_and_preferences(offline, monkeypatch):  # no
     assert not any(sink.status()["today"].values())
 
 
+@pytest.mark.parametrize("layout", ["r1", "r2"])
+def test_default_off_never_starts_writer_or_creates_archive(tmp_path, layout: str) -> None:
+    archive = AutoCapture(tmp_path)
+    assert archive.begin(template(layout), "new-station") is None
+    assert archive.indicator() == "off"
+    assert archive._worker is None and archive.status()["queued"] == 0
+    assert not archive.root.exists() and not archive.path.exists()
+    archive.close()
+
+
 def test_r2_capture_identifies_board_in_sample_metadata(tmp_path):
     archive = AutoCapture(tmp_path)
     library = SegData(tmp_path / "seg")
     archive.bind(library)
+    archive.configure(CaptureSettings(enabled=True))
     run = archive.begin(template("r2"), "r2-cal")
     assert run is not None
     run.observe(image(), None)
@@ -79,15 +91,17 @@ def test_r2_capture_identifies_board_in_sample_metadata(tmp_path):
     assert len(library.overview()["samples"]) == 1
 
 
-def test_manual_opt_out_survives_restart(tmp_path):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_explicit_capture_preference_survives_restart(tmp_path, enabled: bool) -> None:
     archive = AutoCapture(tmp_path)
-    assert archive.settings.enabled
-    archive.configure(CaptureSettings(enabled=False, session="课间"))
+    assert not archive.settings.enabled
+    archive.configure(CaptureSettings(enabled=enabled, session="课间"))
     archive.close()
     reopened = AutoCapture(tmp_path)
-    assert reopened.indicator() == "off" and reopened.settings.session == "课间"
-    assert reopened.begin(CFG, "cal") is None
-    assert not reopened.root.exists()
+    assert reopened.settings.session == "课间"
+    assert reopened.indicator() == ("on" if enabled else "off")
+    assert (reopened.begin(CFG, "cal") is not None) is enabled
+    assert reopened.root.exists() is enabled
     reopened.close()
 
 
@@ -95,6 +109,7 @@ def test_near_duplicates_restart_raw_images_and_catalog(tmp_path):
     archive = AutoCapture(tmp_path)
     data = SegData(tmp_path / "seg")
     archive.bind(data)
+    archive.configure(CaptureSettings(enabled=True))
     run = archive.begin(CFG, "cal-a")
     raw = image()
     run.observe(raw, None)
@@ -262,6 +277,7 @@ def test_full_r1_round_finishes_with_writer_blocked(rig, fixed, monkeypatch):  #
         save(job)
 
     monkeypatch.setattr(archive, "_save", blocked)
+    assert rig.post("auto-capture", enabled=True).status_code == 200
     assert rig.api.get(PREFIX + "/auto-capture").json()["settings"]["enabled"]
     stones = [("green", [140.3, -80]), ("red", [230.3, -80]), ("brown", [185.3, -175])]
     try:

@@ -19,6 +19,10 @@ from .table_geometry import DROP_RADIUS_MM, TableWorld
 from .table_return import TableReturn
 from .wrist_clearance import check_roll_sweep
 
+# The right and lower ink edges coincide on both prints. Leave 17 mm of
+# nominal border around a stone of radius 23 mm without moving the centre
+# when its configured size, the destination or the tray profile changes.
+_INSET_MM = 40.0
 _RETURN = "回待命位"
 _PROOF = "试提核验"
 _LOADED = (_PROOF, "提起核验", "搬运至 B 点", "释放前缓降", "下降至释放高度")
@@ -44,6 +48,24 @@ def _configuration(cfg: dict) -> dict:
         "collision_only_mode": False,
         "table": {**local["table"], "collision_only_mode": False, "_collision_only_mode": False},
     }
+
+
+def preset_xy(table: dict) -> list[float]:
+    """Stone centre from the lower right of the printed pickup rectangle, in robot mm."""
+    if not is_printed(table):
+        raise ValueError("固定抓取点需要 R1 或 R2 实体板。")
+    left, bottom, right, top = table["pick_bounds"]
+    if min(right - left, top - bottom) <= 2 * _INSET_MM:
+        raise ValueError("请核对实体板取料框尺寸。")
+    return [round(right - _INSET_MM, 3), round(bottom + _INSET_MM, 3)]
+
+
+def _pick_xy(arm: ColorPlanner, cfg: dict, env: dict, taught_ticks: list[int] | None) -> list[float]:
+    if taught_ticks is not None:
+        return teach_xy(cfg, env, taught_ticks)
+    xy = preset_xy(cfg["table"])
+    arm.validate_scene(xy, cfg["table"]["fixed_drop"]["xy"], DROP_RADIUS_MM)
+    return xy
 
 
 def teach_xy(cfg: dict, env: dict, taught_ticks: list[int]) -> list[float]:
@@ -118,7 +140,7 @@ def _prefix(arm: ColorPlanner, scene: dict, cancel: threading.Event) -> list[dic
     return segments
 
 
-def build_plan(cfg: dict, env: dict, taught_ticks: list[int], cancel: threading.Event) -> dict:
+def build_plan(cfg: dict, env: dict, taught_ticks: list[int] | None, cancel: threading.Event) -> dict:
     """Build immutable motion data without obtaining a hardware lease or touching a camera."""
 
     def guard() -> None:
@@ -131,7 +153,7 @@ def build_plan(cfg: dict, env: dict, taught_ticks: list[int], cancel: threading.
     if not isinstance(arm.home, list):
         raise ValueError("请先在控制页示教待命位。")
     arm._check_limits(arm.home)
-    pick = teach_xy(cfg, env, taught_ticks)
+    pick = _pick_xy(arm, cfg, env, taught_ticks)
     scene = _scene(cfg, pick)
     dest = scene["destination"]
     stages = _stages(arm, scene)
@@ -149,7 +171,7 @@ def build_plan(cfg: dict, env: dict, taught_ticks: list[int], cancel: threading.
     segments.append({"step": _RETURN, "frames": result["frames"]})
     plan = {
         "segments": segments,
-        "taught_ticks": list(taught_ticks),
+        "taught_ticks": None if taught_ticks is None else list(taught_ticks),
         "pick_xy": pick,
         "place_xy": dest["xy"],
         "number": dest["id"],
@@ -274,7 +296,7 @@ class _FixedCycle(ColorCycle):
             super().guard()
         except sort_camera.CameraGap as exc:
             # Unlike a live task, an approved replay cannot replan from a new scene.
-            raise CameraRecoveryFailedError(f"{exc}，已停止示教回放。") from exc
+            raise CameraRecoveryFailedError(f"{exc}，已停止固定抓放。") from exc
 
     def read(self) -> list[int]:
         self.guard()
@@ -336,7 +358,7 @@ class _FixedCycle(ColorCycle):
         start = self.read()
         arm.step = "待命位"
         if max(abs(a - b) for a, b in zip(arm.home[:5], start[:5], strict=True)) > 18:
-            raise RuntimeError("起姿偏离示教轨迹，请先回待命位。")
+            raise RuntimeError("起姿偏离固定轨迹，请先回待命位。")
         if (
             min(abs(start[5] - tick) for tick in (arm.home[5], arm.cfg["open_tick"]))
             > table_unfold.OPEN_TOLERANCE
@@ -401,7 +423,7 @@ class _FixedCycle(ColorCycle):
             )
             self.check_grip(end)
             if step not in _JAW and not table_unfold.leg_moved(actual, frames[-1], end):
-                raise RuntimeError(f"{step} · 未检测到有效运动，已停止示教回放。")
+                raise RuntimeError(f"{step} · 未检测到有效运动，已停止固定抓放。")
             if step == _PROOF:
                 arm.measured_lift(end, self.scene)
             elif step in _OPEN:
@@ -433,7 +455,7 @@ def execute_plan(
         raise ValueError("轨迹文件已改变，请重新规划。")
     arm = ColorPlanner(**env, cfg=cfg)
     arm._check_limits(arm.home)
-    scene = _scene(cfg, teach_xy(cfg, env, plan["taught_ticks"]))
+    scene = _scene(cfg, _pick_xy(arm, cfg, env, plan["taught_ticks"]))
     stages = _stages(arm, scene)
     back = TableReturn(env, cfg)
     cycle = _FixedCycle(

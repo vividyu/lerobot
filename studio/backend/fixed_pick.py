@@ -1,4 +1,4 @@
-"""Server-owned R1/R2 teaching records and motion plans. No frame input from HTTP clients."""
+"""Server-owned R1/R2 preset, optional teaching records and motion plans. No frame input from HTTP clients."""
 
 from __future__ import annotations
 
@@ -99,7 +99,7 @@ class FixedPick:
     def _station(self, calibration_id: str) -> tuple[dict, dict]:
         sort = self.owner
         if not self.enabled:
-            raise ValueError("当前未启用示教抓放。")
+            raise ValueError("当前未启用固定抓放。")
         if sort.busy() or sort.stress.running():
             raise ValueError("请先结束当前分拣任务或压力测试。")
         cfg = sort.state["config"]
@@ -123,12 +123,19 @@ class FixedPick:
             r1_tray.resolve_trays(table, require_confirmed=True)
         return for_color(cfg, "green"), self.owner.environment()
 
+    def _use_model(self) -> bool:
+        return self._record("preset").exists() or not self.pose_path.exists()
+
     def _pose(self, cfg: dict, env: dict) -> dict:
-        if not self.pose_path.exists():
-            raise ValueError("请在高级设置中示教绿色玉石抓取位。")
+        if self._use_model():
+            # The default needs no pose file or synthetic encoder readings.
+            # Explicitly restoring the preset also invalidates prior plan IDs.
+            choice = self._record("preset")
+            key = _load(choice, "预设点")["pose_id"] if choice.exists() else "preset"
+            return {"pose_id": key, "ticks": None, "pick_xy": fixed_pick_motion.preset_xy(cfg["table"])}
         pose = _load(self.pose_path, "抓取位")
         if pose.get("calibration") != fingerprint(env["cal"]) or pose.get("station") != fingerprint(cfg):
-            raise ValueError("工位或机械臂零位已改变，请重新示教抓取位。")
+            raise ValueError("工位或机械臂零位已改变，请改用右下预设点或重新示教。")
         return pose
 
     def _route(self, cfg: dict, env: dict, pose: dict) -> dict:
@@ -141,7 +148,7 @@ class FixedPick:
             or plan.get("taught_ticks") != pose["ticks"]
             or plan.get("pick_xy") != pose["pick_xy"]
         ):
-            raise ValueError("示教点、工位、待命位、关节参数或规划版本已改变，请重新生成路径。")
+            raise ValueError("抓取点、工位、待命位、关节参数或规划版本已改变，请重新生成路径。")
         return plan
 
     def status(self) -> dict:
@@ -160,7 +167,8 @@ class FixedPick:
             return info
         try:
             cfg, env = self._inputs()
-            files = (self.pose_path, self.plan_path)
+            files = (self.pose_path, self.plan_path, self._record("preset"))
+            info["source"] = "preset" if self._use_model() else "taught"
             key = (
                 _context(cfg, env),
                 self.planning,
@@ -169,7 +177,20 @@ class FixedPick:
             if self._cache and self._cache[0] == key:
                 return self._cache[1].copy()
             pose = self._pose(cfg, env)
-            info.update(taught=True, pick_xy=pose["pick_xy"])
+            table = cfg["table"]
+            slot = next(s for s in table["destinations"] if s["color"] == "green")
+            info.update(
+                taught=pose["ticks"] is not None, pick_xy=pose["pick_xy"],
+                number=slot["id"], place_xy=slot["xy"],
+            )
+            if info["source"] == "preset":
+                x, y = pose["pick_xy"]
+                left, _, _, top = table["board_bounds"]
+                _, bottom, right, _ = table["pick_bounds"]
+                info.update(
+                    board_xy=[round(x - left, 3), round(top - y, 3)],
+                    inset_mm=[round(right - x, 3), round(y - bottom, 3)],
+                )
             if self.planning:
                 info["reason"] = "正在规划抓放及返程。"
             else:
@@ -181,6 +202,14 @@ class FixedPick:
         except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
             info["reason"] = str(exc) or "请重新检查示教数据。"
         return info
+
+    def use_preset(self, calibration_id: str) -> dict:
+        """Persist the choice by board while leaving any prior hand-taught pose intact."""
+        self._station(calibration_id)
+        _save(self._record("preset"), {"pose_id": uuid4().hex})
+        self._cache = None
+        self.owner.clear_observation("已选用取料框右下预设点，请重新生成路径。")
+        return self.status()
 
     def teach(self, calibration_id: str) -> dict:
         """Only a verified stationary follower measurement can replace the taught point."""
@@ -200,6 +229,7 @@ class FixedPick:
                 "station": fingerprint(cfg),
             },
         )
+        self._record("preset").unlink(missing_ok=True)
         self._cache = None
         self.owner.clear_observation("已读取抓取位，请生成路径。")
         return self.status()
@@ -223,7 +253,7 @@ class FixedPick:
                 if cancel.is_set():
                     raise ValueError("已取消规划。")
                 if context != _context(*self._inputs()) or self._pose(cfg, env) != pose:
-                    raise ValueError("工位或示教点在规划期间发生变化，请重新生成。")
+                    raise ValueError("工位或抓取点在规划期间发生变化，请重新生成。")
                 _save(
                     self.plan_path, dict(plan, plan_id=uuid4().hex, pose_id=pose["pose_id"], context=context)
                 )
@@ -242,7 +272,7 @@ class FixedPick:
     def preview(self) -> dict:
         """Concatenate the nominal frames for animation without any hardware calls."""
         if not self.enabled or self.planning:
-            raise ValueError("当前没有可用的示教预演。")
+            raise ValueError("当前没有可用的固定抓放预演。")
         cfg, env = self._inputs()
         plan = self._route(cfg, env, self._pose(cfg, env))
         frames = []
@@ -408,7 +438,7 @@ class FixedPick:
                 if _context(*self._inputs()) != plan["context"]:
                     raise RuntimeError("工位或待命位已发生变化，请重新规划。")
                 sort.publish(phase="running")
-                sort.logs.emit(f"绿色玉石 · 双摄识别结束，开始执行示教轨迹 {plan['plan_id'][:8]}。", "info")
+                sort.logs.emit(f"绿色玉石 · 双摄识别结束，开始执行固定轨迹 {plan['plan_id'][:8]}。", "info")
                 fixed_pick_motion.execute_plan(
                     plan,
                     cfg,

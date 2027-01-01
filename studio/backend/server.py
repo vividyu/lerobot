@@ -776,7 +776,7 @@ def create_app(
         if path.startswith(SORT_PREFIX + "/stress/") and path.endswith("/stop"):
             return await call_next(request)
         if sorting.stress.running() and path in session_paths | {
-            SORT_PREFIX + "/fixed/plan",
+            SORT_PREFIX + "/fixed/plan", SORT_PREFIX + "/fixed/preset",
             "/api/jobs/start", "/api/photo-pose/plan", SORT_PREFIX + "/stress", SORT_PREFIX + "/reachability/build",
         }:
             return JSONResponse({"detail": "请先结束分拣压力测试。"}, status_code=409)

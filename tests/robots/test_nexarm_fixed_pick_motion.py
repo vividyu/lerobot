@@ -51,6 +51,14 @@ def prepared(request):
     return cfg, env, json.loads(json.dumps(plan, allow_nan=False))
 
 
+@pytest.fixture(scope="module", params=["r1", "r2"])
+def preset(request):
+    cfg, env, _ = _station(layout=request.param)
+    env["home"][5] = 2599
+    plan = motion.build_plan(cfg, env, None, Clock())
+    return cfg, env, json.loads(json.dumps(plan, allow_nan=False))
+
+
 class Station:
     def __init__(self, prepared, scenario="normal"):
         self.cfg, self.env, self.plan = deepcopy(prepared)
@@ -83,6 +91,34 @@ class Station:
             cancel=self.clock,
             cameras=(self.bus.front, self.bus.wrist),
         )
+
+
+@pytest.mark.parametrize("offset", [(0, 0), (4, -2), (-4, 2), (5, 0), (-5, 0), (0, 5), (0, -5)])
+def test_model_preset_stays_on_printed_point_despite_tool_error(preset, offset):
+    station = Station(preset)
+    bus, plan = station.bus, station.plan
+    assert plan["taught_ticks"] is None
+    assert plan["pick_xy"] == [200.3, -145.0]
+    assert plan["min_clearance_mm"] >= MOTION_LIMITS["margin_mm"]
+    # Keep the stone fixed on the drawing, independently of FK and tool error.
+    bus.pick = np.array([200.3, -145.0])
+    bus.tool_offset_mm = list(offset)
+    tray = [46.3, -234.0] if bus.table["board_model"] == "u_r1" else [15.3, -230.0]
+    assert plan["place_xy"] == pytest.approx(tray)
+    station.run()
+    assert bus.grasp_attempts == bus.release_count == 1
+    assert bus.release_events[0]["independent_contained"]
+    assert bus.release_events[0]["independent_rim_clearance_mm"] > 0
+    assert bus.q == [*station.env["home"][:5], station.cfg["open_tick"]]
+    assert station.load == [True, False] and station.plan == preset[-1]
+
+
+def test_model_preset_rejects_a_shifted_pick_before_first_write(preset):
+    station = Station(preset)
+    station.plan["pick_xy"][0] += 1
+    with pytest.raises(ValueError, match="抓取位"):
+        station.run()
+    assert not station.bus.writes
 
 
 def test_closed_loop_with_real_bowl_and_folded_standby(prepared, monkeypatch):

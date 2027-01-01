@@ -42,7 +42,7 @@ def station(tmp_path):
 
 def _recorder(sim, events):
     sink = SimpleNamespace(full=lambda: False, submit=lambda frame: events.append(frame.meta))
-    capture = CaptureRun(sink, CaptureSettings(), sim.table, "test")
+    capture = CaptureRun(sink, CaptureSettings(enabled=True), sim.table, "test")
     capture.context.update(color="green", number=1, rechecks=1)
     return capture
 

@@ -25,7 +25,13 @@ const target=computed(()=>scene.value?.stone)
 const tray=computed(()=>scene.value?.tray)
 const dest=computed(()=>scene.value?.destination)
 const fixed=computed(()=>!!props.state?.config?.table?.fixed_drop||!!dest.value)
-const taughtPick=computed(()=>props.state?.fixed_pick?.enabled)
+const fixedPick=computed(()=>props.state?.fixed_pick?.enabled)
+const idleHint=computed(()=>{
+  const pick=props.state?.fixed_pick
+  if(!pick?.enabled)return '已加载工位配置 · 落点随玉石颜色自动匹配。'
+  if(pick.source==='preset')return '请将单块绿玉放到取料框右下方的预设点。'
+  return pick.taught?'请将单块绿玉放到已保存的示教位置。':pick.reason
+})
 const points=computed(()=>[target.value??(fixed.value?props.state?.initial?.scene?.stone:null),dest.value??tray.value])
 const alignment=computed(()=>props.state?.alignment)
 const servo = computed(() => props.state?.wrist_servo)
@@ -177,7 +183,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             <div v-else class="empty">
               <Crosshair />
               <strong>{{ state?.simulated ? '演练无可用快照' : activeTask ? state?.message : state?.config ? '请选择颜色并识别目标' : openTable ? '开放桌面分拣' : '灯箱分拣' }}</strong>
-              <p>{{ firstRun?'首次使用只需三步，保存后自动加载。':taughtPick?'全局摄像头识别玉石和定位码，夹爪摄像头显示抓取画面。':fixed?'全局摄像头识别玉石和定位码，夹爪摄像头复核落点。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
+              <p>{{ firstRun?'首次使用只需三步，保存后自动加载。':fixedPick?'全局摄像头识别玉石和定位码，夹爪摄像头显示抓取画面。':fixed?'全局摄像头识别玉石和定位码，夹爪摄像头复核落点。':openTable || state?.simulated ? '全局画面需同时看清原石、盘沿与固定标记。' : '全局画面需同时看清灯箱内的原石和桌面盘子。' }}</p>
               <button v-if="!state?.config&&!state?.simulated" :disabled="locked" @click="emit('setup')">
                 {{ openTable ? '设置工位' : '标定灯箱' }}
               </button>
@@ -193,12 +199,12 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
               </small>
               <small v-else>
                 <span v-if="contactAim" class="aim-key">＋ 低位抓取参考</span>
-                {{ livePreview?'实时预览':taughtPick?(state?.wrist_image?'最近一次拍摄':'等待画面'):state?.wrist_image ? '最近一次复核' : '等待复核' }}
+                {{ livePreview?'实时预览':fixedPick?(state?.wrist_image?'最近一次拍摄':'等待画面'):state?.wrist_image ? '最近一次复核' : '等待复核' }}
               </small>
             </h3>
             <div class="canvas">
               <CameraStream v-if="livePreview&&yaml&&!activeTask" camera="wrist" :yaml="yaml" alt="无法读取夹爪摄像头"/>
-              <svg v-else-if="state?.wrist_image" viewBox="0 0 640 480" role="img" :aria-label="taughtPick?'夹爪摄像头快照':'夹爪复核快照'">
+              <svg v-else-if="state?.wrist_image" viewBox="0 0 640 480" role="img" :aria-label="fixedPick?'夹爪摄像头快照':'夹爪复核快照'">
                 <image :key="state.wrist_image" :href="state.wrist_image" width="640" height="480" />
                 <g v-if="!verification && alignment?.stone_uv && alignment?.tray_uv && !external" class="reticle">
                   <circle :cx="alignment.stone_uv[0]" :cy="alignment.stone_uv[1]" r="13" stroke="#ffb857" />
@@ -267,12 +273,12 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
             </div>
             <p v-if="scene?.occlusion_note" class="meta" data-testid="global-occlusion">{{ scene.occlusion_note }}</p>
             <p v-if="state?.review_reason" class="warn">请打开「设置向导」复核并保存工位。</p>
-            <p v-else-if="taughtPick&&phase==='completed'" class="warn">请人工核对玉石是否落盘。</p>
+            <p v-else-if="fixedPick&&phase==='completed'" class="warn">请人工核对玉石是否落盘。</p>
             <p v-else-if="state?.batch&&!activeTask" class="meta">各颜色的结果见右侧清单。</p>
-            <p v-else-if="!activeTask" class="meta">核对勾选项后，点击「开始抓放」{{taughtPick?'自动识别并抓放':'自动识别并规划'}}。</p>
+            <p v-else-if="!activeTask" class="meta">{{fixedPick?'核对摆石位置并预演轨迹，点击「开始抓放」后确认执行。':'核对勾选项后，点击「开始抓放」自动识别并规划。'}}</p>
             </template>
             <template v-else>
-            <p v-if="taughtPick && verification?.delivery_status==='unverified'" class="warn">请人工核对玉石是否落盘。</p>
+            <p v-if="fixedPick && verification?.delivery_status==='unverified'" class="warn">请人工核对玉石是否落盘。</p>
             <template v-else-if="verification">
               <h3 data-testid="release-check">{{ wristCheck?'夹爪摄像头复核':'松爪后复核' }}
                 <small>{{ verification.cleared?'已移出':'尚未移出' }}{{ fixed?'落点':'盘面' }}</small>
@@ -363,9 +369,9 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
         </div>
       </div>
       <section class="progress">
-        <strong role="status" :class="{ warn: interrupted || (taughtPick && phase === 'completed'), ok: phase === 'completed' && !taughtPick }">
+        <strong role="status" :class="{ warn: interrupted || (fixedPick && phase === 'completed'), ok: phase === 'completed' && !fixedPick }">
           <template v-if="interrupted && state?.step && !(state.message || '').startsWith(state.step)">{{ state.step }} · </template>
-          {{ compact&&phase==='idle'?(taughtPick?'已加载工位配置 · 按示教位置抓放单块绿玉。':'已加载工位配置 · 落点随玉石颜色自动匹配。'):stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
+          {{ compact&&phase==='idle'?idleHint:stale ? '当前画面仅供参考，请重新识别。' : state?.message || (state?.config ? '识别后请核对抓取框和落点框。' : '请保持全局摄像头固定，标定后再识别。') }}
         </strong>
         <p v-if="state?.recovery_message || state?.recovery_count" role="status" data-testid="sort-recovery">
           <template v-if="interrupted && !state.recovery_count">空抓恢复已中断，未重抓。</template>
@@ -379,7 +385,7 @@ const xy = (value: number[]) => value.map(n => n.toFixed(1)).join(' / ')
         <p v-else-if="interrupted && fixed && state?.step && !state.simulated" role="alert" class="warn" data-testid="sort-interrupted">
           已中断，不会自动续跑。请确认夹爪、玉石和落点状态，再开始新任务。
         </p>
-        <div v-if="!compact&&state?.steps?.length&&(!taughtPick||state.auto_run)" aria-label="分拣步骤">
+        <div v-if="!compact&&state?.steps?.length&&(!fixedPick||state.auto_run)" aria-label="分拣步骤">
           <span v-for="(step, i) in state.steps" :key="i"
             :class="{ current: step === state.step && activeTask, failed: step === state.step && (phase==='error'||phase==='stopped'),
                       done: phase === 'completed' || state.steps.indexOf(state.step) > i }">

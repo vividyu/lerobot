@@ -274,6 +274,9 @@ export interface SortPath {
 
 export interface FixedPickStatus {
   enabled: boolean
+  source?: 'preset' | 'taught'
+  board_xy?: [number, number] | null
+  inset_mm?: [number, number] | null
   taught: boolean
   ready: boolean
   planning?: boolean
@@ -499,6 +502,7 @@ export const colorSort = {
   reachCancel: (id:string) => post<Reach>('/reachability/'+encodeURIComponent(id)+'/cancel',{}),
   status: () => requestJson<SortState>(root + '/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   teachPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/teach', { calibration_id }),
+  presetPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/preset', { calibration_id }),
   planPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/plan', { calibration_id }, 120000),
   previewPick: () => requestJson<FixedPickPreview>(root + '/fixed/preview', {
     cache: 'no-store', signal: AbortSignal.timeout(10000),

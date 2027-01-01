@@ -279,7 +279,8 @@ class ColorPlanner:
                 sort_policy.add_note(self.warnings, "未检测到夹爪接触证据，按空夹继续搬运")
             else:
                 raise ValueError("缺少接触证据，无法确认试提。")
-        self.world.carry(True, lifting=self.step in LIFT_STEPS)
+        # This is the end-of-leg reading. Only a trial lift still has a vertical leg ahead.
+        self.world.carry(True, lifting=self.step == "试提核验")
         self.check(actual)
         x, y, z = self.tcp(actual)
         stone = scene["stone"]
