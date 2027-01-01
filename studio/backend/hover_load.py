@@ -9,26 +9,18 @@ import numpy as np
 
 from . import wrist_servo
 from .color_planner import FPS, ColorPlanner
-from .motion_feedback import MotionStallError
 from .photo_pose import MOTION_LIMITS
 
 Pose = list[int]
 MAX_LEAD = 24
 
 
-class _PauseStream(Exception):
-    """Discard unissued targets after checking the measured pose and sweep."""
-
-
 @dataclass
 class HoverLoad:
     planner: ColorPlanner
-    lift: bool
     plane: float
     prior: Sequence[dict] = ()
-    interrupted: bool = field(default=False, init=False)
     history: list[dict] = field(default_factory=list, init=False)
-    tail_recheck: bool = field(default=False, init=False)
 
     def _gain(self, q: Pose, axis: int) -> np.ndarray:
         # TCP is rounded to 0.1 mm. Estimate the local mm/tick derivative.
@@ -47,36 +39,27 @@ class HoverLoad:
         # Error is measured against the last *issued* command. Never add a
         # previous feedforward value to a new one. Ignore unrelated arm poses.
         recent = [row for row in self.prior
-                  if row.get("step") in {"接近玉石", "移至预抓高度", "夹爪视觉纠偏", wrist_servo.RESTORE_HOVER}
+                  if row.get("step") in {"接近玉石", "移至预抓高度", "夹爪视觉纠偏"}
                   and row.get("error_ticks")]
         lag = max((-row["error_ticks"][j] for row in recent), default=0)
-        if self.lift and j == 1 and recent:
-            # The first shoulder lift after sag has no upward sample yet.
-            # R14–16: 17–19 ticks at ~0.47–0.5 mm/tick. Prefer a measured
-            # upward response once available, including an unloaded one.
-            lag = next((-r["error_ticks"][j] for r in reversed(recent)
-                        if r["step"] == wrist_servo.RESTORE_HOVER), min(19, round(9.5 / z)))
-        elif not self.lift and recent and recent[-1]["step"] == wrist_servo.RESTORE_HOVER:
-            # A preceding correction may have stopped before the supporting
-            # joint was loaded. Estimate lost travel from its *measured* sag.
-            for row in reversed(recent[:-1]):
-                if row["step"] == "夹爪视觉纠偏" and row.get("actual") and row.get("nominal_xyz_mm"):
-                    drop = row["nominal_xyz_mm"][2] - self.planner.tcp(row["actual"])[2]
-                    lag = max(lag, round(drop / z))
-                    break
         # Keep the entire command inside the hover area even if all play
         # vanishes. The measured path is checked independently during travel.
         room = self.plane + 3.5 - max(self.planner.tcp(start)[2], self.planner.tcp(end)[2])
         # A short side-step must not inherit the entire deficit of the
         # preceding long approach, especially when the load releases.
-        bounds = (MAX_LEAD if self.lift else min(MAX_LEAD, (end[j] - start[j]) // 2),
-                  (10 if self.lift else room) / z, 6.5 / max(.01, math.hypot(x, y)),
+        bounds = (MAX_LEAD, (end[j] - start[j]) // 2,
+                  room / z, 6.5 / max(.01, math.hypot(x, y)),
                   self.planner.limits[j, 1] - end[j])
         return j, max(0, int(min(lag, *bounds)))
 
     def _trajectory(self, frames: list[Pose], guard: Callable) -> tuple[list[Pose], dict]:
         """Blend one preload into the original IK curve at the planner rate."""
-        j, bias = self._lead(frames[0], frames[-1])
+        try:
+            j, bias = self._lead(frames[0], frames[-1])
+        except (ArithmeticError, ValueError):
+            return frames, {}  # Numerical estimate only. Never catch a collision or a bus failure below.
+        if not bias:
+            return frames, {}
         # Cubic smoothstep starts and finishes at rest. Reserve additional
         # time for its peak acceleration and speed, without pausing the arm.
         duration = max(math.sqrt(6 * bias / MOTION_LIMITS["acceleration"]),
@@ -98,7 +81,7 @@ class HoverLoad:
             q[j] += amount
             z = self.planner.tcp(q)[2]
             if not wrist_servo.above_stone(self.planner.cfg, z) or z > self.plane + 14:
-                raise MotionStallError("重力补偿轨迹超出预抓区域，未启动。")
+                return frames, {}  # Use the already checked nominal path.
             self.planner.check(q)
             self.planner._sweep(np.asarray(path[-1]), np.asarray(q))
             path.append(q)
@@ -107,63 +90,20 @@ class HoverLoad:
 
     def run(
         self, frames: list[Pose], send: Callable, guard: Callable, measure: Callable,
-        notify: Callable, *, pregrasp: bool = False,
+        notify: Callable,
     ) -> Pose:
-        """Feedback may stop the stream, never append another command sequence."""
+        """Send one smooth path. Neither sag nor rebound starts a second stream."""
         guard()
-        start = last = frames[0]
-        origin, goal = (self.planner.tcp(q) for q in (start, frames[-1]))
-        best = origin[2]
-        if not self.lift and self.plane - best > wrist_servo.HOVER_SAG_MM:
-            self.interrupted = True
-            return start
-        delta = np.subtract(goal[:2], origin[:2])
-        closest = math.hypot(*delta)
-        reversed_once = False
         path, offsets = self._trajectory(frames, guard)
         if len(path) == 1:
-            return start
-        notify(best, offsets[tuple(path[-1])])
+            return path[0]
+        notify(self.planner.tcp(path[0])[2], offsets.get(tuple(path[-1]), [0, 0]))
 
         def watch(target: Pose, actual: Pose) -> None:
-            nonlocal last, best, closest, reversed_once
-            guard()
             measure(target, actual)
-            last = target
-            point = self.planner.tcp(actual)
-            z = point[2]
-            distance = math.dist(point[:2], goal[:2])
-            self.history.append(dict(z_mm=z, anchor_xyz_mm=origin, xy_error_mm=round(distance, 3),
-                                     compensation_ticks=offsets[tuple(target)], actual=actual.copy(), target=target))
-            if (not wrist_servo.above_stone(self.planner.cfg, z)
-                    or abs(actual[5] - start[5]) > 20 or z > self.plane + 4):
-                raise MotionStallError("补偿时高度或夹爪状态异常。")
-            if self.lift:
-                if z < best - wrist_servo.HOVER_SAG_MM or math.dist(origin[:2], point[:2]) > 4:
-                    raise MotionStallError("恢复高度时仍在下沉或横向漂移，已停止补偿。")
-                best = max(best, z)
-                if z >= self.plane - .4:
-                    raise _PauseStream
-            else:
-                closest = min(closest, distance)
-                reverse = wrist_servo.reversed_xy(origin, point, delta)
-                if (self.plane - z > wrist_servo.HOVER_SAG_MM or distance > closest + 1.5
-                        or (reverse and reversed_once)):
-                    raise _PauseStream
-                reversed_once = reverse
+            self.history.append(dict(z_mm=self.planner.tcp(actual)[2], actual=actual.copy(),
+                                     compensation_ticks=offsets.get(tuple(target), [0, 0]), target=target))
 
+        send(path, guard, watch)
         guard()
-        try:
-            send(path, guard, watch)
-            last = path[-1]
-        except _PauseStream:
-            self.interrupted = True
-        guard()
-        if self.lift:
-            if best <= origin[2] + .5 and self.plane - best > wrist_servo.HOVER_SAG_MM:
-                raise MotionStallError("恢复高度时未抬起，已停止补偿。")
-        else:
-            # ColorTask owns the stationary read and new wrist observations.
-            self.tail_recheck = bool(pregrasp and self.history
-                                     and self.history[-1]["z_mm"] >= self.plane - wrist_servo.HOVER_SAG_MM)
-        return last
+        return path[-1]

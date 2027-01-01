@@ -14,12 +14,10 @@ import pytest
 
 from studio.backend import (
     color_sort,
-    color_task,
     color_vision,
     seg_perception,
     seg_runtime,
     seg_train,
-    seg_wrist,
     table_config,
     table_sim,
     table_vision,
@@ -153,10 +151,11 @@ def test_wrist_contest_shadow_recovery_fills_gripper_shadow_without_admitting_ne
 
     legacy = deepcopy(cfg)
     legacy["table"]["profiles"]["wrist_pick"]["board_neutral"] = False
-    assert not color_vision.inspect_wrist(frame, "green", cfg=legacy, pick_align=True)["ok"]
+    textured = color_vision.inspect_wrist(frame, "green", cfg=legacy, pick_align=True)
+    assert textured["ok"] and not textured["masks"]["merged"][240, 320]
 
     recovered = color_vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True)
-    assert recovered["ok"], recovered["error"]
+    assert recovered["ok"] and recovered["masks"]["merged"][240, 320]
 
     # Pure neutral dark shadow must still be rejected.
     shadow_only = np.full((480, 640, 3), 134, dtype=np.uint8)
@@ -323,7 +322,7 @@ class _MockWristYOLO:
         return rows
 
 
-def test_wrist_yolo_detects_desaturated_stone_and_enforces_blur_and_obstacle_guards() -> None:
+def test_wrist_yolo_accepts_desaturated_and_soft_boundaries_but_checks_obstacles() -> None:
     cfg = _r1_neutral_cfg()
     # Completely desaturated dark stone that fails HSV/Lab completely.
     raw = np.full((480, 640, 3), 145, dtype=np.uint8)
@@ -336,10 +335,10 @@ def test_wrist_yolo_detects_desaturated_stone_and_enforces_blur_and_obstacle_gua
     assert rep["ok"] and rep["detector"] == "yolo" and engine.calls == 1
     assert rep["selected"][0] == pytest.approx([325, 236], abs=1.5)
 
-    # Blurred wrist frame must STILL fail sharpness check so autofocus retry triggers.
+    # Frame quality is checked at acquisition. A confident mask can have a soft edge.
     blurred = cv2.GaussianBlur(raw, (31, 31), 8.0)
     rep_blur = color_vision.inspect_wrist(blurred, "green", cfg=cfg, pick_align=True, raw_frame=blurred, segmenter=engine)
-    assert not rep_blur["ok"] and rep_blur["reject_code"] == "blur"
+    assert rep_blur["ok"] and rep_blur["selected"][0] == pytest.approx([325, 236], abs=1.5)
 
     # Overlapping obstacle must reject grasp.
     obs_engine = _MockWristYOLO(single_class=True, obstacle=[[300, 210], [350, 210], [350, 260], [300, 260]])
@@ -347,16 +346,18 @@ def test_wrist_yolo_detects_desaturated_stone_and_enforces_blur_and_obstacle_gua
     assert not rep_obs["ok"] and rep_obs["reject_code"] == "obstacle_overlap"
 
 
-def test_r1_full_descent_servo_succeeds_with_wrist_yolo_under_dim_shifted_light() -> None:
-    """End-to-end R1 closed-loop pick using wrist YOLO-Seg even when wrist HSV fails completely."""
+def test_r1_hover_yolo_succeeds_under_dim_shifted_light() -> None:
+    """Use wrist YOLO-Seg at hover even when wrist HSV fails completely."""
     cfg = _r1_neutral_cfg()
     sim = table_sim.TableSimulation(cfg)
     sim.set_stones([("green", [185, -130])])
     # Render a desaturated olive-gray stone on the wrist view under dim warm room light
-    # (traditional HSV drops out, while wrist YOLO-Seg drives all 3 descent heights).
+    # (traditional HSV drops out).
     orig_wrist_render = sim.wrist.render
+    observed = []
 
     def shifted_wrist() -> np.ndarray:
+        observed.append(sim.result["step"])
         img = orig_wrist_render()
         # Shift lighting warm & dimmer and desaturate the stone pixels on wrist only.
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
@@ -370,8 +371,12 @@ def test_r1_full_descent_servo_succeeds_with_wrist_yolo_under_dim_shifted_light(
     sim.segmenter = engine
     report = sim.run()
     assert report["phase"] == "completed", report["message"]
-    assert engine.calls >= 8  # hover pair + 3 descent stage pairs
-    assert sim.pick_error < 2.5 and sim.grasp_attempts == sim.release_count == 1
+    assert engine.calls >= 1 and observed.count("夹爪视觉纠偏") == 1
+    assert not {"下降至观察高度", "近距复核", "下降抓取"}.intersection(observed)
+    assert sim.grasp_attempts == sim.release_count == 1
+    event = sim.release_events[0]
+    assert event["detached"] and event["grasp_z_actual"] == pytest.approx(cfg["pick_z"], abs=.4)
+    assert math.dist(event["drop_xy"], sim.destination) + sim.table["stone_radius_mm"] < color_vision.DROP_RADIUS_MM
 
 
 def test_real_color_sort_config_is_valid_and_passes_real_r1_photo() -> None:

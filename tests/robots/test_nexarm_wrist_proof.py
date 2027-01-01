@@ -18,12 +18,13 @@ pytestmark = pytest.mark.base
 @pytest.mark.parametrize("width", [1, 3, 5])
 @pytest.mark.parametrize("direction", [(1, 0), (0, 1), (1, 1), (1, -1)])
 @pytest.mark.parametrize("background", [(138, 134, 136), (2, 1, 0)])
-def test_direct_pixels_separate_stones_even_after_closing(width, direction, background):
+def test_pick_uses_both_sides_of_a_gap_without_changing_delivery_checks(width, direction, background):
     cfg = fixed_template("r1")
     frame = _veined_dark_jade(circular=True)
     dx, dy = direction
     cv2.line(frame, (320 - 95 * dx, 240 - 95 * dy), (320 + 95 * dx, 240 + 95 * dy), background, width)
-    assert not vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True)["ok"]
+    pick = vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True)
+    assert pick["ok"] and pick["selected"][0] == pytest.approx([320, 240], abs=4)
     assert not vision.inspect_wrist(frame, "green", cfg=cfg, delivery=True)["ok"]
 
 
@@ -32,15 +33,15 @@ def test_real_five_pixel_gap_through_the_center_or_off_axis(x):
     frame = _veined_dark_jade(circular=True)
     frame[150:330, x - 2 : x + 3] = 128
     report = vision.inspect_wrist(frame, "green", cfg=fixed_template(), pick_align=True)
-    assert not report["ok"]
+    assert report["ok"] and report["selected"][0] == pytest.approx([320, 240], abs=4)
 
 
 @pytest.mark.parametrize("color", [(128, 128, 128), (2, 1, 0)])
-def test_tiny_physical_hole_is_not_a_filled_centroid(color):
+def test_tiny_hole_does_not_change_the_pickup_centroid(color):
     frame = _veined_dark_jade(circular=True)
     cv2.circle(frame, (320, 240), 2, color, -1)
     report = vision.inspect_wrist(frame, "green", cfg=fixed_template(), pick_align=True)
-    assert not report["ok"] and report["reject_code"] == "center_empty"
+    assert report["ok"] and report["selected"][0] == pytest.approx([320, 240], abs=4)
 
 
 def test_aligned_shape_requires_more_than_identical_area_and_center():
@@ -53,8 +54,8 @@ def test_aligned_shape_requires_more_than_identical_area_and_center():
     assert not vision.consistent_wrist_contours(original, ellipse(320, 90))
 
 
-def _cycle():
-    sim = TableSimulation(fixed_template("r1"))
+def _cycle(layout="r1"):
+    sim = TableSimulation(fixed_template(layout))
     events = []
     sim.q[5] = sim.cfg["open_tick"]
     planner = SimpleNamespace(grasp_plan=None, contact=None, check=lambda q: None, tcp=lambda q: [185, -130, 45])
@@ -68,7 +69,8 @@ def _cycle():
 
 @pytest.mark.parametrize("descent", [True, False])
 def test_timeout_does_not_archive_a_stale_confirmation(descent):
-    sim, cycle, events = _cycle()
+    # The legacy corner workstation still takes a confirmation exposure.
+    sim, cycle, events = _cycle("corner")
     next_frame = sim.wrist.next_frame
     stamps = []
 

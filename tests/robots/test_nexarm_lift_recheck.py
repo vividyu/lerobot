@@ -99,8 +99,12 @@ def test_support_contact_during_lift_does_not_cover_sideways_feedback():
     closed = [*q[:5], 2500]
     lift = planner.segment(closed, [*measured["stone"]["xy"], 84], 2500, vertical=True)
     planner.check(closed)
+    small, large = ([closed[0] + i, *closed[1:]] for i in (9, 80))
+    assert math.dist(planner.tcp(small)[:2], planner.tcp(closed)[:2]) < 15
+    assert math.dist(planner.tcp(large)[:2], planner.tcp(closed)[:2]) > 15
+    planner.check(small)
     with pytest.raises(ValueError, match="夹持物"):
-        planner.check([closed[0] + 9, *closed[1:]])
+        planner.check(large)
     planner.check([lift[-1][0] + 9, *lift[-1][1:]])
 
 

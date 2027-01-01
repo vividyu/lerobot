@@ -1,26 +1,18 @@
-"""R19 horizontal tail on the OEM simulator. Only the initial pair was recorded."""
+"""R19 measured tail, using one wrist exposure per stationary pre-grasp pose."""
 
 from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
-from lerobot.motors.nexarm.nexarm import CMD_READ_POS, CMD_WRITE_POS
-from studio.backend.table_sim import TableSimulation
-from tests.robots.test_nexarm_collision_only_mode import _configure_relaxed_sim
-from tests.robots.test_nexarm_color_joint import Scene
-from tests.robots.test_nexarm_contact_aim import ROSE
-from tests.robots.test_nexarm_contest_joint import _approve, _wait
 from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
-from tests.robots.test_nexarm_folded_open import _standby
-from tests.robots.test_nexarm_r13_joint import ALIGN, PAD_BIAS, _exposure
-from tests.robots.test_nexarm_r14_joint import _Run
+from tests.robots.test_nexarm_r13_joint import ALIGN, LOW, _delivered, _exposure, _run, _stop, _stopped
+from tests.robots.test_nexarm_r14_joint import STANDBY
 
 pytestmark = [pytest.mark.base, pytest.mark.parametrize("fixed", ["r1"], indirect=True)]
 
@@ -36,155 +28,85 @@ JOINTS = [
 ] + [(1562, 2180, 2724)] * 5 + [(1562, 2181, 2724), (1562, 2182, 2725)]
 
 
-def _round(
-    rig: Scene, scene: TableSimulation, patch: pytest.MonkeyPatch, scenario: str,
-    *, recorded: tuple[np.ndarray, np.ndarray] | None = None,
-) -> tuple[dict, _Run]:
-    _standby(rig, scene)
-    scene.q = [972, 3047, 1072, 2074, 2049, 1199]
-    rig.sim.step("POSE " + " ".join(map(str, scene.q)))
-    _configure_relaxed_sim(scene)
-    scene.cfg["wrist"].pop("contact_center", None)
-    scene.contact_uv = np.array([318.55, 395.44])  # Same synthetic optics as _exposure on the second pick.
-    run = _Run()
-    transmit, move, capture = rig.mgr.sort_segment, scene.fixed_feedback, scene.render_wrist
-    remaining = span = corrections = retakes = 0
-    reports = []
+def _replay_tail(rig, scene, patch, green, hover, tail, readings, camera, case, *, recorded=None):
+    def actuate(run, step, q):
+        if step == ALIGN and run.leg == 1:
+            index = round((len(readings) - 1) * (run.index - 1) / (run.span - 1))
+            q = hover.copy()
+            sample = readings[index]
+            q[1:1 + len(sample)] = sample
+        return q
 
-    def stream(frames: list[list[int]], guard: Callable, feedback: Callable) -> None:
-        nonlocal remaining, span, corrections
-        remaining = span = len(frames) - 1
-        if rig.task.state["step"] == ALIGN and not retakes:
-            corrections += 1
-        transmit(frames, guard, feedback)
+    def eye(run):
+        if run.leg and case in {"estop", "serial"}:
+            _stop(rig, run, case)
+            if recorded is not None:
+                raise RuntimeError("No post-correction exposure in the recording")
+        if recorded is not None:
+            return recorded.copy()
+        return camera(run.leg)
 
-    def actuate(step: str, goal: list[int]) -> list[int]:
-        nonlocal remaining
-        remaining -= 1
-        measured = goal.copy()
-        if step == "移至预抓高度" and not remaining and not scene.release_count:
-            measured = HOVER.copy()
-        elif step == ALIGN and not retakes:
-            measured = HOVER.copy()
-            measured[1:4] = JOINTS[round((len(JOINTS) - 1) * (span - remaining - 1) / (span - 1))]
-        actual = move(step, measured)
-        run.writes.append((step, goal.copy(), actual.copy()))
-        return actual
-
-    def wrist() -> np.ndarray:
-        nonlocal retakes
-        if scene.release_count or scene.result["step"] not in {ALIGN, "下降至观察高度", "下降抓取", "近距复核"}:
-            return capture()
-        if scene.result["step"] == ALIGN:
-            run.views.append((len(run.writes), scene.q.copy()))
-            if recorded is not None and not corrections:
-                return recorded[len(run.views) - 1].copy()
-            if corrections:
-                retakes += 1
-                if retakes == 1:
-                    reports.append(rig.task.state["motion_feedback"][-1])
-                if retakes == 1 and scenario in {"estop", "serial"}:
-                    run.stop_at = len(rig.sim.history)
-                    if scenario == "serial":
-                        rig.sim.drop = CMD_READ_POS
-                    else:
-                        rig.mgr.estop()
-                        if recorded is not None:
-                            raise RuntimeError("No post-correction exposure in the recording")
-        frame = _exposure(scene, decoy=False)
-        if scenario == "offset" and retakes:
-            # The same encoder readings can hide an extra millimetre of
-            # mechanical deflection. Keep the projection offset through descent.
-            frame = np.roll(frame, (5, 4), axis=(0, 1))
-        if scenario == "unstable" and retakes and retakes % 2 == 0:
-            frame = np.roll(frame, 16, axis=1)
-        return frame
-
-    def infer(raw: np.ndarray, model: str) -> list[dict]:
-        # Exercise the deployed two-frame path with synthetic segmentations.
-        mask = cv2.inRange(raw, np.array(scene.paint, np.uint8), np.array(scene.paint, np.uint8))
+    def infer(raw, model):
+        mask = cv2.inRange(raw, scene.paint, scene.paint)
         (contour,) = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
         return [{"color": "green", "score": 0.96, "points": contour[:, 0].tolist()}]
 
-    engine = rig.task.segmenter
-    # Synthetic optics include the virtual AT32 pad bias. The recorded
-    # exposures already include their real offset from the registered target.
-    green = GREEN
     if recorded is None:
-        green = GREEN + PAD_BIAS
+        engine = rig.task.segmenter
         patch.setattr(engine, "active_wrist", lambda: "b" * 32)
         patch.setattr(engine, "prepare_active_wrist", lambda: None)
         patch.setattr(engine, "wrist_pick_colors", lambda key: ("green",))
         patch.setattr(engine, "predict_wrist", infer)
-    patch.setattr(scene, "fixed_feedback", actuate)
-    patch.setattr(scene, "render_wrist", wrist)
-    patch.setattr(rig.mgr, "sort_segment", stream)
-    stones = [("green", green.tolist())]
-    if scenario == "two":
-        stones.append(("red", ROSE))
-    _approve(rig, scene, stones, [color for color, _ in stones], allow_folded_open=True)
-    result = _wait(rig)
-    rig.mgr._motion_thread.join(4)
-    assert not rig.mgr._motion_thread.is_alive()
-    assert len(run.writes) == rig.sim.history.count(CMD_WRITE_POS)
-    assert corrections == 1, (corrections, result["message"], run.views, run.writes[-1:])
-    assert reports and reports[0]["step"] == ALIGN and reports[0]["tail_recheck"] is True, result["message"]
-    assert reports[0]["actual"] == TAIL
-    return result, run
+
+    state, run = _run(
+        rig, scene, patch, green, hover, actuate=actuate, eye=eye, standby=STANDBY, include_rose=case == "two",
+    )
+    (start, _), (after, measured) = run.views
+    assert measured == tail and (after, tail) in run.reads
+    assert start < after and all(step == ALIGN for step, _, _ in run.writes[start:after])
+    assert all(not report.get("tail_recheck") for report in state["motion_feedback"])
+    return state, run
 
 
-@pytest.mark.parametrize("scenario", ["aligned", "offset"])
-def test_r19_recheck_at_tail_before_descent(rig, fixed, monkeypatch, scenario):  # noqa: F811
-    result, run = _round(rig, fixed, monkeypatch, scenario)
-    assert result["phase"] == "completed", (result["step"], result["message"], run.views)
-    steps = [s for s, _, _ in run.writes]
-    descent = steps.index("下降至观察高度")
-    assert descent < steps.index("下降抓取") < steps.index("合爪")
-    tail_at = run.views[2][0]
-    assert run.views[2:4] == [(tail_at, TAIL)] * 2
-    assert run.views[-2:] == [(descent, run.writes[descent - 1][2])] * 2
+def _round(rig, scene, patch, scenario, *, recorded=None):
+    def camera(leg):
+        frame = _exposure(scene, decoy=False)
+        # A first or second static view can be shifted. There is no duplicate
+        # exposure at the same pose to compare against the original image.
+        if scenario == "offset" and leg:
+            frame = np.roll(frame, (5, 4), axis=(0, 1))
+        if scenario == "unstable" and leg:
+            frame = np.roll(frame, 16, axis=1)
+        return frame
+
+    return _replay_tail(rig, scene, patch, GREEN, HOVER, TAIL, JOINTS, camera, scenario, recorded=recorded)
+
+
+@pytest.mark.parametrize("scenario", ["aligned", "offset", "unstable", "two"])
+def test_r19_one_fresh_view_at_tail_before_descent(rig, fixed, monkeypatch, scenario):  # noqa: F811
+    state, run = _round(rig, fixed, monkeypatch, scenario)
     assert math.dist(fixed.planner.tcp(TAIL)[:2], GREEN) < 2
-    # The offset here is about one millimetre. It no longer costs another move.
-    assert tail_at == descent
-    assert fixed.grasp_attempts == fixed.release_count == 1
-    (event,) = fixed.release_events
-    assert event["slot_id"] == 1 and event["detached"] and event["independent_contained"]
+    descent = next(i for i, (step, _, _) in enumerate(run.writes) if step == LOW)
+    tail = run.views[1][0]
+    assert run.leg == 1 and tail == descent
+    _delivered(fixed, state, (1, 2) if scenario == "two" else (1,))
 
 
-def test_r19_tail_recheck_does_not_transfer_to_rose(rig, fixed, monkeypatch):  # noqa: F811
-    result, run = _round(rig, fixed, monkeypatch, "two")
-    assert result["phase"] == "completed", (result["step"], result["message"], run.views)
-    assert [event["slot_id"] for event in fixed.release_events] == [1, 2], (result["message"], fixed.pick_error)
-    assert all(event["detached"] and event["independent_contained"] for event in fixed.release_events)
-    assert not any(row.get("tail_recheck") for row in result["motion_feedback"])
-    assert fixed.grasp_attempts == fixed.release_count == 2 and not result["possible_load"]
-
-
-@pytest.mark.parametrize("fault", ["estop", "serial", "unstable"])
-def test_r19_unstable_pair_skips_but_hard_fault_stops_all_writes(rig, fixed, monkeypatch, fault):  # noqa: F811
-    result, run = _round(rig, fixed, monkeypatch, fault)
-    assert fixed.grasp_attempts == fixed.release_count == 0
-    if fault == "unstable":
-        assert result["phase"] == "completed" and "跳过 1 项" in result["message"]
-        assert run.views[-2:] == [(run.views[-1][0], TAIL)] * 2
-        assert all(step not in {"下降抓取", "合爪"} for step, _, _ in run.writes)
-        assert not result["possible_load"]
-    else:
-        assert result["phase"] in {"error", "stopped"}, result["message"]
-        assert run.views[-1] == (len(run.writes), TAIL)
-        assert run.stop_at is not None and rig.mgr.get_snapshot()["estop"]
-        assert CMD_WRITE_POS not in rig.sim.history[run.stop_at:]
+@pytest.mark.parametrize("fault", ["estop", "serial"])
+def test_r19_interruption_at_tail_stops_all_writes(rig, fixed, monkeypatch, fault):  # noqa: F811
+    state, run = _round(rig, fixed, monkeypatch, fault)
+    assert run.views[-1] == (len(run.writes), TAIL)
+    _stopped(rig, fixed, state, run)
 
 
 @pytest.mark.skipif(not os.getenv("NEXARM_WRIST_R17_PACKAGE"), reason="Needs local wrist ONNX package")
-def test_r19_field_pair_reaches_new_exposure_without_blind_descent(rig, fixed, monkeypatch):  # noqa: F811
+def test_r19_field_frame_reaches_new_exposure_without_blind_descent(rig, fixed, monkeypatch):  # noqa: F811
     root = Path(__file__).resolve().parents[2] / "studio/data/vision_samples/2026-12-31"
     first = root / "154153_642_00627ed4/raw_wrist.png"
-    confirm = root / "154153_642_62da6c33/raw_wrist.png"
-    if not first.exists() or not confirm.exists():
+    if not first.exists():
         pytest.skip("Needs local 15:41:53 pregrasp images")
-    frames = (cv2.imread(str(first)), cv2.imread(str(confirm)))
-    assert all(frame is not None for frame in frames)
+    frame = cv2.imread(str(first))
+    assert frame is not None
     engine = rig.task.segmenter
     model = engine.models.import_model(Path(os.environ["NEXARM_WRIST_R17_PACKAGE"]).read_bytes())
     engine.models.activate(model["id"], engine.prepare_loaded_wrist, target="wrist")
@@ -200,9 +122,7 @@ def test_r19_field_pair_reaches_new_exposure_without_blind_descent(rig, fixed, m
 
     monkeypatch.setattr(engine, "predict_wrist", record)
     fixed.cfg["table"]["profiles"]["wrist_pick"]["board_neutral"] = True
-    result, run = _round(rig, fixed, monkeypatch, "estop", recorded=frames)
-    assert len(seen) == 2 and all(np.array_equal(a, b) for a, b in zip(seen, frames, strict=True))
-    assert [q for _, q in run.views] == [HOVER, HOVER, TAIL], result["message"]
-    assert run.stop_at is not None and rig.mgr.get_snapshot()["estop"]
-    assert CMD_WRITE_POS not in rig.sim.history[run.stop_at:]
-    assert fixed.grasp_attempts == fixed.release_count == 0
+    result, run = _round(rig, fixed, monkeypatch, "estop", recorded=frame)
+    assert len(seen) == 1 and np.array_equal(seen[0], frame)
+    assert [q for _, q in run.views] == [HOVER, TAIL], result["message"]
+    _stopped(rig, fixed, result, run)

@@ -23,7 +23,7 @@ pytestmark = pytest.mark.base
         pytest.param(True, True, [("green", [151.5, -152.9]), ("brown", [222.6, -99.8])], id="wide"),
     ],
 )
-def test_two_stones_from_standby_align_at_every_height(
+def test_two_stones_from_standby_align_only_at_hover(
     rig: Scene,  # noqa: F811
     fixed: TableSimulation,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
@@ -31,7 +31,7 @@ def test_two_stones_from_standby_align_at_every_height(
     wide: bool,
     stones: list[tuple[str, list[float]]],
 ) -> None:
-    """Each stone needs its own hover reference and three aligned pairs before closure."""
+    """Each stone gets a fresh hover alignment before its uninterrupted descent."""
     _standby(rig, fixed)
     if not closed:
         fixed.q = [970, 3047, 1071, 2071, 2058, 1200]
@@ -48,7 +48,6 @@ def test_two_stones_from_standby_align_at_every_height(
             return acquire(index)
 
         monkeypatch.setattr(rig.task.cameras, "acquire", reader)
-    stages = ["夹爪视觉纠偏", "下降至观察高度", "近距复核", "下降抓取"]
     aligned = []
     publish = rig.task.publish
 
@@ -57,7 +56,7 @@ def test_two_stones_from_standby_align_at_every_height(
         servo = updates.get("wrist_servo") or {}
         if servo.get("state") == "aligned":
             aligned.append(
-                (rig.task.state["color"], servo["stage"], fixed.grasp_attempts, fixed.release_count)
+                (rig.task.state["color"], servo["stage"], servo["z_mm"], fixed.grasp_attempts, fixed.release_count)
             )
 
     monkeypatch.setattr(rig.task, "publish", observe)
@@ -85,7 +84,9 @@ def test_two_stones_from_standby_align_at_every_height(
         opening = next(i for i, q in enumerate(goals) if q[5] != HOME[5])
         assert opening > 1 and goals[opening - 1] == HIGH
         assert all(q[:2] == HOME[:2] and q[3:] == HOME[3:] for q in goals[:opening])
-    assert aligned == [(color, stage, i, i) for i, (color, _) in enumerate(stones) for stage in stages]
+    assert aligned == [
+        (color, "夹爪视觉纠偏", pytest.approx(45, abs=1), i, i) for i, (color, _) in enumerate(stones)
+    ]
     assert fixed.grasp_attempts == fixed.release_count == 2
     assert not result["possible_load"] and not fixed.grasped
     for (color, source, xy), index in zip(fixed.releases, (0, 2), strict=True):

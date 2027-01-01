@@ -1,5 +1,6 @@
 """Check R1 wrist corrections on the in-memory OEM follower and synthetic cameras."""
 
+import struct
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -14,13 +15,16 @@ pytestmark = [pytest.mark.base, pytest.mark.parametrize("fixed", ["r1"], indirec
 STONES = [("green", [140.3, -80]), ("red", [230.3, -80]), ("brown", [185.3, -175])]
 
 
-@pytest.mark.parametrize("step", ["夹爪视觉纠偏", "下降至观察高度", "近距复核", "下降抓取"])
+@pytest.mark.parametrize(
+    "step,height", [("夹爪视觉纠偏", None), ("下降抓取", None), ("下降抓取", 26), ("下降抓取", 14)]
+)
 @pytest.mark.parametrize("fault", ["estop", "feedback_loss"])
-def test_r1_interrupt_after_first_wrist_motion_packet(
+def test_r1_interrupt_during_correction_or_descent(
     rig,  # noqa: F811
     fixed,  # noqa: F811
     monkeypatch,
     step: str,
+    height: int | None,
     fault: str,
 ) -> None:
     """Do not retry, descend or advance to another colour after a wrist-stage fault."""
@@ -34,6 +38,11 @@ def test_r1_interrupt_after_first_wrist_motion_packet(
         cmd = data[4]
         if rig.task.state["step"] == step:
             if cmd == CMD_WRITE_POS:
+                # Interrupt at the old observation heights inside one continuous stroke.
+                if height is not None and not writes:
+                    target = list(struct.unpack("<6h", data[5:-1]))
+                    if rig.task.planner.tcp(target)[2] > height:
+                        return write(data)
                 writes.append(len(sim.history))
                 if fault == "estop" and len(writes) == 1:
                     # The C++ follower consumes this in-flight write before the
@@ -72,7 +81,11 @@ def test_r1_interrupt_after_first_wrist_motion_packet(
     worker.join(5)
     assert not worker.is_alive()
     result = rig.task.status()
-    assert len(writes) == 1, result["message"]
+    if fault == "feedback_loss" and height is not None:
+        # Position is sampled every third waypoint in an uninterrupted segment.
+        assert 1 <= len(writes) <= 3 and writes[-1] < dropped[0]
+    else:
+        assert len(writes) == 1, result["message"]
     assert result["step"] == step and result["phase"] in {"stopped", "error"}
     assert not result["plan_id"] and not result["possible_load"]
     assert not fixed.grasp_attempts and not fixed.release_count
@@ -81,7 +94,7 @@ def test_r1_interrupt_after_first_wrist_motion_packet(
     assert [item["state"] for item in batch["items"]] == ["interrupted"] * len(STONES)
     assert all(item["rechecks"] == 0 for item in batch["items"])
     assert rig.mgr.get_snapshot()["estop"]
-    tail = sim.history[writes[0] + 1 :]
+    tail = sim.history[(dropped or writes)[0] + 1 :]
     forbidden = {CMD_WRITE_POS, CMD_TORQUE, follower_v1.RESET, follower_v1.PREPARE, follower_v1.CONFIRM}
     assert follower_v1.STOP in tail and not forbidden.intersection(tail)
     # An arriving leader packet may not take ownership after an interruption.
@@ -131,14 +144,13 @@ def test_r1_measured_collision_blocks_further_wrist_corrections(
     assert not fixed.grasp_attempts and not fixed.release_count and not result["possible_load"]
 
 
-def test_r1_wrist_corrects_first_descent_bias_and_delivers_once(
+def test_r1_wrist_corrects_hover_bias_and_delivers_once(
     rig,  # noqa: F811
     fixed,  # noqa: F811
     monkeypatch,
 ) -> None:
-    """Two biased exposures at the first descent must cause a correction before closure."""
-    stage = "下降至观察高度"
-    # Introduce a physical offset at descent, not a transient pixel glitch.
+    """A single biased hover exposure must cause a correction before descent."""
+    stage = "夹爪视觉纠偏"
     fixed.tool_offset_mm = [-6.0, 2.0]
     publish = rig.task.publish
     render = fixed.render_wrist
@@ -157,7 +169,7 @@ def test_r1_wrist_corrects_first_descent_bias_and_delivers_once(
     def observe(**updates) -> None:
         publish(**updates)
         servo = updates.get("wrist_servo") or {}
-        if servo.get("state") == "correcting" and servo["stage"] == stage:
+        if servo.get("state") == "correcting" and servo["stage"] == stage and "delta_mm" in servo:
             corrections.append((servo["stage"], len(observations), fixed.grasp_attempts))
 
     def correct(data: bytes) -> int:
@@ -174,8 +186,8 @@ def test_r1_wrist_corrects_first_descent_bias_and_delivers_once(
     _approve(rig, fixed, STONES[:1], colors=["green"])
     result = _wait(rig)
     assert result["phase"] == "completed", result["message"]
-    assert observations[:2] == [(-12.0, 2.0)] * 2
-    assert any(name == stage and frames >= 2 and not attempts for name, frames, attempts in corrections)
+    assert observations == [(-12.0, 2.0)] * 2
+    assert corrections == [(stage, 1, 0)]
     assert restored == [0]
     assert result["batch"]["items"][0]["state"] == "completed"
     assert fixed.grasp_attempts == fixed.release_count == 1 and not result["possible_load"]

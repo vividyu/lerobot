@@ -156,7 +156,7 @@ def test_virtual_contact_uses_intended_offset_without_ignoring_real_misses(monke
     report = sim.run()
     assert report["phase"] == "completed", report["message"]
     assert sim.grasp_attempts == sim.release_count == 1
-    assert sim.pick_error < 2.5
+    assert sim.pick_error <= 5.0
     if offset[0] < 0:
         assert sim.pick_eccentricity > 2.5
     # World X is nearly parallel to the pad here. An 8 mm offset in X

@@ -44,14 +44,14 @@ def test_scope_ends_before_descent_and_next_colour(rig, fixed, monkeypatch):  # 
     monkeypatch.setattr(engine, "predict_wrist", infer)
     result, _ = joint._round(rig, fixed, monkeypatch, joint.R16, replay_slip=False, include_rose=True)
     assert result["phase"] == "completed", (result["step"], result["message"], calls)
-    assert len(calls) >= 2 and set(calls) == {(joint.ALIGN, 0)}
+    assert calls == [(joint.ALIGN, 0)]
     assert [e["slot_id"] for e in fixed.release_events] == [1, 2]
     assert all(e["detached"] and e["independent_contained"] for e in fixed.release_events)
 
 
 @pytest.mark.skipif(not os.getenv("NEXARM_WRIST_R17_PACKAGE"), reason="Requires local R17 model and camera pair")
-def test_real_r17_pair_reaches_vertical_descent_then_estop(rig, fixed, monkeypatch):  # noqa: F811
-    """Replay only the two recorded views. Do not invent later exposures."""
+def test_real_r17_exposure_reaches_vertical_descent_then_estop(rig, fixed, monkeypatch):  # noqa: F811
+    """Replay one actual exposure before the first descent write."""
     root = Path(__file__).resolve().parents[2]
     paths = sorted((root / "studio/data/auto_capture/2026-12-31/wrist").glob("145502_*.png"))
     assert len(paths) == 2
@@ -72,7 +72,7 @@ def test_real_r17_pair_reaches_vertical_descent_then_estop(rig, fixed, monkeypat
 
     def stream(frames, guard, feedback):
         def check(target, actual):
-            if rig.task.state["step"] == "下降至观察高度" and not stop:
+            if rig.task.state["step"] == "下降抓取" and not stop:
                 stop.append(len(rig.sim.history))
                 rig.mgr.estop()
             feedback(target, actual)
@@ -81,9 +81,11 @@ def test_real_r17_pair_reaches_vertical_descent_then_estop(rig, fixed, monkeypat
 
     monkeypatch.setattr(joint, "_exposure", exposure)
     monkeypatch.setattr(rig.mgr, "sort_segment", stream)
-    result, run = joint._round(rig, fixed, monkeypatch, field, replay_slip=False)
-    assert seen == [field.hover, field.hover], (seen, result["message"])
-    # The stored pair is within 3.38 mm, so no lateral instruction is needed.
+    # Keep the original synthetic front camera for this wrist-only recording.
+    # There is no separately registered global image or post-motion exposure.
+    result, run = joint._round(rig, fixed, monkeypatch, field, replay_slip=False, register=False)
+    assert seen == [field.hover], (seen, result["message"])
+    assert joint.LOW in run.streams
     assert not result["corrections"] and not any(s == joint.ALIGN for s, _, _ in run.writes)
     assert stop and rig.mgr.get_snapshot()["estop"], result["message"]
     assert CMD_WRITE_POS not in rig.sim.history[stop[0]:]

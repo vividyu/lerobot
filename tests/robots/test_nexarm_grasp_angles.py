@@ -95,7 +95,7 @@ def test_nearby_is_not_touching_and_a_change_invalidates_the_angle() -> None:
     assert not sim.writes
 
 
-@pytest.mark.parametrize("axis,reason", [(4, "偏离选定档位"), (5, "夹爪开度发生变化")])
+@pytest.mark.parametrize("axis,reason", [(4, "偏离选定档位"), (5, "夹持余量不足")])
 def test_recheck_measured_jaws_before_first_descent(axis, reason):
     sim = TableSimulation(template("r1"), "green", "angle")
     read, actuate = sim.sort_read, sim.sort_segment
@@ -103,7 +103,7 @@ def test_recheck_measured_jaws_before_first_descent(axis, reason):
 
     def slip():
         pose = read()
-        if sim.result["step"] == "下降至观察高度":
+        if sim.result["step"] == "下降抓取":
             pose[axis] += 21 if axis == 4 else 500
         return pose
 
@@ -114,7 +114,7 @@ def test_recheck_measured_jaws_before_first_descent(axis, reason):
     sim.sort_read, sim.sort_segment = slip, record
     result = sim.run()
     assert result["phase"] == "error" and reason in result["message"]
-    assert "下降至观察高度" not in stages and sim.grasp_attempts == 0
+    assert "下降抓取" not in stages and sim.grasp_attempts == 0
 
 
 @pytest.mark.parametrize("offset,reason", [(46, "间距不足"), (-63, "无可用 J5")])

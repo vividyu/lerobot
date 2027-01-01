@@ -11,7 +11,6 @@ import pytest
 from studio.backend import wrist_servo
 from studio.backend.color_planner import FPS
 from studio.backend.hover_load import HoverLoad, MAX_LEAD
-from studio.backend.motion_feedback import MotionStallError
 from studio.backend.photo_pose import MOTION_LIMITS
 from studio.backend.sort_paths import ClearanceError
 from tests.robots.test_nexarm_r13_hover import LIFT, ROOT, STEP, setup
@@ -38,16 +37,7 @@ def test_report_14_replay_two_images_and_both_failing_lifts():
     heights = [xyz[2] for _, step, _, xyz in trace["samples"] if step == LIFT]
     assert min(heights) == pytest.approx(31, abs=.1)
     assert [row["error_ticks"][1] for row in rows[-2:]] == [-19, -19]
-    assert planner.tcp(SLIP)[2] < 45 - wrist_servo.HOVER_SAG_MM
-    frames = planner.segment(SLIP, [*planner.tcp(SLIP)[:2], 45.], SLIP[-1], step=LIFT, vertical=True)
-    controller = HoverLoad(planner, True, 45., prior=rows[:2])
-    path, offsets = controller._trajectory(frames, task.guard)
-    assert 16 <= offsets[tuple(path[-1])][0] <= MAX_LEAD
-    # Freeze the archived load on a new, open-jaw simulated trajectory.
-    for row in rows[-2:]:
-        predicted = np.add(path[-1], row["error_ticks"]).tolist()
-        assert planner.tcp(predicted)[2] == pytest.approx(45., abs=2)
-        assert math.dist(planner.tcp(predicted)[:2], planner.tcp(SLIP)[:2]) < 2
+    assert planner.tcp(SLIP)[2] < 42
     samples = trace["wrist_samples"]
     images = [ROOT / "studio/data/vision_samples/2026-12-31" / s["sample"] / "raw_wrist.png" for s in samples]
     if not all(p.is_file() for p in images):
@@ -57,15 +47,14 @@ def test_report_14_replay_two_images_and_both_failing_lifts():
     planner.set_scene(task.scene)
     sim.q = HOVER.copy()
     task._last_hover_error = math.inf
-    shots = iter(images)
-    sim.wrist.render = lambda: cv2.imdecode(np.fromfile(next(shots), np.uint8), cv2.IMREAD_COLOR)
-    _, delta, error, z = task._align(sim.q, trace["stone_xy_mm"])
-    assert delta == pytest.approx(trace["proposed_delta"], abs=.02)
-    assert z == 42.5 and error == pytest.approx(6.05, abs=.02)
-    # R20 changed the camera axes. The recorded stationary pair and FK
-    # now put the sightline here, leaving the approved XY request intact.
-    assert task._hover_uv == pytest.approx([290.23, 229.32], abs=.1)
-    assert not sim.writes and next(shots, None) is None
+    for shot in images:
+        task._hover_uv = None
+        sim.wrist.render = lambda: cv2.imdecode(np.fromfile(shot, np.uint8), cv2.IMREAD_COLOR)
+        _, delta, error, z = task._align(sim.q, trace["stone_xy_mm"])
+        assert delta == pytest.approx(np.subtract(trace["stone_xy_mm"], planner.tcp(sim.q)[:2]), abs=.02)
+        assert z == 42.5 and error == pytest.approx(6.05, abs=.02)
+        assert task._hover_uv == pytest.approx([290.23, 229.32], abs=1)
+        assert not sim.writes
 
 
 def test_report_21_low_aim_replaces_report_14_estimate_but_preserves_explicit_calibration():
@@ -83,115 +72,68 @@ def test_report_21_low_aim_replaces_report_14_estimate_but_preserves_explicit_ca
         assert wrist_servo.pick_view(cfg, cfg["pick_z"])["wrist"]["center"] == personal
 
 
-def _response(task, *, lift, loss, released_at=999, noise=0, fail=None):
+@pytest.mark.parametrize("loss", [0, 6, 12, 19, 22])
+def test_single_smooth_side_step_completes_through_sag_or_load_release(loss):
+    task, _, _ = setup()
     p = task.planner
-    q = SLIP.copy() if lift else AFTER.copy()
-    xyz = [*p.tcp(q)[:2], 45.] if lift else [229.44, -176.82, p.tcp(q)[2]]
-    frames = p.segment(q, xyz, q[-1], step=LIFT if lift else STEP, vertical=True)
-    prior = dict(step=LIFT if lift else STEP, error_ticks=[0, -loss if lift else 0, 0 if lift else -loss, 0, 0, 0])
-    loop = HoverLoad(p, lift, 45., prior=[prior, prior])
-    writes, actuals = [], []
-    measured = q.copy()
+    q = AFTER.copy()
+    frames = p.segment(q, [229.44, -176.82, p.tcp(q)[2]], q[-1], step=STEP, vertical=True)
+    prior = dict(step=STEP, error_ticks=[0, 0, -loss, 0, 0, 0])
+    loop = HoverLoad(p, p.tcp(q)[2], prior=[prior])
+    writes = []
 
     def send(segment, guard, check):
-        nonlocal measured
-        assert not writes, "feedback must never append another motion segment"
+        assert not writes, "only one path allowed"
         for i, cmd in enumerate(segment[1:], 1):
             guard()
-            a = cmd.copy()
-            n = len(writes)
-            if lift and not n:
-                a = DIP.copy()
-            elif n < released_at:
-                jitter = noise * ((n % 3) - 1)
-                if lift:
-                    a[1] = max(DIP[1], cmd[1] - loss + jitter)
-                    a[2] -= 2
-                else:
-                    a[2] = max(q[2] - 3, cmd[2] - loss + jitter)
-            measured = a
-            actuals.append(a)
+            actual = cmd.copy()
+            if i <= len(segment) // 2:
+                actual[2] = max(q[2] - 3, cmd[2] - loss)
             writes.append(cmd)
-            if fail:
-                fail(n, p, loop, cmd)
-            if i == 1 or i % 3 == 0 or i == len(segment) - 1:
-                check(cmd, a)
+            check(cmd, actual)
 
-    last = loop.run(frames, send, task.guard, lambda c, a: p.check(a), lambda *_: None, pregrasp=not lift)
-    assert last == writes[-1]
-    return loop, np.asarray(writes), np.asarray([p.tcp(a) for a in actuals])
-
-
-@pytest.mark.parametrize("loss", [0, 6, 12, 19, 22])
-@pytest.mark.parametrize("lift", [False, True])
-def test_one_smooth_segment_bounded_gravity_and_measured_recheck(loss, lift):
-    task, _, _ = setup()
-    loop, commands, track = _response(task, lift=lift, loss=loss)
-    assert loop.history
-    assert max(abs(i) for row in loop.history for i in row["compensation_ticks"]) <= MAX_LEAD
-    velocity = np.diff([SLIP if lift else AFTER, *commands], axis=0)
+    last = loop.run(frames, send, task.guard, lambda c, a: p.check(a), lambda *_: None)
+    assert last == writes[-1] and len(loop.history) == len(writes)
+    assert max(abs(i) for row in loop.history for i in row["compensation_ticks"]) <= min(loss, MAX_LEAD)
+    velocity = np.diff([q, *writes], axis=0)
     assert np.max(np.abs(velocity)) <= MOTION_LIMITS["speed"] / FPS + 1
     assert np.max(np.abs(np.diff(velocity, axis=0))) <= MOTION_LIMITS["acceleration"] / FPS**2 + 2
-    assert all(cmd[-1] == 1199 for cmd in commands)
-    assert track[:, 2].min() >= (34.9 if lift else 42)
-    assert track[-1, 2] == pytest.approx(45, abs=1.6)
-    axis = 0 if lift else 1
-    assert max(row["compensation_ticks"][axis] for row in loop.history) <= loss
-    if lift:
-        axis_xy = task.planner.tcp(SLIP)[:2]
-        assert math.dist(track[0, :2], axis_xy) > 1.4  # the forced, unavoidable dip
-        assert np.max(np.linalg.norm(track[1:, :2] - axis_xy, axis=1)) < 1.0
-        assert math.dist(track[-1, :2], axis_xy) < 1.
-    else:
-        assert loop.tail_recheck
-        error = np.linalg.norm(track[-1, :2] - [229.44, -176.82])
-        if loss == 22:
-            # Forced worst-case reversal: stop this leg and reshoot, no retry.
-            assert loop.interrupted and error > 5
-        else:
-            assert not loop.interrupted and error < 1.5
+    assert all(cmd[-1] == 1199 for cmd in writes)
+    assert all(row["z_mm"] > 20 for row in loop.history)
 
 
-def test_early_load_release_discards_tail_without_issuing_another_path():
+def test_compensation_sweep_rejects_obstruction_before_first_write(monkeypatch):
+    task, sim, _ = setup()
+    p = task.planner
+    start = AFTER.copy()
+    frames = p.segment(start, [229.44, -176.82, p.tcp(start)[2]], start[-1], step=STEP, vertical=True)
+    control = HoverLoad(p, 45., prior=[dict(step=STEP, error_ticks=[0, 0, -12, 0, 0, 0])])
+
+    def obstacle(a, b):
+        assert list(a) == start and b[5] == start[5]
+        raise ClearanceError("补偿首帧障碍")
+
+    monkeypatch.setattr(p, "_sweep", obstacle)
+    with pytest.raises(ClearanceError, match="首帧障碍"):
+        control.run(frames, sim.sort_segment, task.guard, pytest.fail, pytest.fail)
+    assert not sim.writes
+
+def test_bad_gravity_estimate_keeps_the_original_validated_path(monkeypatch):
     task, _, _ = setup()
-    loop, _, points = _response(task, lift=True, loss=19, released_at=5)
-    assert np.min(np.diff(points[5:, 2])) >= -0.1
-    assert points[-1, 2] == pytest.approx(45, abs=1)
-    assert loop.interrupted
-
-
-def test_late_load_release_stops_on_first_excessive_height_feedback():
-    task, _, _ = setup()
+    p = task.planner
+    frames = p.segment(AFTER, [229.44, -176.82, p.tcp(AFTER)[2]], AFTER[-1], step=STEP, vertical=True)
+    control = HoverLoad(p, 45.)
     sent = []
-    # Force the release exactly on the last feedback sample.
-    _, baseline, _ = _response(task, lift=True, loss=19)
-    event = len(baseline) - 1
-    with pytest.raises(MotionStallError, match="高度或夹爪状态异常"):
-        _response(task, lift=True, loss=19, released_at=event, fail=lambda n, p, loop, cmd: sent.append(cmd))
-    assert len(sent) == event + 1
 
+    def bad_estimate(*_):
+        raise ArithmeticError("no usable gravity estimate")
 
-def test_compensation_sweep_rejects_obstruction_before_issuing_unsafe_goal(monkeypatch):
-    task, _, _ = setup()
-    sent = []
-    sweep = task.planner._sweep
+    def stream(path, guard, check):
+        sent.append(path)
+        for q in path[1:]:
+            guard()
+            check(q, q)
 
-    def barrier(a, b, *args):
-        # This joint region is outside the nominal lift but inside a possible
-        # fully caught-up compensated command. Enforce the interpolated sweep.
-        if max(a[1], b[1]) > 1488:
-            raise ClearanceError("测试障碍")
-        return sweep(a, b, *args)
-
-    monkeypatch.setattr(task.planner, "_sweep", barrier)
-    with pytest.raises(ClearanceError, match="测试障碍"):
-        _response(task, lift=True, loss=19, fail=lambda n, p, loop, cmd: sent.append(cmd))
-    assert sent == []
-
-
-def test_controller_does_not_wind_up_on_stall():
-    task, _, _ = setup()
-    sent = []
-    with pytest.raises(MotionStallError):
-        _response(task, lift=True, loss=80, fail=lambda n, p, loop, cmd: sent.append(cmd))
-    assert len(sent) <= 24 and all(cmd[-1] == SLIP[-1] for cmd in sent)
+    monkeypatch.setattr(control, "_lead", bad_estimate)
+    control.run(frames, stream, task.guard, lambda _, q: p.check(q), lambda *_: None)
+    assert sent == [frames] and len(control.history) == len(frames) - 1

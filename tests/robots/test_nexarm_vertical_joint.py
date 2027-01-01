@@ -32,7 +32,7 @@ from tests.robots.test_nexarm_recovery_joint import _Capture
 pytestmark = [pytest.mark.base, pytest.mark.parametrize("fixed", ["r1"], indirect=True)]
 
 STONES = [("green", [164.0, -180.0]), ("red", [188.0, -140.0]), ("brown", [219.0, -95.0])]
-LIFTS = {"移至预抓高度", "下降至观察高度", "下降抓取", "提起核验", "下降至释放高度", "垂直撤离"}
+LIFTS = {"移至预抓高度", "下降抓取", "提起核验", "下降至释放高度", "垂直撤离"}
 HELD = {"提起核验", "搬运至 B 点", "下降至释放高度"}
 
 
@@ -140,9 +140,10 @@ def test_vertical_commands_reach_each_bowl(
         e["detached"] and e["independent_contained"] and e["independent_rim_clearance_mm"] > 0
         for e in fixed.release_events
     )
-    for stage in ("下降至观察高度", "下降抓取"):
-        assert sum(view["step"] == stage for view in trace["wrist"]) == 2 * count
-    assert len(trace["wrist"]) <= 7 * count
+    views = [view["step"] for view in trace["wrist"]]
+    assert views.count("夹爪视觉纠偏") == count
+    assert {"下降至观察高度", "近距复核", "下降抓取", "合爪前预检"}.isdisjoint(views)
+    assert len(views) <= 2 * count
     assert len(trace["feedback"]) > 0
     assert sum(len(s["goals"]) for s in trace["segments"]) == rig.sim.history.count(CMD_WRITE_POS)
 
@@ -163,6 +164,9 @@ def test_vertical_commands_reach_each_bowl(
                 assert all(g["held"] and g["actual"][5] == fixed.contact_tick for g in goals)
             if step in LIFTS:
                 assert np.linalg.norm(poses[:, :2] - poses[0, :2], axis=1).max() <= 1, step
+                if step == "下降抓取":
+                    assert poses[0, 2] == pytest.approx(45, abs=1)
+                    assert poses[-1, 2] == pytest.approx(fixed.cfg["pick_z"], abs=1)
             elif step == "夹爪视觉纠偏":
                 assert np.ptp(poses[:, 2]) <= 1, step
             elif step in ("接近玉石", "搬运至 B 点"):
@@ -191,6 +195,7 @@ def test_vertical_commands_reach_each_bowl(
                 continue
             assert poses[:, 3].max() <= 1, step
         assert seen >= LIFTS | {"接近玉石", "合爪", "搬运至 B 点", "松爪"}
+        assert {"下降至观察高度", "近距复核"}.isdisjoint(seen)
         assert len(holds) == 1 and fixed.contact_tick <= next(iter(holds)) < fixed.cfg["close_tick"]
 
 
@@ -226,8 +231,8 @@ def test_pause_and_reanchor_from_measured_pose(
     def interrupt(packet: bytes) -> int:
         count = write(packet)
         current = rig.task.state["step"]
-        # Include every withdrawal and correction packet after the low interruption.
-        retreat = step == "下降抓取" and len(sent) >= stop_at and current == "下降至观察高度"
+        # Include the empty-jaw withdrawal after a low interruption.
+        retreat = step == "下降抓取" and len(sent) >= stop_at and current == "空夹撤离"
         if packet[4] == CMD_WRITE_POS and (current == step or retreat):
             sent.append((list(struct.unpack("<6h", packet[5:-1])), len(sim.history) - 1))
             if len(sent) == stop_at:
@@ -264,8 +269,15 @@ def test_pause_and_reanchor_from_measured_pose(
     wrist.frozen = 0.0
     result = _wait(rig)
     assert result["phase"] == "completed", result["message"]
-    assert fixed.grasp_attempts == fixed.release_count == 1
-    assert fixed.release_events[0]["independent_contained"]
+    assert fixed.grasp_attempts == 1
+    if step == "下降抓取":
+        # The J1 shift puts the stone outside the open jaw. A low lateral
+        # recovery would chase it between the fingers. Withdraw empty instead.
+        item = result["batch"]["items"][0]
+        assert item["state"] == "skipped" and item["delivery_status"] == "empty_grip"
+        assert not fixed.release_count and not result["possible_load"]
+    else:
+        assert fixed.release_count == 1 and fixed.release_events[0]["independent_contained"]
     assert min(len(front.exposures), len(wrist.exposures)) >= 3
     resumed = sent[stop_at:]
     assert resumed and CMD_WRITE_POS not in sim.history[stopped + 1 : resumed[0][1]]
@@ -279,13 +291,9 @@ def test_pause_and_reanchor_from_measured_pose(
     if step == "下降抓取":
         assert poses[:, 3].max() <= 1
         assert poses[0, 2] < fixed.table["stone_height_mm"]
-        # No lateral pursuit of the old position while flanking the stone.
-        low = poses[:, 2] < fixed.table["stone_height_mm"] + fixed.table["uncertainty_mm"]
-        turns = np.flatnonzero(np.diff(low))
-        assert len(turns) == 2 and low[0] and low[-1]
-        assert np.linalg.norm(poses[: turns[0] + 1, :2] - poses[0, :2], axis=1).max() <= 1
-        assert np.linalg.norm(poses[turns[1] + 1 :, :2] - poses[-1, :2], axis=1).max() <= 1
-        assert math.dist(poses[0, :2], poses[-1, :2]) > 2
+        assert poses[:, 2].min() == pytest.approx(fixed.cfg["pick_z"], abs=1)
+        assert poses[-1, 2] == pytest.approx(fixed.cfg["transit_z"], abs=1)
+        assert np.linalg.norm(poses[:, :2] - poses[0, :2], axis=1).max() <= 1
     elif detour:
         assert poses[:, 3].max() <= 1 and np.ptp(poses[:, 2]) <= 1
         # The resumed motion must itself avoid the pillar, not cut across the old corner.

@@ -86,8 +86,9 @@ def test_measured_axis_rejects_a_grasp_that_was_centered_only_in_the_plan(adapti
     if adaptive:
         arm.grasp_plan = {"roll_tick": arm.roll, "width_mm": 40.0, "offset_mm": [0, 0]}
     inputs = {"actual": ticks, "pick": center.tolist(), "before_close": True}
-    with pytest.raises(ValueError, match="双帧"):
-        grasp_angles.recheck(arm, stone, **inputs)
-    grasp_angles.recheck(arm, stone, **inputs, centers=[center.tolist()] * 2)
+    grasp_angles.recheck(arm, stone, **inputs)
+    with pytest.raises(ValueError, match="实测关节"):
+        grasp_angles.recheck(arm, stone, pick=center.tolist(), before_close=True)
+    shifted = dict(stone, xy=(center - 3.1 * axis).tolist(), outline_mm=(np.array(outline) - 3.1 * axis).tolist())
     with pytest.raises(ValueError, match="夹持余量"):
-        grasp_angles.recheck(arm, stone, **inputs, centers=[center.tolist(), (center - 3.1 * axis).tolist()])
+        grasp_angles.recheck(arm, shifted, **inputs)

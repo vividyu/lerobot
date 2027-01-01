@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
@@ -15,7 +16,8 @@ from tests.robots.test_nexarm_collision_only_mode import _configure_relaxed_sim
 from tests.robots.test_nexarm_contest_joint import _approve, _wait
 from tests.robots.test_nexarm_fixed_joint import fixed, rig  # noqa: F401
 from tests.robots.test_nexarm_folded_open import _standby
-from tests.robots.test_nexarm_vertical_joint import _Replay, _trace
+from tests.robots.test_nexarm_contact_aim import ROSE
+from backend import color_vision
 
 pytestmark = [pytest.mark.base, pytest.mark.parametrize("fixed", ["r1"], indirect=True)]
 
@@ -27,9 +29,9 @@ SLIP = [1383, 1458, 2396, 2862, 2046, 1198]
 PAD_BIAS = np.array([-4.0, 2.0])  # TableSimulation.fixed_feedback physical model
 # Move the virtual stone by the fixture's pad bias so the true relative
 # centring error at the recorded ticks matches the field coordinates.
-GREEN = (np.array([229.88, -176.99]) + PAD_BIAS).tolist()
+GREEN = [229.88, -176.99]
 ALIGN = "夹爪视觉纠偏"
-RESTORE = "恢复预抓高度"
+LOW = "下降抓取"
 
 
 def _exposure(scene: TableSimulation, *, decoy: bool) -> np.ndarray:
@@ -44,7 +46,7 @@ def _exposure(scene: TableSimulation, *, decoy: bool) -> np.ndarray:
     sightline = np.array([320.0, 240.0]) + np.array([-1.45, 155.44]) * np.clip((45.0 - z) / 40.0, 0, 1)
     dx, dy = scene.pick - [x, y] - PAD_BIAS
     if decoy:
-        # A same-colour false match beyond the 18 mm association radius, pointing the
+        # A same-colour false match beyond a single 15 mm correction, pointing the
         # opposite way. Only its projection changes, never the physical stone.
         dx -= 17.5
         dy += 17.5
@@ -56,127 +58,212 @@ def _exposure(scene: TableSimulation, *, decoy: bool) -> np.ndarray:
     return cv2.circle(frame, uv, round(scene.table["stone_radius_mm"] / scale), scene.paint, -1)
 
 
-def _run_slip(rig, scene: TableSimulation, patch: pytest.MonkeyPatch, fault: str | None = None):
+@dataclass
+class _Run:
+    writes: list[tuple[str, list[int], list[int]]] = field(default_factory=list)
+    reads: list[tuple[int, list[int]]] = field(default_factory=list)
+    views: list[tuple[int, list[int]]] = field(default_factory=list)
+    streams: list[str] = field(default_factory=list)
+    stop_at: int | None = None
+    span: int = 0
+    index: int = 0
+    leg: int = 0
+
+
+def _run(rig, scene, patch, xy, hover, *, actuate, eye, standby=STANDBY, include_rose=False,
+         interrupt=None, handoff=None, register=True):
+    """Use one global registration, virtual AT32 write log and measured wrist pose per exposure."""
     _standby(rig, scene)
-    scene.q = STANDBY.copy()
+    scene.q = standby.copy()
     rig.sim.step("POSE " + " ".join(map(str, scene.q)))
     _configure_relaxed_sim(scene)
     scene.cfg["wrist"].pop("contact_center", None)
-    actuate, render = scene.fixed_feedback, scene.render_wrist
-    captures = []
-    forced = {"移至预抓高度": HOVER, ALIGN: SLIP}
-    remaining = 0
+    scene.contact_uv = np.array([318.55, 395.44])
+    run = _Run()
+    move, capture, front = scene.fixed_feedback, scene.render_wrist, scene.render_front
+    send, usb, read = rig.mgr.sort_segment, rig.sim.write, rig.mgr.sort_read
+    project = color_vision._item
+
+    def registered(*args, **kwargs):
+        # Keep the recorded global centre independent of the virtual pad offset
+        # and synthetic camera rounding. The contact test still uses physical XY.
+        item = project(*args, **kwargs)
+        if item["color"] == "green" and math.dist(item["xy"], xy) < 2:
+            if "outline_mm" in item:
+                item["outline_mm"] = (np.asarray(item["outline_mm"]) + xy - item["xy"]).tolist()
+            item["xy"] = list(map(float, xy))
+        return item
+
+    def global_frame():
+        original = scene.pick
+        try:
+            if scene.color == "green" and not scene.release_count:
+                scene.pick = original - PAD_BIAS
+            return front()
+        finally:
+            scene.pick = original
 
     def feedback(step, goal):
-        nonlocal remaining
-        remaining -= 1
-        if step in forced and remaining == 0:
-            goal = forced.pop(step)
-        if fault == "no_lift" and step == RESTORE:
-            goal = SLIP
-        if fault == "serial" and step == RESTORE and "stop_at" not in trace:
-            # The first restore write reached the virtual AT32. Suppress the
-            # ensuing read and retries, never the stop acknowledgement.
-            trace["stop_at"] = len(rig.sim.history)
-            rig.sim.drop = CMD_READ_POS
-        return actuate(step, goal)
+        run.index += 1
+        measured = goal.copy()
+        if not scene.release_count:
+            if step == "移至预抓高度" and run.index == run.span:
+                measured = hover.copy()
+            else:
+                measured = actuate(run, step, measured)
+        actual = move(step, measured)
+        run.writes.append((step, goal.copy(), actual.copy()))
+        return actual
 
-    def eye():
-        if scene.result["step"] in {ALIGN, RESTORE, "下降至观察高度", "近距复核", "下降抓取"}:
-            captures.append((rig.sim.history.count(CMD_WRITE_POS), scene.q.copy()))
-            decoy = fault == "swap" and trace["segments"][-1]["step"] == RESTORE and trace.get("decoys", 0) < 2
-            if decoy:
-                trace["decoys"] = trace.get("decoys", 0) + 1
-            return _exposure(scene, decoy=decoy)
-        return render()
-
-    patch.setattr(scene, "fixed_feedback", feedback)
-    patch.setattr(scene, "render_wrist", eye)
-    trace = {} if fault in {"serial", "estop"} else _trace(rig, scene, patch)
-    transmit = rig.mgr.sort_segment
+    def wrist():
+        step = scene.result["step"]
+        assert step not in {LOW, "下降至观察高度", "近距复核"}
+        if step == ALIGN and not scene.release_count:
+            run.views.append((len(run.writes), scene.q.copy()))
+            return eye(run)
+        return capture()
 
     def stream(frames, guard, feedback):
-        nonlocal remaining
-        remaining = len(frames) - 1
+        step = rig.task.state["step"]
+        run.streams.append(step)
+        run.span, run.index = len(frames) - 1, 0
+        if step == ALIGN and not scene.release_count:
+            run.leg += 1
 
         def check(target, actual):
-            if fault == "estop" and rig.task.state["step"] == RESTORE and "stop_at" not in trace:
-                trace["stop_at"] = len(rig.sim.history)
-                rig.mgr.estop()
+            if interrupt and run.stop_at is None:
+                interrupt(run, step)
             feedback(target, actual)
 
-        return transmit(frames, guard, check)
+        send(frames, guard, check)
 
+    def write(packet):
+        if packet[4] == CMD_READ_POS and run.stop_at is None:
+            if rig.sim.drop == CMD_READ_POS:
+                run.stop_at = len(rig.sim.history)
+            run.reads.append((len(run.writes), scene.q.copy()))
+        return usb(packet)
+
+    def sort_read():
+        if rig.task.state["step"] == LOW:
+            handoff(run)
+        return read()
+
+    if register:
+        patch.setattr(color_vision, "_item", registered)
+        patch.setattr(scene, "render_front", global_frame)
+    patch.setattr(scene, "render_wrist", wrist)
+    patch.setattr(scene, "fixed_feedback", feedback)
     patch.setattr(rig.mgr, "sort_segment", stream)
-    _approve(rig, scene, [("green", GREEN)], ["green"], allow_folded_open=True)
-    return trace, captures
-
-
-@pytest.mark.parametrize("fault", [None, "swap"])
-def test_r13_reverse_and_sink_reobserves_before_level_or_close(rig, fixed, monkeypatch, fault) -> None:  # noqa: F811
-    trace, captures = _run_slip(rig, fixed, monkeypatch, fault)
-    state = _wait(rig)
-    segments = trace["segments"]
-    steps = [seg["step"] for seg in segments]
-    assert any(item["q"] == HOVER for item in trace["feedback"])
-    assert any(item["q"] == SLIP for item in trace["feedback"])
-    assert RESTORE in steps, (steps, state["message"])
-    i = steps.index(RESTORE)
-    first, restore = segments[i - 1 : i + 1]
-    assert first["step"] == ALIGN and first["start"] == HOVER and restore["start"] == SLIP
-    replay = _Replay(fixed)
-    start, slipped, goal = [np.array(replay.pose(q)) for q in (HOVER, SLIP, first["goals"][-1]["q"])]
-    assert start[2] - slipped[2] > 6
-    assert (slipped[:2] - start[:2]) @ (goal[:2] - start[:2]) < 0
-    lift = np.array([slipped, *(replay.pose(g["q"]) for g in restore["goals"])])
-    assert np.linalg.norm(lift[:, :2] - slipped[:2], axis=1).max() < 3
-    assert lift[-1, 2] == pytest.approx(45, abs=2)
-    assert all(g["q"][5] == SLIP[5] for g in restore["goals"])
-    sent = sum(len(seg["goals"]) for seg in segments[: i + 1])
-    # Two new stationary captures between the last lift packet and next move.
-    views = [q for packet, q in captures if packet == sent]
-    assert len(views) >= 2 and all(q == restore["goals"][-1]["actual"] for q in views)
-    if fault == "swap":
-        assert trace["decoys"] == 2 and len(views) >= 4, (steps, state["message"], state["corrections"], captures)
-    assert state["phase"] == "completed", (steps, state["message"])
-    descent = steps.index("下降至观察高度")
-    assert steps[i + 1] == ALIGN and steps.index("合爪") > steps.index("下降抓取") > descent > i
-    # At the measured 43 mm (pitch 90.62 degrees) the first correction
-    # should still point towards the field target, despite the oblique view.
-    assert state["corrections"][0] == pytest.approx([2.87, -3.30], abs=0.3)
-    dx, dy = state["corrections"][1]
-    assert dx > 0 and dy < 0
-    for seg in segments[i + 1 : descent]:
-        assert seg["step"] == ALIGN
-        z = [replay.pose(g["actual"])[2] for g in seg["goals"]]
-        assert min(z) >= 42 and max(z) <= 49, z
-    assert sum(math.hypot(*d) for d in state["corrections"]) <= 18
-    assert fixed.grasp_attempts == fixed.release_count == 1
-    (event,) = fixed.release_events
-    assert event["slot_id"] == 1 and event["detached"] and event["independent_contained"]
-    assert event["independent_rim_clearance_mm"] > 0
-
-
-def test_r13_failed_lift_does_not_rebase_at_the_lower_plane(rig, fixed, monkeypatch) -> None:  # noqa: F811
-    trace, _ = _run_slip(rig, fixed, monkeypatch, "no_lift")
-    state = _wait(rig)
-    steps = [s["step"] for s in trace["segments"]]
-    assert state["phase"] in {"error", "stopped"}, state["message"]
-    # Recovery can now be split into feedback windows, never a second XY move.
-    writes = sum(len(s["goals"]) for s in trace["segments"] if s["step"] == RESTORE)
-    assert 0 < writes < 100
-    assert set(steps[steps.index(RESTORE) :]) == {RESTORE}
-    assert fixed.q == SLIP and fixed.grasp_attempts == fixed.release_count == 0
-
-
-@pytest.mark.parametrize("fault", ["estop", "serial"])
-def test_r13_interrupt_restore_never_reissues_a_target(rig, fixed, monkeypatch, fault) -> None:  # noqa: F811
-    trace, _ = _run_slip(rig, fixed, monkeypatch, fault)
+    patch.setattr(rig.sim, "write", write)
+    if handoff:
+        patch.setattr(rig.mgr, "sort_read", sort_read)
+    stones = [("green", (np.asarray(xy) + PAD_BIAS).tolist())]
+    if include_rose:
+        stones.append(("red", ROSE))
+    _approve(rig, scene, stones, [color for color, _ in stones], allow_folded_open=True)
     state = _wait(rig)
     rig.mgr._motion_thread.join(4)
     assert not rig.mgr._motion_thread.is_alive()
-    assert "stop_at" in trace, state["message"]
-    assert CMD_WRITE_POS not in rig.sim.history[trace["stop_at"] :]
-    assert rig.mgr.get_snapshot()["estop"]
-    assert state["phase"] in {"error", "stopped"}
-    assert fixed.grasp_attempts == fixed.release_count == 0
+    assert len(run.writes) == rig.sim.history.count(CMD_WRITE_POS)
+    assert run.views and run.views[0][1] == hover, (state["message"], run.views)
+    assert all(q == run.writes[n - 1][2] for n, q in run.views)
+    assert len(run.views) <= 2 and len({n for n, _ in run.views}) == len(run.views)
+    assert run.leg <= 2 and all(math.hypot(*d) <= 15 for d in state["corrections"])
+    assert not {"恢复预抓高度", "下降至观察高度", "近距复核"}.intersection(run.streams)
+    return state, run
+
+
+def _stop(rig, run: _Run, fault: str):
+    if fault == "serial":
+        # Failure becomes observable at the next read in the 3-command polling window.
+        rig.sim.drop = CMD_READ_POS
+    else:
+        run.stop_at = len(rig.sim.history)
+        rig.mgr.estop()
+
+
+def _stopped(rig, scene, state, run):
+    assert state["phase"] in {"stopped", "error"}, state["message"]
+    assert run.stop_at is not None and rig.mgr.get_snapshot()["estop"]
+    assert CMD_WRITE_POS not in rig.sim.history[run.stop_at:]
+    assert scene.grasp_attempts == scene.release_count == 0
+
+
+def _delivered(scene, state, slots=(1,)):
+    assert state["phase"] == "completed", state["message"]
+    assert scene.grasp_attempts == scene.release_count == len(slots), (state["message"], scene.pick_error)
+    assert [event["slot_id"] for event in scene.release_events] == list(slots)
+    for event in scene.release_events:
+        assert event["detached"] and event["independent_contained"]
+        assert event["independent_rim_clearance_mm"] > 0
+    assert not state["possible_load"]
+
+
+def _empty(scene, state, run):
+    assert state["phase"] == "completed" and "跳过 1 项" in state["message"], state["message"]
+    assert scene.grasp_attempts == 1 and not scene.release_count and not scene.release_events
+    assert not state["possible_load"] and scene.q[5] == scene.cfg["open_tick"]
+    steps = [step for step, _, _ in run.writes]
+    assert "空夹张开" in steps and "搬运至 B 点" not in steps and "松爪" not in steps
+
+
+def _stuck(scene, state, run, pose):
+    # A frozen encoder leaves the measured grasp too high for a valid bowl release.
+    assert state["phase"] == "completed" and "跳过 1 项" in state["message"], state["message"]
+    assert "无可行释放高度" in state["message"] and not state["possible_load"]
+    assert scene.grasp_attempts == scene.release_count == 0
+    descent = [q for step, _, q in run.writes if step == LOW]
+    assert descent and all(q == pose for q in descent)
+    assert not {"合爪", "搬运至 B 点", "松爪"}.intersection(run.streams)
+
+
+def _run_slip(rig, scene, patch, fault=None):
+    def actuate(run, step, q):
+        if step == ALIGN and run.leg == 1 and run.index == run.span:
+            return SLIP.copy()
+        if fault == "stuck" and run.leg >= 1 and step in {ALIGN, LOW}:
+            return SLIP.copy()
+        return q
+
+    def interrupt(run, step):
+        if fault in {"estop", "serial"} and step == ALIGN and run.leg == 2:
+            _stop(rig, run, fault)
+
+    def eye(run):
+        return _exposure(scene, decoy=fault == "swap" and run.leg == 1)
+
+    return _run(rig, scene, patch, GREEN, HOVER, actuate=actuate, eye=eye, interrupt=interrupt)
+
+
+@pytest.mark.parametrize("fault", [None, "swap"])
+def test_r13_reverse_and_sink_reobserves_before_descent(rig, fixed, monkeypatch, fault):  # noqa: F811
+    state, run = _run_slip(rig, fixed, monkeypatch, fault)
+    (first, start), (second, slipped) = run.views
+    assert start == HOVER and slipped == SLIP
+    assert (second, SLIP) in run.reads and run.leg == 2
+    assert all(s == ALIGN for s, _, _ in run.writes[first:second])
+    origin, drift, goal = (np.asarray(fixed.planner.tcp(q)) for q in (HOVER, SLIP, run.writes[second - 1][1]))
+    assert origin[2] - drift[2] > 6
+    assert (drift[:2] - origin[:2]) @ (goal[:2] - origin[:2]) < 0
+    assert state["corrections"][0] == pytest.approx([3.38, -3.89], abs=0.02)
+    if fault == "swap":
+        assert math.hypot(*state["corrections"][1]) > 14.9
+        _empty(fixed, state, run)
+    else:
+        dx, dy = state["corrections"][1]
+        assert dx > 0 and dy < 0
+        _delivered(fixed, state)
+
+
+def test_r13_stuck_above_the_stone_cannot_report_a_delivery(rig, fixed, monkeypatch):  # noqa: F811
+    state, run = _run_slip(rig, fixed, monkeypatch, "stuck")
+    assert run.views[-1][1] == SLIP
+    _stuck(fixed, state, run, SLIP)
+
+
+@pytest.mark.parametrize("fault", ["estop", "serial"])
+def test_r13_interrupt_second_correction_never_reissues_a_target(rig, fixed, monkeypatch, fault):  # noqa: F811
+    state, run = _run_slip(rig, fixed, monkeypatch, fault)
+    assert run.views[-1][1] == SLIP and run.leg == 2
+    _stopped(rig, fixed, state, run)

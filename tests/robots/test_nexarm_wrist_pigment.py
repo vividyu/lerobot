@@ -37,7 +37,7 @@ def test_pale_and_shaded_green_do_not_merge_with_neutral_gain_noise(cfg: dict, l
     assert report["ok"], report["error"]
     center, _, entry = report["selected"]
     assert center == pytest.approx([306, 201], abs=1.5)
-    assert entry["center_supported"] and entry["sharp_ok"] and entry["solidity"] > 0.9
+    assert entry["center_filled"] and entry["sharp_ok"] and entry["solidity"] > 0.9
     assert not np.any(report["masks"]["merged"][290:380, 180:450])
 
 
@@ -68,12 +68,13 @@ def test_dark_pixels_cannot_borrow_support_from_a_different_component(
     report = color_vision.inspect_wrist(frame, color, cfg=cfg, pick_align=True)
     assert report["ok"] and report["selected"][0] == pytest.approx([270, 240], abs=1)
     cv2.circle(frame, (370, 240), 32, lit, -1)
-    assert color_vision.inspect_wrist(frame, color, cfg=cfg, pick_align=True)["reject_code"] == "duplicate"
+    report = color_vision.inspect_wrist(frame, color, cfg=cfg, pick_align=True)
+    assert report["ok"] and report["selected"][0] == pytest.approx([320, 240], abs=1)
 
 
 @pytest.mark.parametrize(("color", "lit"), [("green", (50, 104, 42)), ("red", (5, 0, 48))])
 @pytest.mark.parametrize("fault", ["gap", "hole", "blur"])
-def test_reconstructed_mask_still_requires_direct_center_continuity_and_sharpness(
+def test_opencv_pick_tolerates_gaps_and_holes_but_rejects_blur(
     cfg: dict, color: str, lit: tuple, fault: str,
 ) -> None:
     frame = _board()
@@ -85,8 +86,10 @@ def test_reconstructed_mask_still_requires_direct_center_continuity_and_sharpnes
     else:
         frame = cv2.GaussianBlur(frame, (41, 41), 10.0)
     report = color_vision.inspect_wrist(frame, color, cfg=cfg, pick_align=True)
-    assert not report["ok"]
-    assert report["reject_code"] == {"gap": "split", "hole": "center_empty", "blur": "blur"}[fault]
+    if fault == "blur":
+        assert not report["ok"] and report["reject_code"] == "blur"
+    else:
+        assert report["ok"] and report["selected"][0] == pytest.approx([320, 240], abs=1)
 
 
 def test_dark_red_extension_is_limited_to_board_neutral_wrist_pick(cfg: dict) -> None:

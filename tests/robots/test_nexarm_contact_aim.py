@@ -90,26 +90,41 @@ def test_legacy_oblique_camera_does_not_chase_the_cross_at_hover(color, xy, pose
         sim, planner, cfg, scene, color, sim.cancel, sim.result.update, lambda: None, sim.front, sim.wrist,
     )
     cycle._last_hover_error = math.inf
-    planned, delta, _, z = cycle._align(pose, xy)
-    assert frames == [0, 0] and sim.writes == 0
-    assert 0 < math.hypot(*delta) <= 8
-    assert math.dist(planned["stone"]["xy"], xy) < 1
-    assert z == planner.tcp(pose)[2]
+    proposal = cycle._align(pose, xy)
+    assert frames == [0] and sim.writes == 0
+    if math.dist(planner.tcp(pose)[:2], xy) <= wrist_servo.ALIGN_MM:
+        assert proposal is None
+    else:
+        planned, delta, _, z = proposal
+        assert 0 < math.hypot(*delta) <= wrist_servo.HOVER_STEP_MM
+        assert math.dist(planned["stone"]["xy"], xy) < 1
+        assert z == planner.tcp(pose)[2]
     assert cycle._pick_view(5)["wrist"]["center"] == [319, 395]
     assert cfg == original
 
 
-@pytest.mark.parametrize("fault", ["none", "low", "recovered", "estop", "lost", "blocked"])
-def test_missed_rose_levels_before_descent_and_never_overrides_a_fault(fault: str) -> None:
+@pytest.mark.parametrize("fault", ["none", "low", "visible", "estop", "lost", "blocked"])
+def test_single_rose_observation_does_not_override_a_control_or_clearance_fault(fault: str) -> None:
     """Use the captured 4.81 mm miss rather than a perfect synthetic hover."""
     sim = TableSimulation(for_color(_r1_relaxed_cfg(), "red"), "red")
     sim.set_stones([("red", ROSE)])
     original, render = sim.sort_segment, sim.wrist.render
     segments, seen = [], []
 
+    def blocked(*args, **kwargs):
+        raise color_task.ClearanceError("模拟下降前障碍物净距不足")
+
     def blank():
-        if sim.result["step"] == "夹爪视觉纠偏" and (fault != "recovered" or len(seen) < 3):
+        if sim.result["step"] == "夹爪视觉纠偏":
             seen.append(sim.writes)
+            if fault == "estop":
+                sim.cancel.set()
+            elif fault == "lost":
+                sim.pick_valid = lambda token: False
+            elif fault == "blocked":
+                sim.planner.check = blocked
+            elif fault == "visible":
+                return render()
             return np.full((480, 640, 3), 160, np.uint8)
         return render()
 
@@ -119,13 +134,6 @@ def test_missed_rose_levels_before_descent_and_never_overrides_a_fault(fault: st
         original(frames, guard, feedback)
         if step == "移至预抓高度":
             sim.q = HOVER.copy() if fault != "low" else [1299, 1617, 1776, 2377, 2045, 1199]
-        if step == "夹爪视觉纠偏":
-            if fault == "estop":
-                sim.cancel.set()
-            if fault == "lost":
-                sim.pick_valid = lambda token: False
-            if fault == "blocked":
-                sim.q = HOVER.copy()
 
     sim.wrist.render, sim.sort_segment = blank, trace
     result = sim.run(allow_folded_open=True)
@@ -133,57 +141,39 @@ def test_missed_rose_levels_before_descent_and_never_overrides_a_fault(fault: st
         assert result["phase"] == "error", result["message"]
         assert not any(step in {"合爪", "下降抓取"} for step, _ in segments)
         assert sim.release_count == sim.grasp_attempts == 0
-        assert segments[-1][0] == "夹爪视觉纠偏"
+        assert segments[-1][0] == "移至预抓高度" and seen == [sim.writes]
+        if fault == "blocked":
+            assert "障碍物净距不足" in result["message"]
         return
     assert result["phase"] == "completed", result["message"]
-    assert len(seen) >= 3 and len(set(seen[:3])) == 1
+    assert len(seen) == (0 if fault == "low" else 1)
     names = [s for s, _ in segments]
-    i = names.index("夹爪视觉纠偏")
+    assert "夹爪视觉纠偏" not in names and "下降至观察高度" not in names and "近距复核" not in names
+    assert sim.grasp_attempts == sim.release_count == 1
     if fault == "low":
-        # The existing open-jaw recovery lifts in place before observing.
-        lift = segments[i-1][1]
-        assert lift[-1, 2] - lift[0, 2] > 35 and np.ptp(lift[:, :2], axis=0).max() < 1
-    if fault == "recovered":
-        assert sim.grasp_attempts == sim.release_count == 1
-        assert sim.pick_error <= 2.5
+        assert "下降抓取" not in names
+        assert segments[names.index("合爪")][1][0, 2] == pytest.approx(5, abs=.4)
         return
-    # This simulated tool has a hidden (-4,+2) mm bias. Global-only
-    # correction cannot see it. Completed commands do not prove delivery.
-    assert sim.release_count == 0 and "未检测到玉石落盘" in result["message"]
-    assert names[i+1:i+3] == ["下降至观察高度", "下降抓取"]
-    shift = segments[i][1]
-    down = np.vstack([segments[i+1][1], segments[i+2][1]])
-    assert segments[i+1][1][-1, 2] == pytest.approx(26, abs=.4)
-    assert math.dist(shift[0, :2], ROSE) == pytest.approx(4.81, abs=.1)
-    assert np.ptp(shift[:, 2]) < 1 and math.dist(shift[-1, :2], ROSE) < 1
+    assert names.count("下降抓取") == 1
+    down = segments[names.index("下降抓取")][1]
+    assert math.dist(down[0, :2], ROSE) == pytest.approx(4.81, abs=.1)
     assert np.linalg.norm(down[:, :2] - down[0, :2], axis=1).max() <= 1
     assert down[-1, 2] == pytest.approx(5, abs=.4)
 
 
-def test_bottom_crop_needs_one_supported_match_and_visible_center() -> None:
+def test_bottom_crop_does_not_invent_a_center_from_a_previous_contour() -> None:
     cfg = _r1_relaxed_cfg()
     cfg["wrist"]["contact_center"] = [306, 398]  # earlier mount with bottom cropping
     cfg = wrist_servo.pick_view(cfg, 5)
-    full = cv2.circle(np.zeros((480, 640), np.uint8), (320, 240), 85, 255, -1)
-    contour = cv2.findContours(full, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0][0]
-    ref = wrist_servo.Reference.at_hover(((None, contour, {}),), [ROSE], ROSE)
     frame = np.full((480, 640, 3), 160, np.uint8)
     cv2.circle(frame, (306, 398), 104, (90, 15, 130), -1)
     report = color_vision.inspect_wrist(frame, "red", cfg=cfg, pick_align=True)
     assert not report["ok"] and report["reject_code"] == "clipped_or_large"
-    for flaw in ("hole", "second", "split", "shape"):
-        bad = deepcopy(report)
-        if flaw == "hole":
-            bad["masks"]["merged"][390:410, 290:320] = 0
-        elif flaw == "second":
-            bad["candidates"].append({"status": "valid"})
-        elif flaw == "split":
-            bad["candidates"][0]["failed_checks"].append(("split", "接缝"))
-        else:
-            bad["masks"]["merged"][:, :285] = 0
-        assert not ref.match_lower_edge(bad, cfg)
-    assert ref.match_lower_edge(report, cfg)
-    assert math.dist(report["selected"][0], [306, 398]) < 1
+    assert report["selected"] is None
+    frame.fill(160)
+    cv2.circle(frame, (306, 398), 65, (90, 15, 130), -1)
+    visible = color_vision.inspect_wrist(frame, "red", cfg=cfg, pick_align=True)
+    assert visible["ok"] and math.dist(visible["selected"][0], [306, 398]) < 1
 
 
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
@@ -206,15 +196,14 @@ def test_oem_two_stones_with_low_plane_parallax(rig, fixed, monkeypatch, legacy)
     assert [e["slot_id"] for e in fixed.release_events] == [1, 2]
     assert all(e["detached"] and e["independent_contained"] for e in fixed.release_events)
     assert fixed.grasp_attempts == fixed.release_count == 2
-    # Two stationary exposures per stone at both observation heights.
-    for step in ("下降至观察高度", "下降抓取"):
-        assert sum(w["step"] == step for w in trace["wrist"]) >= 4
+    assert not any(w["step"] in {"下降至观察高度", "近距复核", "下降抓取"} for w in trace["wrist"])
+    assert 2 <= sum(w["step"] == "夹爪视觉纠偏" for w in trace["wrist"]) <= 4
     assert trace["feedback"] and not state["possible_load"]
 
 
 @pytest.mark.parametrize("fixed", ["r1"], indirect=True)
-def test_oem_rose_miss_reacquires_after_level_move(rig, fixed, monkeypatch) -> None:  # noqa: F811
-    """Inject the recorded pose at AT32, lose three frames, then regain sight."""
+def test_oem_rose_miss_descends_vertically_at_the_measured_pose(rig, fixed, monkeypatch) -> None:  # noqa: F811
+    """Inject the recorded pose and lose the one wrist observation."""
     _standby(rig, fixed)
     _configure_relaxed_sim(fixed)
     send = fixed.fixed_feedback
@@ -227,7 +216,7 @@ def test_oem_rose_miss_reacquires_after_level_move(rig, fixed, monkeypatch) -> N
         return send(step, target)
 
     def camera():
-        if fixed.result["step"] == "夹爪视觉纠偏" and len(blanks) < 3:
+        if fixed.result["step"] == "夹爪视觉纠偏":
             blanks.append(fixed.q.copy())
             return np.full((480, 640, 3), 160, np.uint8)
         return render()
@@ -238,11 +227,12 @@ def test_oem_rose_miss_reacquires_after_level_move(rig, fixed, monkeypatch) -> N
     _approve(rig, fixed, [("red", ROSE)], ["red"], allow_folded_open=True)
     state = _wait(rig)
     assert state["phase"] == "completed", state["message"]
-    assert blanks == [HOVER] * 3
+    assert blanks == [HOVER]
     assert any(w["code"] == "wrist_align" for w in state["warnings"])
-    move = next(s for s in trace["segments"] if s["step"] == "夹爪视觉纠偏")
+    assert not any(s["step"] == "夹爪视觉纠偏" for s in trace["segments"])
+    move = next(s for s in trace["segments"] if s["step"] == "下降抓取")
     path = np.asarray([fixed.planner.tcp(t) for t in [move["start"], *[g["q"] for g in move["goals"]]]])
-    assert math.dist(path[0, :2], ROSE) > 4 and math.dist(path[-1, :2], ROSE) < 1
-    assert np.ptp(path[:, 2]) < 1 and path[:, 2].min() > 40
+    assert math.dist(path[0, :2], ROSE) == pytest.approx(4.81, abs=.1)
+    assert np.ptp(path[:, :2], axis=0).max() < 1 and path[-1, 2] == pytest.approx(5, abs=.4)
     assert fixed.grasp_attempts == fixed.release_count == 1
     assert fixed.release_events[0]["slot_id"] == 2 and fixed.release_events[0]["independent_contained"]

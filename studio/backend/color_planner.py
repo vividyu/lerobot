@@ -46,6 +46,7 @@ _ARM_SELF_BODIES = frozenset({
     "camera_link", "gripper_link", "gripper_base_link", "left_jaw_link", "right_jaw_link",
 })
 _MARGIN = MOTION_LIMITS["margin_mm"]
+_LIFT_STEPS = ("", "试提核验", "提起核验")  # Unnamed, vertical loaded IK is also a lift.
 _DOWN_RANGE = math.radians(15)
 # Geometry from the same calibrated URDF chain used by Studio's live TCP.
 _BASE, _SHOULDER, _ELBOW, _WRIST, _ROLL = [np.asarray(j[1]) * 1000 for j in _URDF_CHAIN]
@@ -253,16 +254,6 @@ class ColorPlanner:
             measured["stone"].setdefault("observed_xy", list(stone["xy"]))
             offset = math.hypot(*stone.get("pick_offset_mm", (0, 0)))
             reach = max(offset + error, stone.get("carry_offset_mm", 0.0))
-            # Planned offset, descent tolerance, wrist residual and survey uncertainty.
-            limit = offset + allowed + 2.0 + self.table["uncertainty_mm"]
-            for center in stone.get("wrist_centers_xy", ()):
-                displacement = math.dist([x, y], center)
-                if not math.isfinite(displacement) or displacement >= limit:
-                    if self.relaxed and math.isfinite(displacement):
-                        sort_policy.add_note(self.warnings, f"实测抓点与夹爪定位偏差 {displacement:.1f} mm，继续合爪")
-                    else:
-                        raise ValueError("实测抓点与夹爪双帧定位偏差过大。")
-                reach = max(reach, displacement)
             measured["stone"].update(
                 grasp_command_xy=list(command),
                 carry_offset_mm=reach,
@@ -279,7 +270,7 @@ class ColorPlanner:
             )
 
     def measured_lift(self, actual: list[int], scene: dict) -> dict:
-        """Continue vertically above a verified pickup without extending the support exemption."""
+        """Keep support contact through trial lift only, restoring clearance before transfer."""
         if not self.fixed or self.world is None:
             raise ValueError("缺少接触证据，无法确认试提。")
         if not self.contact:
@@ -287,7 +278,7 @@ class ColorPlanner:
                 sort_policy.add_note(self.warnings, "未检测到夹爪接触证据，按空夹继续搬运")
             else:
                 raise ValueError("缺少接触证据，无法确认试提。")
-        self.world.carry(True)
+        self.world.carry(True, lifting=self.step == "试提核验")
         self.check(actual)
         x, y, z = self.tcp(actual)
         stone = scene["stone"]
@@ -357,12 +348,19 @@ class ColorPlanner:
             if type(q) is not int or not max(1, lo) <= q <= min(4094, hi):
                 raise ValueError(f"分拣位置超出 J{i + 1} 限位，无法执行。")
 
+    def _within_lift_support(self, xyz: list[float] | np.ndarray) -> bool:
+        """Use the same pickup anchor for the lift start, a resumed lift and each readback."""
+        drift = math.dist(xyz[:2], self._pick)
+        if self.step in _LIFT_STEPS:
+            return drift <= 15 and xyz[2] >= self.world.grasp_z - 5
+        # Manual withdrawal keeps its own tighter bounds.
+        return drift <= 2 and xyz[2] >= self.world.grasp_z - self.table["uncertainty_mm"]
+
     def check(self, ticks: list[int]) -> None:
         """Reject an invalid joint pose or inadequate collision clearance."""
         self._check_limits(ticks)
         if self.table and self.world is not None and self.world.lifting:
-            x, y, z = self.tcp(ticks)
-            if math.dist([x, y], self._pick) > 2 or z < self.world.grasp_z - self.table["uncertainty_mm"]:
+            if not self._within_lift_support(self.tcp(ticks)):
                 # Off-axis feedback no longer qualifies for initial contact.
                 # Do not impose the pickup tolerance once the payload clears the board.
                 self.world.carry(True)
@@ -494,10 +492,9 @@ class ColorPlanner:
             raise ValueError("目标 XYZ 必须是三个有效毫米坐标。")
         if step in TRANSFERS:
             return self._transfer(start, list(xyz), grip, replan)
-        # Wrist corrections may occur at several survey heights. Never chase a
-        # stale hover Z; never drag the fingers sideways during a low stroke.
+        # Corrections stay in the measured horizontal plane.
         if step in CORRECTIONS or level:
-            if self.table and grip == self.cfg["open_tick"]:
+            if self.table and (step == "夹爪视觉纠偏" or grip == self.cfg["open_tick"]):
                 surface = (self.table.get("corner") or {}).get("surface_z_mm", 0)
                 if source[2] + TIP_ABOVE_TCP_MM <= surface + self.table["stone_height_mm"] + self.table["uncertainty_mm"]:
                     raise ValueError("指尖未离开玉石，须先竖直抬升再纠偏。")
@@ -822,14 +819,9 @@ class ColorPlanner:
             lift = (
                 carrying
                 and vertical
-                and self.step in ("", "试提核验", "提起核验")
+                and self.step in _LIFT_STEPS
                 and math.dist(xyz[:2], source[:2]) <= 1
-                and (self.step or math.dist(xyz[:2], self._pick) < 0.01)
-                and math.dist(source[:2], self._pick) <= 2
-                and (xyz[2] >= self.cfg["transit_z"] or (
-                    self.step == "提起核验" and xyz[2] >= self._transfer_floor()
-                ) or (self.fixed and xyz[2] == self.cfg["pick_z"] + 21))
-                and (not self.fixed or source[2] <= self.world.grasp_z + 2)
+                and self._within_lift_support(source)
                 and xyz[2] > source[2]
             )
             # In collision-only mode, retain conservative payload-vs-structure collision

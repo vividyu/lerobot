@@ -580,7 +580,7 @@ def scene_geometry(
         reference = _vector(center, 2, "观测中心")
         offset = _vector(stone.get("pick_offset_mm", [0, 0]), 2, "抓点偏移")
         command = _vector(stone.get("grasp_command_xy", source), 2, "抓取指令")
-        if math.hypot(*offset) > 3 or math.dist(command, np.add(reference, offset)) > 18:
+        if math.hypot(*offset) > 3 or math.dist(command, np.add(reference, offset)) > 30:
             if relaxed:
                 sort_policy.add_note(warnings, "抓点偏移或夹爪纠偏幅度偏大，继续执行")
             else:

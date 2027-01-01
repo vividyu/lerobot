@@ -298,8 +298,8 @@ def target_pixels(frame: np.ndarray, color: str, cfg: dict | None = None) -> np.
     return _stone_masks(frame, _image(frame, color), color, cfg, overhead=True)[0] != 0
 
 
-def _compact_metrics(contour: np.ndarray) -> dict[str, Any]:
-    """Compute independent compactness metrics without relaxing any geometric threshold."""
+def _compact_metrics(contour: np.ndarray, *, wrist_pick: bool = False) -> dict[str, Any]:
+    """Keep pickup texture tolerance separate from survey and delivery checks."""
     area = float(cv2.contourArea(contour))
     hull = cv2.convexHull(contour)
     hull_area = float(cv2.contourArea(hull))
@@ -317,8 +317,8 @@ def _compact_metrics(contour: np.ndarray) -> dict[str, Any]:
                     max_defect = float(defects[:, 0, 3].max()) / 256.0
         except cv2.error:
             pass
-    solidity_ok = hull_area > 0 and area >= 0.82 * hull_area
-    aspect_ok = short > 0 and long < 2.4 * short
+    solidity_ok = hull_area > 0 and area >= (0.45 if wrist_pick else 0.82) * hull_area
+    aspect_ok = short > 0 and long < (4.0 if wrist_pick else 2.4) * short
     fill_ok = short > 0 and area >= 0.5 * short * long
     return {
         "area": round(area, 2),
@@ -330,7 +330,7 @@ def _compact_metrics(contour: np.ndarray) -> dict[str, Any]:
         "solidity_ok": bool(solidity_ok),
         "aspect_ok": bool(aspect_ok),
         "fill_ok": bool(fill_ok),
-        "compact_ok": bool(solidity_ok and aspect_ok and fill_ok),
+        "compact_ok": bool(solidity_ok and aspect_ok and (wrist_pick or fill_ok)),
     }
 
 
@@ -870,8 +870,7 @@ def _wrist_layers(
     if pick_align or transport:
         # Recover pale green mineral veins inside a dark-green jade silhouette
         # without touching neutral white board, cast shadows or black fingers.
-        # This proposes an outer contour only. The original pixels below
-        # remain authoritative when the candidate is checked for a split.
+        # Holding and delivery checks also inspect the unfiltered pixels.
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
         vein = (
             (lab[:, :, 1] <= 126)
@@ -901,7 +900,7 @@ def _wrist_layers(
             if (
                 np.mean(g[inside] < (30 if transport else 35)) >= (0.20 if transport else 0.15)
                 and np.mean((green[inside] != 0) | (vein[inside] != 0)) >= (0.80 if transport else 0.70)
-                and np.mean(green[inside] != 0) >= (0.60 if transport else 0.45)
+                and (not transport or np.mean(green[inside] != 0) >= 0.60)
                 and np.mean(core[inside]) >= (0.20 if transport else 0.18)
             ):
                 dark[inside] = shade[inside]
@@ -929,28 +928,10 @@ def wrist_mask(frame: np.ndarray, color: str, cfg: dict | None) -> tuple[np.ndar
     return merged, dark
 
 
-def _pale_green_center(
-    image: np.ndarray, support: np.ndarray, pocket: np.ndarray, u: int, v: int, area: float,
-) -> bool:
-    """A small enclosed mineral patch must itself be green, even at the centroid."""
-    if cv2.countNonZero(pocket.astype(np.uint8)) > area * 0.02:
-        return False
-    # Never use the closed silhouette here. A neutral hole, even one pixel
-    # wide, must not borrow colour from the surrounding stone.
-    patch = support[v - 4 : v + 5, u - 4 : u + 5]
-    if patch.shape != (9, 9) or cv2.countNonZero(patch) < 0.6 * patch.size:
-        return False
-    weak = contest_stones.direct(image, cv2.cvtColor(image, cv2.COLOR_BGR2HSV), "green")
-    b, g, r = cv2.split(image.astype(np.int16))
-    green = (weak != 0) & (g - r >= 6) & (g - b >= 3)
-    return bool(green[v, u] and green[pocket].mean() >= 0.75)
-
-
 def _direct_wrist_support(
     frame: np.ndarray, direct: np.ndarray, mask: np.ndarray, contour: np.ndarray, center: np.ndarray,
-    *, pale_green: bool = False,
 ) -> tuple[bool, bool]:
-    """Return center support and a split flag using unfiltered pixels inside the contour."""
+    """Verify the centre and continuity of holding and delivery evidence."""
     x, y, w, h = cv2.boundingRect(contour)
     # Include a narrow margin so a second lobe that failed the independent
     # dark-core threshold cannot disappear on the far side of a narrow gap.
@@ -979,14 +960,6 @@ def _direct_wrist_support(
     if voids[0, 0] == 127:
         return False, split
     pocket = voids[1:-1, 1:-1] == 127
-    # Even a small independent island can be merged by morphology. Do not
-    # extend centre support when there is a second coherent patch nearby.
-    if (
-        pale_green and not split
-        and np.count_nonzero(areas >= max(32, areas.sum() * 0.01)) == 1
-        and _pale_green_center(frame[crop], support, pocket, u, v, cv2.contourArea(contour))
-    ):
-        return True, False
     level = np.max(frame[y : y + h, x : x + w][pocket], axis=1)
     short, long = sorted(cv2.minAreaRect(cv2.findNonZero(pocket.astype(np.uint8)))[1])
     vein = long >= 3 * max(short, 1) and short < min(w, h) * 0.10 and 4 <= np.median(level) < 35
@@ -1014,6 +987,47 @@ def consistent_wrist_contours(
     return cv2.countNonZero(masks[0] & masks[1]) >= 0.70 * cv2.countNonZero(masks[0] | masks[1])
 
 
+def _wrist_area_limit(cfg: dict | None, reference: float | None) -> float:
+    """Allow a known stone to grow with decreasing camera distance."""
+    frame_area = _SHAPE[0] * _SHAPE[1]
+    if reference and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
+        return max(frame_area / 4, min(frame_area / 2, 3 * reference))
+    return frame_area / 4
+
+
+def _within_wrist_aim(cfg: dict | None, center: tuple, entry: dict, pick: bool) -> bool:
+    if not cfg or not (cfg.get("table") or {}).get("destinations"):
+        return True
+    focus, matrix, _, _ = _wrist(cfg)
+    distance = float(np.linalg.norm(matrix @ (np.asarray(center, dtype=matrix.dtype) - focus)))
+    entry["focus_dist_mm"] = round(distance, 2)
+    radius = 30 if pick else 18
+    if distance <= radius:
+        return True
+    entry.update(
+        status="ignored", reject_code="out_of_focus",
+        reject_reason=f"超出瞄准范围（{distance:.1f} mm > {radius} mm）",
+    )
+    return False
+
+
+def _check_wrist_appearance(entry: dict, *, pick: bool) -> None:
+    """Check OpenCV pickup masks and independent transport evidence."""
+    failures = entry["failed_checks"]
+    if not entry["solidity_ok"]:
+        failures.append((
+            "shape_solidity",
+            f"夹爪画面中目标轮廓完整度 {entry['solidity'] * 100:.1f}%，要求至少 {45 if pick else 82}%",
+        ))
+    elif not entry["aspect_ok"]:
+        ratio = "∞" if entry["aspect"] is None else f"{entry['aspect']:.2f}"
+        failures.append(("shape_aspect", f"夹爪画面中目标轮廓长宽比 {ratio}，要求小于 {4.0 if pick else 2.4}"))
+    elif not pick and not entry["fill_ok"]:
+        failures.append(("shape_fill", f"夹爪画面中目标轮廓充实度 {entry['rect_fill'] * 100:.1f}%，要求至少 50%"))
+    if not entry["sharp_ok"]:
+        failures.append(("blur", f"夹爪画面中目标轮廓模糊（边缘梯度 {entry['edge_median']:.1f}，要求至少 18）"))
+
+
 def inspect_wrist(
     frame: np.ndarray,
     color: str,
@@ -1028,7 +1042,7 @@ def inspect_wrist(
     raw_frame: np.ndarray | None = None,
     segmenter: Any = None,
 ) -> dict[str, Any]:
-    """Inspect every wrist contour independently without short-circuiting shape vs sharpness."""
+    """Locate the pickup target or check independent holding and delivery evidence."""
     if segmenter is not None:
         from . import seg_wrist
 
@@ -1040,24 +1054,11 @@ def inspect_wrist(
         if yolo_report is not None:
             return yolo_report
     use_pick = bool(pick_align and not delivery and box is None)
-    green_pick = bool(
-        use_pick and color == "green" and contest_stones.enabled(cfg)
-        and cfg["table"].get("fixed_drop") and descent_reference_area is None
-        and cfg["table"].get("profiles", {}).get("wrist_pick", {}).get("board_neutral")
-    )
-    max_box = 640 * 480 / 4
-    if use_pick and descent_reference_area and (cfg or {}).get("table", {}).get("board_model") == "u_r1":
-        # Only an already identified stone may grow in the near view. Edges,
-        # direct colour support and the scale-normalised reference still apply.
-        max_box = max(max_box, min(640 * 480 / 2, 3 * descent_reference_area))
+    max_box = _wrist_area_limit(cfg, descent_reference_area if use_pick else None)
     mask, base, dark, vein, direct = _wrist_layers(
         frame, color, cfg, pick_align=use_pick, transport=delivery or box is not None,
     )
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    focus = None
-    matrix = None
-    if not delivery and box is None and cfg and (cfg.get("table") or {}).get("destinations"):
-        focus, matrix, _, _ = _wrist(cfg)
     candidates: list[dict[str, Any]] = []
     valid: list[tuple[np.ndarray, np.ndarray, dict[str, Any]]] = []
     rejected: list[dict[str, Any]] = []
@@ -1068,7 +1069,7 @@ def inspect_wrist(
         x, y, w, h = map(int, cv2.boundingRect(contour))
         center = _centroid(contour)
         shadow = dark is not None and bool(dark[round(center[1]), round(center[0])])
-        compact = _compact_metrics(contour)
+        compact = _compact_metrics(contour, wrist_pick=use_pick)
         sharp = _sharp_metrics(frame, contour, band=6 if shadow else 1)
         if not sharp["sharp_ok"] and contest_stones.enabled(cfg):
             pigment = contest_stones.pigment(cfg, color)
@@ -1089,19 +1090,9 @@ def inspect_wrist(
             "reject_reason": "",
             "failed_checks": [],
         }
-        if focus is not None and matrix is not None:
-            # Only one stone may be near the calibrated aim point. An equally
-            # coloured neighbour at the frame edge must not steer the wrist.
-            dist_mm = float(np.linalg.norm(matrix @ (np.asarray(center) - focus)))
-            entry["focus_dist_mm"] = round(dist_mm, 2)
-            if dist_mm > 18:
-                entry.update(
-                    status="ignored",
-                    reject_code="out_of_focus",
-                    reject_reason=f"超出瞄准范围（{dist_mm:.1f} mm > 18 mm）",
-                )
-                candidates.append(entry)
-                continue
+        if not delivery and box is None and not _within_wrist_aim(cfg, center, entry, use_pick):
+            candidates.append(entry)
+            continue
         if box is not None:
             u, v, width, height = box
             if x + w <= u or x >= u + width or y + h <= v or y >= v + height:
@@ -1116,35 +1107,14 @@ def inspect_wrist(
                 continue
         if min(x, y, 640 - x - w, 480 - y - h) < 3 or w * h > max_box:
             entry["failed_checks"].append(("clipped_or_large", "夹爪画面中目标贴边、过大或背景同色"))
-        if not compact["compact_ok"]:
-            if not compact["solidity_ok"]:
-                entry["failed_checks"].append(
-                    ("shape_solidity", f"夹爪画面中目标轮廓完整度 {compact['solidity'] * 100:.1f}%，要求至少 82%")
-                )
-            elif not compact["aspect_ok"]:
-                ratio = "∞" if compact["aspect"] is None else f"{compact['aspect']:.2f}"
-                entry["failed_checks"].append(
-                    ("shape_aspect", f"夹爪画面中目标轮廓长宽比 {ratio}，要求小于 2.4")
-                )
-            else:
-                entry["failed_checks"].append(
-                    ("shape_fill", f"夹爪画面中目标轮廓充实度 {compact['rect_fill'] * 100:.1f}%，要求至少 50%")
-                )
-        if not sharp["sharp_ok"]:
-            entry["failed_checks"].append(
-                ("blur", f"夹爪画面中目标轮廓模糊（边缘梯度 {sharp['edge_median']:.1f}，要求至少 18）")
-            )
-        if center_filled and cfg and (cfg.get("table") or {}).get("fixed_drop"):
-            supported, split = _direct_wrist_support(
-                frame, direct, mask, contour, center, pale_green=green_pick,
-            )
+        _check_wrist_appearance(entry, pick=use_pick)
+        if not use_pick and center_filled and cfg and (cfg.get("table") or {}).get("fixed_drop"):
+            supported, split = _direct_wrist_support(frame, direct, mask, contour, center)
             entry.update(center_supported=supported, split=split)
-            if green_pick and supported and not direct[round(center[1]), round(center[0])]:
-                entry["enclosed_texture"] = True
             if split:
                 entry["failed_checks"].append(("split", "夹爪画面目标有贯通间隙或多个独立色块"))
             center_filled = supported
-        if not center_filled:
+        if not use_pick and not center_filled:
             entry["failed_checks"].append(("center_empty", "夹爪画面中目标中心为空"))
         if entry["failed_checks"]:
             code, reason = entry["failed_checks"][0]
@@ -1154,28 +1124,24 @@ def inspect_wrist(
             valid.append((np.asarray(center), contour, entry))
         candidates.append(entry)
 
-    # During a stationary recheck only, a tiny rejected fleck must not
-    # override one valid stone matching the previously confirmed scale.
-    # Never discard a second valid object, a split or a central hole in the stone.
-    if green_pick and hover_reference_area and len(valid) == 1 and len(rejected) == 1:
-        body, fleck = valid[0][2], rejected[0]
-        if (
-            0.75 * hover_reference_area <= body["area"] <= 1.33 * hover_reference_area
-            and fleck["area"] < min(144, 0.01 * body["area"])
-            and max(fleck["bbox"][2:]) <= 20
-            and fleck["reject_code"] in {"shape_solidity", "blur"}
-            and {code for code, _ in fleck["failed_checks"]} <= {"shape_solidity", "blur", "center_empty"}
-            and fleck["strong_ratio"] < 0.1
-            and fleck.get("focus_dist_mm", 0) > body.get("focus_dist_mm", 0)
-        ):
-            fleck.update(status="ignored", reject_code="hover_speck", reject_reason="已复核主体外的微小碎斑")
-            rejected.clear()
-
     outcome = "ok"
     reject_code = ""
     error = ""
     selected = None
-    if rejected:
+    if use_pick and valid:
+        selected = valid[0]
+        if len(valid) > 1:
+            # The hull describes the outer scale only. Empty gaps must not pull
+            # the centroid towards the midpoint of unequal pigment patches.
+            parts = [c for _, c, _ in valid]
+            body = cv2.drawContours(np.zeros_like(mask), parts, -1, 255, -1) & mask
+            uv = np.asarray(_centroid(body))
+            hull = cv2.convexHull(np.concatenate(parts))
+            selected = uv, hull, {
+                "area": cv2.contourArea(hull), "center_uv": uv.round(2).tolist(),
+                "bbox": list(cv2.boundingRect(hull)), "status": "valid",
+            }
+    elif rejected:
         outcome = "rejected"
         reject_code = rejected[0]["reject_code"]
         error = rejected[0]["reject_reason"]
@@ -1191,6 +1157,7 @@ def inspect_wrist(
         "outcome": outcome,
         "reject_code": reject_code,
         "error": error,
+        "detector": "opencv",
         "pick_align": use_pick,
         "delivery": bool(delivery),
         "color": color,

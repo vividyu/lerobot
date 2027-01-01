@@ -188,7 +188,7 @@ def test_synthetic_veined_jade_positives(kwargs: dict, numbered: bool) -> None:
     cfg = _fixed_cfg(numbered=numbered)
     frame_a = _veined_dark_jade((320, 236), **kwargs)
     frame_b = _veined_dark_jade((321, 237), **kwargs)
-    # In numbered mode, add an equally coloured stone outside the 18 mm aim radius (> 90 px away).
+    # In numbered mode, add an equally coloured stone outside the 30 mm pickup aim radius.
     if numbered:
         cv2.circle(frame_a, (100, 120), 26, (62, 167, 38), -1)
         cv2.circle(frame_b, (100, 120), 26, (62, 167, 38), -1)
@@ -204,16 +204,16 @@ def test_synthetic_veined_jade_positives(kwargs: dict, numbered: bool) -> None:
 @pytest.mark.parametrize(
     ("fault", "expected_code"),
     [
-        ("two_close_10px", "duplicate"),
-        ("duplicate", "duplicate"),
+        ("two_close_10px", None),
+        ("duplicate", None),
         ("finger_center", None),
-        ("central_hole", "center_empty"),
+        ("central_hole", None),
         ("true_blur", "blur"),
         ("edge_clipped", "clipped_or_large"),
         ("shadow_only", "missing"),
     ],
 )
-def test_wrist_align_negative_cases(fault: str, expected_code: str | None) -> None:
+def test_wrist_pick_merges_visible_patches_and_rejects_unusable_views(fault: str, expected_code: str | None) -> None:
     cfg = _fixed_cfg()
     if fault == "two_close_10px":
         frame = np.full((480, 640, 3), (138, 134, 136), dtype=np.uint8)
@@ -237,9 +237,19 @@ def test_wrist_align_negative_cases(fault: str, expected_code: str | None) -> No
         cv2.circle(frame, (320, 240), 70, (66, 64, 66), -1)
 
     report = vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True)
+    if expected_code is None:
+        assert report["ok"], report["error"]
+        uv = vision.wrist_center(frame, cfg, "green", pick_align=True)
+        assert uv == pytest.approx(report["selected"][0])
+        if fault == "two_close_10px":
+            assert uv == pytest.approx([290, 240], abs=1)
+        elif fault == "duplicate":
+            assert 240 < uv[0] < 325 and abs(uv[1] - 230) < 10
+        else:
+            assert math.dist(uv, [320, 240]) < 25
+        return
     assert not report["ok"], (fault, report)
-    if expected_code is not None:
-        assert report["reject_code"] == expected_code, (fault, report["reject_code"], report["error"])
+    assert report["reject_code"] == expected_code, (fault, report["reject_code"], report["error"])
     with pytest.raises(vision.WristVisionError):
         vision.wrist_center(frame, cfg, "green", pick_align=True)
 
@@ -391,9 +401,8 @@ def test_folded_joint_veined_jade_single_b_and_contest_slot1(rig, fixed, monkeyp
 
 @pytest.mark.parametrize(
     "fixed,fault", [
-        ("corner", "first_hollow"), ("corner", "confirm_missing"), ("corner", "confirm_flat_blur"),
-        ("corner", "confirm_swap"), ("corner", "same_center_swap"), ("r1", "same_center_swap"),
-        ("corner", "split"), ("r1", "split"),
+        ("corner", "first_clipped"), ("corner", "confirm_missing"), ("corner", "confirm_flat_blur"),
+        ("corner", "confirm_swap"), ("corner", "same_center_swap"),
     ], indirect=["fixed"],
 )
 def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed, monkeypatch, fault: str) -> None:  # noqa: F811
@@ -408,10 +417,8 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
             seen["align_calls"] += 1
             if seen["writes_at_step9"] is None:
                 seen["writes_at_step9"] = rig.sim.history.count(CMD_WRITE_POS)
-            if fault == "first_hollow" and seen["align_calls"] == 1:
-                frame = _veined_dark_jade((320, 240), radius=66)
-                cv2.circle(frame, (320, 240), 22, (138, 134, 136), -1)
-                return frame
+            if fault == "first_clipped" and seen["align_calls"] == 1:
+                return _veined_dark_jade((320, 60), radius=64)
             if fault == "confirm_missing" and seen["align_calls"] == 2:
                 # Empty sharp white board with black textured fingers (passes prepare_wrist, fails missing).
                 blank = np.full((480, 640, 3), (138, 134, 136), dtype=np.uint8)
@@ -432,10 +439,6 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
                         cv2.line(blank, (x + 4, y), (x + 20, y), (145, 145, 145), 2)
                 cv2.circle(blank, (320, 240), 12, (30, 110, 20), -1)
                 return blank
-            if fault == "split":
-                frame = _veined_dark_jade((320, 240), radius=64, circular=True)
-                frame[160:320, 318:323] = (138, 134, 136)
-                return frame
             return _veined_dark_jade((320, 240), radius=64)
         return base_wrist()
 
@@ -466,9 +469,9 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
     assert metas
     (last,) = [m for m in metas if m["outcome"] == "error"]
     assert last["step"] == "夹爪视觉纠偏" and last["outcome"] == "error"
-    if fault == "first_hollow":
+    if fault == "first_clipped":
         assert last["frame_role"] == "first" and last["confirm_captured"] is False
-        assert "中心为空" in result["message"]
+        assert last["reject_code"] == "clipped_or_large"
     elif fault == "confirm_missing":
         assert last["frame_role"] == "confirm" and last["confirm_captured"] is True
         assert last["reject_code"] == "missing" and "唯一同色目标" in result["message"]
@@ -477,8 +480,6 @@ def test_step9_wrist_failure_stops_before_descent_and_archives_sample(rig, fixed
         assert "raw_wrist" in last["files"]
     elif fault == "same_center_swap":
         assert last["frame_role"] == "confirm" and last["reject_code"] == "shape_mismatch"
-    elif fault == "split":
-        assert last["frame_role"] == "first" and last["reject_code"] == "split"
     else:
         assert last["frame_role"] == "confirm" and last["reject_code"] == "frame_mismatch"
         assert "两帧纠偏" in result["message"]

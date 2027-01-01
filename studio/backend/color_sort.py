@@ -363,6 +363,7 @@ class ColorSort:
         self.cancel = threading.Event()
         self.expires = 0.0
         self.round: SortRound | None = None
+        self._warning_keys: set[str | tuple[str, str]] = set()
         self.reach = ReachJob()
         self.stress = StressJob()
         pending_load = self.load_marker.exists()
@@ -451,25 +452,22 @@ class ColorSort:
     def emit_warning(
         self, code: str, message: str, step: str = "", *, color: str | None = None, number: int | None = None,
     ) -> None:
-        """Record a non-blocking competition warning to status and gateway logs."""
+        """Suppress repeats for the entire run, even after a warning leaves the status list."""
         text = str(message).strip()
         if not text:
             return
         with self.lock:
+            step = step or self.state["step"]
+            if text in self._warning_keys or (code, step) in self._warning_keys:
+                return
+            self._warning_keys.update((text, (code, step)))
             entry = sort_policy.make_warning(
-                code,
-                text,
-                step=step or self.state.get("step", ""),
+                code, text, step=step,
                 color=color if color is not None else self.state.get("color"),
                 number=number if number is not None else (self.round.current if self.round else None),
             )
-            current = list(self.state.get("warnings") or [])
-            if not current or current[-1]["message"] != entry["message"] or current[-1]["step"] != entry["step"]:
-                current.append(entry)
-                if len(current) > sort_policy.MAX_WARNINGS:
-                    current = current[-sort_policy.MAX_WARNINGS :]
-                self.state["warnings"] = current
-        prefix = f"{entry['step']} · " if entry["step"] else ""
+            self.state["warnings"] = [*self.state["warnings"], entry][-sort_policy.MAX_WARNINGS :]
+        prefix = f"{step} · " if step else ""
         self.logs.emit(f"按颜色分拣 · [警报] {prefix}{text}", "warn")
 
     def set_mode(self, req: ModeSwitch) -> dict:
@@ -827,6 +825,7 @@ class ColorSort:
     def clear_observation(self, message: str, **updates: Any) -> None:
         """Forget camera-dependent images and approvals, keeping the saved survey."""
         self.round = None
+        self._warning_keys.clear()
         updates.update(batch=None, risk=None, motion_feedback=None, order_plan=None, path_summary=None)
         if self.state.get("config"):
             updates.setdefault("steps", _steps(self.state["config"]))

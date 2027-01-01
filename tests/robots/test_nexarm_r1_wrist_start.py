@@ -42,7 +42,8 @@ def test_parked_view_is_never_used_for_alignment_or_lighting(rig, fixed, monkeyp
     _approve(rig, fixed, [("green", [219.4, -96.8])], colors=["green"])
     result = _wait(rig)
     assert result["phase"] == "completed", result["message"]
-    assert stages[0] == "待命" and stages.count("夹爪视觉纠偏") >= 2
+    assert stages[:2] == ["待命", "夹爪视觉纠偏"] and stages.count("夹爪视觉纠偏") == 1
+    assert {"下降至观察高度", "近距复核", "下降抓取"}.isdisjoint(stages)
     assert fixed.grasp_attempts == fixed.release_count == 1
 
 

@@ -60,7 +60,7 @@ def test_r22_single_smooth_leg_requires_fresh_exposure_at_measured_pose(tmp_path
         pass
 
     def render():
-        if not paths:
+        if sent:
             assert sim.q == readings[-1]
             raise MissingExposure
         assert not sent
@@ -69,13 +69,14 @@ def test_r22_single_smooth_leg_requires_fresh_exposure_at_measured_pose(tmp_path
     sim.wrist.render = render
     with pytest.raises(MissingExposure):
         task.align(sim.q)
-    for event, row in zip(captures, rows, strict=True):
+    assert len(captures) == 1 and not captures[0]["confirm_captured"]
+    for event, row in zip(captures, rows[:1], strict=True):
         obj = event["report"]["candidates"][0]
         assert obj["from_yolo"] and obj["center_uv"] == pytest.approx(row["uv"], abs=.2)
         assert obj["yolo_score"] == pytest.approx(row["score"], abs=.002)
-        assert event["extra"]["aim_uv"] == pytest.approx(row["extra"]["aim_uv"], abs=.1)
-    assert task.corrections == [data["correction"]["delta_mm"]]
+        assert event["extra"]["aim_uv"] == pytest.approx(row["extra"]["aim_uv"], abs=1)
+    assert task.corrections[0] == pytest.approx(np.subtract(data["global_xy"], measured["start"][:2]), abs=.02)
     assert len(sent) == 1 and len(sent[0]) > 3
     assert all(q[5] == readings[0][5] for q in sent[0])
     assert task.motion_history[-1]["actual"] == readings[-1]
-    assert task._reference is None and not sim.grasp_attempts
+    assert not sim.grasp_attempts

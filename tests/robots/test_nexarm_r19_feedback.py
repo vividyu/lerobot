@@ -10,12 +10,10 @@ import cv2
 import numpy as np
 import pytest
 
-from studio.backend import color_vision, seg_runtime, seg_train, sort_camera, wrist_servo
-from studio.backend.motion_feedback import MotionStallError
+from studio.backend import seg_runtime, seg_train, sort_camera, wrist_servo
 from studio.backend.sort_paths import ClearanceError
-from tests.robots.test_nexarm_r13_hover import ROOT, STEP, setup, stone
+from tests.robots.test_nexarm_r13_hover import ROOT, STEP, setup
 from tests.robots.test_nexarm_r17_feedback import _archive
-from tests.robots.test_nexarm_wrist_pregrasp import HoverModel, prediction
 
 pytestmark = pytest.mark.base
 
@@ -81,7 +79,7 @@ def test_logged_pair_and_feedback_stop_at_first_unrecorded_exposure(tmp_path):
         pass
 
     def render():
-        if not images:
+        if sent:
             raise NoLaterExposure
         assert not sent and sim.q == HOVER
         return images.pop(0)
@@ -89,19 +87,19 @@ def test_logged_pair_and_feedback_stop_at_first_unrecorded_exposure(tmp_path):
     sim.wrist.render = render
     with pytest.raises(NoLaterExposure):
         task.align(sim.q)
-    assert len(captures) == 2
-    for event, sample in zip(captures, data["samples"], strict=True):
+    assert len(captures) == 1 and len(images) == 1
+    for event, sample in zip(captures, data["samples"][:1], strict=True):
         value = event["report"]["candidates"][0]
         expected = sample["candidates"][0]
         assert value["from_yolo"] and value["yolo_score"] == pytest.approx(expected["yolo_score"], abs=0.002)
         assert value["center_uv"] == pytest.approx(expected["center_uv"], abs=0.2)
-    assert task.corrections == [data["step_request"]["delta_mm"]]
+    assert task.corrections[0] == pytest.approx(np.subtract(xy, task.planner.tcp(HOVER)[:2]), abs=.02)
     (report,) = task.motion_history
-    assert report["tail_recheck"] and report["actual"] == TAIL
-    assert len(sent) == 1 and task._confirm_hover
+    assert report["actual"] == TAIL and report["load_feedback"]
+    assert len(sent) == 1 and len(task.corrections) == 1
     assert len(responses) > 10 and sim.q == TAIL
     assert math.dist(task.planner.tcp(TAIL)[:2], xy) < wrist_servo.ALIGN_MM
-    assert task._reference is None and not sim.grasp_attempts
+    assert not sim.grasp_attempts
 
 
 def _leg():
@@ -118,99 +116,44 @@ def test_frozen_or_partial_motion_requires_new_measurement_not_more_ticks(elbow)
     sent = _replay(sim, [HOVER] + [measurement] * 10)
     end = task.execute_segment(STEP, frames, TARGET)
     assert end == sim.q and sim.q[2] == elbow
-    assert len(sent) == 1 and not sim.grasp_attempts and task._load_recheck
-    assert task._reference is None
+    assert len(sent) == 1 and not sim.grasp_attempts
 
 
-@pytest.mark.parametrize("fault", ["moving", "sag", "grip", "invalid", "collision", "camera"])
-def test_no_replay_of_discarded_path_while_settling(fault, monkeypatch):
-    task, sim, events, frames = _leg()
-    readings = [
-        [1391, 1566, j, 2723, 2045, 1199] for j in (2164, 2164, 2164, 2164, 2164, 2168, 2172)
-    ]
-    readings += [[1391, 1565, 2176, 2724, 2045, 1199]] + [TAIL] * 8
-    sent = _replay(sim, readings)
+@pytest.mark.parametrize("fault", ["sag", "invalid", "collision", "camera", "cancel"])
+def test_measured_tail_cannot_replay_the_old_path(fault, monkeypatch):
+    task, sim, _, frames = _leg()
+    sent = _replay(sim, [HOVER, TAIL])
     read = sim.sort_read
-    count = 0
-
-    def settling():
-        return events and events[-1][1].get("state") == "retry"
+    sweep = task.planner._sweep
+    sampled = []
 
     def sample():
-        nonlocal count
         q = read()
-        if settling():
-            count += 1
-            if fault == "moving":
-                q[0] += 8 * (count % 2)
-            elif fault == "sag":
-                q[1] -= 9
-            elif fault == "grip":
-                q[5] += 90
-            elif fault == "invalid":
-                q[4] = 0
-            elif fault == "collision":
-                q[0] += 1
-            elif fault == "camera" and count == 1:
-                raise sort_camera.CameraGap("模拟短断流")
+        sampled.append(q)
+        if fault == "sag":
+            q[1] -= 9
+        elif fault == "invalid":
+            q[1] = -1
+        elif fault == "collision":
+            q[0] += 1
+        elif fault == "camera":
+            raise sort_camera.CameraGap("模拟断流")
+        elif fault == "cancel":
+            sim.cancel.set()
         return q
 
-    sweep = task.planner._sweep
-
     def check(a, b):
-        if fault == "collision" and settling():
+        if fault == "collision" and sampled:
             raise ClearanceError("复读扫掠碰撞")
         sweep(a, b)
 
     monkeypatch.setattr(task.planner, "_sweep", check)
     sim.sort_read = sample
     if fault == "sag":
-        # A stable sag still above clearance transfers to the vertical recovery.
         end = task.execute_segment(STEP, frames, TARGET)
         assert end[1] == TAIL[1] - 9 and task.planner.tcp(end)[2] < 42
-        assert task._load_recheck and task._reference is None
-    elif fault == "camera":
-        monkeypatch.setattr(sort_camera, "wait_for_pair", lambda *args: None)
-        assert task.execute_segment(STEP, frames, TARGET) == TAIL
-        assert task._camera_pauses == 1 and task._load_recheck
     else:
-        error = {"invalid": ValueError, "collision": ClearanceError}.get(fault, MotionStallError)
+        error = {"invalid": ValueError, "collision": ClearanceError}.get(fault, RuntimeError)
         with pytest.raises(error):
             task.execute_segment(STEP, frames, TARGET)
-    assert count and len(sent) == 1 and not sim.grasp_attempts
-
-
-def test_tail_never_grants_descent_without_a_consistent_new_pair():
-    task, sim, _ = setup()
-    sim.q = TAIL.copy()
-    task._confirm_hover = True
-    task.corrections = [[3.59, -3.56]]
-    task.segmenter = HoverModel(*([[]] * 8))
-    sim.wrist.render = lambda: stone(320, 230)
-    # Even though telemetry alone is inside ALIGN_MM, a missing wrist target
-    # after global recovery must not enable the direct descent fallback.
-    xy = [201.3284, -163.4899]
-    task.scene["stone"]["xy"] = task.reviewed["stone"]["xy"] = xy
-    task.planner.set_scene(task.scene)
-    assert math.dist(task.planner.tcp(sim.q)[:2], xy) < wrist_servo.ALIGN_MM
-    with pytest.raises(color_vision.WristVisionError) as missing:
-        task.align(sim.q, global_steps=1)
-    assert missing.value.report["reject_code"] == "missing"
-    assert task._reference is None and not sim.writes
-
-
-def test_confirmation_uses_consistent_pair_mean_near_alignment_boundary():
-    task, sim, _ = setup()
-    sim.q = TAIL.copy()
-    x, y, z = task.planner.tcp(sim.q)
-    task._confirm_hover = True
-    task._last_hover_error = 5.95
-    task.corrections = [[3.59, -3.56]]
-    task._hover_uv, task._hover_z = [320, 240], z
-    task._hover_tilt = task._wrist_tilt(sim.q)
-    task.segmenter = HoverModel([prediction(343, 240)], [prediction(346, 240)])
-    images = iter([stone(343, 240), stone(346, 240)])
-    sim.wrist.render = lambda: next(images)
-    # 4.6 and 5.2 mm are consistent views, averaging to 4.9 mm.
-    assert task._align(sim.q, [x, y]) is None
-    assert len(task.segmenter.frames) == 2 and not sim.writes and task._reference is not None
+    assert sampled and len(sent) == 1 and not sim.grasp_attempts

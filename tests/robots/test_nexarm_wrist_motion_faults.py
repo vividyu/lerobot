@@ -78,6 +78,9 @@ def test_seven_tick_shift_still_blocks_loaded_and_post_release_recovery(monkeypa
 def _green_round(rig, fixed) -> dict:
     _standby(rig, fixed)
     _configure_relaxed_sim(fixed)
+    # A surveyed wrist, with a real >5 mm offset, exercises the moving correction branch.
+    fixed.cfg["wrist"]["matrix"] = [[0, -.2], [-.2, 0]]
+    fixed.tool_offset_mm = [-6., 2.]
     fixed.set_stones([("green", [185.0, -130.0])])
     saved = rig.post("calibrate", config=fixed.cfg, confirmed=True)
     assert saved.status_code == 200, saved.text[:300]
@@ -184,6 +187,6 @@ def test_fast_gap_reobserves_without_spending_the_single_correction(
         assert rig.sim.history.count(CMD_WRITE_POS) == attempts[0]
         assert fixed.grasp_attempts == fixed.release_count == 0
     else:
-        assert result["phase"] == "completed" and len(attempts) == 4, result["message"]
-        assert attempts[2] == attempts[3] > attempts[1]  # two still frames after the only move
+        assert result["phase"] == "completed" and len(attempts) == 3, result["message"]
+        assert attempts[2] > attempts[1]  # one fresh image after the move
         assert len(result["corrections"]) == fixed.grasp_attempts == fixed.release_count == 1

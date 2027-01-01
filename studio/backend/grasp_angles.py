@@ -159,9 +159,7 @@ def measure(
     left, right = -float(projection.min()), float(projection.max())
     if min(left, right) <= 0:
         raise ValueError("抓点偏离轮廓，无法确认两侧都有夹持面。")
-    # Until both wrist readings are available, budget the full alignment
-    # tolerance. At closure test each actual residual, still reserving the
-    # full survey uncertainty and accounting for reduced encoder opening.
+    # Use the observed stone centre and actual encoder opening at closure.
     opening = planner.cal["jaw_max_travel_m"] * 1000
     if actual is not None:
         span = cfg["close_tick"] - cfg["open_tick"]
@@ -181,7 +179,6 @@ def recheck(
     pick: list | None = None,
     actual: list | None = None,
     before_close: bool = False,
-    centers: list | None = None,
     warnings: list[str] | None = None,
 ) -> None:
     """Never change the approved J5 setting during a descent or on an empty retry."""
@@ -195,19 +192,15 @@ def recheck(
             raise ValueError("缺少匹配的 J5 选角记录，请重新预检。")
         if actual is not None and abs(actual[4] - planner.roll) > 20:
             raise ValueError("当前 J5 已偏离选定档位，已停止。")
-        if measured and (
-            actual is None or pick is None or np.shape(centers) != (2, 2) or not np.isfinite(centers).all()
-        ):
-            raise ValueError("合爪前缺少有效的双帧夹爪定位或关节回读。")
-        for center in centers if measured else [None]:
-            width, spare = measure(
-                planner, stone, pick=pick, actual=actual,
-                offset=planner.grasp_plan.get("offset_mm") if selected else None, center=center,
-            )
-            if spare <= 0:
-                raise InsufficientJawRoom("当前 J5 方向的夹持余量不足，请重新识别。")
-            if selected and abs(width - planner.grasp_plan["width_mm"]) > 2 * planner.table["uncertainty_mm"]:
-                raise ValueError("当前轮廓的夹取宽度已变化，请重新识别。")
+        width, spare = measure(
+            planner, stone, pick=pick, actual=actual,
+            offset=planner.grasp_plan.get("offset_mm") if selected else None,
+            center=stone.get("observed_xy", stone["xy"]) if measured else None,
+        )
+        if spare <= 0:
+            raise InsufficientJawRoom("当前 J5 方向的夹持余量不足，请重新识别。")
+        if selected and abs(width - planner.grasp_plan["width_mm"]) > 2 * planner.table["uncertainty_mm"]:
+            raise ValueError("当前轮廓的夹取宽度已变化，请重新识别。")
     except ValueError as exc:
         if not relaxed:
             raise

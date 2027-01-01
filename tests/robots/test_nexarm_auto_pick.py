@@ -88,15 +88,18 @@ def test_trial_lift_protection_and_measured_vertical_continuation(fault):
             else:
                 sim.q[0] += 12 if fault == "small_shift" else 24
         if step == "提起核验":
-            assert not sim.planner.world.lifting
+            assert sim.planner.world.lifting
             xy = sim.planner.tcp(frames[0])[:2]
             assert max(math.dist(sim.planner.tcp(q)[:2], xy) for q in frames) < 1
+        if step == "搬运至 B 点":
+            assert not sim.planner.world.lifting
 
     sim.sort_segment = inject
     result = sim.run()
     assert result["contact"] and result["recovery_count"] == 0, result["message"]
     if fault in {"small_shift", "large_shift"}:
         assert result["phase"] == "completed", result["message"]
+        assert stages.index("试提核验") < stages.index("提起核验") < stages.index("搬运至 B 点")
         assert sim.release_count == 1
         trial = next(record for record in result["motion_feedback"] if record["step"] == "试提核验")
         assert trial["error_ticks"][0] == (12 if fault == "small_shift" else 24)

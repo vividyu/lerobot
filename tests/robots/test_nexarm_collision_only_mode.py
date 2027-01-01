@@ -1130,12 +1130,11 @@ def test_p2_cj07_three_color_fast_direct_round_minimizes_camera_reads_and_segmen
         assert ev["independent_contained"] is True, ev
         assert ev["independent_rim_clearance_mm"] > 0.0, ev
 
-    # One clear observation plane replaces an uninterrupted blind descent.
-    assert seen_steps.count("下降至观察高度") == 3
-    forbidden = {"近距复核", "试提核验", "释放前缓降", "夹爪复核落点", "移出落点"}
+    assert seen_steps.count("下降抓取") == 3
+    forbidden = {"下降至观察高度", "近距复核", "试提核验", "释放前缓降", "夹爪复核落点", "移出落点"}
     assert forbidden.isdisjoint(seen_steps), f"Executed non-fast stages: {forbidden & set(seen_steps)}"
-    # Two at mid-height and one additional endpoint exposure per stone.
-    assert 12 <= wrist_reads[0] <= 21, f"Unexpected wrist reads in fast 3-stone round: {wrist_reads[0]}"
+    # Each stone has a signal check and one or two observations at hover.
+    assert 6 <= wrist_reads[0] <= 9, wrist_reads
     assert not result["possible_load"]
 
 
@@ -1835,4 +1834,3 @@ def test_r11_p1_resume_21tick_j6_reverse_lift_plan_reject_and_held_link1_collisi
     q_held_hit = [1024, 3093, 1100, 2366, 2048, 1650]
     with pytest.raises(ClearanceError, match="夹持物.*link1|link1.*夹持物"):
         planner.check(q_held_hit)
-

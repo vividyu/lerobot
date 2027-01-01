@@ -27,23 +27,23 @@ def flecked_stone():
     return frame
 
 
-def test_pale_green_centre_is_local_to_pregrasp(cfg):
+def test_pale_green_centre_keeps_the_same_location_throughout_pickup(cfg):
     frame = flecked_stone()
     report = vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True)
-    assert report["ok"] and report["selected"][2]["enclosed_texture"]
+    assert report["ok"]
     assert report["selected"][0] == pytest.approx([320, 240], abs=1)
     for kwargs in ({"delivery": True}, {"box": np.array([225, 145, 190, 190])}):
         # Carry/delivery masks have their own original pigment criteria.
         ordinary = vision.inspect_wrist(frame, "green", cfg=cfg, **kwargs)
         assert ordinary["ok"] and "enclosed_texture" not in ordinary["selected"][2]
     descent = vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True, descent_reference_area=11000)
-    assert descent["reject_code"] == "center_empty"
+    assert descent["ok"] and descent["selected"][0] == pytest.approx(report["selected"][0])
 
 
 @pytest.mark.parametrize("defect", [
     "neutral", "black", "white", "large", "split", "outside", "near_neighbour", "duplicate", "blur",
 ])
-def test_pale_green_does_not_hide_ambiguity_or_holes(cfg, defect):
+def test_pale_green_uses_the_visible_colour_around_holes_and_gaps(cfg, defect):
     frame = flecked_stone()
     if defect in ("neutral", "white", "black"):
         frame[240, 320] = {"neutral": 128, "white": 255, "black": 0}[defect]
@@ -59,54 +59,56 @@ def test_pale_green_does_not_hide_ambiguity_or_holes(cfg, defect):
         cv2.circle(frame, (405, 240), 12, (25, 68, 20), -1)
     else:
         frame = cv2.GaussianBlur(frame, (41, 41), 10)
-    assert not vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True, hover_reference_area=11100)["ok"]
+    report = vision.inspect_wrist(frame, "green", cfg=cfg, pick_align=True, hover_reference_area=11100)
+    if defect == "blur":
+        assert report["reject_code"] == "blur"
+    else:
+        assert report["ok"] and report["selected"][0] == pytest.approx([320, 240], abs=4)
 
 
 @pytest.mark.parametrize("size", [15, 18])
-def test_weak_fragment_needs_both_a_prior_and_a_single_dominant_stone(cfg, size):
+def test_weak_fragment_cannot_displace_the_dominant_stone(cfg, size):
     frame = np.full((480, 640, 3), 47, np.uint8)
     cv2.circle(frame, (320, 240), 60, (25, 98, 20), -1)
     frame[211 : 211 + size, 394:399] = (24, 52, 25)
     frame[206 + size : 211 + size, 394 : 394 + size] = (24, 52, 25)
     args = dict(cfg=cfg, pick_align=True)
-    for prior in (None, 4000, 20000):
-        assert not vision.inspect_wrist(frame, "green", hover_reference_area=prior, **args)["ok"]
-    report = vision.inspect_wrist(frame, "green", hover_reference_area=11100, **args)
-    assert report["ok"] == (size == 15)
-    if report["ok"]:
-        assert report["selected"][0] == pytest.approx([320, 240], abs=1)
-        assert any(c["reject_code"] == "hover_speck" for c in report["candidates"])
+    for prior in (None, 4000, 11100, 20000):
+        report = vision.inspect_wrist(frame, "green", hover_reference_area=prior, **args)
+        assert report["ok"]
+        assert len(report["candidates"]) == 2
+        visible = cv2.moments(report["masks"]["merged"], binaryImage=True)
+        expected = [visible[k] / visible["m00"] for k in ("m10", "m01")]
+        assert report["selected"][0] == pytest.approx(expected, abs=.01)
+        assert np.linalg.norm(np.subtract(expected, [320, 240])) < 1.1
 
 
-def test_confirm_failed_second_exposure_is_recorded_without_moving():
+def test_observation_after_a_correction_uses_one_new_exposure_without_moving():
     task, sim, _ = setup()
     task._last_hover_error = 5
-    task._confirm_hover = True
-    task._hover_area = 11100
     task.corrections = [[1., 0.]]
     events = []
     task.samples = SimpleNamespace(record_wrist=lambda **kwargs: events.append(kwargs))
     second = flecked_stone()
     cv2.circle(second, (320, 240), 2, (0, 0, 0), -1)
-    shots = iter([flecked_stone(), second])
+    shots = iter([second])
     sim.wrist.render = lambda: next(shots)
-    with pytest.raises(vision.WristVisionError, match="中心为空"):
-        task._align(sim.q, PICK)
-    assert [e["frame_role"] for e in events] == ["first", "confirm"]
-    assert events[0]["extra"]["pair_id"] == events[1]["extra"]["pair_id"]
-    assert events[1]["reject_code"] == "center_empty"
+    task._align(sim.q, PICK)
+    assert [e["frame_role"] for e in events] == ["first"]
+    assert events[0]["iteration"] == 2 and not events[0]["confirm_captured"]
+    assert events[0]["report"]["ok"] and np.array_equal(events[0]["raw_frame"], second)
     assert not sim.writes and not sim.grasp_attempts
 
 
-@pytest.mark.parametrize(("path", "prior", "aim", "expected", "reason"), [
+@pytest.mark.parametrize(("path", "prior", "aim", "expected"), [
     ("vision_samples/2026-12-31/133946_402_48bd66fb/raw_wrist.png",
-     14227.5, [283.51, 176.19], [316.53, 156.29], "shape_solidity"),
+     14227.5, [283.51, 176.19], [316.24, 156.24]),
     ("auto_capture/2026-12-31/wrist/133946_777939_failure_65486e93.png",
-     14227.5, [283.51, 176.19], [316.35, 156.44], "blur"),
+     14227.5, [283.51, 176.19], [316.35, 156.44]),
     ("vision_samples/2026-12-31/134536_007_1cb5d5fd/raw_wrist.png",
-     11377, [302.24, 192.15], [324.38, 181.88], "center_empty"),
+     11377, [302.24, 192.15], [324.38, 181.88]),
 ])
-def test_recorded_wrist_recheck(cfg, path, prior, aim, expected, reason):
+def test_recorded_wrist_recheck(cfg, path, prior, aim, expected):
     pic = ROOT / "studio/data" / path
     if not pic.exists():
         pytest.skip("Optional local R1 wrist recording")
@@ -114,18 +116,13 @@ def test_recorded_wrist_recheck(cfg, path, prior, aim, expected, reason):
     raw = cv2.imdecode(np.fromfile(pic, dtype=np.uint8), cv2.IMREAD_COLOR)
     frame, _ = table_vision.prepare_wrist(raw, cfg, "wrist_pick")
     args = dict(cfg=cfg, pick_align=True, raw_frame=raw)
-    report = vision.inspect_wrist(frame, "green", hover_reference_area=prior, **args)
-    assert report["ok"], report["error"]
-    assert report["selected"][0] == pytest.approx(expected, abs=0.2)
-    if reason == "center_empty":
-        assert report["selected"][2]["enclosed_texture"]
-    else:
-        assert any(e["reject_code"] == "hover_speck" for e in report["candidates"])
-        for area in (None, 1500, 40000):
-            assert vision.inspect_wrist(frame, "green", hover_reference_area=area, **args)["reject_code"] == reason
+    for area in (prior, None, 1500, 40000):
+        report = vision.inspect_wrist(frame, "green", hover_reference_area=area, **args)
+        assert report["ok"], report["error"]
+        assert report["selected"][0] == pytest.approx(expected, abs=0.2)
 
 
-def test_field_replay_waits_for_a_new_confirmation_before_another_move():
+def test_field_replay_uses_one_exposure_at_each_recorded_hover_pose():
     directory = ROOT / "studio/data/vision_samples/2026-12-31"
     files = [directory / name / "raw_wrist.png" for name in (
         "134533_358_bb1d6494", "134533_358_ce6302f5", "134536_007_1cb5d5fd",
@@ -140,29 +137,22 @@ def test_field_replay_waits_for_a_new_confirmation_before_another_move():
     shots = iter(files)
     calls = []
 
-    class NextExposureNeeded(Exception):
-        pass
-
     def render():
         calls.append(sim.writes)
-        path = next(shots, None)
-        if path is None:
-            raise NextExposureNeeded
+        path = next(shots)
         return cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
 
     sim.wrist.render = render
     sim.q = [1380, 1563, 2178, 2728, 2044, 1198]
     # The first observation was already 4.38 mm from the registered pick.
     assert 4.3 < np.linalg.norm(np.subtract(xy, task.planner.tcp(sim.q)[:2])) < 4.5
-    assert task._align(sim.q, xy) is None
-    assert task._reference and not task.corrections and not sim.writes
-    # A separate check on the historical post-shift pose, not a command from
-    # the new policy. One remaining image cannot substitute for a fresh pair.
-    task._last_hover_error = 4.38
-    task._hover_estimate = xy.copy()
+    for count in (1, 2):
+        assert task._align(sim.q, xy) is None
+        assert len(calls) == count and not task.corrections and not sim.writes
+    # Independently replay the historical post-shift pose.
     task.corrections.append([2.78, -2.46])
-    task._confirm_hover = True
     sim.q = [1380, 1570, 2166, 2724, 2045, 1199]
-    with pytest.raises(NextExposureNeeded):
-        task._align(sim.q, xy)
-    assert calls == [0, 0, 0, 0] and not sim.writes
+    _, delta, error, z = task._align(sim.q, xy)
+    assert delta == pytest.approx([5.56, -4.60], abs=.1)
+    assert error == pytest.approx(7.22, abs=.1) and z == pytest.approx(44.9)
+    assert calls == [0, 0, 0] and not sim.writes and not sim.grasp_attempts

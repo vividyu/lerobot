@@ -26,7 +26,10 @@ def _rehearsal(monkeypatch, *, scenario="normal", cache=False, fault="", sink_er
                 if camera == "front" and hasattr(sim, "planner"):
                     raw.fill(counts[camera])
                 if camera == "wrist" and sim.result["step"] == "夹爪视觉纠偏":
-                    raw[(raw == sim.paint).all(axis=2)] = 175
+                    x, y, w, h = sim.table["profiles"]["wrist_pick"]["gray_roi"]
+                    raw[y : y + h, x : x + w] = (4, 0, 6)
+            if fault == "missing" and camera == "wrist" and sim.result["step"] == "夹爪视觉纠偏":
+                raw[(raw == sim.paint).all(axis=2)] = 175
             latest[camera] = raw
             return raw
 
@@ -117,6 +120,13 @@ def test_capture_failure_cannot_mutate_evidence_or_change_frame_and_motion_count
     assert len(events) == 3 and sim.result["phase"] == "completed", sim.result["message"]
     assert counts == normal and sim.result["simulation"] == baseline.result["simulation"]
     assert sim.result["verification"] == baseline.result["verification"]
+
+
+def test_missing_wrist_target_keeps_raw_exposure_and_global_pick(monkeypatch):
+    sim, _, events, _ = _rehearsal(monkeypatch, fault="missing")
+    assert sim.result["phase"] == "completed" and sim.release_count == sim.grasp_attempts == 1
+    assert [e["event"] for e in events] == ["before_pick", "wrist", "after_pick"]
+    assert events[1]["original"] and events[1]["camera"] == "wrist"
 
 
 @pytest.mark.parametrize("camera", ["front", "wrist"])

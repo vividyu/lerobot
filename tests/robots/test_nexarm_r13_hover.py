@@ -27,7 +27,7 @@ POSES = [
     [1395, 1446, 2384, 2834, 2045, 1199],
 ]
 STEP = "夹爪视觉纠偏"
-LIFT = wrist_servo.RESTORE_HOVER
+LIFT = "恢复预抓高度"
 
 
 def setup():
@@ -81,107 +81,6 @@ def test_projection_uses_height_and_link4_pitch_but_not_finger_roll():
         wrist_servo.pick_view(task.cfg, 30, tilt=float("nan"))
 
 
-def test_reverse_needs_fresh_pair_at_the_same_height():
-    task, sim, events = setup()
-    pose = sim.q.copy()
-    first = task.planner.tcp(pose)
-    # Only yaw changes, causing an uncommanded sideways displacement without sag.
-    sim.q[0] -= 9
-    task._after_horizontal(pose, sim.q, [0, -4], 45, STEP)
-    assert sim.writes == 0 and task._confirm_hover
-    assert task.planner.tcp(sim.q)[2] == pytest.approx(first[2], abs=.2)
-    calls = []
-    sim.wrist.render = lambda: calls.append(sim.writes) or stone(320, 240)
-    task._last_hover_error = 5
-    task.corrections = [[0, -4]]
-    assert task._align(sim.q, PICK) is None
-    assert calls == [0, 0]
-    assert any("方向相反" in v["message"] for _, v, _ in events if v)
-
-
-@pytest.mark.parametrize("n", [1, 2, 3])
-def test_restore_is_separate_vertical_open_and_not_rebased_to_a_sagged_point(n):
-    task, sim, _ = setup()
-    sim.q = POSES[n].copy()
-    start = task.planner.tcp(sim.q)
-    record = []
-    send = sim.sort_segment
-
-    def stream(frames, guard, feedback):
-        record.append((sim.result["step"], np.array([task.planner.tcp(q) for q in frames])))
-        assert all(q[5] == POSES[n][-1] for q in frames)
-        send(frames, guard, feedback)
-
-    sim.sort_segment = stream
-    result = task._after_horizontal(POSES[0], sim.q, [2.87, -3.3], 45., STEP)
-    assert task._confirm_hover and len(record) == 1 and record[0][0] == LIFT
-    path = record[0][1]
-    # The path includes the blended J2 feedforward, even beyond early lift cutoff.
-    assert np.linalg.norm(path[:, :2] - start[:2], axis=1).max() < 3.0
-    assert task.planner.tcp(result)[2] == pytest.approx(45., abs=2.)
-    assert sim.grasp_attempts == 0 and task._hover_plane == 45.
-
-
-def test_height_recovery_does_not_hide_a_stuck_joint():
-    task, sim, _ = setup()
-    sim.q = POSES[1].copy()
-    steps = []
-
-    def freeze(frames, guard, feedback):
-        steps.append(sim.result["step"])
-        for q in frames[1:]:
-            guard()
-            feedback(q, sim.q.copy())
-
-    sim.sort_segment = freeze
-    with pytest.raises(RuntimeError, match="未抬起|持续下沉"):
-        task._restore_plane(sim.q, 45.)
-    assert steps == [LIFT] and sim.grasp_attempts == 0
-
-
-def test_late_sag_before_first_write_discards_the_exposure(monkeypatch):
-    task, sim, events = setup()
-    validate = task.planner.validate_scene
-    steps, exposures = [], []
-    transmit = sim.sort_segment
-
-    def drift(*args, **kwargs):
-        validate(*args, **kwargs)
-        sim.q = POSES[1].copy()
-
-    def capture():
-        if steps:
-            raise FreshPhoto
-        exposures.append(sim.q.copy())
-        return stone(298, 199)
-
-    class FreshPhoto(Exception):
-        pass
-
-    def record(*args):
-        steps.append(sim.result["step"])
-        transmit(*args)
-
-    monkeypatch.setattr(task.planner, "validate_scene", drift)
-    sim.wrist.render, sim.sort_segment = capture, record
-    with pytest.raises(FreshPhoto):
-        task.align(sim.q)
-    assert exposures == [POSES[0], POSES[0]]
-    assert steps == [LIFT] and not task.corrections and not sim.grasp_attempts
-    assert any(v and v["state"] == "retry" for _, v, _ in events)
-
-
-def test_global_only_correction_cannot_hide_a_reversal_when_wrist_stays_blank():
-    task, sim, _ = setup()
-    task.corrections = [[0, -4]]
-    task._confirm_hover = True
-    photos = []
-    sim.wrist.render = lambda: photos.append(sim.writes) or np.full((480, 640, 3), 150, np.uint8)
-    with pytest.raises((color_task.vision.WristVisionError, color_task.table_vision.FocusError)):
-        task.align(sim.q, global_steps=1)
-    assert len(photos) >= 2 and not sim.writes and not sim.grasp_attempts
-
-
 def test_real_report_13_frames_replay_until_the_paths_diverge():
     capture = ROOT / "studio/data/vision_samples/2026-12-31"
     report = ROOT.parents[1] / "docs/review/附件/13-浅绿预抓纠偏回放数据.json"
@@ -194,46 +93,26 @@ def test_real_report_13_frames_replay_until_the_paths_diverge():
     assert [r["q"] for r in data["readbacks"]] == POSES
     images = [cv2.imdecode(np.fromfile(f, dtype=np.uint8), cv2.IMREAD_COLOR) for f in files]
     task, sim, events = setup()
-    send = sim.sort_segment
-    steps, exposures = [], []
-
-    class NewViewRequired(Exception):
-        pass
-
+    exposures = []
     def frame():
-        if len(exposures) == 2:
-            raise NewViewRequired  # no recorded photo exists at the new raised pose
+        assert sim.q == POSES[0]
         exposures.append(sim.q.copy())
-        return images[len(exposures)-1].copy()
-
-    def replay(frames, guard, feedback):
-        steps.append((sim.result["step"], frames[-1]))
-        send(frames, guard, feedback)
-        if len(steps) == 1:
-            sim.q = POSES[1].copy()
+        return images[0].copy()
 
     sim.wrist.render = frame
-    sim.sort_segment = replay
-    with pytest.raises(NewViewRequired):
-        task.align(sim.q)
-    assert [s for s, _ in steps] == [STEP, LIFT]
-    assert task.corrections == [[2.87, -3.3]]
-    assert task.planner.tcp(sim.q)[2] == pytest.approx(45, abs=2.)
-    # The archived aim was computed with the superseded diagonal matrix.
-    # Reproject the recorded centroid pair using the physical camera axes.
-    assert task._hover_uv == pytest.approx([290.07, 224.52], abs=.1)
-    assert task.scene["stone"]["xy"] == PICK
-    assert sim.grasp_attempts == 0 and exposures == [POSES[0], POSES[0]]
+    assert math.dist(task.planner.tcp(POSES[0])[:2], PICK) == pytest.approx(5.155, abs=.001)
+    _, delta, _, _ = task._align(sim.q, PICK)
+    assert delta == pytest.approx(np.subtract(PICK, task.planner.tcp(sim.q)[:2]), abs=.02)
+    assert exposures == [POSES[0]] and not sim.writes
     assert any(v and v.get("aim_uv") == task._hover_uv for _, v, _ in events)
     # Forensic replay of the remaining old photos, never fed to the new position.
     # Compare against the previous R20 projection, plus only the R21
     # near-plane shift proportional to the measured distance descended.
+    anchor_shift = np.subtract(task._hover_uv, [290.07, 224.52])  # single vs archived pair
     projected = [[295.17, 237.98], [297.76, 250.53], [301.79, 262.58]]
     for row, pair in zip(data["readbacks"], data["frame_groups"], strict=True):
         q = row["q"]
         z = task.planner.tcp(q)[2]
-        # The first two frames establish the anchor. They cannot be filtered
-        # against a reference which does not exist until after both exposures.
         view = wrist_servo.pick_view(task.cfg, z, tilt=task._wrist_tilt(q)) if q == POSES[0] else task._pick_view(z, q)
         yaw = math.degrees(task.planner._angles(q)[0])
         for idx in pair:
@@ -243,4 +122,5 @@ def test_real_report_13_frames_replay_until_the_paths_diverge():
             assert obs["uv"] == pytest.approx(data["samples"][idx]["center_uv"], abs=.4)
         if q != POSES[0]:
             u, v = projected[POSES.index(q) - 1]
-            assert view["wrist"]["center"] == pytest.approx([u, v + 71 * (43 - z) / 38], abs=.1)
+            expected = [u, v + 71 * (43 - z) / 38] + anchor_shift * ((z - 5) / 38)
+            assert view["wrist"]["center"] == pytest.approx(expected, abs=.1)
