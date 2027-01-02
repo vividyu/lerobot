@@ -16,6 +16,7 @@ from pydantic import Field
 from . import (
     color_vision,
     fixed_pick_motion,
+    fixed_vision,
     photo_planner,
     r1_tray,
     seg_perception,
@@ -28,7 +29,7 @@ from .photo_pose import MOTION_LIMITS, StrictModel, fingerprint, read, store
 from .sort_round import SortRound, for_color
 
 if TYPE_CHECKING:
-    from .color_sort import Automatic, ColorSort
+    from .color_sort import ColorSort
 
 # Keep compatible taught poses when changing the motion planner or replay semantics.
 _FORMAT = 1
@@ -40,6 +41,19 @@ class FixedRequest(StrictModel):
     """Bind a read-only operation on the follower to the currently displayed station."""
 
     calibration_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class FixedStart(StrictModel):
+    """Require an explicit server-issued plan, station calibration, control version and safety confirmations."""
+
+    calibration_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    fixed_plan_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    control_version: int = Field(ge=0)
+    confirmed: bool
+    confirmed_empty: bool = False
+    allow_folded_open: bool = Field(default=False, strict=True)
+    seg_model_id: str | None = Field(default=None, pattern=r"^(opencv|[a-f0-9]{32})$")
+    wrist_seg_model_id: str | None = Field(default=None, pattern=r"^(opencv|[a-f0-9]{32})$")
 
 
 def _save(path: Path, fields: dict) -> None:
@@ -60,9 +74,25 @@ def _load(path: Path, name: str) -> dict:
     return data
 
 
+def _geometry_cfg(cfg: dict) -> dict:
+    """Ignore visual-sorting mode policy when fingerprinting station geometry."""
+    return {k: v for k, v in cfg.items() if k != "collision_only_mode"}
+
+
+def _station_fingerprints(cfg: dict) -> set[str]:
+    """Accept both policy-independent and legacy collision_only_mode station fingerprints."""
+    base = _geometry_cfg(cfg)
+    return {
+        fingerprint(base),
+        fingerprint(cfg),
+        fingerprint({**base, "collision_only_mode": False}),
+        fingerprint({**base, "collision_only_mode": True}),
+    }
+
+
 def _context(cfg: dict, env: dict) -> str:
     return fingerprint({
-        "config": cfg,
+        "config": _geometry_cfg(cfg),
         "environment": env,
         "motion": MOTION_LIMITS,
         "replay": _REPLAY_VERSION,
@@ -71,14 +101,18 @@ def _context(cfg: dict, env: dict) -> str:
 
 
 class FixedPick:
-    """One opt-in colour, one independent teaching record and one immutable route per station."""
+    """One on-demand colour, one independent teaching record and one immutable route per station."""
 
-    def __init__(self, owner: ColorSort, enabled: bool) -> None:
+    def __init__(self, owner: ColorSort) -> None:
         """Keep machine-local coordinates separate from automatic sorting and photo poses."""
         self.owner = owner
-        self.enabled = enabled
         self.planning = False
+        self._plan_cancel = threading.Event()
         self._cache: tuple | None = None
+
+    def cancel_plan(self) -> None:
+        """Signal any in-flight fixed trajectory compilation to stop without disturbing visual rounds."""
+        self._plan_cancel.set()
 
     def _record(self, kind: str) -> Path:
         # Keep the existing R1 files intact when a new R2 station is taught.
@@ -98,8 +132,6 @@ class FixedPick:
 
     def _station(self, calibration_id: str) -> tuple[dict, dict]:
         sort = self.owner
-        if not self.enabled:
-            raise ValueError("当前未启用固定抓放。")
         if sort.busy() or sort.stress.running():
             raise ValueError("请先结束当前分拣任务或压力测试。")
         cfg = sort.state["config"]
@@ -113,7 +145,7 @@ class FixedPick:
     def _inputs(self) -> tuple[dict, dict]:
         cfg = self.owner.state["config"]
         table = (cfg or {}).get("table") or {}
-        if not is_printed(table) or not table.get("surveyed"):
+        if self.owner.state.get("needs_review") or not is_printed(table) or not table.get("surveyed"):
             raise ValueError("请先保存已实测的 R1/R2 比赛工位。")
         if photo_planner.mj is None:
             raise ValueError("当前环境缺少 MuJoCo，请先在 nexarm 环境安装规划依赖。")
@@ -134,7 +166,7 @@ class FixedPick:
             key = _load(choice, "预设点")["pose_id"] if choice.exists() else "preset"
             return {"pose_id": key, "ticks": None, "pick_xy": fixed_pick_motion.preset_xy(cfg["table"])}
         pose = _load(self.pose_path, "抓取位")
-        if pose.get("calibration") != fingerprint(env["cal"]) or pose.get("station") != fingerprint(cfg):
+        if pose.get("calibration") != fingerprint(env["cal"]) or pose.get("station") not in _station_fingerprints(cfg):
             raise ValueError("工位或机械臂零位已改变，请改用右下预设点或重新示教。")
         return pose
 
@@ -156,17 +188,20 @@ class FixedPick:
         # Polling /status must not deserialize an entire trajectory every time.
         # Motion and preview always reload and verify both records independently.
         info = {
-            "enabled": self.enabled,
+            "available": False,
             "ready": False,
             "taught": False,
             "reason": "",
             "plan_id": "",
             "planning": self.planning,
         }
-        if not self.enabled:
+        cfg_raw = self.owner.state["config"]
+        table_raw = (cfg_raw or {}).get("table") or {}
+        if self.owner.state.get("needs_review") or not is_printed(table_raw) or not table_raw.get("surveyed"):
             return info
         try:
             cfg, env = self._inputs()
+            info["available"] = True
             files = (self.pose_path, self.plan_path, self._record("preset"))
             info["source"] = "preset" if self._use_model() else "taught"
             key = (
@@ -204,11 +239,11 @@ class FixedPick:
         return info
 
     def use_preset(self, calibration_id: str) -> dict:
-        """Persist the choice by board while leaving any prior hand-taught pose intact."""
+        """Persist the choice by board while leaving any prior hand-taught pose and visual batch intact."""
         self._station(calibration_id)
         _save(self._record("preset"), {"pose_id": uuid4().hex})
         self._cache = None
-        self.owner.clear_observation("已选用取料框右下预设点，请重新生成路径。")
+        self.owner.logs.emit("定点抓放 · 已选用取料框右下预设点，请重新生成路径。", "info")
         return self.status()
 
     def teach(self, calibration_id: str) -> dict:
@@ -226,26 +261,25 @@ class FixedPick:
                 "ticks": ticks,
                 "pick_xy": xy,
                 "calibration": fingerprint(env["cal"]),
-                "station": fingerprint(cfg),
+                "station": fingerprint(_geometry_cfg(cfg)),
             },
         )
         self._record("preset").unlink(missing_ok=True)
         self._cache = None
-        self.owner.clear_observation("已读取抓取位，请生成路径。")
+        self.owner.logs.emit("定点抓放 · 已读取抓取位，请生成路径。", "info")
         return self.status()
 
     def plan(self, calibration_id: str) -> dict:
-        """Compile outside the status lock and replace the plan only on success."""
+        """Compile outside the status lock without disturbing any existing visual sorting round."""
         sort = self.owner
         with sort.lock:
             cfg, env = self._station(calibration_id)
             pose = self._pose(cfg, env)
             context = _context(cfg, env)
             sort.reach.stop()
-            sort.cancel = cancel = threading.Event()
-            sort.clear_observation("正在检查抓取、搬运和返程路径。")
+            self._plan_cancel = cancel = threading.Event()
             self.planning = True
-            sort.publish(phase="planning")
+            self._cache = None
         try:
             plan = fixed_pick_motion.build_plan(cfg, env, pose["ticks"], cancel)
             with sort.lock:
@@ -259,20 +293,22 @@ class FixedPick:
                 )
                 self.planning = False
                 self._cache = None
-                sort.publish(phase="idle", message="已生成抓取、搬运及返程路径，请预演核对。")
+                sort.logs.emit("定点抓放 · 已生成抓取、搬运及返程轨迹。", "info")
                 return self.status()
         except Exception as exc:
             with sort.lock:
                 self.planning = False
-                sort._failed(exc)
+                self._cache = None
+            text = "已取消规划。" if isinstance(exc, InterruptedError) else (str(exc) or "固定轨迹规划失败。")
+            sort.logs.emit("定点抓放 · " + text, "warn" if cancel.is_set() else "err")
             if isinstance(exc, InterruptedError):
                 raise ValueError("已取消规划。") from exc
             raise
 
     def preview(self) -> dict:
         """Concatenate the nominal frames for animation without any hardware calls."""
-        if not self.enabled or self.planning:
-            raise ValueError("当前没有可用的固定抓放预演。")
+        if self.planning:
+            raise ValueError("正在规划固定抓放路径，请稍候。")
         cfg, env = self._inputs()
         plan = self._route(cfg, env, self._pose(cfg, env))
         frames = []
@@ -281,12 +317,18 @@ class FixedPick:
             frames.extend(part[1:] if frames and frames[-1] == part[0] else part)
         return {"plan_id": plan["plan_id"], "fps": plan["fps"], "frames": frames}
 
-    def start(self, req: Automatic) -> dict:
+    def start(self, req: FixedStart) -> dict:
         """Reserve exactly one green transfer in the normal PC motion slot."""
         sort = self.owner
-        if req.colors != ["green"] or req.color or req.resume_id or not req.confirmed_empty:
-            raise ValueError("请只勾选一块绿色玉石，并核对空爪、摆位和目标盘。")
+        if req.control_version != sort.state["control_version"]:
+            raise ValueError("已收到停止指令，本次启动请求已失效，请重新确认。")
+        if not req.confirmed or not req.confirmed_empty:
+            raise ValueError("请确认启动定点抓取，并核对空爪、摆位和目标盘。")
         cfg, env = self._station(req.calibration_id)
+        if req.seg_model_id and req.seg_model_id != sort._seg_model():
+            raise ValueError("分拣识别版本已变化，请重新确认本轮操作。")
+        if req.wrist_seg_model_id and req.wrist_seg_model_id != sort._wrist_seg_model():
+            raise ValueError("夹爪识别版本已变化，请重新确认本轮操作。")
         plan = self._route(cfg, env, self._pose(cfg, env))
         if req.fixed_plan_id != plan["plan_id"]:
             raise ValueError("抓放路径已变化，请重新核对。")
@@ -300,9 +342,9 @@ class FixedPick:
         sort.reach.stop()
         sort.cancel = threading.Event()
         steps = [_OBSERVE, *dict.fromkeys(segment["step"] for segment in plan["segments"])]
-        sort.clear_observation("正在核对双摄和工位。", color="green", steps=steps)
+        sort.clear_observation("正在核对双摄和工位。", color="green", steps=steps, fixed_pick_run=True)
         sort.round = SortRound(cfg, ["green"])
-        sort.publish(phase="planning", auto_run=True, batch=sort.round.snapshot(), step=_OBSERVE)
+        sort.publish(phase="planning", auto_run=True, fixed_pick_run=True, batch=sort.round.snapshot(), step=_OBSERVE)
         try:
             sort.bus.launch_sort(source, sort.cancel, lambda: self._run(cfg, env, plan))
         except Exception as exc:
@@ -375,6 +417,24 @@ class FixedPick:
                 capture.reject(exc)
             self._unregistered(cfg, last, exc)
             return
+        # Check destination tray presence/vacancy independently of pick-zone segmentation.
+        # A transient YOLO miss in the pick zone must never bypass a registered drop-slot check.
+        slot_cfg = for_color(runtime, "green")
+        if slot_cfg["table"].get("destinations"):
+            number = next(s["id"] for s in slot_cfg["table"]["destinations"] if s["color"] == "green")
+            slot_cfg["place"] = slot_cfg["drop_zones"][number]
+        slots = fixed_vision.observed_slots(image, slot_cfg)
+        if issue := fixed_vision.target_issue(slot_cfg["table"], slots):
+            sort.publish(
+                board=board,
+                quality=quality,
+                raw_image=encode(table_vision.raw_frame(sample)),
+                image=encode(image),
+                scene={"slots": slots, "items": [], "stone": None, "tray": None, "reason": issue},
+            )
+            if capture:
+                capture.reject(ValueError(issue))
+            raise ValueError(issue)
         try:
             seg_perception.apply(sort.segmenter, sample, image, runtime, board, quality)
         except (table_vision.FocusError, table_vision.ExposureError) as exc:
@@ -382,13 +442,13 @@ class FixedPick:
                 capture.reject(exc)
             self._unregistered(cfg, table_vision.raw_frame(sample), exc)
             return
-        scene, view = _describe(sample, image, runtime, board, quality, "green")
+        scene, view = _describe(sample, image, runtime, board, quality, "green", slots=slots)
         if capture:
             capture.observe(table_vision.raw_frame(sample), view.get("board"))
         scene.pop("occlusion_note", None)
         sort.publish(scene=scene, **view)
-        if any(s["id"] == plan["number"] and s["state"] == "occupied" for s in scene.get("slots", [])):
-            raise ValueError("绿色落点已有物体，请清空后重新开始。")
+        if issue := fixed_vision.target_issue(cfg["table"], scene.get("slots", [])):
+            raise ValueError(issue)
         if any(s.get("obstacle") for s in scene.get("items", [])):
             raise ValueError("取料区检测到障碍物，请检查工位后重新开始。")
         if scene.get("reason"):
@@ -423,7 +483,8 @@ class FixedPick:
                 raise RuntimeError("分拣已停止或电脑控制已失效。")
 
         def mark_load(holding: bool):
-            sort.publish(possible_load=holding)
+            # Persist strict load protection across mode switches and restarts even if interrupted before contact feedback.
+            sort.publish(possible_load=holding, **({"load_jammed": True} if holding else {}))
 
         def publish(**values):
             step = values.get("step")
@@ -466,7 +527,7 @@ class FixedPick:
                     phase="completed",
                     message=message,
                     batch=batch.snapshot(),
-                    verification={"delivery_status": "unverified", "cleared": False},
+                    verification={"source": "fixed_pick", "delivery_status": "unverified", "cleared": False},
                 )
             sort.logs.emit(message, "ok")
         except Exception as exc:

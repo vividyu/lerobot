@@ -15,10 +15,9 @@ pytestmark = [pytest.mark.base, pytest.mark.parametrize("fixed", ["r1", "r2"], i
 
 
 @pytest.fixture(autouse=True)
-def _isolated_gateway(monkeypatch, tmp_path, request):
+def _isolated_gateway(monkeypatch, tmp_path):
     monkeypatch.setattr("backend.server.PROJECT_ENV", tmp_path / ".env")
     monkeypatch.setenv("NEXARM_DEFAULT_SCENE", "open_table")
-    monkeypatch.setenv("NEXARM_FIXED_PICK_MODE", "true" if "approved" in request.fixturenames else "false")
 
 
 def _tint_overhead(station, patch) -> list[int]:
@@ -107,6 +106,6 @@ def test_manual_start_rechecks_light_after_good_preflight(rig, fixed, monkeypatc
 
 def test_taught_route_cannot_treat_bad_reference_as_missing_tags(rig, fixed, approved, monkeypatch):  # noqa: F811
     frames = _tint_overhead(rig, monkeypatch)
-    assert rig.post("auto", **approved).status_code == 200
+    assert rig.post("fixed/start", **approved).status_code == 200
     _blocked(rig, fixed, frames)
     assert not any(warning["code"] == "front_view" for warning in rig.task.status()["warnings"])

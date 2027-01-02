@@ -303,7 +303,7 @@ export interface SortPath {
 }
 
 export interface FixedPickStatus {
-  enabled: boolean
+  available: boolean
   source?: 'preset' | 'taught'
   board_xy?: [number, number] | null
   inset_mm?: [number, number] | null
@@ -344,9 +344,12 @@ export interface SortState extends TableCheck {
   needs_review?: boolean
   review_reason?: string
   possible_load?: boolean
+  load_jammed?: boolean
   load_id?: string
   phase: 'idle' | 'scanned' | 'planning' | 'ready' | 'running' | 'completed' | 'stopped' | 'error'
   auto_run?: boolean
+  fixed_pick_run?: boolean
+  control_version?: number
   batch?: {id: string; items: BatchItem[]; current: number | null; can_resume?: boolean} | null
   risk?: SortRisk | null
   contact?: { target: number; actual: number; hold: number } | null
@@ -385,7 +388,7 @@ export interface SortState extends TableCheck {
   } | null
   wrist_quality?: Quality
   verification?: {
-    source?: 'wrist' | 'fast_direct'
+    source?: 'wrist' | 'fast_direct' | 'fixed_pick'
     jaw_open?: boolean
     tray_frames?: number
     cleared: boolean
@@ -500,6 +503,8 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
 
 export interface GrabConfirmation {
   confirmed_empty?: true
+  load_id?: string
+  control_version?: number
   allow_folded_open?: true
 }
 
@@ -537,6 +542,16 @@ export const colorSort = {
   previewPick: () => requestJson<FixedPickPreview>(root + '/fixed/preview', {
     cache: 'no-store', signal: AbortSignal.timeout(10000),
   }),
+  startFixedPick: (
+    calibration_id: string,
+    fixed_plan_id: string,
+    control_version: number,
+    confirmation: Pick<GrabConfirmation, 'confirmed_empty' | 'allow_folded_open'>,
+    seg_model_id?: string,
+    wrist_seg_model_id?: string,
+  ) => post<SortState>('/fixed/start', {
+    calibration_id, fixed_plan_id, control_version, confirmed: true, ...confirmation, seg_model_id, wrist_seg_model_id,
+  }),
   setMode: (collision_only_mode: boolean) => post<SortState>('/mode', { collision_only_mode }),
   loadPlane: (plane: Plane) => requestJson<PlaneDraft>(root + '/draft/' + plane, { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   savePlane: (plane: Plane, points: number[][]) => post<PlaneDraft>('/draft/' + plane, { points }),
@@ -549,7 +564,7 @@ export const colorSort = {
   auto: (color: Color, calibration_id: string, confirmation: GrabConfirmation) =>
     post('/auto', { color, calibration_id, confirmed: true, ...confirmation }),
   batch: (colors: Color[], calibration_id: string, confirmation: GrabConfirmation, resume_id?: string,
-          seg_model_id?: string, wrist_seg_model_id?: string, fixed_plan_id?: string) =>
-    post('/auto', { colors, calibration_id, confirmed: true, ...confirmation, resume_id, seg_model_id, wrist_seg_model_id, fixed_plan_id }),
+          seg_model_id?: string, wrist_seg_model_id?: string) =>
+    post('/auto', { colors, calibration_id, confirmed: true, ...confirmation, resume_id, seg_model_id, wrist_seg_model_id }),
   stop: () => post('/stop', {}, 5000),
 }

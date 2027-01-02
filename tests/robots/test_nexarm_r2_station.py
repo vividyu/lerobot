@@ -71,8 +71,7 @@ def test_r1_explicit_selection_still_uses_original_board(studio, tmp_path, monke
         assert api.get("/api/health").json()["sort_table"]["board_model"] == "u_r1"
 
 
-def test_r1_pose_and_plan_never_apply_to_r2_with_the_same_nine_tags(studio, tmp_path, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("NEXARM_FIXED_PICK_MODE", "true")
+def test_r1_pose_and_plan_never_apply_to_r2_with_the_same_nine_tags(studio, tmp_path):  # noqa: F811
     with studio("open_table") as api:
         task = api.app.state.color_sort
         first, second = _template(api, "r1"), _template(api, "r2")
@@ -86,6 +85,6 @@ def test_r1_pose_and_plan_never_apply_to_r2_with_the_same_nine_tags(studio, tmp_
         assert task.fixed_pick.pose_path == tmp_path / "fixed_pick_r2_pose.json"
         assert task.fixed_pick.plan_path == tmp_path / "fixed_pick_r2_plan.json"
         flag = task.status()["fixed_pick"]
-        assert flag["enabled"] and not flag["taught"] and not flag["ready"]
+        assert flag["available"] and not flag["taught"] and not flag["ready"]
         assert api.get(f"{SORT}/fixed/preview").status_code == 409
         assert pose.read_bytes() == b"R1-station-pose" and plan.read_bytes() == b"R1-station-plan"

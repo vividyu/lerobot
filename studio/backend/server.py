@@ -542,11 +542,6 @@ def read_teach_fast_mode(logs: LogHub) -> bool:
     return _read_opt_in(logs, "NEXARM_TEACH_FAST_MODE", "抓取示教使用普通录制模式。")
 
 
-def read_fixed_pick_mode(logs: LogHub) -> bool:
-    """Only an explicit opt-in at gateway startup may select the taught route."""
-    return _read_opt_in(logs, "NEXARM_FIXED_PICK_MODE", "使用常规视觉分拣。")
-
-
 def create_app(
     bus_manager: NexArmBusManager | None = None,
     *,
@@ -606,7 +601,6 @@ def create_app(
         bus, pool, lambda: launcher_core.read_nexarm_yaml(launcher_core.TELEOP_YAML), log_hub,
         default_scene=read_default_scene(log_hub),
         default_board=read_default_board(log_hub),
-        fixed_pick_mode=read_fixed_pick_mode(log_hub),
         record_feedback=lambda data: _record_audit(SORT_PREFIX, "motion_feedback", data, visible=False),
     )
     photos = PhotoService(bus, log_hub, sorting)
@@ -749,7 +743,7 @@ def create_app(
     session_paths = {
         sample_path,
         SORT_PREFIX + "/plan", SORT_PREFIX + "/start", SORT_PREFIX + "/auto",
-        SORT_PREFIX + "/fixed/teach",
+        SORT_PREFIX + "/fixed/teach", SORT_PREFIX + "/fixed/start",
         "/api/motion/jog", "/api/motion/gripper", "/api/motion/move-pose", "/api/motion/test-arm",
         "/api/trajectories/record/start", "/api/trajectories/play", "/api/photo-pose/execute",
         "/api/pick/start", "/api/pick/segment",

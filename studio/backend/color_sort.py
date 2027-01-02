@@ -28,7 +28,7 @@ from .bus_manager import (
     v1_joint_limits,
 )
 from .color_planner import ColorPlanner
-from .fixed_pick import FixedPick, FixedRequest
+from .fixed_pick import FixedPick, FixedRequest, FixedStart
 from .grasp_angles import choose, enabled
 from .color_task import (
     OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fixed_steps, fresh,
@@ -130,13 +130,14 @@ class Automatic(StrictModel):
     """One confirmed round, or a legacy single-colour request."""
 
     color: SortColor | None = None
-    fixed_plan_id: Id | None = None
     colors: list[SortColor] | None = Field(default=None, min_length=1, max_length=6)
     resume_id: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     seg_model_id: str | None = Field(default=None, pattern="^(opencv|[a-f0-9]{32})$")
     wrist_seg_model_id: str | None = Field(default=None, pattern="^(opencv|[a-f0-9]{32})$")
     confirmed: bool
     confirmed_empty: bool = False
+    load_id: Id | None = None
+    control_version: int | None = Field(default=None, ge=0)
     allow_folded_open: bool = Field(default=False, strict=True)
     calibration_id: str
 
@@ -153,6 +154,8 @@ class Start(StrictModel):
     plan_id: Id
     confirmed: bool
     confirmed_empty: bool = False
+    load_id: Id | None = None
+    control_version: int | None = Field(default=None, ge=0)
     allow_folded_open: bool = Field(default=False, strict=True)
 
 
@@ -354,7 +357,6 @@ class ColorSort:
         self, bus: NexArmBusManager, cameras: CameraPool, hardware: Callable, logs: Any,
         *, default_scene: SceneType | None = None,
         default_board: PrintedLayout | None = None,
-        fixed_pick_mode: bool = False,
         record_feedback: Callable[[dict], None] | None = None,
         samples: VisionSampleStore | None = None,
     ) -> None:
@@ -394,6 +396,8 @@ class ColorSort:
             "corrections": [],
             "wrist_servo": None,
             "auto_run": False,
+            "fixed_pick_run": False,
+            "control_version": 0,
             "possible_load": pending_load,
             "load_jammed": pending_jam,
             "load_id": uuid4().hex if pending_load else "",
@@ -441,12 +445,13 @@ class ColorSort:
                     )
         except (KeyError, TypeError, ValueError, OSError):
             self.state.update(message="分拣标定文件异常，请重新核对标定。")
-        self.fixed_pick = FixedPick(self, fixed_pick_mode)
+        self.fixed_pick = FixedPick(self)
         self.router = router = APIRouter(prefix=PREFIX)
         router.post("/fixed/preset")(self.preset_fixed)
         router.post("/fixed/teach")(self.teach_fixed)
         router.post("/fixed/plan")(self.plan_fixed)
         router.get("/fixed/preview")(self.preview_fixed)
+        router.post("/fixed/start")(self.start_fixed)
         router.get("/status")(self.status)
         router.post("/mode")(self.set_mode)
         router.get("/template")(template)
@@ -490,6 +495,11 @@ class ColorSort:
         with checked(), self.lock:
             return self.fixed_pick.preview()
 
+    def start_fixed(self, req: FixedStart) -> dict:
+        """Start one verified fixed-trajectory green pick-place-return task."""
+        with checked(), self.lock:
+            return self.fixed_pick.start(req)
+
     def emit_warning(
         self, code: str, message: str, step: str = "", *, color: str | None = None, number: int | None = None,
     ) -> None:
@@ -514,8 +524,6 @@ class ColorSort:
     def set_mode(self, req: ModeSwitch) -> dict:
         """Switch between collision-only competition mode and strict audit mode."""
         with checked(), self.lock:
-            if self.fixed_pick.enabled:
-                raise ValueError("固定抓放使用已核验的轨迹，不能切换比赛运行模式。")
             if self.busy():
                 raise ValueError("分拣任务进行中，请结束后再切换运行模式。")
             bus_state = self.bus.get_snapshot().get("state")
@@ -800,7 +808,7 @@ class ColorSort:
     def busy(self) -> bool:
         """Return whether a plan or execution owns the sorting workspace."""
         with self.lock:
-            return self.state["phase"] in ("planning", "running")
+            return self.state["phase"] in ("planning", "running") or self.fixed_pick.planning
 
     def status(self) -> dict:
         """Report remaining server time and retire expired approvals."""
@@ -880,17 +888,21 @@ class ColorSort:
                 raise ValueError("请等待机械臂停止并核实夹爪状态。")
             if not self.state["possible_load"] or self.state["load_id"] != req.load_id:
                 raise ValueError("夹持状态已变化，请刷新后重新核实。")
-            self._confirm_empty(req.confirmed_empty)
+            self._confirm_empty(req.confirmed_empty, req.load_id)
             if self.state["phase"] in ("ready", "scanned"):
                 self.clear_observation("已人工确认空爪，请重新识别。")
             return self.status()
 
-    def _confirm_empty(self, confirmed: bool) -> bool:
+    def _confirm_empty(self, confirmed: bool, load_id: str | None = None) -> bool:
         """Clear pending load flag; returns True when cleared automatically by collision-only policy."""
         if self.state["possible_load"] or self.load_marker.exists():
+            if self.state.get("load_jammed") or self._load_marker_jammed():
+                expected = self.state.get("load_id")
+                if not confirmed or not expected or load_id != expected:
+                    raise ValueError("上轮夹持后未确认释放，请人工核实空爪并绑定当前中断编号确认后再启动。")
+                self.publish(possible_load=False)
+                return False
             if not confirmed:
-                if self.state.get("load_jammed") or self._load_marker_jammed():
-                    raise ValueError("上轮夹持后未确认释放，请人工检查并确认空爪后再启动。")
                 if sort_policy.collision_only(self.state.get("config")):
                     self.publish(possible_load=False)
                     return True
@@ -903,6 +915,7 @@ class ColorSort:
         self.round = None
         self._warning_keys.clear()
         updates.update(batch=None, risk=None, motion_feedback=None, order_plan=None, path_summary=None)
+        updates.setdefault("fixed_pick_run", False)
         if self.state.get("config"):
             updates.setdefault("steps", _steps(self.state["config"]))
         self.publish(
@@ -1192,8 +1205,6 @@ class ColorSort:
     def plan(self, req: Plan) -> dict:
         """Begin read-only preflight against the reviewed scene."""
         with checked(), self.lock:
-            if self.fixed_pick.enabled:
-                raise ValueError("请从本轮抓放入口执行固定点的绿色玉石任务。")
             if self.state["phase"] != "scanned" or self.state["scan_id"] != req.scan_id:
                 raise ValueError("请重新识别并核对玉石和落点。")
             self.cancel = threading.Event()
@@ -1266,12 +1277,12 @@ class ColorSort:
     def start(self, req: Start) -> dict:
         """Recheck ownership and consume the approval before launching motion."""
         with checked(), self.lock:
-            if self.fixed_pick.enabled:
-                raise ValueError("请从本轮抓放入口执行固定点的绿色玉石任务。")
+            if req.control_version is not None and req.control_version != self.state["control_version"]:
+                raise ValueError("已收到停止指令，本次启动请求已失效，请重新确认。")
             if not req.confirmed or self.status()["phase"] != "ready" or self.state["plan_id"] != req.plan_id:
                 raise ValueError("请核对并确认当前有效的分拣预检。")
             self.validate()
-            auto_cleared = self._confirm_empty(req.confirmed_empty)
+            auto_cleared = self._confirm_empty(req.confirmed_empty, req.load_id)
             self.state.update(phase="running", message="执行前重新核对双摄画面和起姿。", scan_id="", plan_id="")
             if auto_cleared:
                 self.emit_warning("pending_load_cleared", "检测到上轮残留持物标记，已自动重置状态", step="启动复核")
@@ -1280,6 +1291,8 @@ class ColorSort:
     def auto(self, req: Automatic) -> dict:
         """Reserve the same exclusive PC worker for scanning, preflight and motion."""
         with checked(), self.lock:
+            if req.control_version is not None and req.control_version != self.state["control_version"]:
+                raise ValueError("已收到停止指令，本次启动请求已失效，请重新确认。")
             if not req.confirmed or self.busy():
                 raise ValueError("请确认本轮抓放，或等待当前任务结束。")
             cfg = self.state["config"]
@@ -1294,10 +1307,6 @@ class ColorSort:
                 raise ValueError("分拣识别版本已变化，请重新确认本轮操作。")
             if req.wrist_seg_model_id and req.wrist_seg_model_id != self._wrist_seg_model():
                 raise ValueError("夹爪识别版本已变化，请重新确认本轮操作。")
-            if self.fixed_pick.enabled:
-                return self.fixed_pick.start(req)
-            if req.fixed_plan_id is not None:
-                raise ValueError("分拣方式已改变，请刷新后重新确认。")
             if req.resume_id:
                 relaxed = sort_policy.collision_only(cfg)
                 if (not self.round or self.round.id != req.resume_id or self.state["phase"] != "completed"
@@ -1311,7 +1320,7 @@ class ColorSort:
             for_color(cfg, color)
             self.source = self.bus.sort_source()
             self.stamp = self.signature()
-            auto_cleared = self._confirm_empty(req.confirmed_empty)
+            auto_cleared = self._confirm_empty(req.confirmed_empty, req.load_id)
             self.reach.stop()
             self.cancel = threading.Event()
             self.clear_observation("正在重新识别玉石和落点。", color=color)
@@ -1740,9 +1749,13 @@ class ColorSort:
     def stop(self) -> dict:
         """Cancel without requesting further movement or a release."""
         with self.lock:
+            self.state["control_version"] += 1
+            self.fixed_pick.cancel_plan()
+            if self.fixed_pick.planning and self.state["phase"] not in ("planning", "running"):
+                return dict(self.state, fixed_pick=self.fixed_pick.status())
             self.cancel.set()
             if self.busy():
                 self.state.update(message="正在停止分拣，不自动松爪或回位。")
             elif self.state["phase"] in ("ready", "scanned"):
                 self.state.update(phase="stopped", message="已取消，需重新识别。", plan_id="", scan_id="")
-            return self.status() if self.fixed_pick.enabled else dict(self.state)
+            return dict(self.state)
