@@ -21,7 +21,11 @@ pytestmark = pytest.mark.base
 
 
 def _approval(rig) -> dict:
-    return {"color": "green", "confirmed": True, "calibration_id": rig.task.status()["calibration_id"]}
+    status = rig.task.status()
+    return {
+        "color": "green", "confirmed": True,
+        "calibration_id": status["calibration_id"], "control_version": status["control_version"],
+    }
 
 
 @pytest.fixture

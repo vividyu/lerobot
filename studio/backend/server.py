@@ -770,7 +770,7 @@ def create_app(
             return JSONResponse({"detail": "网关正在退出，已拒绝新的控制请求"}, status_code=409)
         if path in (
             "/api/follower/pulse", "/api/follower/cancel-handover", "/api/pick/stop",
-            "/api/photo-pose/cancel", SORT_PREFIX + "/stop",
+            "/api/photo-pose/cancel", SORT_PREFIX + "/stop", SORT_PREFIX + "/fixed/cancel",
         ):
             return await call_next(request)
         if path in (SORT_PREFIX + "/auto-capture", SORT_PREFIX + "/auto-capture/open"):

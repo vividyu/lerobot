@@ -50,7 +50,8 @@ def test_r2_upgrade_keeps_r1_offline_until_explicit_calibration(studio, tmp_path
         new = _confirm(api, cfg)
         assert new and old != new
         assert json.loads((tmp_path / "color_sort_r1_fixed.json").read_bytes()) == json.loads(before)
-        body = {"calibration_id": old, "colors": ["green"], "confirmed": True}
+        version = api.get(f"{SORT}/status").json()["control_version"]
+        body = {"calibration_id": old, "colors": ["green"], "confirmed": True, "control_version": version}
         assert api.post(f"{SORT}/auto", json=body).status_code == 409
     with studio() as api:
         assert api.get(f"{SORT}/status").json()["calibration_id"] == new

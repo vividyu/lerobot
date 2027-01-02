@@ -118,7 +118,8 @@ def test_fixed_calibration_is_separate_and_never_authorizes_old_plans(offline, l
     changed["table"]["fixed_drop"]["xy"][0] += 6
     result = api.post("calibrate", json={"confirmed": True, "config": changed})
     assert result.status_code == 200 and not result.json()["plan_id"]
-    assert api.post("start", json={"confirmed": True, "plan_id": "c" * 32}).status_code == 409
+    stale = {"confirmed": True, "plan_id": "c" * 32, "control_version": result.json()["control_version"]}
+    assert api.post("start", json=stale).status_code == 409
     assert api.post("calibrate", json={"confirmed": True, "config": tray}).status_code == 200
     assert api.get(f"saved-layout?layout={layout}&fixed=true").json()["config"] == changed
     assert service.status()["config"] == tray

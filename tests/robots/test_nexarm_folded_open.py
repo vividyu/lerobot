@@ -148,7 +148,10 @@ def test_opening_consent_cannot_clear_possible_load_or_grant_future_tasks(rig, f
     rig.task.publish(possible_load=True)
     assert rig.post("auto", **_approval(rig), allow_folded_open=True).status_code == 409
     assert rig.task.status()["possible_load"] and not _goals(rig)
-    assert rig.post("auto", **_approval(rig), confirmed_empty=True).status_code == 200
+    load_id = rig.task.status()["load_id"]
+    assert rig.post("auto", **_approval(rig), confirmed_empty=True).status_code == 409
+    assert rig.task.status()["load_id"] == load_id and rig.task.load_marker.exists() and not _goals(rig)
+    assert rig.post("auto", **_approval(rig), confirmed_empty=True, load_id=load_id).status_code == 200
     result = _wait(rig)
     assert result["phase"] == "error" and "空爪" in result["message"]
     assert not _goals(rig)

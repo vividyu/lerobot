@@ -52,7 +52,8 @@ def test_template_and_camera_independence(offline):
     for context in example["table"]["profiles"]:
         data = api.post("lighting/check", json=dict(check, context=context)).json()
         assert data["quality"]["ok"] and data["simulated"]
-    assert api.post("start", json={"confirmed": True, "plan_id": "a" * 32}).status_code == 409
+    request = {"confirmed": True, "plan_id": "a" * 32, "control_version": sort.status()["control_version"]}
+    assert api.post("start", json=request).status_code == 409
     assert api.post("board/check", json={"config": example}).status_code == 422
     assert sort.state["config"] is None
 

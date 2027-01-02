@@ -109,10 +109,18 @@ const problem = ref('')
 const statusError = ref('')
 const session = computed(() => props.telemetry.firmware?.session)
 const motion = computed(() => props.telemetry.state === 'JOG_CONTROL' && props.telemetry.motion_label === '按颜色分拣')
-const taskRequests = ['plan','start','auto','stop','plan-pick','fixed-pick']
+const taskRequests = ['plan','start','auto','stop','plan-pick','cancel-pick','fixed-pick']
+const planningToken = computed(() => {
+  const token = state.value?.fixed_pick?.planning_token
+  return typeof token === 'string' && /^[0-9a-f]{32}$/.test(token) ? token : ''
+})
+const fixedPlanning = computed(() => pending.value === 'plan-pick' || pending.value === 'cancel-pick' ||
+  (!!state.value?.fixed_pick?.planning && !['planning','running'].includes(phase.value) && !motion.value))
+const stopping = computed(() => pending.value === 'stop' || pending.value === 'cancel-pick')
 const activeTask = computed(() => ['planning','running'].includes(phase.value) || !!state.value?.fixed_pick?.planning || motion.value ||
   uncertain.value || taskRequests.includes(pending.value))
 const taskProgress = computed(() => {
+  if (pending.value === 'cancel-pick') return '正在取消定点规划…'
   if (pending.value === 'stop') return '正在停止分拣…'
   if (pending.value === 'auto') return '正在启动一键抓放…'
   if (pending.value === 'fixed-pick') return `正在启动测试抓取${colors.value.green.name}…`
@@ -211,9 +219,14 @@ const scanReason = computed(() => {
   if (state.value.config.table && !state.value.config.table.surveyed) return '请核对实测参数并保存开放桌面标定。'
   return ''
 })
-const controlReason = computed(() => (!props.canOperate || !session.value)
-  ? props.disabledReason || '请先在控制页切到电脑控制、上电并等待就绪。'
-  : '')
+const validControlVersion = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const controlReason = computed(() => {
+  if (!props.canOperate || !session.value) return props.disabledReason || '请先在控制页切到电脑控制、上电并等待就绪。'
+  if (!validControlVersion(state.value?.control_version)) return '无法核对控制状态版本，请检查网关版本并刷新页面。'
+  if (state.value?.possible_load && !state.value.load_id) return '无法核对持物记录，请刷新页面后重试。'
+  return ''
+})
 const autoReason = computed(() => {
   return state.value?.review_reason || (contest.value&&!chosen.value.length?'请至少勾选一种颜色。':scanReason.value || (!state.value?.calibration_id
     ? '无法核对已保存的标定，请检查网关版本并刷新页面。'
@@ -230,6 +243,7 @@ const fixedPickReason = computed(() => {
     return pick.reason || '旧示教抓点已失效，请在高级设置恢复模型预设或重新示教。'
   }
   if (pick.planning) return pick.reason || '正在规划抓放及返程。'
+  if (!pick.ready && !planningToken.value) return '无法核对规划请求，请检查网关版本并刷新页面。'
   return controlReason.value
 })
 const fixedPickTitle = computed(() => {
@@ -555,6 +569,7 @@ async function simulate(){
 // Every write supersedes pending reads. A stop can preempt a slow plan or start.
 let revision = 0
 let fixedPickSeq = 0
+let pendingPlanningToken = ''
 let stopSeq = 0
 let disposed = false
 let timer: number | undefined
@@ -625,7 +640,8 @@ onBeforeUnmount(() => {
 })
 
 async function send(action: string, submit: () => Promise<SortState>) {
-  if (pending.value && action !== 'stop') return
+  const cancelPick = action === 'cancel-pick'
+  if (pending.value && action !== 'stop' && !cancelPick) return
   const id = ++revision
   clearTimeout(timer)
   pending.value = action
@@ -646,14 +662,15 @@ async function send(action: string, submit: () => Promise<SortState>) {
     }
   } catch (e) {
     if (id !== revision) return
-    invalidate()
-    uncertain.value = taskRequests.includes(action)
+    if (cancelPick) statusError.value = '尚未确认定点规划是否取消，正在核对网关状态。'
+    else invalidate()
+    uncertain.value = !cancelPick && taskRequests.includes(action)
     problem.value = e instanceof Error ? e.message : '分拣请求未确认，请检查网关。'
     emit('notify', problem.value, 'err')
   } finally {
     if (id === revision) {
       pending.value = ''
-      schedule(uncertain.value ? 0 : activeTask.value ? 300 : 2500)
+      schedule(uncertain.value || statusError.value ? 0 : activeTask.value ? 300 : 2500)
     }
   }
 }
@@ -711,11 +728,19 @@ const canTeach = computed(() => !!session.value && props.telemetry.state === 'ID
   props.telemetry.firmware?.fresh)
 const pointLabel = (xy: number[]) => xy.map(n => n.toFixed(1)).join(' / ') + ' mm'
 
-async function runFixedAction<T>(
+async function runFixedAction(
   action: 'teach-pick' | 'preset-pick' | 'plan-pick',
-  submit: () => Promise<T>,
-): Promise<{ result: T; status: SortState } | null> {
+  calibrationId: string,
+) {
   if (pending.value) return null
+  // Keep the submitted token through the follow-up /status read. A finished
+  // planner already has a new token that may belong to another client.
+  const token = action === 'plan-pick' ? planningToken.value : ''
+  if (action === 'plan-pick' && !token) {
+    problem.value = '无法核对规划请求，请检查网关版本并刷新页面。'
+    return null
+  }
+  pendingPlanningToken = token
   const id = ++revision
   const reqSeq = ++fixedPickSeq
   const stopAt = stopSeq
@@ -723,7 +748,9 @@ async function runFixedAction<T>(
   pending.value = action
   problem.value = ''
   try {
-    const result = await submit()
+    const result = await (action === 'teach-pick' ? colorSort.teachPick(calibrationId)
+      : action === 'preset-pick' ? colorSort.presetPick(calibrationId)
+      : colorSort.planPick(calibrationId, token))
     if (disposed || id !== revision || reqSeq !== fixedPickSeq || stopSeq !== stopAt) return null
     const next = await colorSort.status()
     if (disposed || id !== revision || reqSeq !== fixedPickSeq || stopSeq !== stopAt) return null
@@ -738,6 +765,7 @@ async function runFixedAction<T>(
     return null
   } finally {
     if (id === revision) {
+      pendingPlanningToken = ''
       pending.value = ''
       schedule(activeTask.value ? 300 : 2500)
     }
@@ -771,11 +799,7 @@ async function preparePick(action: 'teach-pick' | 'preset-pick' | 'plan-pick' | 
     })
     return
   }
-  const outcome = await runFixedAction(action, () =>
-    action === 'teach-pick' ? colorSort.teachPick(snapshot.calibration_id)
-      : action === 'preset-pick' ? colorSort.presetPick(snapshot.calibration_id)
-      : colorSort.planPick(snapshot.calibration_id)
-  )
+  const outcome = await runFixedAction(action, snapshot.calibration_id)
   if (!outcome) return
   const result = outcome.result
   if (action === 'teach-pick' && result.taught) emit('notify', '已读取抓取位，请重新生成轨迹。', 'ok')
@@ -808,13 +832,15 @@ async function confirmGrab(
   const previousRound=state.value?.batch?.id
   const loadId=state.value?.load_id
   const controlVersion=state.value?.control_version
+  if(!validControlVersion(controlVersion))return null
   const load=!!state.value?.possible_load
-  const mustConfirmEmpty=load && (!collisionOnly.value || !!state.value?.load_jammed)
+  const requiresEmpty=()=>!!state.value?.possible_load && (!collisionOnly.value || !!state.value?.load_jammed)
+  const mustConfirmEmpty=requiresEmpty()
   const notice=noticeOverride ?? foldedNotice.value
   const current=()=>props.active&&live.value&&!locked.value&&
     (noticeOverride !== undefined || notice===foldedNotice.value)&&previousRound===state.value?.batch?.id&&
     load===!!state.value?.possible_load&&loadId===state.value?.load_id&&
-    controlVersion===state.value?.control_version
+    controlVersion===state.value?.control_version&&mustConfirmEmpty===requiresEmpty()
   if(mustConfirmEmpty) {
     const resolved=await props.confirmControl(
       '上轮中断时夹爪可能仍夹有玉石。请确认已人工处理，夹爪确实空置，人员已离开运动范围。未确认请取消。',
@@ -905,14 +931,14 @@ async function runFixedPick() {
   const planMatches = (p?: FixedPickStatus) =>
     !!p?.available && !!p.ready && !!p.plan_id && (p.number == null || p.number === slot.id)
   if (!planMatches(pick)) {
-    const planned = await runFixedAction('plan-pick', () => colorSort.planPick(calibrationId))
+    const planned = await runFixedAction('plan-pick', calibrationId)
     if (!planned || disposed || stopSeq !== stopAt) return
     current = planned.status
     pick = current.fixed_pick
     const plannedId = planned.result.ready ? planned.result.plan_id : ''
     if (!props.active || !live.value || locked.value || fixedPickReason.value ||
         source !== session.value || devices !== cameras.value ||
-        calibrationId !== current.calibration_id || model !== current.seg_model_id ||
+        calibrationId !== current.calibration_id || snapshot.control_version !== current.control_version || model !== current.seg_model_id ||
         wrist !== current.wrist_seg_model_id || !plannedId ||
         !planMatches(pick) || pick?.plan_id !== plannedId) {
       problem.value = '工位、轨迹或控制状态已变化，请核对后重试。'
@@ -922,7 +948,7 @@ async function runFixedPick() {
   const readyPick = pick!
   const planId = readyPick.plan_id
   const controlVersion = current.control_version
-  if (typeof controlVersion !== 'number') {
+  if (!validControlVersion(controlVersion)) {
     problem.value = '无法核对控制状态版本，请刷新页面后重试。'
     return
   }
@@ -941,7 +967,8 @@ async function runFixedPick() {
       (readyPick.min_clearance_mm != null ? `，最小净距 ${readyPick.min_clearance_mm.toFixed(2)} mm` : '') + '。'
     : ''
   const text = `${placeDesc}。${metrics}请确认底板和底座未移位，只放一块${colors.value.green.name}玉石，玉石中心对准${placementDesc}，目标盘留空。` +
-    '启动前会读取双摄画面（断流、偏色异常、目标盘占用/缺失/移位/遮挡或障碍物时会停止；定位失败或未识别到绿玉时仅告警，仍按固定坐标执行）。' +
+    '启动前会读取双摄画面。断流或偏色异常时会停止。底板定位成功后会核对目标盘，发现目标盘占用/缺失/移位/遮挡或障碍物时会停止。' +
+    '缺少定位码时无法核对目标盘，仍会告警并按固定坐标执行。未识别到绿玉时也仅告警。' +
     '画面不参与纠偏，放完后自动回待命位。动作完成不代表已确认落盘，请全程目视并人工核对现场与落盘。确认人员已离开运动范围，并准备随时急停。'
   const check = await confirmGrab(
     text,
@@ -986,12 +1013,21 @@ async function start() {
   await send('start', () => colorSort.start(expected.id, check))
 }
 function stop() {
-  if (!activeTask.value || pending.value === 'stop') return
+  if (!activeTask.value || stopping.value) return
   stopSeq++
   fixedPickSeq++
-  const cancellingFixedPlan = pending.value === 'plan-pick' ||
-    (!!state.value?.fixed_pick?.planning && !['planning', 'running'].includes(phase.value))
-  if (!cancellingFixedPlan) invalidate()
+  if (fixedPlanning.value) {
+    const token = pending.value === 'plan-pick' ? pendingPlanningToken : planningToken.value
+    pendingPlanningToken = ''
+    if (!token) {
+      problem.value = '无法核对规划请求，请刷新页面后重试。'
+      schedule(0)
+      return
+    }
+    void send('cancel-pick', () => colorSort.cancelPick(token))
+    return
+  }
+  invalidate()
   void send('stop', colorSort.stop)
 }
 async function toggleCollisionOnly() {
@@ -1027,8 +1063,8 @@ async function toggleCollisionOnly() {
           {{state.auto_capture==='on'?'已开':state.auto_capture==='paused'?'暂停':'异常'}}
         </span>
       </button>
-      <button v-if="activeTask" class="stop-sort ml-auto" data-testid="sort-stop" :disabled="pending === 'stop'" @click="stop">
-        <Square />{{ pending === 'stop' ? '停止中…' : '停止分拣' }}
+      <button v-if="activeTask" class="stop-sort ml-auto" data-testid="sort-stop" :disabled="stopping" @click="stop">
+        <Square />{{ fixedPlanning ? (stopping ? '取消中…' : '取消规划') : (stopping ? '停止中…' : '停止分拣') }}
       </button>
       <template v-else-if="!calibrating">
         <button v-if="mode!=='guide'&&(!firstRun||!live)&&(useTable||draftFixed)" data-testid="sort-guide-open" :disabled="locked||toolsLocked" @click="openGuide()"><MapPin/>{{contest?'设置向导':'设置工位'}}</button>
@@ -1208,7 +1244,7 @@ async function toggleCollisionOnly() {
                 <MapPin/>恢复模型预设抓点
               </button>
               <div class="pick-actions">
-                <button class="btn-industrial" :class="{primary:!fixedPick.ready}" data-testid="plan-pick" :disabled="setupBlocked||(!fixedPick.taught&&!preset)" @click="preparePick('plan-pick')">
+                <button class="btn-industrial" :class="{primary:!fixedPick.ready}" data-testid="plan-pick" :disabled="setupBlocked||!planningToken||(!fixedPick.taught&&!preset)" @click="preparePick('plan-pick')">
                   <Route/>{{fixedPick.ready?'重新生成':'生成轨迹'}}
                 </button>
                 <button class="btn-industrial" data-testid="preview-pick" :disabled="setupBlocked||!fixedPick.ready||!fixedPick.plan_id" @click="preparePick('preview-pick')">

@@ -501,7 +501,17 @@ def sample_front(
     if allow_card:
         # A light-meter test can deliberately obscure the board. It never authorises a pick.
         return frame
-    raise ValueError(f"全局摄像头多帧复核失败，{reason}。请检查焦点、光照及遮挡。")
+    message = f"全局摄像头多帧复核失败，{reason}。请检查焦点、光照及遮挡。"
+    if not recent and require_sequence:
+        # A dark/soft frame may have skipped marker detection. Only an actual
+        # absence of enough tags for registration permits fixed-pick fallback.
+        _check_frame(frame)
+        try:
+            marks = _table_marks(frame, table, relaxed=True)
+            _spread(sorted(i for i in marks if i <= 6))
+        except MissingMarks as exc:
+            raise MissingMarks(message) from exc
+    raise ValueError(message)
 
 
 def _homography(board: dict, k: np.ndarray, z: float) -> np.ndarray:
@@ -1553,8 +1563,9 @@ def prepare_wrist(frame: np.ndarray, cfg: dict, context: str) -> tuple[np.ndarra
 
 def prepare_front(
     frame: np.ndarray | FrontSample, cfg: dict, reference: dict | None = None, *, inspection: bool = False,
+    defer_pick_quality: bool = False,
 ) -> tuple[np.ndarray, dict, dict, dict]:
-    """Only geometry inspection may return a view with a failed colour reference."""
+    """Fixed playback may check the tray first. Only inspection may ignore a failed reference."""
     relaxed = not inspection and sort_policy.collision_only(cfg)
     table = cfg["table"]
     issues: dict[str, str] = {}
@@ -1677,7 +1688,7 @@ def prepare_front(
             if not report["ok"]:
                 sort_policy.add_note(vision_warnings, report["reason"])
                 report = {**report, "warnings": [report["reason"]], "bypassed": True}
-        else:
+        elif not (defer_pick_quality and key == "pick"):
             _require_quality(report)
         if active:
             quality[context] = report

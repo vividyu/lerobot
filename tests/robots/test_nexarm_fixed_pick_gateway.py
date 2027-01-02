@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -61,17 +62,20 @@ def test_env_var_ignored_and_available_tracks_printed_station(
     if override is not None:
         monkeypatch.setenv(KEY, override)
     with studio() as api:
-        info = api.get(PREFIX + "/status").json()["fixed_pick"]
+        status = api.get(PREFIX + "/status").json()
+        info = status["fixed_pick"]
         assert not info["available"] and not info["ready"] and not info["taught"]
         assert api.get(PREFIX + "/fixed/preview").status_code == 409
-        assert api.post(PREFIX + "/fixed/plan", json={"calibration_id": "a" * 32}).status_code == 409
+        assert api.post(
+            PREFIX + "/fixed/plan", json={"calibration_id": "a" * 32, "planning_token": info["planning_token"]}
+        ).status_code == 409
         assert api.post(PREFIX + "/fixed/preset", json={"calibration_id": "a" * 32}).status_code == 409
         assert api.post(
             PREFIX + "/fixed/start",
             json={
                 "calibration_id": "a" * 32,
                 "fixed_plan_id": "b" * 32,
-                "control_version": 0,
+                "control_version": status["control_version"],
                 "confirmed": True,
                 "confirmed_empty": True,
             },
@@ -111,7 +115,7 @@ def _taught_ticks(scene):
     return scene.planner._ik(hover, math.pi / 2, cfg["roll_tick"], cfg["open_tick"], 0)
 
 
-def _ready_station(rig, fixed, tmp_path):
+def _ready_station(rig, fixed, tmp_path):  # noqa: F811
     if photo_planner.mj is None:
         pytest.skip("MuJoCo required to prepare a complete route")
     cfg = fixed.cfg
@@ -133,9 +137,11 @@ def approved(rig, fixed, tmp_path):  # noqa: F811
     taught = rig.post("fixed/teach", **body)
     assert taught.status_code == 200, taught.text
     assert taught.json()["source"] == "taught" and taught.json()["taught"] and not taught.json()["ready"]
-    plan = _with_pulses(rig, rig.post, "fixed/plan", **body)
+    token = taught.json()["planning_token"]
+    plan = _with_pulses(rig, rig.post, "fixed/plan", planning_token=token, **body)
     assert plan.status_code == 200, plan.text
     info = plan.json()
+    assert info["planning_token"] != token
     assert info["ready"] and info["plan_id"] and info["number"] == 1
     assert info["pick_xy"] == pytest.approx(PICK, abs=0.5)
     assert info["place_xy"] == fixed.destination.tolist()
@@ -179,8 +185,9 @@ def test_offline_preset_preview_never_opens_serial_or_cameras(studio, layout):  
         saved = api.post(PREFIX + "/calibrate", json={"config": cfg, "confirmed": True})
         assert saved.status_code == 200, saved.text
         body = {"calibration_id": saved.json()["calibration_id"]}
-        assert api.post(PREFIX + "/fixed/preset", json=body).status_code == 200
-        plan = api.post(PREFIX + "/fixed/plan", json=body)
+        preset = api.post(PREFIX + "/fixed/preset", json=body)
+        assert preset.status_code == 200
+        plan = api.post(PREFIX + "/fixed/plan", json={**body, "planning_token": preset.json()["planning_token"]})
         assert plan.status_code == 200, plan.text
         _check_preset(plan.json(), cfg["table"])
         preview = api.get(PREFIX + "/fixed/preview").json()
@@ -208,7 +215,7 @@ def test_default_preset_uses_board_model_without_teaching_then_transfers_and_par
         assert not info["ready"] and not info["plan_id"]
         assert rig.api.get(PREFIX + "/fixed/preview").status_code == 409
         fixed.set_stones([("green", PRESET_PICK)])
-        plan = _with_pulses(rig, rig.post, "fixed/plan", **body)
+        plan = _with_pulses(rig, rig.post, "fixed/plan", planning_token=info["planning_token"], **body)
         assert plan.status_code == 200, plan.text
         ready = plan.json()
         assert ready["ready"] and ready["plan_id"]
@@ -260,7 +267,7 @@ def test_switch_back_to_preset_preserves_teaching_and_invalidates_old_plan(rig, 
     assert not info["ready"] and not info["plan_id"] and math.dist(info["pick_xy"], PICK) > 1
     assert rig.api.get(PREFIX + "/fixed/preview").status_code == 409
     assert rig.post("fixed/start", **approved).status_code == 409
-    replacement = _with_pulses(rig, rig.post, "fixed/plan", **body)
+    replacement = _with_pulses(rig, rig.post, "fixed/plan", planning_token=info["planning_token"], **body)
     assert replacement.status_code == 200, replacement.text
     assert replacement.json()["ready"] and replacement.json()["plan_id"] != approved["fixed_plan_id"]
     assert rig.post("fixed/start", **approved).status_code == 409
@@ -436,7 +443,8 @@ def test_cancel_during_replanning_does_not_replace_the_saved_trajectory(rig, fix
 
     monkeypatch.setattr("backend.fixed_pick_motion.build_plan", await_cancel)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(rig.post, "fixed/plan", calibration_id=approved["calibration_id"])
+        token = rig.task.status()["fixed_pick"]["planning_token"]
+        job = pool.submit(rig.post, "fixed/plan", calibration_id=approved["calibration_id"], planning_token=token)
         assert entered.wait(4)
         assert rig.task.status()["fixed_pick"]["planning"]
         assert rig.post("fixed/start", **approved).status_code == 409
@@ -491,6 +499,7 @@ def test_saved_plan_survives_restart_and_coexists_with_visual_sorting(rig, fixed
     )
     info = station.status()["fixed_pick"]
     assert info["available"] and info["ready"] and info["plan_id"] == approved["fixed_plan_id"]
+    assert station.status()["control_version"] != approved["control_version"]
     station.auto_capture.close()
     assert CMD_WRITE_POS not in rig.sim.history
 
@@ -510,6 +519,14 @@ def test_saved_plan_survives_restart_and_coexists_with_visual_sorting(rig, fixed
     assert completed["phase"] == "completed", completed["message"]
     assert completed["fixed_pick_run"] is False
     assert fixed.grasp_attempts == fixed.release_count == 1
+    assert completed["control_version"] == approved["control_version"] + 1
+    writes = rig.sim.history.count(CMD_WRITE_POS)
+    assert rig.post(
+        "auto", colors=["green"], calibration_id=approved["calibration_id"], confirmed=True,
+        allow_folded_open=True, control_version=approved["control_version"],
+    ).status_code == 409
+    assert rig.post("fixed/start", **approved).status_code == 409
+    assert rig.sim.history.count(CMD_WRITE_POS) == writes
 
 
 @pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
@@ -736,6 +753,7 @@ def test_interruption_before_contact_preserves_load_lock_across_modes_and_restar
 @pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
 def test_delayed_start_after_stop_never_moves(rig, fixed, approved):  # noqa: F811
     delayed_fixed = dict(approved)
+    planning_token = rig.task.status()["fixed_pick"]["planning_token"]
     delayed_auto = {
         "colors": ["green"],
         "calibration_id": approved["calibration_id"],
@@ -747,8 +765,25 @@ def test_delayed_start_after_stop_never_moves(rig, fixed, approved):  # noqa: F8
     assert stopped.status_code == 200, stopped.text
     next_version = stopped.json()["control_version"]
     assert next_version == approved["control_version"] + 1
+    next_token = stopped.json()["fixed_pick"]["planning_token"]
+    assert next_token != planning_token and next_token == rig.task.status()["fixed_pick"]["planning_token"]
+    assert rig.post(
+        "fixed/plan", calibration_id=approved["calibration_id"], planning_token=planning_token
+    ).status_code == 409
     assert rig.post("fixed/start", **delayed_fixed).status_code == 409
     assert rig.post("auto", **delayed_auto).status_code == 409
+    # Send raw requests so the simulated UI cannot fill in a fresh confirmation on our behalf.
+    headers = {"X-NexArm-Session": str(v1.session(rig.mgr)), "X-NexArm-Page": v1.PAGE}
+    for action, body in (
+        ("auto", delayed_auto),
+        ("fixed/start", delayed_fixed),
+        ("start", {"plan_id": "b" * 32, "confirmed": True}),
+    ):
+        missing = {k: v for k, v in body.items() if k != "control_version"}
+        for invalid in (missing, {**missing, "control_version": None}, {**missing, "control_version": False}):
+            res = rig.api.post(f"{PREFIX}/{action}", json=invalid, headers=headers)
+            assert res.status_code == 422, (action, res.text[:300])
+            assert any(err["loc"][-1] == "control_version" for err in res.json()["detail"])
     assert CMD_WRITE_POS not in rig.sim.history
     assert fixed.grasp_attempts == 0 and fixed.release_count == 0
 
@@ -758,6 +793,79 @@ def test_delayed_start_after_stop_never_moves(rig, fixed, approved):  # noqa: F8
     done = _wait(rig)
     assert done["phase"] == "completed", done["message"]
     assert fixed.grasp_attempts == fixed.release_count == 1
+    writes = rig.sim.history.count(CMD_WRITE_POS)
+    assert rig.post("fixed/start", **(delayed_fixed | {"control_version": next_version})).status_code == 409
+    assert rig.sim.history.count(CMD_WRITE_POS) == writes
+
+
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
+def test_stop_overtakes_auto_body_already_at_gateway(rig, fixed, approved, monkeypatch):  # noqa: F811
+    """Stop must overtake an authenticated request whose JSON has not yet arrived."""
+    arrived, proceed = threading.Event(), threading.Event()
+    app = rig.api._transport.app
+
+    async def network(scope, receive, send):
+        async def slow_receive():
+            if scope.get("path") == PREFIX + "/auto" and not arrived.is_set():
+                arrived.set()
+                while not proceed.is_set():
+                    await asyncio.sleep(0.01)
+            return await receive()
+
+        return await app(scope, slow_receive, send)
+
+    monkeypatch.setattr(rig.api._transport, "app", network)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(
+            rig.post, "auto", colors=["green"], calibration_id=approved["calibration_id"],
+            control_version=approved["control_version"], confirmed=True, allow_folded_open=True,
+        )
+        try:
+            assert arrived.wait(4)
+            assert rig.post("stop").status_code == 200
+        finally:
+            proceed.set()
+        result = job.result(timeout=5)
+    assert result.status_code == 409 and "启动请求已失效" in result.text
+    assert CMD_WRITE_POS not in rig.sim.history and not fixed.grasp_attempts
+
+
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
+def test_failed_camera_preflight_consumes_fixed_start_approval(rig, fixed, approved):  # noqa: F811
+    original = fixed.scenario
+    fixed.scenario = "occupied"
+    assert rig.post("fixed/start", **approved).status_code == 200
+    failed = _wait(rig)
+    assert failed["phase"] == "error" and failed["control_version"] == approved["control_version"] + 1
+    fixed.scenario = original
+    assert rig.post("fixed/start", **approved).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history and not fixed.grasp_attempts
+    # The saved route is reusable, but it must be explicitly confirmed again.
+    fresh = {**approved, "control_version": failed["control_version"]}
+    assert rig.post("fixed/start", **fresh).status_code == 200
+    done = _wait(rig)
+    assert done["phase"] == "completed", done["message"]
+    assert fixed.grasp_attempts == fixed.release_count == 1
+
+
+@pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
+def test_manual_empty_ack_rejects_delayed_start_even_if_version_refreshed(rig, fixed, approved):  # noqa: F811
+    rig.task.publish(possible_load=True, load_jammed=True)
+    pending = rig.task.status()
+    delayed = dict(
+        colors=["green"], calibration_id=approved["calibration_id"], control_version=pending["control_version"],
+        confirmed=True, confirmed_empty=True, load_id=pending["load_id"], allow_folded_open=True,
+    )
+    ack = rig.post("confirm-empty", confirmed_empty=True, load_id=pending["load_id"])
+    assert ack.status_code == 200, ack.text[:300]
+    current = ack.json()
+    assert current["control_version"] == pending["control_version"] + 1
+    assert not current["possible_load"] and not rig.task.load_marker.exists()
+    assert rig.post("fixed/start", **approved).status_code == 409
+    assert rig.post("auto", **delayed).status_code == 409
+    delayed["control_version"] = current["control_version"]
+    assert rig.post("auto", **delayed).status_code == 409
+    assert CMD_WRITE_POS not in rig.sim.history and not fixed.grasp_attempts
 
 
 @pytest.mark.parametrize("fixed", ["r1", "r2"], indirect=True)
@@ -777,7 +885,8 @@ def test_missing_shifted_or_occluded_target_tray_never_moves(rig, fixed, tmp_pat
     assert saved.status_code == 200, saved.text
     body = _ready_station(rig, fixed, tmp_path)
     fixed.set_stones([("green", PRESET_PICK)])
-    plan = _with_pulses(rig, rig.post, "fixed/plan", **body)
+    token = rig.task.status()["fixed_pick"]["planning_token"]
+    plan = _with_pulses(rig, rig.post, "fixed/plan", planning_token=token, **body)
     assert plan.status_code == 200, plan.text
     if fault == "missing_tray":
         fixed.tray_missing.add(1)
@@ -858,6 +967,31 @@ def test_cancel_fixed_plan_preserves_ready_visual_preflight(rig, fixed, approved
     ready = _wait(rig)
     assert ready["phase"] == "ready" and ready["plan_id"], ready["message"]
 
+    # Cancel may arrive ahead of the request body, while the worker runs or after it committed.
+    cal = approved["calibration_id"]
+    early = ready["fixed_pick"]["planning_token"]
+    assert rig.post("fixed/plan", calibration_id=cal).status_code == 422
+    assert rig.post("fixed/plan", calibration_id=cal, planning_token=None).status_code == 422
+    assert rig.post("fixed/cancel").status_code == 422
+    assert rig.post("fixed/cancel", planning_token="bad").status_code == 422
+    before = rig.post("fixed/cancel", planning_token=early)
+    assert before.status_code == 200 and before.json()["plan_id"] == ready["plan_id"]
+    assert rig.post("fixed/plan", calibration_id=cal, planning_token=early).status_code == 409
+    token = before.json()["fixed_pick"]["planning_token"]
+    assert token != early
+    planned = _with_pulses(rig, rig.post, "fixed/plan", calibration_id=cal, planning_token=token)
+    assert planned.status_code == 200, planned.text[:300]
+    route = planned.json()
+    assert route["ready"] and route["plan_id"] != approved["fixed_plan_id"]
+    current = route["planning_token"]
+    assert current != token
+    # The UI is still waiting for /status when the user clicks cancel.
+    late = rig.post("fixed/cancel", planning_token=token).json()
+    assert late["phase"] == "ready" and late["plan_id"] == ready["plan_id"] and late["expires_in_ms"] > 0
+    assert late["fixed_pick"]["planning_token"] == current
+    assert late["fixed_pick"]["plan_id"] == route["plan_id"]
+    assert late["control_version"] == ready["control_version"] and not rig.task.cancel.is_set()
+
     entered = threading.Event()
 
     def await_cancel(cfg, env, ticks, cancel):
@@ -867,23 +1001,52 @@ def test_cancel_fixed_plan_preserves_ready_visual_preflight(rig, fixed, approved
 
     monkeypatch.setattr("backend.fixed_pick_motion.build_plan", await_cancel)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        job = pool.submit(rig.post, "fixed/plan", calibration_id=approved["calibration_id"])
+        job = pool.submit(rig.post, "fixed/plan", calibration_id=cal, planning_token=current)
         assert entered.wait(4)
-        assert rig.post("stop").status_code == 200
+        assert rig.post("fixed/cancel", planning_token=token).status_code == 200
+        assert not rig.task.fixed_pick._plan_cancel.is_set() and not job.done()
+        assert rig.post("fixed/cancel", planning_token=current).status_code == 200
         assert job.result(timeout=4).status_code == 409
     after_cancel = rig.task.status()
     assert after_cancel["phase"] == "ready" and after_cancel["plan_id"] == ready["plan_id"]
     assert not after_cancel["fixed_pick"]["planning"]
+    assert after_cancel["fixed_pick"]["planning_token"] != current
+    assert after_cancel["fixed_pick"]["plan_id"] == route["plan_id"]
+    assert after_cancel["control_version"] == ready["control_version"]
+    assert not rig.task.cancel.is_set() and CMD_WRITE_POS not in rig.sim.history
+
+    # Global stop can also interrupt compilation. It revokes the old start confirmation even
+    # though the visual plan ID is still valid, unlike a scoped cancellation above.
+    entered.clear()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(
+            rig.post, "fixed/plan", calibration_id=cal, planning_token=after_cancel["fixed_pick"]["planning_token"]
+        )
+        assert entered.wait(4)
+        stopped = rig.post("stop").json()
+        assert job.result(timeout=4).status_code == 409
+    assert stopped["phase"] == "ready" and stopped["plan_id"] == ready["plan_id"]
+    assert stopped["control_version"] == ready["control_version"] + 1
+    stale = dict(plan_id=ready["plan_id"], confirmed=True, allow_folded_open=True)
+    assert rig.post("start", **stale, control_version=ready["control_version"]).status_code == 409
+    assert rig.post(
+        "start", **stale, control_version=stopped["control_version"], confirmed_empty=True, load_id="f" * 32
+    ).status_code == 409
+    assert not rig.task.cancel.is_set() and CMD_WRITE_POS not in rig.sim.history
 
     # Executing the preserved visual preflight must succeed instead of failing with 409.
     started = rig.post(
         "start",
         plan_id=ready["plan_id"],
         confirmed=True,
-        control_version=after_cancel["control_version"],
+        control_version=stopped["control_version"],
         allow_folded_open=True,
     )
     assert started.status_code == 200, started.text
+    assert started.json()["control_version"] == stopped["control_version"] + 1
+    # A delayed retry of a cancellation must never signal the visual movement's cancel event.
+    assert rig.post("fixed/cancel", planning_token=current).status_code == 200
+    assert not rig.task.cancel.is_set()
     done = _wait(rig)
     assert done["phase"] == "completed", done["message"]
     assert fixed.grasp_attempts == fixed.release_count == 1

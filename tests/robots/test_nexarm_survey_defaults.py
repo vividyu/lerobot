@@ -93,7 +93,10 @@ def test_active_old_example_is_only_a_draft_until_reconfirmed(tmp_path: Path) ->
         assert not service.scene_info()["sort_table"]
         assert service.scene_info()["scene_preview"] == draft["table"]
         assert api.post("scan", json={"color": "green"}).status_code == 409
-        stale = {"confirmed": True, "color": "green", "calibration_id": "0" * 32}
+        stale = {
+            "confirmed": True, "color": "green",
+            "calibration_id": "0" * 32, "control_version": status["control_version"],
+        }
         assert api.post("auto", json=stale).status_code == 409
         loaded = api.get("saved-layout?layout=corner&fixed=true").json()
         assert loaded["needs_review"] and loaded["config"] == draft

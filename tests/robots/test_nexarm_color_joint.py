@@ -102,6 +102,9 @@ class Scene:
 
     def post(self, action, **body):
         headers = {"X-NexArm-Session": str(v1.session(self.mgr)), "X-NexArm-Page": v1.PAGE}
+        # Each convenience call models a fresh confirmation. Raw API tests can omit the version.
+        if action in ("start", "auto") and "control_version" not in body:
+            body["control_version"] = self.task.state["control_version"]
         return self.api.post(PREFIX + "/" + action, json=body, headers=headers)
 
     def preflight(self, cfg: dict) -> dict:
@@ -333,12 +336,13 @@ def test_camera_and_calibration_contract(rig):
 def test_stop_lease_and_active_task_exclusion(rig, fault):
     token = rig.plan()
     api, mgr, sim = rig.api, rig.mgr, rig.sim
-    assert api.post(PREFIX + "/start", json={"plan_id": token, "confirmed": True}).status_code == 409
+    request = {"plan_id": token, "confirmed": True, "control_version": rig.task.state["control_version"]}
+    assert api.post(PREFIX + "/start", json=request).status_code == 409
     assert (
         api.post(
             PREFIX + "/start",
             headers={"X-NexArm-Page": v1.OTHER_PAGE, "X-NexArm-Session": str(v1.session(mgr))},
-            json={"plan_id": token, "confirmed": True},
+            json=request,
         ).status_code
         == 409
     )

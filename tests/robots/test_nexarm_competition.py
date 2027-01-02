@@ -39,8 +39,11 @@ def test_migrate_and_reassign_without_overwriting_old_geometry_or_opening_device
     slots[0]["color"], slots[1]["color"] = slots[1]["color"], slots[0]["color"]
     second = _save(api, numbered)
     assert len({first["calibration_id"], second["calibration_id"], saved["calibration_id"]}) == 3
-    assert api.post("auto", json={"colors": ["green"], "confirmed": True,
-                                "calibration_id": first["calibration_id"]}).status_code == 409
+    stale = dict(
+        colors=["green"], confirmed=True,
+        calibration_id=first["calibration_id"], control_version=second["control_version"],
+    )
+    assert api.post("auto", json=stale).status_code == 409
     restored = ColorSort(task.bus, object(), task.hardware, None)
     assert not restored.status().get("review_reason")
     loaded = restored.status()["config"]
@@ -83,7 +86,10 @@ def test_invalid_numbering_does_not_invalidate_saved_layout(offline, problem):
 def test_bad_selection_never_reserves_motion(offline, selection):
     api, task = offline
     saved = _save(api, numbered_layout(fixed_template()))
-    req = dict(confirmed=True, calibration_id=saved["calibration_id"], **selection)
+    req = dict(
+        confirmed=True, calibration_id=saved["calibration_id"],
+        control_version=saved["control_version"], **selection,
+    )
     assert api.post("auto", json=req).status_code in (409, 422)
     assert task.status()["phase"] == "idle" and not task.busy()
 
@@ -129,11 +135,18 @@ def test_gateway_restart_preserves_unresolved_load_across_calibration_and_observ
     task.clear_observation("重新识别")
     restarted = ColorSort(task.bus, object(), task.hardware, None)
     assert restarted.status()["possible_load"]
-    req = dict(confirmed=True, colors=["green"], calibration_id=saved["calibration_id"])
+    req = dict(
+        confirmed=True, colors=["green"],
+        calibration_id=saved["calibration_id"], control_version=task.status()["control_version"],
+    )
     assert api.post("auto", json=req).status_code == 409
     with pytest.raises(ValueError, match="空爪"):
         restarted._confirm_empty(False)
-    restarted._confirm_empty(True)
+    load_id = restarted.status()["load_id"]
+    with pytest.raises(ValueError):
+        restarted._confirm_empty(True)
+    assert restarted.status()["load_id"] == load_id and restarted.load_marker.exists()
+    restarted._confirm_empty(True, load_id)
     assert not ColorSort(task.bus, object(), task.hardware, None).status()["possible_load"]
 
 

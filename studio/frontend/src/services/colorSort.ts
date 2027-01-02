@@ -310,6 +310,7 @@ export interface FixedPickStatus {
   taught: boolean
   ready: boolean
   planning?: boolean
+  planning_token?: string
   reason: string
   plan_id: string
   pick_xy?: number[] | null
@@ -504,7 +505,7 @@ function post<T = SortState>(path: string, body: object, ms = 12000): Promise<T>
 export interface GrabConfirmation {
   confirmed_empty?: true
   load_id?: string
-  control_version?: number
+  control_version: number
   allow_folded_open?: true
 }
 
@@ -538,7 +539,9 @@ export const colorSort = {
   status: () => requestJson<SortState>(root + '/status', { cache: 'no-store', signal: AbortSignal.timeout(5000) }),
   teachPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/teach', { calibration_id }),
   presetPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/preset', { calibration_id }),
-  planPick: (calibration_id: string) => post<FixedPickStatus>('/fixed/plan', { calibration_id }, 120000),
+  planPick: (calibration_id: string, planning_token: string) =>
+    post<FixedPickStatus>('/fixed/plan', { calibration_id, planning_token }, 120000),
+  cancelPick: (planning_token: string) => post('/fixed/cancel', { planning_token }, 5000),
   previewPick: () => requestJson<FixedPickPreview>(root + '/fixed/preview', {
     cache: 'no-store', signal: AbortSignal.timeout(10000),
   }),

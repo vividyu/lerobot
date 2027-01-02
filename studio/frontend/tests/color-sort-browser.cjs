@@ -100,7 +100,7 @@ const surveys=new Map()
 const surveyKey=table=>(table.board_model==='u_r2'?'r2':table.board_model==='u_r1'?'r1':table.corner?'corner':'rect')+'-'+!!table.fixed_drop
 const state = {
   // The load-acknowledgement cases below exercise the strict runtime policy.
-  collision_only_mode: false,
+  collision_only_mode: false, control_version: 0x123456789abc,
   scene_type: health.scene_type, calibration_id:'',
   phase:'idle', config:null, message:'请先完成双摄标定。', scene:null, scan_id:'', plan_id:'', image:'', wrist_image:'',
   steps:['张开夹爪','接近玉石','移至预抓高度','夹爪视觉纠偏','下降抓取','合爪','提起核验','搬运至同色盘','下降至释放高度','松爪','垂直撤离','复核落点'],
@@ -165,14 +165,15 @@ const captureSamples=[
 let sampleReads=0
 const pickDraft = {points: [[348.16,99.27,347,48],[445.9,134.91,349,-170],[404.94,181.45,190,-165],
   [305.5,133.81,192,40],[379.09,133.58,280,-65]], error_mm:5.248}
+let planToken = 0
+const nextPlanningToken = () => (++planToken).toString(16).padStart(32,'0')
 function mockPick(table, source='preset') {
   const green=table.destinations.find(d=>d.color==='green')
   const preset=source==='preset'
-  return {available:true,source,ready:false,taught:!preset,plan_id:'',reason:'请先生成并预演抓放路径。',
+  return {available:true,source,ready:false,taught:!preset,plan_id:'',planning_token:nextPlanningToken(),reason:'请先生成并预演抓放路径。',
     number:green.id,place_xy:green.xy,pick_xy:preset?[200.3,-145]:[180,-100],
     board_xy:preset?[420,205]:undefined,inset_mm:preset?[40,40]:undefined}
 }
-let planToken = 0
 let planDriftOnce = false
 async function mock(route) {
   const request = route.request()
@@ -233,7 +234,7 @@ async function mock(route) {
     return json(holdStress?stress.initial:stress.final)
   if (url === root + '/status') {
     if (state.phase === 'planning' && !state.auto_run && !holdPlan) Object.assign(state, {
-      phase:'ready', plan_id:'b'.repeat(32), expires_in_ms:state.config?.table?1300:60000, message:'预检通过。'
+      phase:'ready', plan_id:'b'.repeat(32), expires_in_ms:state.config?.table&&!state.fixed_pick?1300:60000, message:'预检通过。'
     })
     return json({...state, auto_capture:captureState.paused?'paused':captureState.settings.enabled?'on':'off'})
   }
@@ -248,16 +249,25 @@ async function mock(route) {
   const body = request.postDataJSON()
   const action = url.slice(root.length + 1)
   writes.push({action, body, headers:request.headers()})
+  if (['fixed/start','auto','start'].includes(action)) {
+    if (!Number.isSafeInteger(body.control_version) || body.control_version !== state.control_version)
+      return route.fulfill({status:409,json:{detail:'本次启动请求已失效，请重新确认。'}})
+    if (body.load_id !== undefined && (!state.possible_load || body.load_id !== state.load_id))
+      return route.fulfill({status:409,json:{detail:'持物记录已变化，请重新确认。'}})
+  }
   if (action==='fixed/teach'||action==='fixed/preset') {
     state.fixed_pick=mockPick(state.config.table,action==='fixed/teach'?'taught':'preset')
     return json(state.fixed_pick)
   }
   if (action==='fixed/plan') {
-    const token = ++planToken
+    const token = body.planning_token
+    if (!token || token !== state.fixed_pick.planning_token || body.calibration_id !== state.calibration_id)
+      return route.fulfill({status:409, json:{detail:'规划请求已失效。'}})
     state.fixed_pick.planning = true
     await new Promise(resolve=>setTimeout(resolve,850))
-    if (token !== planToken) return route.fulfill({status:409, json:{detail:'已取消规划。'}})
+    if (token !== state.fixed_pick.planning_token) return route.fulfill({status:409, json:{detail:'已取消规划。'}})
     state.fixed_pick.planning = false
+    state.fixed_pick.planning_token = nextPlanningToken()
     const planId = (state.fixed_pick.taught?'a':'d').repeat(32)
     Object.assign(state.fixed_pick,{ready:true,plan_id:planId,
       duration_s:12.5,min_clearance_mm:6.354,reason:''})
@@ -268,13 +278,19 @@ async function mock(route) {
     }
     return json(reply)
   }
+  if (action==='fixed/cancel') {
+    if (body.planning_token === state.fixed_pick.planning_token) {
+      state.fixed_pick.planning = false
+      state.fixed_pick.planning_token = nextPlanningToken()
+    }
+    return json(state)
+  }
   if (action==='fixed/start') {
     if (state.possible_load) return route.fulfill({status:409, json:{detail:'上轮可能仍持物，请先处理并人工确认空爪。'}})
     if (body.calibration_id !== state.calibration_id) return route.fulfill({status:409, json:{detail:'工位标定已变化。'}})
-    if (typeof body.control_version !== 'number' || body.control_version !== state.control_version)
-      return route.fulfill({status:409, json:{detail:'已收到停止指令，本次启动请求已失效，请重新确认。'}})
     if (!body.confirmed || !body.confirmed_empty || body.fixed_plan_id !== state.fixed_pick?.plan_id)
       return route.fulfill({status:409, json:{detail:'抓放路径已变化，请重新核对。'}})
+    state.control_version++
     const green = state.config.table.destinations.find(d => d.color === 'green')
     const batch = {id:'fixedA', current:green.id, items:[{number:green.id, color:'green', state:'pending', reason:'', rechecks:0}]}
     Object.assign(state, {phase:'planning', message:'正在核对双摄和工位。', auto_run:true, fixed_pick_run:true, color:'green', batch,
@@ -351,18 +367,21 @@ async function mock(route) {
     Object.assign(state, {phase:'scanned', fixed_pick_run:false, image, color:body.color, scan_id: valid ? 'a'.repeat(32) : '', plan_id:'', message:'请核对识别结果。', scene:state.config.table?.fixed_drop?fixedScene(state.config.table):{
       stone:valid ? stone : null, tray:valid ? tray : null, items, reason:valid ? '' : '未找到同色盘子',
     }})
-  } else if (action === 'plan') Object.assign(state, {phase:'planning',message:'正在预检'})
-  else if (action === 'confirm-empty') Object.assign(state, {possible_load:false, load_jammed:false, load_id:''})
+  } else if (action === 'plan') Object.assign(state, {phase:'planning',auto_run:false,message:'正在预检'})
+  else if (action === 'confirm-empty') {
+    if (!state.possible_load || !body.load_id || body.load_id!==state.load_id)
+      return route.fulfill({status:409,json:{detail:'持物记录已变化，请重新确认。'}})
+    state.control_version++
+    Object.assign(state, {possible_load:false, load_jammed:false, load_id:''})
+  }
   else if (action === 'auto') {
     assert.equal(body.fixed_plan_id, undefined)
-    if (body.control_version !== undefined && body.control_version !== state.control_version)
-      return route.fulfill({status:409,json:{detail:'已收到停止指令，本次启动请求已失效，请重新确认。'}})
     if (state.load_jammed && (body.confirmed_empty !== true || body.load_id !== state.load_id))
       return route.fulfill({status:409,json:{detail:'上轮夹持后未确认释放，请人工核实空爪并绑定当前中断编号确认后再启动。'}})
     if(state.possible_load&&body.confirmed_empty!==true) return route.fulfill({status:409,json:{detail:'上轮中断，核对夹爪后再试。'}})
-    state.possible_load=false
-    state.load_jammed=false
     if (body.calibration_id!==state.calibration_id) return route.fulfill({status:409,json:{detail:'请重新确认标定。'}})
+    state.control_version++
+    Object.assign(state, {possible_load:false, load_jammed:false, load_id:''})
     const batch=body.colors?{id:'roundA',current:1,items:state.config.table.destinations
       .filter(d=>body.colors.includes(d.color)).map(d=>({number:d.id,color:d.color,state:'pending',reason:'',rechecks:0}))}:null
     Object.assign(state, {phase:'planning',message:'自动识别并预检路径',auto_run:true,fixed_pick_run:false,color:body.color??body.colors[0],batch,risk:null,
@@ -370,15 +389,11 @@ async function mock(route) {
       recovery_message:'',verification:null})
   }
   else if (action === 'start') {
+    state.control_version++
     Object.assign(state, {phase:'running', plan_id:'', scan_id:'', wrist_image:wrist, step:'夹爪视觉纠偏', message:'夹爪视觉纠偏',corrections:[[2.3,-1.4]]})
     Object.assign(telemetry, {state:'JOG_CONTROL',motion_label:'按颜色分拣'})
   } else if (action === 'stop') {
-    if (typeof state.control_version === 'number') state.control_version += 1
-    if (state.fixed_pick?.planning) {
-      planToken++
-      state.fixed_pick.planning = false
-      return json({...state})
-    }
+    state.control_version++
     Object.assign(state, {phase:'stopped', message:'停止分拣，不自动回位。', plan_id:'', scan_id:''})
     Object.assign(telemetry, {state:'IDLE_MONITOR',motion_label:''})
   } else errors.push('Unexpected request ' + url)
@@ -501,7 +516,7 @@ async function run() {
         {number:3,color:'brown',state:'completed',reason:'',rechecks:0},
       ]}
       Object.assign(state,{scene_type:'open_table',config:station,fixed_pick:pick,phase:'completed',
-        fixed_pick_run:false,control_version:0,batch:resumableBatch,collision_only_mode:true,
+        fixed_pick_run:false,batch:resumableBatch,collision_only_mode:true,
         calibration_id:'mock-'+revision,seg_model_id:'opencv',wrist_seg_model_id:'opencv',message:'本轮完成，1 项跳过。'})
       await page.goto('https://studio.invalid/')
       await id('nav-sorting').click()
@@ -525,14 +540,43 @@ async function run() {
       assert.equal(await fixedBtn.isEnabled(),true)
       assert.equal(writes.length,0)
 
+      // Missing version blocks every motion, while a missing token only blocks a new fixed plan.
+      const initialVersion=state.control_version
+      delete state.control_version
+      await id('batch-reason').filter({hasText:'无法核对控制状态版本'}).waitFor()
+      assert.ok(await fixedBtn.isDisabled() && await start.isDisabled() && await id('resume-batch').isDisabled())
+      state.control_version=initialVersion
+      state.fixed_pick.planning_token='bad-token'
+      await id('fixed-pick-reason').filter({hasText:'无法核对规划请求'}).waitFor()
+      assert.ok(await fixedBtn.isDisabled() && await start.isEnabled())
+      state.fixed_pick.planning_token=nextPlanningToken()
+
       // Cancelling auto-planning must not clear the resumable visual batch or open a stale confirmation dialog.
+      const initialToken=state.fixed_pick.planning_token
+      const cancelledPlan=page.waitForResponse('**/api/color-sort/fixed/plan')
       await fixedBtn.click()
-      await id('sort-stop').waitFor()
+      await id('sort-stop').filter({hasText:'取消规划'}).waitFor()
       await id('sort-stop').click()
       await fixedBtn.waitFor()
       await id('resume-batch').waitFor()
+      assert.equal((await cancelledPlan).status(),409)
       assert.equal(await id('confirm-action').count(),0)
-      assert.deepEqual(writes.map(w=>w.action),['fixed/plan','stop'])
+      assert.deepEqual(writes.map(w=>w.action),['fixed/plan','fixed/cancel'])
+      assert.deepEqual(writes[0].body,{calibration_id:state.calibration_id,planning_token:initialToken})
+      assert.deepEqual(writes[1].body,{planning_token:initialToken})
+      assert.notEqual(state.fixed_pick.planning_token,initialToken)
+      assert.equal(state.control_version,initialVersion)
+      writes.length=0
+
+      // Another page may own the in-flight planner. Use its observed token and never /stop.
+      const observedToken=state.fixed_pick.planning_token
+      state.fixed_pick.planning=true
+      await page.reload()
+      await id('nav-sorting').click()
+      await id('sort-stop').filter({hasText:'取消规划'}).click()
+      await id('resume-batch').waitFor()
+      assert.deepEqual(writes.map(w=>w.action),['fixed/cancel'])
+      assert.deepEqual(writes[0].body,{planning_token:observedToken})
       writes.length=0
 
       // Plan ID drift between fixed/plan and subsequent /status must abort before confirmation.
@@ -547,26 +591,75 @@ async function run() {
       await id('nav-sorting').click()
       await fixedBtn.waitFor()
 
+      // The gateway already rotated its token but the browser is still waiting for /status.
+      // Cancelling now must preserve the visual single-step approval and ignore the late reply.
+      await id('sort-advanced').click()
+      await id('sort-scan').click()
+      await id('sort-plan').click()
+      await id('sort-start').waitFor()
+      const approval=state.plan_id
+      const submittedToken=state.fixed_pick.planning_token
+      let release
+      const delayed=new Promise(resolve=>{release=resolve})
+      await page.route('**/api/color-sort/status',async route=>{
+        const snapshot=structuredClone(state)
+        await delayed
+        await route.fulfill({json:snapshot})
+      },{times:1})
+      const statusRequested=page.waitForRequest('**/api/color-sort/status')
+      writes.length=0
+      await fixedBtn.click()
+      await statusRequested
+      assert.ok(state.fixed_pick.ready)
+      assert.notEqual(state.fixed_pick.planning_token,submittedToken)
+      await id('sort-stop').filter({hasText:'取消规划'}).click()
+      await id('sort-start').waitFor()
+      const lateReply=page.waitForResponse('**/api/color-sort/status')
+      release()
+      await (await lateReply).finished()
+      await page.waitForRequest('**/api/follower/pulse')
+      assert.equal(await id('confirm-action').count(),0)
+      assert.deepEqual(writes.map(w=>w.action),['fixed/plan','fixed/cancel'])
+      assert.deepEqual(writes[1].body,{planning_token:submittedToken})
+      assert.equal(state.control_version,initialVersion)
+      assert.equal(state.plan_id,approval)
+      assert.ok(await id('sort-start').isEnabled())
+      Object.assign(state,{fixed_pick:mockPick(station.table),phase:'completed',batch:resumableBatch,scene:null,scan_id:'',plan_id:''})
+      writes.length=0
+      await page.reload()
+      await id('nav-sorting').click()
+
       // First uncached click auto-plans offline while keeping heartbeat alive, then opens confirmation.
       await fixedBtn.click()
       await id('sort-stop').waitFor()
       await page.waitForRequest('**/api/follower/pulse')
       await page.getByText(new RegExp(
         '浅绿 → 1 号盘心（板面 ' + (revision==='R1'?'266 / 294':'235 / 290') +
-        ' mm）.*12\\.5 s.*6\\.35 mm.*向左 40 mm、向上 40 mm（板面 420 / 205 mm）.*目标盘占用/缺失/移位/遮挡.*定位失败或未识别到绿玉时仅告警.*人工核对'
+        ' mm）.*12\\.5 s.*6\\.35 mm.*向左 40 mm、向上 40 mm（板面 420 / 205 mm）.*目标盘占用/缺失/移位/遮挡.*缺少定位码时无法核对目标盘.*未识别到绿玉时也仅告警.*人工核对'
       )).waitFor()
       await id('cancel-action').click()
       assert.deepEqual(writes.map(w=>w.action),['fixed/plan'])
       await shot('pick-ready')
 
-      // Second click reuses the cached plan directly without re-planning and binds control_version.
+      // A status refresh during confirmation cannot silently replace its original version.
+      await fixedBtn.click()
+      await id('confirm-action').waitFor()
+      state.control_version++
+      const newerStatus=await page.waitForResponse('**/api/color-sort/status')
+      await newerStatus.finished()
+      await page.waitForRequest('**/api/follower/pulse')
+      await id('confirm-action').click()
+      await page.getByText(/工位、任务或夹爪状态已变化/).first().waitFor()
+      assert.deepEqual(writes.map(w=>w.action),['fixed/plan'])
+
+      // A fresh confirmation reuses the cached plan directly and binds the new control_version.
       await fixedBtn.click()
       await id('confirm-action').click()
       await id('sort-stop').waitFor()
       assert.deepEqual(writes.map(w=>w.action),['fixed/plan','fixed/start'])
       assert.equal(writes.at(-1).headers['x-nexarm-session'],String(telemetry.firmware.session))
       assert.deepEqual(writes.at(-1).body,{confirmed:true,confirmed_empty:true,
-        control_version:state.control_version,
+        control_version:initialVersion+1,
         allow_folded_open:true,calibration_id:'mock-'+revision,seg_model_id:'opencv',wrist_seg_model_id:'opencv',
         fixed_plan_id:state.fixed_pick.plan_id})
       image=wrist=await page.evaluate(()=>document.createElement('canvas').toDataURL('image/png'))
@@ -612,10 +705,12 @@ async function run() {
       assert.equal(writes.at(-1).action,'stop')
 
       // Normal visual sorting still works seamlessly on the same page without fixed_plan_id.
+      const afterStop=state.control_version
       await start.click()
       await id('confirm-action').click()
       await id('sort-stop').waitFor()
       assert.equal(writes.at(-1).action,'auto')
+      assert.equal(writes.at(-1).body.control_version,afterStop)
       assert.equal(writes.at(-1).body.fixed_plan_id,undefined)
       assert.deepEqual(writes.at(-1).body.colors,['green','red','brown'])
       await id('sort-stop').click()
@@ -680,7 +775,37 @@ async function run() {
       assert.equal(writes.at(-1).action,'auto')
       assert.equal(writes.at(-1).body.confirmed_empty,true)
       assert.equal(writes.at(-1).body.load_id,'e'.repeat(32))
-      assert.equal(writes.at(-1).body.control_version,state.control_version)
+      assert.equal(writes.at(-1).body.control_version,state.control_version-1)
+      await id('sort-stop').click()
+      await start.waitFor()
+
+      // Clearing a lock on another console supersedes both confirmations already shown here.
+      const beforeClear=writes.length
+      Object.assign(state,{possible_load:true,load_jammed:true,load_id:'f'.repeat(32)})
+      await id('possible-load').waitFor()
+      await start.click()
+      await btn('已处理，夹爪空置').click()
+      await btn('确认并开始').waitFor()
+      Object.assign(state,{possible_load:false,load_jammed:false,load_id:'',control_version:state.control_version+1})
+      await id('possible-load').waitFor({state:'hidden'})
+      await btn('确认并开始').click()
+      await page.getByText(/工位、任务或夹爪状态已变化/).first().waitFor()
+      assert.equal(writes.length,beforeClear)
+
+      // A local acknowledgement does not launch motion. A subsequent fresh click uses its new version.
+      const beforeAck=state.control_version
+      Object.assign(state,{possible_load:true,load_jammed:true,load_id:'1'.repeat(32)})
+      await id('confirm-empty').click()
+      await btn('确认夹爪已空').click()
+      await id('possible-load').waitFor({state:'hidden'})
+      assert.deepEqual(writes.slice(beforeClear).map(w=>w.action),['confirm-empty'])
+      assert.deepEqual(writes.at(-1).body,{load_id:'1'.repeat(32),confirmed_empty:true})
+      await start.click()
+      await btn('确认并开始').click()
+      await id('sort-stop').waitFor()
+      assert.equal(writes.at(-1).action,'auto')
+      assert.equal(writes.at(-1).body.control_version,beforeAck+1)
+      assert.equal(writes.at(-1).body.load_id,undefined)
       await id('sort-stop').click()
       await start.waitFor()
 
@@ -698,7 +823,7 @@ async function run() {
       await preview.getByText(/重播/).waitFor()
       assert.deepEqual(writes.slice(offlineWrites).map(w=>w.action),['fixed/plan'])
       assert.deepEqual(errors,[])
-      console.log('PASS',revision,'fixed-pick button coexistence, cancel preserves batch, auto-plan, /fixed/start, load lock, offline preview, teaching, remapped slot')
+      console.log('PASS',revision,'version-bound starts, scoped cancellation, late status, preserved single-step and batch, stale and refreshed load confirmation, offline preview, teaching, remapped slot')
       return
     }
     if (process.env.NEXARM_TEST_VERTICAL_UI === '1') {
@@ -1124,7 +1249,7 @@ async function run() {
     await id('confirm-action').click()
     await page.getByText('2.3 / -1.4').waitFor()
     const start = writes.at(-1)
-    assert.deepEqual(start.body,{plan_id:'b'.repeat(32),confirmed:true})
+    assert.deepEqual(start.body,{plan_id:'b'.repeat(32),confirmed:true,control_version:state.control_version-1})
     assert.equal(start.headers['x-nexarm-session'],'43')
     assert.equal(start.headers['x-nexarm-page'].length,32)
     assert.equal(await id('sort-scan').count(),0)
@@ -1506,7 +1631,7 @@ async function run() {
     await id('confirm-action').click()
     await id('sort-progress').filter({hasText:/一键抓放.*正在规划/}).waitFor()
     assert.deepEqual(writes.slice(beforeAuto).map(w=>w.action),['auto','stop','auto'])
-    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:'c'.repeat(32),confirmed:true,allow_folded_open:true})
+    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:'c'.repeat(32),confirmed:true,allow_folded_open:true,control_version:state.control_version-1})
     assert.equal(writes.at(-1).headers['x-nexarm-session'],String(telemetry.firmware.session))
     assert.equal(writes.at(-1).headers['x-nexarm-page'].length,32)
     Object.assign(telemetry,{state:'JOG_CONTROL',motion_label:'按颜色分拣'})
@@ -1614,7 +1739,7 @@ async function run() {
     await id('confirm-action').click()
     await id('sort-stop').waitFor()
     assert.equal(writes.at(-1).action,'start')
-    assert.deepEqual(writes.at(-1).body,{plan_id:'b'.repeat(32),confirmed:true,allow_folded_open:true})
+    assert.deepEqual(writes.at(-1).body,{plan_id:'b'.repeat(32),confirmed:true,allow_folded_open:true,control_version:state.control_version-1})
     await id('sort-stop').click()
     await id('sort-stop').waitFor({state:'hidden'})
     // Match the rectified open-table survey. Never reuse the tray scene as a numbered board.
@@ -1730,7 +1855,7 @@ async function run() {
     await id('start-batch').click()
     await id('confirm-action').click()
     await id('sort-stop').waitFor()
-    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,allow_folded_open:true,calibration_id:state.calibration_id})
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,allow_folded_open:true,calibration_id:state.calibration_id,control_version:state.control_version-1})
     state.batch.items[0].state='completed'
     state.batch.items[1].state='deferred'
     state.batch.items[1].reason='待复查 · 3 号被占用'
@@ -1756,7 +1881,7 @@ async function run() {
     await id('sort-stop').click()
     await id('start-batch').waitFor()
     assert.deepEqual(writes.slice(previous).map(w=>w.action),['auto','stop'])
-    state.possible_load=true
+    Object.assign(state,{possible_load:true,load_id:'7'.repeat(32)})
     await id('possible-load').waitFor()
     await id('start-batch').click()
     await page.getByText('请先核对上轮中断').waitFor()
@@ -1773,7 +1898,7 @@ async function run() {
     await btn('已处理，夹爪空置').click()
     await btn('确认并开始').click()
     await id('sort-stop').waitFor()
-    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,allow_folded_open:true,calibration_id:state.calibration_id})
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,allow_folded_open:true,calibration_id:state.calibration_id,control_version:state.control_version-1,load_id:'7'.repeat(32)})
     await id('sort-stop').click()
     await id('start-batch').waitFor()
     assert.deepEqual(writes.slice(previous).map(w=>w.action),['auto','stop','auto','stop'])
@@ -1802,7 +1927,7 @@ async function run() {
     await id('resume-batch').click()
     await id('confirm-action').click()
     await id('sort-stop').waitFor()
-    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,allow_folded_open:true,resume_id:'roundA',calibration_id:state.calibration_id})
+    assert.deepEqual(writes.at(-1).body,{colors:['green','brown'],confirmed:true,confirmed_empty:true,allow_folded_open:true,resume_id:'roundA',calibration_id:state.calibration_id,control_version:state.control_version-1})
     await id('sort-stop').click()
     await id('start-batch').waitFor()
     // Manual unloading can be acknowledged without sending another motion.
@@ -2274,7 +2399,7 @@ async function run() {
     assert.equal(await page.getByText(unfoldWarning).count(),0)
     await id('confirm-action').click()
     await id('sort-stop').waitFor()
-    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:state.calibration_id,confirmed:true})
+    assert.deepEqual(writes.at(-1).body,{color:'green',calibration_id:state.calibration_id,confirmed:true,control_version:state.control_version-1})
     await id('sort-stop').click()
     await id('sort-stop').waitFor({state:'hidden'})
     assert.deepEqual(errors,[])

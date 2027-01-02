@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from secrets import randbits
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
@@ -28,7 +29,7 @@ from .bus_manager import (
     v1_joint_limits,
 )
 from .color_planner import ColorPlanner
-from .fixed_pick import FixedPick, FixedRequest, FixedStart
+from .fixed_pick import FixedPick, FixedPlanCancel, FixedPlanRequest, FixedRequest, FixedStart
 from .grasp_angles import choose, enabled
 from .color_task import (
     OPEN_STEPS, STEPS, ColorCycle, check_neighbors, check_scene, encode, fixed_steps, fresh,
@@ -137,7 +138,7 @@ class Automatic(StrictModel):
     confirmed: bool
     confirmed_empty: bool = False
     load_id: Id | None = None
-    control_version: int | None = Field(default=None, ge=0)
+    control_version: int = Field(ge=0)
     allow_folded_open: bool = Field(default=False, strict=True)
     calibration_id: str
 
@@ -155,7 +156,7 @@ class Start(StrictModel):
     confirmed: bool
     confirmed_empty: bool = False
     load_id: Id | None = None
-    control_version: int | None = Field(default=None, ge=0)
+    control_version: int = Field(ge=0)
     allow_folded_open: bool = Field(default=False, strict=True)
 
 
@@ -397,7 +398,8 @@ class ColorSort:
             "wrist_servo": None,
             "auto_run": False,
             "fixed_pick_run": False,
-            "control_version": 0,
+            # Start a new sequence on every gateway boot, within JavaScript's safe integer range.
+            "control_version": randbits(48),
             "possible_load": pending_load,
             "load_jammed": pending_jam,
             "load_id": uuid4().hex if pending_load else "",
@@ -450,6 +452,7 @@ class ColorSort:
         router.post("/fixed/preset")(self.preset_fixed)
         router.post("/fixed/teach")(self.teach_fixed)
         router.post("/fixed/plan")(self.plan_fixed)
+        router.post("/fixed/cancel")(self.cancel_fixed)
         router.get("/fixed/preview")(self.preview_fixed)
         router.post("/fixed/start")(self.start_fixed)
         router.get("/status")(self.status)
@@ -472,7 +475,8 @@ class ColorSort:
         router.post("/reachability/{job_id}/cancel")(self.map_cancel)
         router.get("/draft/{plane}")(self.load_draft)
         router.post("/draft/{plane}")(self.save_draft)
-        for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "auto", "stop"):
+        router.post("/stop")(self.request_stop)
+        for endpoint in ("snapshot", "calibrate", "scan", "plan", "start", "auto"):
             router.post("/" + endpoint)(getattr(self, endpoint))
 
     def preset_fixed(self, req: FixedRequest) -> dict:
@@ -485,10 +489,16 @@ class ColorSort:
         with checked(), self.lock:
             return self.fixed_pick.teach(req.calibration_id)
 
-    def plan_fixed(self, req: FixedRequest) -> dict:
+    def plan_fixed(self, req: FixedPlanRequest) -> dict:
         """Prepare the entire route while leaving status and stop available."""
         with checked():
-            return self.fixed_pick.plan(req.calibration_id)
+            return self.fixed_pick.plan(req.calibration_id, req.planning_token)
+
+    def cancel_fixed(self, req: FixedPlanCancel) -> dict:
+        """Cancel only the requested compilation, even if the response crossed a new operation."""
+        with self.lock:
+            self.fixed_pick.cancel_plan(req.planning_token)
+            return self.status()
 
     def preview_fixed(self) -> dict:
         """Read only the stored nominal trajectory."""
@@ -886,29 +896,27 @@ class ColorSort:
         with checked(), self.lock:
             if self.busy() or self.bus.get_snapshot()["state"] not in ("IDLE_MONITOR", "DISCONNECTED", "ESTOP"):
                 raise ValueError("请等待机械臂停止并核实夹爪状态。")
-            if not self.state["possible_load"] or self.state["load_id"] != req.load_id:
-                raise ValueError("夹持状态已变化，请刷新后重新核实。")
             self._confirm_empty(req.confirmed_empty, req.load_id)
+            self.state["control_version"] += 1
             if self.state["phase"] in ("ready", "scanned"):
                 self.clear_observation("已人工确认空爪，请重新识别。")
             return self.status()
 
     def _confirm_empty(self, confirmed: bool, load_id: str | None = None) -> bool:
         """Clear pending load flag; returns True when cleared automatically by collision-only policy."""
-        if self.state["possible_load"] or self.load_marker.exists():
-            if self.state.get("load_jammed") or self._load_marker_jammed():
-                expected = self.state.get("load_id")
-                if not confirmed or not expected or load_id != expected:
-                    raise ValueError("上轮夹持后未确认释放，请人工核实空爪并绑定当前中断编号确认后再启动。")
-                self.publish(possible_load=False)
-                return False
-            if not confirmed:
-                if sort_policy.collision_only(self.state.get("config")):
-                    self.publish(possible_load=False)
-                    return True
-                raise ValueError("上次抓放中断，夹爪可能仍持物。请人工处理并确认空爪后启动。")
+        if load_id is not None:
+            if not confirmed or not self.state["possible_load"] or load_id != self.state["load_id"]:
+                raise ValueError("夹持状态已变化，请刷新后重新核实空爪。")
             self.publish(possible_load=False)
-        return False
+            return False
+        if not self.state["possible_load"] and not self.load_marker.exists():
+            return False
+        if confirmed or self.state.get("load_jammed") or self._load_marker_jammed():
+            raise ValueError("上轮夹持后未确认释放，请人工核实空爪并绑定当前中断编号确认后再启动。")
+        if not sort_policy.collision_only(self.state.get("config")):
+            raise ValueError("上次抓放中断，夹爪可能仍持物。请人工处理并确认空爪后启动。")
+        self.publish(possible_load=False)
+        return True
 
     def clear_observation(self, message: str, **updates: Any) -> None:
         """Forget camera-dependent images and approvals, keeping the saved survey."""
@@ -1274,11 +1282,15 @@ class ColorSort:
         )
         self.logs.emit("按颜色分拣 · " + text, "warn" if phase == "stopped" else "err")
 
+    def check_control_version(self, version: int) -> None:
+        """Called under the same lock as stop, manual load recovery and worker launch."""
+        if version != self.state["control_version"]:
+            raise ValueError("分拣控制状态已变化，本次启动请求已失效，请重新确认。")
+
     def start(self, req: Start) -> dict:
         """Recheck ownership and consume the approval before launching motion."""
         with checked(), self.lock:
-            if req.control_version is not None and req.control_version != self.state["control_version"]:
-                raise ValueError("已收到停止指令，本次启动请求已失效，请重新确认。")
+            self.check_control_version(req.control_version)
             if not req.confirmed or self.status()["phase"] != "ready" or self.state["plan_id"] != req.plan_id:
                 raise ValueError("请核对并确认当前有效的分拣预检。")
             self.validate()
@@ -1286,13 +1298,13 @@ class ColorSort:
             self.state.update(phase="running", message="执行前重新核对双摄画面和起姿。", scan_id="", plan_id="")
             if auto_cleared:
                 self.emit_warning("pending_load_cleared", "检测到上轮残留持物标记，已自动重置状态", step="启动复核")
-            return self._launch(req.allow_folded_open)
+            self.launch(self.source, lambda: self._run(req.allow_folded_open))
+            return dict(self.state)
 
     def auto(self, req: Automatic) -> dict:
         """Reserve the same exclusive PC worker for scanning, preflight and motion."""
         with checked(), self.lock:
-            if req.control_version is not None and req.control_version != self.state["control_version"]:
-                raise ValueError("已收到停止指令，本次启动请求已失效，请重新确认。")
+            self.check_control_version(req.control_version)
             if not req.confirmed or self.busy():
                 raise ValueError("请确认本轮抓放，或等待当前任务结束。")
             cfg = self.state["config"]
@@ -1328,15 +1340,17 @@ class ColorSort:
                 self.emit_warning("pending_load_cleared", "检测到上轮残留持物标记，已自动重置状态", step="启动复核")
             self.round = batch
             self.state.update(phase="planning", auto_run=True, batch=batch.snapshot() if batch else None)
-            return self._launch(req.allow_folded_open)
+            self.launch(self.source, lambda: self._run(req.allow_folded_open))
+            return dict(self.state)
 
-    def _launch(self, allow_folded_open: bool) -> dict:
+    def launch(self, source: tuple[int, Any], worker: Callable[[], None]) -> None:
+        """Consume the confirmation before any worker can run, including one that fails preflight."""
+        self.state["control_version"] += 1
         try:
-            self.bus.launch_sort(self.source, self.cancel, lambda: self._run(allow_folded_open))
+            self.bus.launch_sort(source, self.cancel, worker)
         except Exception as exc:
             self._failed(exc)
             raise
-        return dict(self.state)
 
     def _planner(self, cfg: dict) -> ColorPlanner:
         planner = ColorPlanner(**self.environment(), cfg=cfg)
@@ -1746,16 +1760,21 @@ class ColorSort:
         except Exception as exc:
             self._failed(exc)
 
-    def stop(self) -> dict:
+    def request_stop(self) -> dict:
+        """Return fresh control and planning tokens without making emergency stop load a route."""
+        with self.lock:
+            self.stop()
+            return self.status()
+
+    def stop(self) -> None:
         """Cancel without requesting further movement or a release."""
         with self.lock:
             self.state["control_version"] += 1
             self.fixed_pick.cancel_plan()
             if self.fixed_pick.planning and self.state["phase"] not in ("planning", "running"):
-                return dict(self.state, fixed_pick=self.fixed_pick.status())
+                return
             self.cancel.set()
             if self.busy():
                 self.state.update(message="正在停止分拣，不自动松爪或回位。")
             elif self.state["phase"] in ("ready", "scanned"):
                 self.state.update(phase="stopped", message="已取消，需重新识别。", plan_id="", scan_id="")
-            return dict(self.state)

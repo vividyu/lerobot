@@ -43,6 +43,18 @@ class FixedRequest(StrictModel):
     calibration_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
+class FixedPlanRequest(FixedRequest):
+    """Bind the operation before dispatch so cancellation can overtake the request."""
+
+    planning_token: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class FixedPlanCancel(StrictModel):
+    """Cancel a single compilation, never a motion or a visual preflight."""
+
+    planning_token: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class FixedStart(StrictModel):
     """Require an explicit server-issued plan, station calibration, control version and safety confirmations."""
 
@@ -107,12 +119,23 @@ class FixedPick:
         """Keep machine-local coordinates separate from automatic sorting and photo poses."""
         self.owner = owner
         self.planning = False
+        self.planning_token = uuid4().hex
         self._plan_cancel = threading.Event()
         self._cache: tuple | None = None
 
-    def cancel_plan(self) -> None:
-        """Signal any in-flight fixed trajectory compilation to stop without disturbing visual rounds."""
-        self._plan_cancel.set()
+    def cancel_plan(self, token: str | None = None) -> None:
+        """Under the owner lock, ignore late cancels and invalidate a request still in transit."""
+        if token is not None and token != self.planning_token:
+            return
+        if self.planning:
+            self._plan_cancel.set()
+        else:
+            self._retire_plan_request()
+
+    def _retire_plan_request(self) -> None:
+        self.planning = False
+        self.planning_token = uuid4().hex
+        self._cache = None
 
     def _record(self, kind: str) -> Path:
         # Keep the existing R1 files intact when a new R2 station is taught.
@@ -194,6 +217,7 @@ class FixedPick:
             "reason": "",
             "plan_id": "",
             "planning": self.planning,
+            "planning_token": self.planning_token,
         }
         cfg_raw = self.owner.state["config"]
         table_raw = (cfg_raw or {}).get("table") or {}
@@ -269,10 +293,12 @@ class FixedPick:
         self.owner.logs.emit("定点抓放 · 已读取抓取位，请生成路径。", "info")
         return self.status()
 
-    def plan(self, calibration_id: str) -> dict:
+    def plan(self, calibration_id: str, planning_token: str) -> dict:
         """Compile outside the status lock without disturbing any existing visual sorting round."""
         sort = self.owner
         with sort.lock:
+            if planning_token != self.planning_token:
+                raise ValueError("本次定点规划已取消或已结束，请重新规划。")
             cfg, env = self._station(calibration_id)
             pose = self._pose(cfg, env)
             context = _context(cfg, env)
@@ -291,14 +317,13 @@ class FixedPick:
                 _save(
                     self.plan_path, dict(plan, plan_id=uuid4().hex, pose_id=pose["pose_id"], context=context)
                 )
-                self.planning = False
-                self._cache = None
+                self._retire_plan_request()
                 sort.logs.emit("定点抓放 · 已生成抓取、搬运及返程轨迹。", "info")
                 return self.status()
         except Exception as exc:
             with sort.lock:
-                self.planning = False
-                self._cache = None
+                if self.planning and self._plan_cancel is cancel:
+                    self._retire_plan_request()
             text = "已取消规划。" if isinstance(exc, InterruptedError) else (str(exc) or "固定轨迹规划失败。")
             sort.logs.emit("定点抓放 · " + text, "warn" if cancel.is_set() else "err")
             if isinstance(exc, InterruptedError):
@@ -320,8 +345,7 @@ class FixedPick:
     def start(self, req: FixedStart) -> dict:
         """Reserve exactly one green transfer in the normal PC motion slot."""
         sort = self.owner
-        if req.control_version != sort.state["control_version"]:
-            raise ValueError("已收到停止指令，本次启动请求已失效，请重新确认。")
+        sort.check_control_version(req.control_version)
         if not req.confirmed or not req.confirmed_empty:
             raise ValueError("请确认启动定点抓取，并核对空爪、摆位和目标盘。")
         cfg, env = self._station(req.calibration_id)
@@ -345,15 +369,11 @@ class FixedPick:
         sort.clear_observation("正在核对双摄和工位。", color="green", steps=steps, fixed_pick_run=True)
         sort.round = SortRound(cfg, ["green"])
         sort.publish(phase="planning", auto_run=True, fixed_pick_run=True, batch=sort.round.snapshot(), step=_OBSERVE)
-        try:
-            sort.bus.launch_sort(source, sort.cancel, lambda: self._run(cfg, env, plan))
-        except Exception as exc:
-            sort._failed(exc)
-            raise
+        sort.launch(source, lambda: self._run(cfg, env, plan))
         return sort.status()
 
-    def _unregistered(self, cfg: dict, frame: np.ndarray, reason: ValueError) -> None:
-        """Show real image-space detections when the board pose cannot be estimated."""
+    def _publish_raw_mask(self, cfg: dict, frame: np.ndarray) -> None:
+        """Keep image-space obstacle checks even when pickup segmentation is unavailable."""
         sort = self.owner
         model = sort._seg_model()
         obstacle = False
@@ -366,11 +386,9 @@ class FixedPick:
                     obstacle = True
                 elif item["color"] in (None, "green"):
                     cv2.fillPoly(mask, [np.int32(item["points"])], 255)
-        image = encode(frame)
-        sort.publish(raw_image=image, image=image, mask_image=encode(mask), scene=None)
+        sort.publish(mask_image=encode(mask))
         if obstacle:
             raise ValueError("全景图中检测到障碍物，请核对工作区。")
-        sort.emit_warning("front_view", f"全景图未能定位，已保留实拍分割结果。{reason}", _OBSERVE)
 
     def _observe(self, cfg: dict, plan: dict, front, wrist) -> None:
         """Acquire a real pair before moving. Detection coordinates never enter the saved trajectory."""
@@ -401,53 +419,74 @@ class FixedPick:
 
         try:
             sample = fresh_front(front, cfg, sort._guard_auto, cancel=sort.cancel, on_frame=remember)
-            image, runtime, board, quality = table_vision.prepare_front(sample, cfg)
-        except table_vision.ReferenceQualityError as exc:
-            # A failed colour reference on a registered board is not a missing marker.
-            if capture:
-                capture.reject(exc)
-            raise
-        except ValueError as exc:
-            # Only a completed acquisition may fall back to image coordinates.
-            # Camera failures and cancellation must still end the request.
+        except table_vision.MissingMarks as exc:
             if last is None:
                 raise
             sort._guard_auto()
             if capture:
                 capture.reject(exc)
-            self._unregistered(cfg, last, exc)
+            raw = encode(last)
+            sort.publish(raw_image=raw, image=raw, scene=None)
+            self._publish_raw_mask(cfg, last)
+            sort.emit_warning("front_view", f"全景图缺少定位码，未核对目标盘。{exc}", _OBSERVE)
             return
+        try:
+            image, runtime, board, quality = table_vision.prepare_front(sample, cfg, defer_pick_quality=True)
+        except ValueError as exc:
+            # Calibration, pose, reference and destination errors cannot authorise raw fallback.
+            if capture:
+                capture.reject(exc)
+            raise
         # Check destination tray presence/vacancy independently of pick-zone segmentation.
         # A transient YOLO miss in the pick zone must never bypass a registered drop-slot check.
         slot_cfg = for_color(runtime, "green")
         if slot_cfg["table"].get("destinations"):
             number = next(s["id"] for s in slot_cfg["table"]["destinations"] if s["color"] == "green")
             slot_cfg["place"] = slot_cfg["drop_zones"][number]
+            quality["front_place"] = slot_cfg["drop_quality"][number]
         slots = fixed_vision.observed_slots(image, slot_cfg)
-        if issue := fixed_vision.target_issue(slot_cfg["table"], slots):
+        issue = fixed_vision.target_issue(slot_cfg["table"], slots)
+        target = slot_cfg["table"]["fixed_drop"]["xy"]
+        # Continuous visual sorting can tolerate a focus warning. Fixed playback
+        # has no later visual correction and must use the selected tray's own report.
+        place = quality["front_place"]
+        if not issue and not place["ok"]:
+            issue = place["reason"] or "目标落点画面不可用，无法确认空闲。"
+        if not issue and not any(row["xy"] == target and row["state"] == "empty" for row in slots):
+            issue = "目标落点画面不可用，无法确认空闲。"
+        # Only pickup failures may downgrade to image-space detection, and only
+        # once the destination has been positively verified as empty.
+        reason = ValueError(issue) if issue else None
+        pick = quality["front_pick"]
+        if reason is None and not pick["ok"] and not pick.get("bypassed"):
+            reason = ValueError(pick["reason"])
+        if reason is None:
+            try:
+                seg_perception.apply(sort.segmenter, sample, image, runtime, board, quality)
+            except (table_vision.FocusError, table_vision.ExposureError) as exc:
+                reason = exc
+        if reason is not None:
+            raw = table_vision.raw_frame(sample)
             sort.publish(
                 board=board,
                 quality=quality,
-                raw_image=encode(table_vision.raw_frame(sample)),
+                raw_image=encode(raw),
                 image=encode(image),
-                scene={"slots": slots, "items": [], "stone": None, "tray": None, "reason": issue},
+                scene={"slots": slots, "items": [], "stone": None, "tray": None, "reason": str(reason)},
             )
             if capture:
-                capture.reject(ValueError(issue))
-            raise ValueError(issue)
-        try:
-            seg_perception.apply(sort.segmenter, sample, image, runtime, board, quality)
-        except (table_vision.FocusError, table_vision.ExposureError) as exc:
-            if capture:
-                capture.reject(exc)
-            self._unregistered(cfg, table_vision.raw_frame(sample), exc)
+                capture.reject(reason)
+            if issue:
+                raise reason
+            self._publish_raw_mask(cfg, raw)
+            sort.emit_warning("front_view", f"目标盘已核对，取料区按固定坐标执行。{reason}", _OBSERVE)
             return
         scene, view = _describe(sample, image, runtime, board, quality, "green", slots=slots)
         if capture:
             capture.observe(table_vision.raw_frame(sample), view.get("board"))
         scene.pop("occlusion_note", None)
         sort.publish(scene=scene, **view)
-        if issue := fixed_vision.target_issue(cfg["table"], scene.get("slots", [])):
+        if issue := fixed_vision.target_issue(slot_cfg["table"], scene.get("slots", [])):
             raise ValueError(issue)
         if any(s.get("obstacle") for s in scene.get("items", [])):
             raise ValueError("取料区检测到障碍物，请检查工位后重新开始。")
