@@ -839,13 +839,15 @@ class PickRecorder:
         with self.lock:
             run = self.cancel is cancel and not cancel.is_set()
         failure: Exception | None = None
+        cancelled_while_preparing = False
         try:
             if run:
                 self.bus.follow_pick(cancel, ready, None)
         except Exception as exc:
-            # A stop racing with camera teardown must not mask a prior control fault.
-            if not cancel.is_set() or self._demo_started is not None:
-                failure = exc
+            # Feedback faults also set cancel during alignment. Keep the original
+            # error until we can distinguish a valid user stop from lost control.
+            failure = exc
+            cancelled_while_preparing = cancel.is_set() and self._demo_started is None
 
         # Invalidate old preview subscriptions before a new session can enter.
         # Camera cleanup only signals cancellation. Never join a USB reader here.
@@ -861,7 +863,12 @@ class PickRecorder:
                 self._demo_started = None
             if self._stop_reason == "shutdown":
                 message = "工控台正在关闭，示教已结束"
-            elif failure is None and cancel.is_set() and self._stop_reason == "user_discard" and self.bus.pick_valid(cancel):
+            elif (
+                (failure is None or cancelled_while_preparing)
+                and cancel.is_set()
+                and self._stop_reason == "user_discard"
+                and self.bus.pick_valid(cancel)
+            ):
                 message = "示教已结束"
             else:
                 self._failure(failure or RuntimeError("急停、失联或控制中断，示教已停止"))

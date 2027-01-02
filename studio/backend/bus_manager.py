@@ -15,12 +15,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import re
 import struct
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -60,6 +62,24 @@ def _load_quick_test_module():
 qt = _load_quick_test_module()
 
 TICKS_TO_RAD = (2.0 * math.pi) / 4096.0
+
+# 抓取示教正式跟随频率（与平滑对齐 60 Hz 解耦，可集中改回 60 恢复原频率）
+PICK_FOLLOW_HZ = 40
+FEEDBACK_WINDOW_S = 4
+FEEDBACK_TRACE_LEN = PICK_FOLLOW_HZ * FEEDBACK_WINDOW_S
+MAX_FAULT_SNAPSHOTS = 30
+_FAULT_FILENAME = re.compile(r"feedback_fault_\d{8}_\d{6}_\d{3}(?:_\d+)?\.json")
+
+
+@dataclass
+class _PickSession:
+    """Owned by one follow_pick worker. No motion or stop decision depends on this data."""
+
+    generation: int
+    port: str
+    label: str = "抓取示教"
+    last_write_at: float | None = None
+    disabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +128,84 @@ def _feedback_failure_reason(sample: list[int] | None, cause: Exception | None) 
     # Report the axes rejected by quick_test.is_pose_sane, never substitute another pose.
     spikes = [f"J{i}={v}" for i, v in enumerate(sample, 1) if v <= 5 or v >= 4090]
     return f"关节读数异常（{'，'.join(spikes)}）"
+
+
+def _feedback_failure_info(sample: list[int] | None, cause: Exception | None) -> tuple[str, int | None, str]:
+    """Classify a failed CMD 96 read objectively without inferring hardware root cause."""
+    reason = _feedback_failure_reason(sample, cause)
+    if isinstance(cause, TimeoutError):
+        return "timeout", None, reason
+    if cause is not None:
+        detail = str(cause)
+        if detail == "NexArm v1 position read busy":
+            return "busy", 9, reason
+        if detail == "Invalid NexArm v1 position length":
+            return "invalid_length", None, reason
+        if detail == "NexArm v1 position out of range":
+            return "out_of_range", None, reason
+        if detail.startswith("NexArm v1 position read failed: result "):
+            code = detail.rsplit(" ", 1)[-1]
+            if code.isdecimal() and len(code) <= 3:
+                num = int(code)
+                category = {
+                    5: "firmware_timeout",
+                    6: "invalid_data",
+                    7: "comm_error",
+                    9: "busy",
+                }.get(num, f"firmware_status_{num}")
+                return category, num, reason
+        # Arbitrary driver exceptions can contain connection details. Never export their text.
+        return "serial_io", None, "串口读写异常"
+    if sample is None:
+        return "no_data", None, reason
+    if len(sample) != JOINT_COUNT:
+        return "invalid_length", None, reason
+    return "insane_pose", None, reason
+
+
+def _stats_ms(values: list[float]) -> dict[str, float | None]:
+    if not values:
+        return {"p50": None, "p95": None, "max": None}
+    arr = np.asarray(values, dtype=float)
+    return {
+        "p50": round(float(np.percentile(arr, 50)), 2),
+        "p95": round(float(np.percentile(arr, 95)), 2),
+        "max": round(float(np.max(arr)), 2),
+    }
+
+
+def _format_fault_summary(snapshot: dict[str, Any], snapshot_state: str) -> str:
+    """Format an objective multi-line pre-fault diagnostic summary for Studio logs."""
+    fault = snapshot["fault"]
+    summary = snapshot["summary"]
+    read_s = summary["read_ms"]
+    gap_s = summary["gap_after_write_ms"]
+    err = summary["max_tracking_error"]
+    tcp = summary.get("last_tcp")
+    header_code = f"状态码 {fault['status_code']}" if fault["status_code"] is not None else fault["reason"]
+    duration = f"{summary['duration_s']:.1f} s" if summary["duration_s"] is not None else "—"
+    hz = f"{summary['actual_hz']:.1f} Hz" if summary["actual_hz"] is not None else "—"
+    hz_label = "实际跟随频率" if summary["stage"] == "正式跟随" else "反馈采样频率"
+    if read_s["p50"] is not None:
+        read_line = f"P50 {read_s['p50']:.1f} ms / P95 {read_s['p95']:.1f} ms / MAX {read_s['max']:.1f} ms"
+    else:
+        read_line = "—"
+    if fault["elapsed_ms"] is not None:
+        read_line += f"（本次 {fault['elapsed_ms']:.1f} ms）"
+    min_gap = f"{gap_s['min']:.1f} ms" if gap_s["min"] is not None else "—"
+    max_err = f"{err['axis']} {err['abs_ticks']} ticks（{err['signed_ticks']:+d}）" if err is not None else "—"
+    tcp_str = (
+        f"X{tcp['x_mm']:.1f} Y{tcp['y_mm']:.1f} Z{tcp['z_mm']:.1f} mm"
+        if isinstance(tcp, dict) and all(k in tcp for k in ("x_mm", "y_mm", "z_mm"))
+        else "—"
+    )
+    return "\n".join([
+        f"[诊断现场] 从臂反馈异常 · CMD 96 · {header_code}",
+        f"运行阶段：{summary['stage'] or '—'} | 运行时长：{duration} | {hz_label}：{hz}",
+        f"读取耗时：{read_line}",
+        f"最小写后读位间隔：{min_gap} | 最大跟踪偏差：{max_err}",
+        f"故障前 TCP：{tcp_str} | 故障快照：{snapshot_state}",
+    ])
 
 
 # ============================================================================
@@ -566,6 +664,8 @@ class NexArmBusManager:
         lightbox_path: Path = LIGHTBOX_CONFIG_PATH,
         bus_factory: Callable[..., Any] = NexArmMotorsBus,
         log_callback: Callable[[str, str], None] | None = None,
+        fault_log_dir: Path | None = None,
+        save_fault_snapshots: bool = False,
     ) -> None:
         self.config_path = config_path
         self.traj_dir = traj_dir
@@ -573,6 +673,8 @@ class NexArmBusManager:
         self.lightbox_path = lightbox_path
         self._bus_factory = bus_factory
         self._log_cb = log_callback
+        self._fault_log_dir: Path | None = fault_log_dir
+        self._save_fault_snapshots: bool = bool(save_fault_snapshots)
 
         self._lock = threading.RLock()
         self._serial_lock = threading.RLock()
@@ -596,6 +698,10 @@ class NexArmBusManager:
         self._measurement_arrival: tuple[int, float, dict[str, Any]] | None = None
         self._manual_reads = 0
         self._active_cancel_event: threading.Event | None = None
+        self._feedback_trace: deque[dict[str, Any]] = deque(maxlen=FEEDBACK_TRACE_LEN)
+        self._last_fault_snapshot: dict[str, Any] | None = None
+        self._fault_writer_thread: threading.Thread | None = None
+        self._fault_write_lock = threading.Lock()
 
         self._follower_bus: Any | None = None
         self._leader_bus: Any | None = None
@@ -1812,8 +1918,198 @@ class NexArmBusManager:
                 raise
             return True
 
+    def _observe_pick_frame(self, session: _PickSession, **frame: Any) -> None:
+        """Isolate diagnostics only. Device reads, writes and validation stay outside this boundary."""
+        if session.disabled:
+            return
+        try:
+            self._record_feedback_trace(motion_gen=session.generation, tcp=self._snapshot.tcp, **frame)
+        except Exception:
+            session.disabled = True
+            self._emit_log("抓取示教 · 反馈记录异常，本轮诊断已停用，跟随继续。", "warn")
+
+    def _record_feedback_trace(
+        self,
+        *,
+        motion_gen: int,
+        stage: str,
+        actual: list[int],
+        previous_command: list[int] | None,
+        command: list[int],
+        leader_mapped: list[int] | None,
+        read_ms: float | None,
+        write_ms: float | None,
+        gap_after_write_ms: float | None,
+        tcp: dict[str, float],
+        recorded_at: float,
+    ) -> None:
+        """Purely observational ring buffer for pre-fault forensics. Never participates in control."""
+        tracking_error = (
+            [int(previous_command[i]) - int(actual[i]) for i in range(JOINT_COUNT)]
+            if previous_command is not None and len(previous_command) == JOINT_COUNT and len(actual) == JOINT_COUNT
+            else None
+        )
+        entry = {
+            "t_mono": recorded_at,
+            "motion_gen": int(motion_gen),
+            "stage": stage,
+            "leader_mapped": [int(v) for v in leader_mapped] if leader_mapped is not None else None,
+            "actual": [int(v) for v in actual],
+            "previous_command": [int(v) for v in previous_command] if previous_command is not None else None,
+            "command": [int(v) for v in command],
+            "read_ms": round(float(read_ms), 2) if read_ms is not None else None,
+            "write_ms": round(float(write_ms), 2) if write_ms is not None else None,
+            "gap_after_write_ms": round(float(gap_after_write_ms), 2) if gap_after_write_ms is not None else None,
+            "tracking_error": tracking_error,
+            "tcp": {k: round(float(v), 2) for k, v in tcp.items()},
+        }
+        # Only this session's motion worker appends or snapshots frames.
+        trace = self._feedback_trace
+        while trace and trace[0]["t_mono"] < recorded_at - FEEDBACK_WINDOW_S:
+            trace.popleft()
+        trace.append(entry)
+
+    def _build_fault_snapshot(
+        self,
+        *,
+        pre_fault_gen: int,
+        pre_fault_label: str,
+        pre_fault_port: str,
+        failed_at: float,
+        read_started: float | None,
+        sample: list[int] | None,
+        cause: Exception | None,
+        stage: str,
+        started_at: float | None,
+        gap_after_write_ms: float | None,
+    ) -> dict[str, Any]:
+        # The failed read can itself be slow. Trim again relative to the failure, not the last sample.
+        trace = [
+            row for row in self._feedback_trace
+            if row["motion_gen"] == pre_fault_gen and 0 <= failed_at - row["t_mono"] <= FEEDBACK_WINDOW_S
+        ]
+        category, status_code, reason = _feedback_failure_info(sample, cause)
+        elapsed_ms = round((failed_at - read_started) * 1000.0, 2) if read_started is not None else None
+        stage_frames = [f for f in trace if f["stage"] == stage]
+        duration_s: float | None = None
+        if started_at is not None:
+            duration_s = round(max(0.0, failed_at - started_at), 3)
+        elif len(stage_frames) >= 2:
+            duration_s = round(max(0.0, stage_frames[-1]["t_mono"] - stage_frames[0]["t_mono"]), 3)
+        actual_hz: float | None = None
+        if len(stage_frames) >= 2:
+            span = stage_frames[-1]["t_mono"] - stage_frames[0]["t_mono"]
+            if span > 0:
+                actual_hz = round((len(stage_frames) - 1) / span, 2)
+        read_vals = [f["read_ms"] for f in stage_frames if f["read_ms"] is not None]
+        write_vals = [f["write_ms"] for f in stage_frames if f["write_ms"] is not None]
+        gap_vals = [f["gap_after_write_ms"] for f in stage_frames if f["gap_after_write_ms"] is not None]
+        if gap_after_write_ms is not None:
+            gap_vals.append(round(float(gap_after_write_ms), 2))
+        max_err: dict[str, Any] | None = None
+        for row in stage_frames:
+            errs = row["tracking_error"]
+            if not errs:
+                continue
+            for idx, val in enumerate(errs):
+                mag = abs(int(val))
+                if max_err is None or mag > max_err["abs_ticks"]:
+                    max_err = {"axis": f"J{idx + 1}", "signed_ticks": int(val), "abs_ticks": mag}
+        last_tcp = stage_frames[-1]["tcp"] if stage_frames else None
+        exported_frames = [
+            {
+                "dt_ms": round((row["t_mono"] - failed_at) * 1000.0, 2),
+                "t_mono": round(row["t_mono"], 6),
+                "stage": row["stage"],
+                "leader_mapped": row["leader_mapped"],
+                "actual": row["actual"],
+                "previous_command": row["previous_command"],
+                "command": row["command"],
+                "read_ms": row["read_ms"],
+                "write_ms": row["write_ms"],
+                "gap_after_write_ms": row["gap_after_write_ms"],
+                "tracking_error": row["tracking_error"],
+                "tcp": row["tcp"],
+            }
+            for row in trace
+        ]
+        return {
+            "recorded_at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "motion_gen": int(pre_fault_gen),
+            "motion_label": pre_fault_label,
+            "follow_target_hz": PICK_FOLLOW_HZ,
+            "fault": {
+                "port": pre_fault_port,
+                "cmd": 96,
+                "elapsed_ms": elapsed_ms,
+                "category": category,
+                "status_code": status_code,
+                "reason": reason,
+                "gap_after_write_ms": round(float(gap_after_write_ms), 2) if gap_after_write_ms is not None else None,
+            },
+            "summary": {
+                "stage": stage,
+                "frame_count": len(trace),
+                "stage_frame_count": len(stage_frames),
+                "duration_s": duration_s,
+                "actual_hz": actual_hz,
+                "read_ms": {**_stats_ms(read_vals), "failed_ms": elapsed_ms},
+                "write_ms": _stats_ms(write_vals),
+                "gap_after_write_ms": {
+                    "min": round(min(gap_vals), 2) if gap_vals else None,
+                    "p50": round(float(np.percentile(np.asarray(gap_vals, dtype=float), 50)), 2) if gap_vals else None,
+                    "current": round(float(gap_after_write_ms), 2) if gap_after_write_ms is not None else None,
+                },
+                "max_tracking_error": max_err,
+                "last_tcp": last_tcp,
+            },
+            "frames": exported_frames,
+        }
+
+    def _persist_fault_snapshot_async(self, snapshot: dict[str, Any], target: Path) -> None:
+        """Write fault snapshot off the serial/control path and cap retention at MAX_FAULT_SNAPSHOTS."""
+        payload = dict(snapshot)
+
+        def _write() -> None:
+            try:
+                with self._fault_write_lock:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    dest = target
+                    suffix = 1
+                    while dest.exists():
+                        dest = target.with_name(f"{target.stem}_{suffix}{target.suffix}")
+                        suffix += 1
+                    payload["snapshot_file"] = dest.name
+                    tmp = dest.with_suffix(f".{uuid4().hex}.tmp")
+                    try:
+                        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        tmp.replace(dest)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                    existing = sorted(
+                        p for p in dest.parent.glob("feedback_fault_*.json") if _FAULT_FILENAME.fullmatch(p.name)
+                    )
+                    for stale in existing[:-MAX_FAULT_SNAPSHOTS]:
+                        stale.unlink(missing_ok=True)
+                self._emit_log(f"[诊断现场] 故障快照已保存 · {dest.name}", "info")
+            except Exception as exc:
+                self._emit_log(f"[诊断现场] 故障快照写入失败（已忽略，不影响急停）· {type(exc).__name__}", "warn")
+
+        worker = threading.Thread(target=_write, name="nexarm-fault-dump", daemon=True)
+        with self._lock:
+            self._fault_writer_thread = worker
+        worker.start()
+
     def _require_v1_feedback(
-        self, sample: list[int] | None, *, read_started: float | None = None, cause: Exception | None = None
+        self,
+        sample: list[int] | None,
+        *,
+        read_started: float | None = None,
+        cause: Exception | None = None,
+        pick_session: _PickSession | None = None,
+        stage: str = "",
+        started_at: float | None = None,
+        gap_after_write_ms: float | None = None,
     ) -> None:
         if sample is not None and qt.is_pose_sane(sample):
             with self._lock:
@@ -1821,16 +2117,45 @@ class NexArmBusManager:
                     self._follower_health.received()
             return
         if self._v1 is not None and not self._estop_requested.is_set():
-            # Stop before formatting diagnostics. Exclude the stop exchange from read latency.
+            # No lock, snapshot access or logging before estop sets its local stop event.
             failed_at = time.perf_counter()
             self.estop()
             message = "运动中失去从臂位置反馈，已停止写入"
             if read_started is not None:
                 elapsed_ms = (failed_at - read_started) * 1000
                 reason = _feedback_failure_reason(sample, cause)
-                message += f" · 从臂 {self._snapshot.follower_port} CMD 96 · {elapsed_ms:.1f} ms · {reason}"
+                port = pick_session.port if pick_session is not None else self._snapshot.follower_port
+                message += f" · 从臂 {port} CMD 96 · {elapsed_ms:.1f} ms · {reason}"
             error = RuntimeError(message)
             self._report_v1_failure(error, "从臂操作失败")
+            if pick_session is None or pick_session.disabled:
+                raise error from cause
+            try:
+                snapshot = self._build_fault_snapshot(
+                    pre_fault_gen=pick_session.generation,
+                    pre_fault_label=pick_session.label,
+                    pre_fault_port=pick_session.port,
+                    failed_at=failed_at,
+                    read_started=read_started,
+                    sample=sample,
+                    cause=cause,
+                    stage=stage,
+                    started_at=started_at,
+                    gap_after_write_ms=gap_after_write_ms,
+                )
+                with self._lock:
+                    self._last_fault_snapshot = snapshot
+                    fault_dir = self._fault_log_dir if self._save_fault_snapshots else None
+                if fault_dir is not None:
+                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                    target = fault_dir / f"feedback_fault_{stamp}.json"
+                    snapshot["snapshot_file"] = target.name
+                    self._emit_log(_format_fault_summary(snapshot, f"异步保存中（{target.name}）"), "warn")
+                    self._persist_fault_snapshot_async(snapshot, target)
+                else:
+                    self._emit_log(_format_fault_summary(snapshot, "未启用（仅内存摘要）"), "warn")
+            except Exception:
+                self._emit_log("[诊断现场] 无法生成故障快照，已保留原始故障。", "warn")
             raise error from cause
 
     def _launch_motion(
@@ -2176,6 +2501,7 @@ class NexArmBusManager:
         progress_range: tuple[float, float] = (0.0, 1.0),
         feedback_log: list[dict[str, Any]] | None = None,
         alignment_leader: Any | None = None,
+        pick_session: _PickSession | None = None,
     ) -> list[int]:
         with self._lock:
             gen = self._motion_gen
@@ -2197,8 +2523,11 @@ class NexArmBusManager:
                 # Keep the smooth target fixed, but never advance using a stale
                 # leader if its USB connection disappears during alignment.
                 self._read_leader(alignment_leader, teaching=True)
+            write_started = time.perf_counter() if pick_session is not None else None
             if not self._safe_write_positions(bus, wp, gen, cancel_ev):
                 return last
+            if pick_session is not None:
+                pick_session.last_write_at = time.perf_counter()
             last = wp
             if is_follower:
                 with self._lock:
@@ -2208,17 +2537,38 @@ class NexArmBusManager:
                 # 周期性读取真实硬件回读刷新数字孪生实体，绝不用指令值冒充实测值
                 if idx == 1 or idx % 8 == 0 or idx == len(waypoints):
                     act = None
+                    read_started = None
+                    read_exc: Exception | None = None
+                    gap_ms: float | None = None
+                    measured_at = None
                     try:
                         with self._serial_lock:
                             if self._can_write_motion(gen, cancel_ev):
+                                if pick_session is not None:
+                                    read_started = time.perf_counter()
+                                    gap_ms = (read_started - pick_session.last_write_at) * 1000.0
                                 act = bus.read_positions(retries=1)
+                                if pick_session is not None:
+                                    measured_at = time.perf_counter()
                             elif cancel_ev is not None and cancel_ev.is_set() and self._can_write_motion(gen, None):
                                 # A user stop between the write and the read skips feedback.
                                 # A read that was attempted and failed still goes through E1.
                                 return last
-                    except Exception:
+                    except Exception as exc:
                         act = None
-                    self._require_v1_feedback(act)
+                        read_exc = exc
+                    if pick_session is None:
+                        self._require_v1_feedback(act)
+                    else:
+                        self._require_v1_feedback(
+                            act,
+                            read_started=read_started,
+                            cause=read_exc,
+                            pick_session=pick_session,
+                            stage="平滑对齐",
+                            started_at=t_begin,
+                            gap_after_write_ms=gap_ms,
+                        )
                     if act is not None and qt.is_pose_sane(act):
                         act_int = [int(round(v)) for v in act[:JOINT_COUNT]]
                         if feedback_log is not None:
@@ -2231,6 +2581,20 @@ class NexArmBusManager:
                             )
                         with self._lock:
                             self._refresh_kinematics_unlocked(act_int)
+                        if pick_session is not None:
+                            # Alignment writes before reading, unlike the steady follow loop.
+                            self._observe_pick_frame(
+                                pick_session,
+                                stage="平滑对齐",
+                                actual=act_int,
+                                previous_command=wp,
+                                command=wp,
+                                leader_mapped=None,
+                                read_ms=(measured_at - read_started) * 1000.0,
+                                write_ms=(pick_session.last_write_at - write_started) * 1000.0,
+                                gap_after_write_ms=gap_ms,
+                                recorded_at=measured_at,
+                            )
             next_t += dt
             rem = next_t - time.perf_counter()
             if rem > 0:
@@ -3106,17 +3470,25 @@ class NexArmBusManager:
             gen = self._motion_gen
             session_id = self._v1.session if self._v1 is not None else 0
             follower = self._follower_bus
+            pick_session = _PickSession(gen, self._snapshot.follower_port, self._snapshot.motion_label)
+            self._feedback_trace.clear()
+            self._last_fault_snapshot = None
         limits = self.reload_config_limits()
         leader, own = self._teaching_leader()
         try:
             initial = self._read_leader(leader, teaching=True)
-            with self._serial_lock:
-                self._check_worker_write()
-                try:
+            read_started_init = None
+            try:
+                with self._serial_lock:
+                    self._check_worker_write()
+                    read_started_init = time.perf_counter()
                     current = qt.read_verified_pose(follower, warmup_discard=False)
-                except Exception as exc:
-                    self._require_v1_feedback(None, cause=exc)
-                    raise
+            except Exception as exc:
+                if read_started_init is not None:
+                    self._require_v1_feedback(
+                        None, read_started=read_started_init, cause=exc, pick_session=pick_session, stage="初始读位"
+                    )
+                raise
             with self._lock:
                 self._check_worker_write()
                 try:
@@ -3129,7 +3501,8 @@ class NexArmBusManager:
             note = "仅跟随，不录制" if sample is None else "这段动作不计入示范"
             self._emit_log(f"抓取示教 · 平滑对齐主臂（{duration:.1f} 秒），{note}")
             command = self._stream_waypoints(
-                follower, current, start, duration, joint_limits=limits, alignment_leader=leader
+                follower, current, start, duration, joint_limits=limits, alignment_leader=leader,
+                pick_session=pick_session,
             )
             if cancel.is_set():
                 return
@@ -3138,7 +3511,8 @@ class NexArmBusManager:
                 ready()
             except Exception as exc:
                 self._emit_log(f"抓取示教 · 录制初始化异常，已降级为仅跟随：{exc}", "warn")
-            deadline = time.perf_counter()
+            follow_started = time.perf_counter()
+            deadline = follow_started
             seq = 0
             last_frames = 0
             last_fps = 0.0
@@ -3150,17 +3524,35 @@ class NexArmBusManager:
                         return
                     pending = io.submit(self._read_leader, leader, teaching=True)
                     read_started = None
+                    gap_ms = None
                     try:
                         with self._serial_lock:
                             if not self._can_write_motion(gen, cancel):
                                 return
                             read_started = time.perf_counter()
+                            if pick_session.last_write_at is not None:
+                                gap_ms = (read_started - pick_session.last_write_at) * 1000.0
                             actual = follower.read_positions(retries=1)
                             measured_at = time.perf_counter()
                     except Exception as exc:
-                        self._require_v1_feedback(None, read_started=read_started, cause=exc)
+                        self._require_v1_feedback(
+                            None,
+                            read_started=read_started,
+                            cause=exc,
+                            pick_session=pick_session,
+                            stage="正式跟随",
+                            started_at=follow_started,
+                            gap_after_write_ms=gap_ms,
+                        )
                         raise RuntimeError("从臂位置读取失败") from exc
-                    self._require_v1_feedback(actual, read_started=read_started)
+                    self._require_v1_feedback(
+                        actual,
+                        read_started=read_started,
+                        pick_session=pick_session,
+                        stage="正式跟随",
+                        started_at=follow_started,
+                        gap_after_write_ms=gap_ms,
+                    )
                     try:
                         raw = pending.result(timeout=0.15)
                     except TimeoutError as exc:
@@ -3169,11 +3561,14 @@ class NexArmBusManager:
                         self._release_leader(leader, "主臂串口响应超时，示教已中止")
                         raise RuntimeError("未取得有效主臂位置，示教已中止") from exc
                     mapped = qt.clamp_follower_pose(map_leader_to_follower(raw), joint_limits=limits)
+                    prev_command = command
                     command = qt.clamp_step_pose(command, mapped, joint_limits=limits)
                     with self._serial_lock:
+                        write_started = time.perf_counter()
                         if not self._safe_write_positions(follower, command, gen, cancel):
                             return
                         sent_at = time.perf_counter()
+                    pick_session.last_write_at = sent_at
                     ticks = [int(v) for v in actual]
                     if sample is not None:
                         seq += 1
@@ -3195,9 +3590,22 @@ class NexArmBusManager:
                         snap.leader_ticks, snap.leader_mapped = [int(v) for v in raw], mapped
                         self._refresh_commanded_unlocked(command)
                         self._refresh_kinematics_unlocked(ticks)
-                    deadline = max(deadline + 1 / qt.DEFAULT_SMOOTH_HZ, time.perf_counter())
+                    self._observe_pick_frame(
+                        pick_session,
+                        stage="正式跟随",
+                        actual=ticks,
+                        previous_command=prev_command,
+                        command=command,
+                        leader_mapped=mapped,
+                        read_ms=(measured_at - read_started) * 1000.0,
+                        write_ms=(sent_at - write_started) * 1000.0,
+                        gap_after_write_ms=gap_ms,
+                        recorded_at=measured_at,
+                    )
+                    deadline = max(deadline + 1 / PICK_FOLLOW_HZ, time.perf_counter())
                     cancel.wait(max(0, deadline - time.perf_counter()))
         finally:
+            self._feedback_trace.clear()
             if own:
                 self._release_leader(leader)
             with self._lock:

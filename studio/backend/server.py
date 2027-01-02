@@ -542,6 +542,11 @@ def read_teach_fast_mode(logs: LogHub) -> bool:
     return _read_opt_in(logs, "NEXARM_TEACH_FAST_MODE", "抓取示教使用普通录制模式。")
 
 
+def read_fault_diagnostics_mode(logs: LogHub) -> bool:
+    """Detailed pre-fault trajectory snapshots are opt-in so fast teaching writes nothing by default."""
+    return _read_opt_in(logs, "NEXARM_FAULT_DIAGNOSTICS", "反馈故障仅输出日志摘要，不落盘轨迹快照。")
+
+
 def create_app(
     bus_manager: NexArmBusManager | None = None,
     *,
@@ -578,9 +583,19 @@ def create_app(
                         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             except Exception:
                 pass
-    bus = bus_manager or NexArmBusManager(log_callback=log_hub.emit)
+    fault_diagnostics = read_fault_diagnostics_mode(log_hub)
+    fault_log_dir = audit_log_path.parent if audit_log_path is not None else None
+    bus = bus_manager or NexArmBusManager(
+        log_callback=log_hub.emit,
+        fault_log_dir=fault_log_dir,
+        save_fault_snapshots=fault_diagnostics,
+    )
     if bus._log_cb is None:
         bus._log_cb = log_hub.emit
+    if bus_manager is not None:
+        # Reusing a manager must not carry a previous gateway's opt-in or log directory forward.
+        bus._fault_log_dir = fault_log_dir
+        bus._save_fault_snapshots = fault_diagnostics and fault_log_dir is not None
     shutdown_flag = threading.Event()
     teach_fast = read_teach_fast_mode(log_hub)
 
